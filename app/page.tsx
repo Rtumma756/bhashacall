@@ -236,7 +236,7 @@ export default function Home() {
       everHeardSound: everHeardSoundRef.current,
       // Raw-audio ducking (round 4): current + target volume of the
       // hidden remote <audio> element — full (1) while listening,
-      // ducked (~0.15) while the translation speaks, never muted.
+      // ducked (~0.2) while the translation speaks, never muted.
       remoteVolume: remoteVolumeRef.current,
       remoteVolumeTarget: remoteVolumeTargetRef.current,
       // The ICE servers the live RTCPeerConnection was actually built
@@ -295,7 +295,7 @@ export default function Home() {
    * of flipping, and the element itself is never muted or paused.
    * If translation fails, raw is never ducked.
    */
-  const DUCKED_VOLUME = 0.15;
+  const DUCKED_VOLUME = 0.2;
   const VOLUME_RAMP_STEP = 0.1;
   const VOLUME_RAMP_TICK_MS = 30;
   const remoteVolumeRef = useRef(1);
@@ -333,6 +333,24 @@ export default function Home() {
     }
     if (remoteVolumeTargetRef.current === 1) tryPlayRemoteAudio();
   }, [tryPlayRemoteAudio]);
+
+  /** Interrupt snap: the peer started talking over the spoken
+   * translation, so the raw voice goes back to full volume AT ONCE
+   * (no ~200 ms ramp) — the peer is mid-sentence and must be heard
+   * immediately. The normal turn-end return stays a smooth ramp. */
+  const snapRemoteVolumeFull = useCallback(() => {
+    const el = remoteAudioRef.current;
+    remoteVolumeTargetRef.current = 1;
+    remoteVolumeRef.current = 1;
+    if (remoteVolumeTimerRef.current) {
+      clearInterval(remoteVolumeTimerRef.current);
+      remoteVolumeTimerRef.current = null;
+    }
+    if (el) {
+      el.volume = 1;
+      el.muted = false;
+    }
+  }, []);
 
   // Keep the raw-audio duck in step with the translation state.
   useEffect(() => {
@@ -509,6 +527,9 @@ export default function Home() {
         onFailure: (kind) => {
           setLiveFailed(kind);
           setLiveState("ended");
+        },
+        onInterrupted: () => {
+          snapRemoteVolumeFull();
         },
       },
     });

@@ -62,6 +62,23 @@ export const MIC_GATE_TAIL_MS = 250;
  * first, then speak) — if turnComplete never arrives, flush after
  * this long rather than holding the speech forever. */
 export const PENDING_AUDIO_FLUSH_MS = 8000;
+/** A silence gap this long in the remote audio counts as a natural
+ * pause — only then does a queued translation start speaking. */
+export const PAUSE_GATE_MS = 900;
+/** How often the pause check runs while a translation is queued. */
+export const PAUSE_CHECK_MS = 250;
+/** RMS above this counts as the remote person speaking (pause gate).
+ * Above the echo residue of the translation coming back through the
+ * peer's mic, below normal close-mic speech. */
+export const SPEECH_RMS_THRESHOLD = 0.03;
+/** RMS above this counts as loud, clearly-real remote speech — the
+ * interrupt threshold. Deliberately higher than the pause-gate
+ * threshold so the echo of our own translation (attenuated twice
+ * and echo-cancelled) does not cut the translation off. */
+export const INTERRUPT_RMS_THRESHOLD = 0.08;
+/** Loud remote speech must sustain this long before it interrupts
+ * a spoken translation (a cough or a blip must not cut it off). */
+export const INTERRUPT_SUSTAIN_MS = 150;
 /** A resumption held back because the model was speaking reconnects
  * no later than this after it fell due (server session cap). */
 export const RESUMPTION_GRACE_MS = 60_000;
@@ -84,6 +101,11 @@ export interface CallLiveCallbacks {
   /** The translation, in my language (interim, then final). */
   onTranslatedText: (text: string, isFinal: boolean) => void;
   onFailure: (kind: CallLiveFailureKind) => void;
+  /** The peer started talking over the spoken translation — the
+   * voice stopped at once (the text is already on screen). The page
+   * uses this to snap the raw voice back to full volume immediately
+   * instead of ramping it. */
+  onInterrupted?: () => void;
 }
 
 export interface CallLiveFetchTokenResult {
@@ -249,6 +271,28 @@ export class CallLiveSession {
   private turnCompleteSeen = false;
   /** Safety flush for buffered audio whose turnComplete never arrives. */
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Timestamp of the last remote chunk that read as speech — the
+   * pause gate reads this. Updated on every capture chunk, BEFORE
+   * the send gate, so the peer's speech is seen even while the gate
+   * is closed for the server. */
+  private lastRemoteSpeechAt = 0;
+  /** The audio of the latest completed turn, waiting for a pause in
+   * the remote speech. Queue cap: a newer turn replaces this — an
+   * older queued turn stays text-only and is never spoken. */
+  private queuedSpeech: string[] | null = null;
+  /** Timer that watches for a pause while a translation is queued. */
+  private pauseCheckTimer: ReturnType<typeof setInterval> | null = null;
+  /** A queued translation is currently playing (state stays
+   * "speaking" until it drains). */
+  private queuedPlaybackActive = false;
+  /** Count of turn audio sets actually spoken (suite + diagnostics). */
+  private playedTurnCount = 0;
+  /** First time of the current loud-speech burst (interrupt sustain). */
+  private remoteSpeechBurstSince = 0;
+  /** Test-only override for the remote-speech signal (null = real
+   * RMS signal). The VM's fake mic tone never stops, so a real pause
+   * cannot be produced here. */
+  private testSpeechActive: boolean | null = null;
   /** False when the AudioContext was handed in (page-owned) — the
    * session must never close a context it does not own. */
   private ownsAudioCtx = true;
@@ -273,6 +317,7 @@ export class CallLiveSession {
    * present. No production effect. */
   private debug() {
     if (typeof window === "undefined" || !getTestHook()) return;
+    const self = this;
     (window as unknown as { __CALL_LIVE_DEBUG__?: unknown }).__CALL_LIVE_DEBUG__ = {
       state: this.state,
       playing: this.playSources.size > 0,
@@ -281,6 +326,17 @@ export class CallLiveSession {
       resumptionPending: this.resumptionPending,
       ctxState: this.audioCtx?.state ?? null,
       playLeadS: PLAYBACK_LEAD_S,
+      playedTurns: this.playedTurnCount,
+      // Live values (getters, so the suite reads them fresh):
+      get remotePaused() {
+        return self.isRemotePaused();
+      },
+      get remoteSpeechMsAgo() {
+        return Date.now() - self.lastRemoteSpeechAt;
+      },
+      get queuedSpeech() {
+        return self.queuedSpeech !== null;
+      },
     };
   }
 
@@ -315,9 +371,14 @@ export class CallLiveSession {
   }
 
   /** One send site for remote audio (worklet + ScriptProcessor paths):
-   * drops frames while the gate is closed. */
+   * the speech signal is read off every chunk BEFORE the gate, so
+   * the pause gate and the mid-translation interrupt see the peer's
+   * speech even while the gate is closed for the server; frames are
+   * then dropped while the gate is closed. */
   private sendRemoteAudio(pcm: Int16Array) {
-    if (!this.session || !pcm.length || !this.inputSendAllowed()) return;
+    if (!this.session || !pcm.length) return;
+    this.noteRemoteAudioActivity(pcm);
+    if (!this.inputSendAllowed()) return;
     try {
       this.session.sendRealtimeInput({
         audio: { data: pcmToBase64(pcm), mimeType: `audio/pcm;rate=${LIVE_INPUT_RATE}` },
@@ -325,6 +386,74 @@ export class CallLiveSession {
     } catch {
       /* session closing */
     }
+  }
+
+  /** Read the remote-speech signal out of one capture chunk. */
+  private noteRemoteAudioActivity(pcm: Int16Array) {
+    if (this.testSpeechActive !== null) return; // the suite drives it
+    let sum = 0;
+    for (let i = 0; i < pcm.length; i++) {
+      const s = pcm[i] / 32768;
+      sum += s * s;
+    }
+    const rms = Math.sqrt(sum / pcm.length);
+    if (rms >= SPEECH_RMS_THRESHOLD) this.lastRemoteSpeechAt = Date.now();
+    this.noteRemoteSpeechBurst(rms >= INTERRUPT_RMS_THRESHOLD);
+  }
+
+  /** Track a burst of loud remote speech; a sustained burst cuts a
+   * spoken translation off at once. */
+  private noteRemoteSpeechBurst(loud: boolean) {
+    if (!loud) {
+      this.remoteSpeechBurstSince = 0;
+      return;
+    }
+    if (this.playSources.size === 0) return;
+    if (!this.remoteSpeechBurstSince) this.remoteSpeechBurstSince = Date.now();
+    if (Date.now() - this.remoteSpeechBurstSince >= INTERRUPT_SUSTAIN_MS) {
+      this.remoteSpeechBurstSince = 0;
+      this.interruptForRemoteSpeech();
+    }
+  }
+
+  /** The peer started talking over the spoken translation — stop it
+   * at once and restore the raw voice. The text is already on
+   * screen, so nothing is lost. */
+  private interruptForRemoteSpeech() {
+    if (this.ended) return;
+    this.stopPlayback("interrupt");
+    this.setState("listening");
+    this.opts.callbacks.onInterrupted?.();
+  }
+
+  /** True when the remote side has been quiet for a natural pause. */
+  private isRemotePaused(): boolean {
+    if (this.testSpeechActive === true) return false;
+    if (this.testSpeechActive === false) return true;
+    return Date.now() - this.lastRemoteSpeechAt >= PAUSE_GATE_MS;
+  }
+
+  /** Test-only: drive the remote-speech signal directly. The VM's
+   * fake mic tone never stops, so a real pause cannot be produced
+   * here; null hands the signal back to the real RMS measurement. */
+  testSetRemoteSpeechActive(active: boolean | null) {
+    this.testSpeechActive = active;
+    if (active === true) {
+      this.lastRemoteSpeechAt = Date.now();
+      this.noteRemoteSpeechBurst(true);
+    } else if (active === false) {
+      this.lastRemoteSpeechAt = 0;
+      this.remoteSpeechBurstSince = 0;
+    }
+  }
+
+  /** Test-only: feed capture PCM straight into the speech-signal
+   * reader. The VM's remote stream is silent (0 RTP bytes — the
+   * worklet posts zero frames), so the RMS path cannot be exercised
+   * through real audio here; this is the only way to prove the
+   * voice-activity measurement reads real levels. */
+  testFeedRemoteAudio(pcm: Int16Array) {
+    this.noteRemoteAudioActivity(pcm);
   }
 
   /** Start the session: token -> Live connect -> capture remote stream. */
@@ -507,6 +636,7 @@ export class CallLiveSession {
       // and drop any buffered audio for the abandoned turn.
       this.stopPlayback("interrupt");
       this.setState("listening");
+      this.opts.callbacks.onInterrupted?.();
     }
     if (content?.turnComplete) {
       this.turnCompleteSeen = true;
@@ -525,7 +655,9 @@ export class CallLiveSession {
     if (this.pendingAudio.length > 0 || this.playSources.size > 0) return;
     this.turnCompleteSeen = false;
     this.setState("listening");
-    this.maybeResumeAfterTurn();
+    // If the turn's speech is queued for a pause, hold the
+    // resumption until it has played; the drain handler runs it.
+    if (!this.queuedSpeech) this.maybeResumeAfterTurn();
   }
 
   /** A resumption held back while the model spoke happens once the
@@ -541,7 +673,10 @@ export class CallLiveSession {
   }
 
   /** Play the buffered audio for the turn whose text is now final and
-   * displayed — the spoken turn is the displayed turn, in order. */
+   * displayed — the spoken turn is the displayed turn, in order.
+   * Pause-gated: the voice never starts while the remote person is
+   * mid-sentence; it waits for a natural pause, and only the latest
+   * queued turn ever speaks. */
   private flushPendingAudio() {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
@@ -550,7 +685,62 @@ export class CallLiveSession {
     if (this.pendingAudio.length === 0) return;
     const chunks = this.pendingAudio;
     this.pendingAudio = [];
+    this.queueOrPlaySpeech(chunks);
+  }
+
+  /** Speak a turn's audio now if the remote side is paused, else
+   * queue it for the next pause. Queue cap: a newer turn replaces
+   * whatever is queued — the older one stays text-only, never spoken. */
+  private queueOrPlaySpeech(chunks: string[]) {
+    if (chunks.length === 0) return;
+    if (this.isRemotePaused()) {
+      this.playedTurnCount++;
+      for (const data of chunks) this.playAudio(data);
+      return;
+    }
+    this.queuedSpeech = chunks;
+    this.armPauseCheck();
+  }
+
+  /** Watch for a pause while a translation is queued; speak it the
+   * moment one arrives. */
+  private armPauseCheck() {
+    if (this.pauseCheckTimer) return;
+    this.pauseCheckTimer = setInterval(() => {
+      if (this.ended || !this.queuedSpeech) {
+        if (this.pauseCheckTimer) {
+          clearInterval(this.pauseCheckTimer);
+          this.pauseCheckTimer = null;
+        }
+        return;
+      }
+      if (this.isRemotePaused()) this.playQueuedSpeech();
+    }, PAUSE_CHECK_MS);
+  }
+
+  /** Speak the queued turn now that a pause has arrived. */
+  private playQueuedSpeech() {
+    if (!this.queuedSpeech) return;
+    const chunks = this.queuedSpeech;
+    this.queuedSpeech = null;
+    if (this.pauseCheckTimer) {
+      clearInterval(this.pauseCheckTimer);
+      this.pauseCheckTimer = null;
+    }
+    this.queuedPlaybackActive = true;
+    this.playedTurnCount++;
+    this.setState("speaking");
     for (const data of chunks) this.playAudio(data);
+  }
+
+  /** Drop a queued translation (end / reconnect): its text is
+   * already on screen, so nothing is lost. */
+  private clearQueuedSpeech() {
+    this.queuedSpeech = null;
+    if (this.pauseCheckTimer) {
+      clearInterval(this.pauseCheckTimer);
+      this.pauseCheckTimer = null;
+    }
   }
 
   /** Safety: a turn whose turnComplete never arrives must not hold
@@ -595,6 +785,7 @@ export class CallLiveSession {
     this.setState("connecting");
     this.closeSessionOnly();
     this.stopPlayback();
+    this.clearQueuedSpeech();
     const tokenResult = await this.opts.fetchToken();
     if (this.ended) return;
     if (!tokenResult.token) {
@@ -802,9 +993,12 @@ export class CallLiveSession {
           Date.now() + (this.lastPlaybackStopReason === "interrupt" ? 0 : MIC_GATE_TAIL_MS);
         // Display-first: the turn's spoken translation has finished
         // — only now does the session go back to listening (and any
-        // held resumption runs).
-        if (this.turnCompleteSeen && this.pendingAudio.length === 0) {
+        // held resumption runs). Covers both the immediate-play path
+        // (turnCompleteSeen) and the pause-gated path
+        // (queuedPlaybackActive).
+        if ((this.turnCompleteSeen || this.queuedPlaybackActive) && this.pendingAudio.length === 0) {
           this.turnCompleteSeen = false;
+          this.queuedPlaybackActive = false;
           this.setState("listening");
           this.maybeResumeAfterTurn();
         }
@@ -819,6 +1013,7 @@ export class CallLiveSession {
    * later out of order. */
   private stopPlayback(reason: "interrupt" | null = null) {
     this.clearPendingAudio();
+    this.queuedPlaybackActive = false;
     this.lastPlaybackStopReason = reason;
     for (const src of this.playSources) {
       try {
@@ -873,6 +1068,7 @@ export class CallLiveSession {
     }
     this.resumptionPending = false;
     this.stopPlayback();
+    this.clearQueuedSpeech();
     this.closeSessionOnly();
     if (this.captureNode) {
       try {
