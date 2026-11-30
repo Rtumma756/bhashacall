@@ -182,7 +182,17 @@ function formatElapsed(totalSeconds: number): string {
 
 /** The live call, persisted so a tab reload restores it (round 5):
  * the room code alone is not enough — the role and both languages
- * decide which screen comes back. */
+ * decide which screen comes back. Round 6: the session lives in
+ * BOTH storages. sessionStorage is per-tab (the normal case); a
+ * fresh tab on the same device — the iOS share-and-return blank, a
+ * discarded background tab — has an empty sessionStorage, so the
+ * localStorage mirror is the fallback that still brings the call
+ * back. It expires after an hour (a call cannot be rejoined after
+ * that anyway) and is cleared by teardown, dismiss, and a fresh
+ * room in the URL, so it never becomes a permanent record. */
+const LOCAL_KEY = "bhashacall-session";
+const SESSION_TTL_MS = 60 * 60 * 1000;
+
 type SavedSession = {
   role: "host" | "joiner";
   room: string;
@@ -193,11 +203,27 @@ type SavedSession = {
    * same peer (the host's recovery acceptance matches on peer id,
    * and the re-call carries recall:true as a second signal). */
   peerId: string | null;
+  /** Unix ms when the session was saved (localStorage expiry). */
+  savedAt?: number;
+  /** Where this restore came from — session storage, the
+   * localStorage mirror, or the room URL alone (round 6). */
+  source?: "session" | "local" | "url";
 };
 
 function saveSession(s: SavedSession): void {
   try {
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(s));
+    const stored = JSON.stringify({
+      role: s.role,
+      room: s.room,
+      myLang: s.myLang,
+      peerLang: s.peerLang,
+      peerId: s.peerId,
+      savedAt: Date.now(),
+    });
+    sessionStorage.setItem(SESSION_KEY, stored);
+    // Round 6: mirror to localStorage so a FRESH tab on this device
+    // (share-and-return blank, discarded tab) restores the call too.
+    localStorage.setItem(LOCAL_KEY, stored);
   } catch {
     /* private mode — the call still works, it just cannot be restored */
   }
@@ -209,12 +235,16 @@ function clearSession(): void {
   } catch {
     /* ignore */
   }
+  try {
+    localStorage.removeItem(LOCAL_KEY);
+  } catch {
+    /* ignore */
+  }
 }
 
-function readSession(): SavedSession | null {
+function parseSaved(raw: string | null, source: "session" | "local"): SavedSession | null {
+  if (!raw) return null;
   try {
-    const raw = sessionStorage.getItem(SESSION_KEY);
-    if (!raw) return null;
     const d = JSON.parse(raw) as Partial<SavedSession>;
     if (
       (d.role === "host" || d.role === "joiner") &&
@@ -222,16 +252,44 @@ function readSession(): SavedSession | null {
       isValidRoomCode(d.room) &&
       (d.myLang === "hi" || d.myLang === "te" || d.myLang === "en")
     ) {
+      // The localStorage mirror expires: a call cannot be rejoined
+      // an hour later, and a stale card on a fresh visit would be a
+      // lie. sessionStorage entries are same-tab and just written,
+      // so they need no age check.
+      if (source === "local") {
+        if (typeof d.savedAt !== "number" || Date.now() - d.savedAt > SESSION_TTL_MS) return null;
+      }
       return {
         role: d.role,
         room: d.room.toLowerCase(),
         myLang: d.myLang,
         peerLang: d.peerLang === "hi" || d.peerLang === "te" || d.peerLang === "en" ? d.peerLang : null,
         peerId: typeof d.peerId === "string" && d.peerId.length > 0 ? d.peerId : null,
+        savedAt: typeof d.savedAt === "number" ? d.savedAt : undefined,
+        source,
       };
     }
   } catch {
     /* corrupt entry — treat as no session */
+  }
+  return null;
+}
+
+function readSession(): SavedSession | null {
+  try {
+    const fromSession = parseSaved(sessionStorage.getItem(SESSION_KEY), "session");
+    if (fromSession) return fromSession;
+  } catch {
+    /* ignore */
+  }
+  try {
+    const fromLocal = parseSaved(localStorage.getItem(LOCAL_KEY), "local");
+    if (fromLocal) return fromLocal;
+    // An expired (or corrupt) local entry is dead weight — drop it
+    // so it can never surface a stale restore card later.
+    localStorage.removeItem(LOCAL_KEY);
+  } catch {
+    /* ignore */
   }
   return null;
 }
@@ -382,25 +440,50 @@ export default function Home() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const room = (params.get("room") ?? "").trim().toLowerCase();
+    const hostLang = room && isValidRoomCode(room) ? parseLang(params.get("hostLang")) : null;
     if (room && isValidRoomCode(room)) {
       setJoinCode(room);
       // The host's language rides in the link (?hostLang=te): the
       // joiner is asked one question instead of the home screen.
       // An unknown/missing value falls back to the normal home flow.
-      const hostLang = parseLang(params.get("hostLang"));
       if (hostLang) setInviteHostLang(hostLang);
     }
-    // Reload restore (round 5): a call was live in this tab when
-    // the page went away — iOS discards background tabs, and the
-    // room used to live only in React state, so a reload silently
-    // lost the whole call. Offer to rejoin the same room instead.
-    // A DIFFERENT room in the URL wins over a stale saved session
-    // (a fresh link opened in this tab); the same room (or no room
-    // in the URL) restores the saved call, and a saved host session
-    // suppresses the joiner question its own link would otherwise
-    // show.
+    // Reload restore (round 5, extended round 6): a call was live in
+    // this tab when the page went away — iOS discards background
+    // tabs, and the room used to live only in React state, so a
+    // reload silently lost the whole call. Offer to rejoin the same
+    // room instead.
+    // Round 6 — the host's own tab carries ?host=1 (createCall
+    // writes it; the share link does NOT). A fresh tab with an empty
+    // sessionStorage — the share-and-return blank — still restores
+    // as host from the URL alone, so Rejoin re-registers the same
+    // peer id and the live call survives. A DIFFERENT room in the
+    // URL wins over a stale saved session (a fresh link opened in
+    // this tab); the same room (or no room in the URL) restores the
+    // saved call, and a saved host session suppresses the joiner
+    // question its own link would otherwise show.
     const saved = readSession();
-    if (saved && (!room || room === saved.room)) {
+    if (room && isValidRoomCode(room) && params.get("host") === "1") {
+      if (saved && saved.room !== room) clearSession();
+      const myLangFromUrl = hostLang ?? (saved && saved.room === room ? saved.myLang : "te");
+      setRestoreSession({
+        role: "host",
+        room,
+        myLang: myLangFromUrl,
+        peerLang: saved && saved.room === room ? saved.peerLang : null,
+        peerId: saved && saved.room === room ? saved.peerId : null,
+        source: saved && saved.room === room ? saved.source : "url",
+      });
+      setJoinCode(room);
+      setRoomCode(room);
+      setMyLang(myLangFromUrl);
+      myLangRef.current = myLangFromUrl;
+      if (saved && saved.room === room && saved.peerLang) {
+        setPeerLang(saved.peerLang);
+        peerLangRef.current = saved.peerLang;
+      }
+      setInviteHostLang(null);
+    } else if (saved && (!room || room === saved.room)) {
       setRestoreSession(saved);
       setJoinCode(saved.room);
       setRoomCode(saved.room);
@@ -479,6 +562,9 @@ export default function Home() {
       restoreSession: restoreSession !== null,
       restoreRoom: restoreSession?.room ?? null,
       restoreRole: restoreSession?.role ?? null,
+      // Round 6 — where the restore came from (session storage, the
+      // localStorage mirror, or the room URL alone).
+      restoreSource: restoreSession?.source ?? null,
       recoveryRecalls: totalRecallsRef.current,
       recoveryActive: recoveryRef.current?.episodeActive ?? false,
       // Raw-audio ducking (round 4): current + target volume of the
@@ -1539,6 +1625,33 @@ export default function Home() {
     };
   }, []);
 
+  // Service-worker takeover (round 6): when a new SW takes over
+  // after a deploy (v1 -> v2), the already-loaded page still runs
+  // the OLD chunks — reload once so the fresh document + chunks
+  // load. The v2 SW uses skipWaiting + clients.claim, so
+  // controllerchange fires promptly after the update is found.
+  // Never yank a live call: the running page's JS is already loaded
+  // and working — the fresh code loads on the next navigation. So
+  // the reload fires only from the home screen. And only when a
+  // controller already existed at attach (a first install has none
+  // — its document is already fresh, and a reload would just flash).
+  useEffect(() => {
+    if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
+    if (process.env.NODE_ENV !== "production") return;
+    let reloaded = false;
+    const hadController = navigator.serviceWorker.controller !== null;
+    const onControllerChange = () => {
+      if (!hadController || reloaded) return;
+      if (screenRef.current !== "home") return;
+      reloaded = true;
+      window.location.reload();
+    };
+    navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
+    return () => {
+      navigator.serviceWorker.removeEventListener("controllerchange", onControllerChange);
+    };
+  }, []);
+
   // Audio stuck: the remote stream arrived but ICE never connects —
   // no pair succeeds and no audio flows. After a grace period, say
   // so plainly instead of leaving the user on "Connecting audio…"
@@ -1631,9 +1744,13 @@ export default function Home() {
     roleRef.current = "host";
     setRoomCode(code);
     // The room rides in the URL too (round 5): a tab reload keeps
-    // the code, and the saved session restores the rest.
+    // the code, and the saved session restores the rest. Round 6:
+    // &host=1 marks the HOST's own tab, so a fresh tab with empty
+    // storage still restores as host from the URL alone. The share
+    // link never carries it — a joiner opening it must get the
+    // one-question screen, not a host restore.
     try {
-      window.history.replaceState(null, "", `/?room=${code}&hostLang=${myLangRef.current}`);
+      window.history.replaceState(null, "", `/?room=${code}&hostLang=${myLangRef.current}&host=1`);
     } catch {
       /* history unavailable — the session still restores */
     }
@@ -1827,8 +1944,41 @@ export default function Home() {
   const shareWhatsApp = useCallback(() => {
     const link = shareLink();
     const text = `Join my BhashaCall — we talk, each of us hears it in our own language. Room code ${roomCode.toUpperCase()}: ${link}`;
+    // Round 6: prefer the native share sheet. window.open(wa.me)
+    // creates a NEW tab, and on iOS returning from WhatsApp can
+    // land the user on that tab — blank, address bar empty —
+    // instead of the call tab. navigator.share presents the sheet
+    // IN this tab, so there is no stray tab to land on. Fall back
+    // to wa.me where Web Share is unavailable; a cancelled sheet
+    // (AbortError) is not an error — the user just stays on the
+    // waiting screen.
+    const nav = window.navigator as Navigator & {
+      share?: (data: ShareData) => Promise<void>;
+    };
+    if (typeof nav.share === "function") {
+      void nav.share({ text, url: link }).catch((e: unknown) => {
+        if (e instanceof Error && e.name === "AbortError") return;
+        window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank");
+      });
+      return;
+    }
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank");
   }, [roomCode, shareLink]);
+
+  /** Join from the step-2 code box (round 6): if this device was the
+   * HOST of the room typed in — e.g. the tab went blank after
+   * sharing and the user reopened the site and typed the code —
+   * re-register as the host instead of joining your own room as a
+   * second peer (which would dial a dead host and hang). */
+  const joinByCode = useCallback(async () => {
+    const code = joinCode.trim().toLowerCase();
+    const saved = readSession();
+    if (saved && saved.role === "host" && saved.room === code) {
+      await createCall(code);
+      return;
+    }
+    await joinCall();
+  }, [joinCode, createCall, joinCall]);
 
   const newCall = useCallback(() => {
     teardown();
@@ -2177,7 +2327,7 @@ export default function Home() {
                       value={joinCode}
                       onChange={(e) => setJoinCode(e.target.value.toLowerCase().replace(/[^a-z0-9]/g, ""))}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") void joinCall();
+                        if (e.key === "Enter") void joinByCode();
                       }}
                       aria-label="Room code"
                     />
@@ -2185,7 +2335,7 @@ export default function Home() {
                       type="button"
                       data-testid="join-btn"
                       className="btn btn-primary fw-bold"
-                      onClick={() => void joinCall()}
+                      onClick={() => void joinByCode()}
                     >
                       Join
                     </button>
