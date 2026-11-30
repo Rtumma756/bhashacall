@@ -1,0 +1,688 @@
+/**
+ * BhashaCall Live translation engine — one direction of a translated call.
+ *
+ * Forked from the proven IndiaInvest Genie Live engine
+ * (~/workspace/indiainvest/lib/genie-live.ts, incl. the Nov 29 talk
+ * cut-off fix 9c35c11). Same core mechanics:
+ *  - ephemeral token from /api/live-token (bidiGenerateContentSetup +
+ *    fieldMask — never liveConnectConstraints), model gemini-3.8-live;
+ *  - audio in as 16 kHz PCM via an AudioWorklet resampler, model audio
+ *    out as 24 kHz PCM played gaplessly through scheduled buffers;
+ *  - mic gate: while the model is speaking (or for a 250 ms tail after
+ *    its audio drains) incoming frames are DROPPED, not queued — on a
+ *    phone the speaker's own voice reaches a mic and the server VAD
+ *    reads it as an interruption, which cuts the reply mid-sentence;
+ *  - proactive resumption reconnect at ~9 minutes so the server's
+ *    ~15-min audio-session cap never ends a call mid-sentence;
+ *  - one automatic reconnect on an unexpected drop.
+ *
+ * What is different from Genie:
+ *  - INPUT IS THE REMOTE PEER'S AUDIO, not the local mic. The local
+ *    mic goes to the peer over WebRTC; this engine only ever hears the
+ *    remote stream, translates it, and plays the translation locally.
+ *    Your own mic is never sent to the translation session.
+ *  - NO idle auto-end: silence is normal on a call (listening). The
+ *    call's End button governs the session lifetime.
+ *  - NO function tools, NO snapshots, NO language switching mid-call:
+ *    one session, one direction, one system instruction.
+ *  - Transcripts are surfaced as captions: what the peer said (source
+ *    language, small) and the translation (large).
+ *
+ * Test hook (no production effect): when `window.__CALL_LIVE_TEST__`
+ * is set, `connect` is taken from there instead of the real SDK, and
+ * `maxSessionMs` overrides the resumption timer — the Playwright
+ * suite drives the whole engine through a mock transport this way.
+ */
+import {
+  GoogleGenAI,
+  Modality,
+  type LiveServerMessage,
+  type Session,
+} from "@google/genai";
+
+export const LIVE_MODEL = "gemini-3.8-live";
+/** Remote audio in: 16 kHz 16-bit PCM mono. Model out: 24 kHz PCM mono. */
+export const LIVE_INPUT_RATE = 16000;
+export const LIVE_OUTPUT_RATE = 24000;
+/** Proactive resumption reconnect before the server ends a long call. */
+export const LIVE_MAX_SESSION_MS = 9 * 60 * 1000;
+/** After the last model buffer drains, hold the input gate this long
+ * so the speaker echo dies before frames flow again. */
+export const MIC_GATE_TAIL_MS = 250;
+/** A resumption held back because the model was speaking reconnects
+ * no later than this after it fell due (server session cap). */
+export const RESUMPTION_GRACE_MS = 60_000;
+
+export type CallLiveState = "connecting" | "listening" | "speaking" | "ended";
+export type CallLiveFailureKind =
+  | "no-key"
+  | "rate-limited"
+  | "unavailable"
+  | "unsupported";
+
+export interface CallLiveCallbacks {
+  onState: (state: CallLiveState) => void;
+  /** What the peer said, in the peer's language (interim, then final). */
+  onHeardText: (text: string, isFinal: boolean) => void;
+  /** The translation, in my language (interim, then final). */
+  onTranslatedText: (text: string, isFinal: boolean) => void;
+  onFailure: (kind: CallLiveFailureKind) => void;
+}
+
+export interface CallLiveFetchTokenResult {
+  token?: string;
+  /** "no-key" | "rate-limited" | "unavailable" — mirrors the token route. */
+  error?: string;
+}
+
+export interface LiveSessionLike {
+  sendRealtimeInput: (params: { audio?: { data?: string; mimeType?: string } }) => void;
+  close: () => void;
+}
+
+export interface LiveTransport {
+  connect: (opts: {
+    model: string;
+    config: Record<string, unknown>;
+    callbacks: {
+      onopen: () => void;
+      onmessage: (msg: LiveServerMessage) => void;
+      onerror: (e: unknown) => void;
+      onclose: () => void;
+    };
+  }) => Promise<LiveSessionLike>;
+}
+
+interface TestHook {
+  connect?: LiveTransport["connect"];
+  /** Proactive-resumption override (tests only) — defaults to LIVE_MAX_SESSION_MS. */
+  maxSessionMs?: number;
+}
+
+function getTestHook(): TestHook | null {
+  if (typeof window === "undefined") return null;
+  const hook = (window as unknown as { __CALL_LIVE_TEST__?: TestHook }).__CALL_LIVE_TEST__;
+  return hook && typeof hook === "object" ? hook : null;
+}
+
+/** AudioWorklet processor: resample the remote stream to 16 kHz Int16 PCM. */
+const CAPTURE_WORKLET = `
+class BhashaCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.step = sampleRate / 16000;
+    this.pos = 0;
+    this.carry = new Float32Array(0);
+  }
+  process(inputs) {
+    const input = inputs[0] && inputs[0][0];
+    if (!input || input.length === 0) return true;
+    const merged = new Float32Array(this.carry.length + input.length);
+    merged.set(this.carry, 0);
+    merged.set(input, this.carry.length);
+    this.carry = merged;
+    const out = [];
+    while (this.pos + 1 < this.carry.length) {
+      const i = Math.floor(this.pos);
+      const frac = this.pos - i;
+      out.push(this.carry[i] + (this.carry[i + 1] - this.carry[i]) * frac);
+      this.pos += this.step;
+    }
+    const consumed = Math.floor(this.pos);
+    if (consumed > 0) {
+      this.carry = this.carry.slice(consumed);
+      this.pos -= consumed;
+    }
+    if (out.length > 0) {
+      const pcm = new Int16Array(out.length);
+      for (let n = 0; n < out.length; n++) {
+        const s = Math.max(-1, Math.min(1, out[n]));
+        pcm[n] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      this.port.postMessage(pcm.buffer, [pcm.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor('bhasha-capture', BhashaCaptureProcessor);
+`;
+
+function pcmToBase64(pcm: Int16Array): string {
+  const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  let binary = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK) as unknown as number[]);
+  }
+  return btoa(binary);
+}
+
+function base64ToPcm(b64: string): Int16Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Int16Array(bytes.buffer);
+}
+
+function isRateLimitError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e ?? "");
+  return /429|RESOURCE_EXHAUSTED|quota|exceeded/i.test(msg);
+}
+
+export interface CallLiveOptions {
+  fetchToken: () => Promise<CallLiveFetchTokenResult>;
+  systemInstruction: string;
+  callbacks: CallLiveCallbacks;
+  /** Proactive-resumption override (tests only) — defaults to LIVE_MAX_SESSION_MS. */
+  maxSessionMs?: number;
+}
+
+export class CallLiveSession {
+  private opts: CallLiveOptions;
+  private session: LiveSessionLike | null = null;
+  private audioCtx: AudioContext | null = null;
+  private inputStream: MediaStream | null = null;
+  private captureNode: AudioWorkletNode | ScriptProcessorNode | null = null;
+  private playSources = new Set<AudioBufferSourceNode>();
+  private playCursor = 0;
+  private resumptionHandle: string | null = null;
+  private state: CallLiveState = "connecting";
+  private ended = false;
+  private reconnectAttempts = 0;
+  private maxSessionTimer: ReturnType<typeof setTimeout> | null = null;
+  private heardTranscript = "";
+  private translatedTranscript = "";
+  /** Input gate: while the model is speaking, the remote frames are
+   * NOT sent — the speaker's own voice would otherwise reach the
+   * peer's mic (or mine, via echo) and the server VAD would read it
+   * as the peer interrupting, cutting the reply mid-sentence.
+   * `gateUntil` is the earliest time frames may flow again after
+   * playback drains (echo tail). */
+  private gateUntil = 0;
+  private resumptionPending = false;
+  private resumptionDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastPlaybackStopReason: "interrupt" | null = null;
+
+  constructor(opts: CallLiveOptions) {
+    this.opts = opts;
+  }
+
+  private setState(s: CallLiveState) {
+    if (this.state === s) return;
+    this.state = s;
+    this.opts.callbacks.onState(s);
+    this.debug();
+  }
+
+  /** Test-only: expose state + playback activity when the test hook is
+   * present. No production effect. */
+  private debug() {
+    if (typeof window === "undefined" || !getTestHook()) return;
+    (window as unknown as { __CALL_LIVE_DEBUG__?: unknown }).__CALL_LIVE_DEBUG__ = {
+      state: this.state,
+      playing: this.playSources.size > 0,
+      hasResumptionHandle: this.resumptionHandle !== null,
+      gated: !this.inputSendAllowed(),
+      resumptionPending: this.resumptionPending,
+    };
+  }
+
+  /** May remote audio flow to the server right now? Closed while the
+   * model is speaking or its audio is still playing (echo guard),
+   * and for a short tail after playback drains. */
+  private inputSendAllowed(): boolean {
+    if (this.ended) return false;
+    if (this.state === "speaking" || this.playSources.size > 0) return false;
+    return Date.now() >= this.gateUntil;
+  }
+
+  /** One send site for remote audio (worklet + ScriptProcessor paths):
+   * drops frames while the gate is closed. */
+  private sendRemoteAudio(pcm: Int16Array) {
+    if (!this.session || !pcm.length || !this.inputSendAllowed()) return;
+    try {
+      this.session.sendRealtimeInput({
+        audio: { data: pcmToBase64(pcm), mimeType: `audio/pcm;rate=${LIVE_INPUT_RATE}` },
+      });
+    } catch {
+      /* session closing */
+    }
+  }
+
+  /** Start the session: token -> Live connect -> capture remote stream. */
+  async start(inputStream: MediaStream): Promise<void> {
+    if (this.ended) return;
+    this.inputStream = inputStream;
+    this.setState("connecting");
+    if (
+      typeof window === "undefined" ||
+      !window.WebSocket ||
+      !(window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
+    ) {
+      this.fail("unsupported");
+      return;
+    }
+    const tokenResult = await this.opts.fetchToken();
+    if (this.ended) return;
+    if (!tokenResult.token) {
+      this.fail(
+        tokenResult.error === "rate-limited"
+          ? "rate-limited"
+          : tokenResult.error === "no-key"
+            ? "no-key"
+            : "unavailable",
+      );
+      return;
+    }
+    if (this.ended) return;
+    try {
+      await this.connectLive(tokenResult.token, null);
+    } catch (e) {
+      if (this.ended) return;
+      this.fail(isRateLimitError(e) ? "rate-limited" : "unavailable");
+      return;
+    }
+    // Test-only: expose the session so Playwright can drive the engine
+    // directly. No production effect.
+    if (getTestHook()) {
+      (window as unknown as { __CALL_LIVE_SESSION__?: CallLiveSession }).__CALL_LIVE_SESSION__ = this;
+    }
+    this.startCapture();
+    this.startTimers();
+  }
+
+  private async connectLive(token: string, resumptionHandle: string | null): Promise<void> {
+    const config: Record<string, unknown> = {
+      responseModalities: [Modality.AUDIO],
+      systemInstruction: this.opts.systemInstruction,
+      sessionResumption: resumptionHandle ? { handle: resumptionHandle } : {},
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+    };
+    const callbacks = {
+      onopen: () => {
+        this.setState("listening");
+      },
+      onmessage: (msg: LiveServerMessage) => this.handleMessage(msg),
+      onerror: (e: unknown) => {
+        if (this.ended) return;
+        if (isRateLimitError(e)) {
+          this.fail("rate-limited");
+          return;
+        }
+        this.handleUnexpectedClose();
+      },
+      onclose: () => {
+        if (this.ended) return;
+        this.handleUnexpectedClose();
+      },
+    };
+    const hook = getTestHook();
+    if (hook?.connect) {
+      this.session = await hook.connect({ model: LIVE_MODEL, config, callbacks });
+    } else {
+      const ai = new GoogleGenAI({
+        apiKey: token,
+        httpOptions: { apiVersion: "v1beta" },
+      });
+      this.session = (await ai.live.connect({
+        model: LIVE_MODEL,
+        config: config as never,
+        callbacks: callbacks as never,
+      })) as unknown as LiveSessionLike;
+    }
+  }
+
+  private handleMessage(msg: LiveServerMessage) {
+    if (this.ended) return;
+    const content = msg.serverContent;
+    if (msg.setupComplete) {
+      this.setState("listening");
+    }
+    if (msg.sessionResumptionUpdate?.newHandle) {
+      this.resumptionHandle = msg.sessionResumptionUpdate.newHandle;
+    }
+    if (msg.goAway) {
+      // Server will end the call soon — resume proactively instead,
+      // but not mid-reply: hold it until the turn completes.
+      if (this.state === "speaking" || this.playSources.size > 0) {
+        this.resumptionPending = true;
+        this.armResumptionDeadline();
+        this.debug();
+      } else {
+        void this.reconnectWithResumption();
+      }
+      return;
+    }
+    if (content?.inputTranscription?.text) {
+      const text = content.inputTranscription.text;
+      this.heardTranscript = (this.heardTranscript + " " + text).trim();
+      this.opts.callbacks.onHeardText(this.heardTranscript, !!content.inputTranscription.finished);
+    }
+    if (content?.outputTranscription?.text) {
+      const text = content.outputTranscription.text;
+      this.translatedTranscript = (this.translatedTranscript + " " + text).trim();
+      this.setState("speaking");
+      this.opts.callbacks.onTranslatedText(this.translatedTranscript, !!content.outputTranscription.finished);
+    }
+    const parts = content?.modelTurn?.parts ?? [];
+    for (const part of parts) {
+      const inline = (part as { inlineData?: { data?: string; mimeType?: string } }).inlineData;
+      if (inline?.data && (inline.mimeType ?? "").startsWith("audio/")) {
+        this.setState("speaking");
+        this.playAudio(inline.data);
+      }
+    }
+    if (content?.interrupted) {
+      // The peer spoke over the translation — stop playback at once.
+      // The gate opens immediately (no echo tail): the peer is
+      // speaking right now and their first words must not be dropped.
+      this.stopPlayback("interrupt");
+      this.setState("listening");
+    }
+    if (content?.turnComplete) {
+      this.finishTurn();
+    }
+  }
+
+  private finishTurn() {
+    this.heardTranscript = "";
+    this.translatedTranscript = "";
+    this.setState("listening");
+    // A resumption held back while the model spoke happens now.
+    if (this.resumptionPending) {
+      this.resumptionPending = false;
+      if (this.resumptionDeadlineTimer) {
+        clearTimeout(this.resumptionDeadlineTimer);
+        this.resumptionDeadlineTimer = null;
+      }
+      void this.reconnectWithResumption();
+    }
+  }
+
+  private async reconnectWithResumption() {
+    if (this.ended || this.reconnectAttempts >= 1) return;
+    this.reconnectAttempts++;
+    await this.reconnect();
+  }
+
+  private async reconnect() {
+    if (this.ended) return;
+    this.resumptionPending = false;
+    if (this.resumptionDeadlineTimer) {
+      clearTimeout(this.resumptionDeadlineTimer);
+      this.resumptionDeadlineTimer = null;
+    }
+    this.closeSessionOnly();
+    this.stopPlayback();
+    const tokenResult = await this.opts.fetchToken();
+    if (this.ended) return;
+    if (!tokenResult.token) {
+      this.fail(
+        tokenResult.error === "rate-limited"
+          ? "rate-limited"
+          : tokenResult.error === "no-key"
+            ? "no-key"
+            : "unavailable",
+      );
+      return;
+    }
+    try {
+      await this.connectLive(tokenResult.token, this.resumptionHandle);
+    } catch (e) {
+      if (this.ended) return;
+      this.fail(isRateLimitError(e) ? "rate-limited" : "unavailable");
+    }
+  }
+
+  private handleUnexpectedClose() {
+    if (this.ended) return;
+    if (this.reconnectAttempts < 1 && this.resumptionHandle) {
+      this.reconnectAttempts++;
+      void this.reconnect();
+      return;
+    }
+    this.fail("unavailable");
+  }
+
+  private startTimers() {
+    const hook = getTestHook();
+    if (this.maxSessionTimer) clearTimeout(this.maxSessionTimer);
+    const maxSessionMs = this.opts.maxSessionMs ?? hook?.maxSessionMs ?? LIVE_MAX_SESSION_MS;
+    this.maxSessionTimer = setTimeout(() => {
+      if (this.ended) return;
+      // Never cut a reply to reconnect: if the model is speaking,
+      // hold the resumption until the turn completes — with a hard
+      // deadline so a very long turn cannot run past the server cap.
+      if (this.state === "speaking" || this.playSources.size > 0) {
+        this.resumptionPending = true;
+        this.armResumptionDeadline();
+        this.debug();
+        return;
+      }
+      void this.reconnectWithResumption();
+    }, maxSessionMs);
+  }
+
+  /** Hard deadline for a held-back resumption: reconnect regardless
+   * once it fires, so a very long turn cannot outrun the server cap. */
+  private armResumptionDeadline() {
+    if (this.resumptionDeadlineTimer) clearTimeout(this.resumptionDeadlineTimer);
+    this.resumptionDeadlineTimer = setTimeout(() => {
+      this.resumptionDeadlineTimer = null;
+      if (this.ended || !this.resumptionPending) return;
+      this.resumptionPending = false;
+      void this.reconnectWithResumption();
+    }, RESUMPTION_GRACE_MS);
+  }
+
+  /** Capture the REMOTE stream (never the local mic) into 16 kHz PCM. */
+  private async startCapture(): Promise<void> {
+    const stream = this.inputStream;
+    if (!stream) return;
+    const AC =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AC) {
+      this.fail("unsupported");
+      return;
+    }
+    const ctx = new AC();
+    this.audioCtx = ctx;
+    if (ctx.state === "suspended") {
+      try {
+        await ctx.resume();
+      } catch {
+        /* resume on next gesture */
+      }
+    }
+    const source = ctx.createMediaStreamSource(stream);
+    let node: AudioWorkletNode | ScriptProcessorNode | null = null;
+    try {
+      const blob = new Blob([CAPTURE_WORKLET], { type: "application/javascript" });
+      const url = URL.createObjectURL(blob);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        // AudioWorklet.addModule can hang forever in headless Chromium
+        // (and on some devices): race it against a 5s timeout so a hung
+        // load falls through to the ScriptProcessor path below instead
+        // of stalling the session before it ever connects.
+        await Promise.race([
+          ctx.audioWorklet.addModule(url),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("AudioWorklet addModule timed out")), 5000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        URL.revokeObjectURL(url);
+      }
+      const worklet = new AudioWorkletNode(ctx, "bhasha-capture");
+      worklet.port.onmessage = (e: MessageEvent) => {
+        if (this.ended || !this.session) return;
+        const pcm = new Int16Array(e.data as ArrayBuffer);
+        this.sendRemoteAudio(pcm);
+      };
+      node = worklet;
+    } catch {
+      // AudioWorklet unavailable (older Safari) — ScriptProcessor fallback.
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const ratio = ctx.sampleRate / LIVE_INPUT_RATE;
+      let carry = new Float32Array(0);
+      let pos = 0;
+      proc.onaudioprocess = (e) => {
+        if (this.ended || !this.session) return;
+        const input = e.inputBuffer.getChannelData(0);
+        const merged = new Float32Array(carry.length + input.length);
+        merged.set(carry, 0);
+        merged.set(input, carry.length);
+        carry = merged;
+        const out: number[] = [];
+        while (pos + 1 < carry.length) {
+          const i = Math.floor(pos);
+          const frac = pos - i;
+          out.push(carry[i] + (carry[i + 1] - carry[i]) * frac);
+          pos += ratio;
+        }
+        const consumed = Math.floor(pos);
+        if (consumed > 0) {
+          carry = carry.slice(consumed);
+          pos -= consumed;
+        }
+        if (!out.length) return;
+        const pcm = new Int16Array(out.length);
+        for (let n = 0; n < out.length; n++) {
+          const s = Math.max(-1, Math.min(1, out[n]));
+          pcm[n] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        }
+        this.sendRemoteAudio(pcm);
+      };
+      node = proc;
+    }
+    if (node) {
+      source.connect(node);
+      // ScriptProcessor needs a destination connection to run; the
+      // worklet does not, but connecting a zero-gain node is harmless
+      // for both and keeps one code path.
+      const silent = ctx.createGain();
+      silent.gain.value = 0;
+      node.connect(silent);
+      silent.connect(ctx.destination);
+      this.captureNode = node;
+    }
+  }
+
+  private playAudio(base64: string) {
+    if (!this.audioCtx || this.ended) return;
+    const ctx = this.audioCtx;
+    let pcm: Int16Array;
+    try {
+      pcm = base64ToPcm(base64);
+    } catch {
+      return;
+    }
+    if (!pcm.length) return;
+    this.lastPlaybackStopReason = null;
+    const buffer = ctx.createBuffer(1, pcm.length, LIVE_OUTPUT_RATE);
+    const channel = buffer.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768;
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(ctx.destination);
+    const startAt = Math.max(this.playCursor, ctx.currentTime + 0.02);
+    try {
+      src.start(startAt);
+    } catch {
+      return;
+    }
+    this.playCursor = startAt + buffer.duration;
+    this.playSources.add(src);
+    this.debug();
+    src.onended = () => {
+      this.playSources.delete(src);
+      if (this.playSources.size === 0) {
+        // Last model buffer drained: hold the input gate a short tail
+        // so the speaker echo dies before frames flow again. No tail
+        // after an interruption stop — the peer is speaking now.
+        this.gateUntil =
+          Date.now() + (this.lastPlaybackStopReason === "interrupt" ? 0 : MIC_GATE_TAIL_MS);
+      }
+      this.debug();
+    };
+  }
+
+  /** Stop every scheduled playback buffer at once. */
+  private stopPlayback(reason: "interrupt" | null = null) {
+    this.lastPlaybackStopReason = reason;
+    for (const src of this.playSources) {
+      try {
+        src.stop();
+      } catch {
+        /* already stopped */
+      }
+      try {
+        src.disconnect();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.playSources.clear();
+    if (this.audioCtx) this.playCursor = this.audioCtx.currentTime;
+    this.debug();
+  }
+
+  private closeSessionOnly() {
+    const s = this.session;
+    this.session = null;
+    if (s) {
+      try {
+        s.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private fail(kind: CallLiveFailureKind) {
+    if (this.ended) return;
+    this.end("failed");
+    this.opts.callbacks.onFailure(kind);
+  }
+
+  /** End everything: session, audio, timers. One tap ends all voice. */
+  end(_reason: "user" | "failed" = "user") {
+    if (this.ended) {
+      this.setState("ended");
+      return;
+    }
+    this.ended = true;
+    if (this.maxSessionTimer) {
+      clearTimeout(this.maxSessionTimer);
+      this.maxSessionTimer = null;
+    }
+    if (this.resumptionDeadlineTimer) {
+      clearTimeout(this.resumptionDeadlineTimer);
+      this.resumptionDeadlineTimer = null;
+    }
+    this.resumptionPending = false;
+    this.stopPlayback();
+    this.closeSessionOnly();
+    if (this.captureNode) {
+      try {
+        this.captureNode.disconnect();
+      } catch {
+        /* ignore */
+      }
+      this.captureNode = null;
+    }
+    // NOTE: the input stream belongs to the WebRTC call — the call
+    // teardown stops its tracks. Never stop them here.
+    this.inputStream = null;
+    if (this.audioCtx) {
+      const ctx = this.audioCtx;
+      this.audioCtx = null;
+      void ctx.close().catch(() => undefined);
+    }
+    this.setState("ended");
+  }
+}

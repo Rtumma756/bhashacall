@@ -1,0 +1,248 @@
+/* BhashaCall — mobile-first calling app. Bootstrap handles layout;
+   these rules cover the call-specific pieces. */
+html,
+body {
+  overscroll-behavior: none;
+}
+
+body {
+  -webkit-tap-highlight-color: transparent;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.tracking-wide {
+  letter-spacing: 0.18em;
+}
+
+/* Room code + captions stay readable on small phones */
+.display-4 {
+  font-size: 2.6rem;
+}
+
+/* ---- 3-step cards: big tappable cards, each with its own photo ---- */
+@keyframes stepIn {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.step-enter {
+  animation: stepIn 0.45s ease-out both;
+}
+
+.step-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: 1rem;
+  cursor: pointer;
+  background-size: cover;
+  background-position: center;
+  border: 2px solid transparent;
+  transition:
+    transform 0.18s ease,
+    box-shadow 0.18s ease,
+    border-color 0.18s ease;
+}
+
+.step-card:active {
+  transform: scale(0.985);
+}
+
+.step-card.open {
+  border-color: #198754;
+  box-shadow:
+    0 0 0 3px rgba(25, 135, 84, 0.3),
+    0 8px 24px rgba(0, 0, 0, 0.2);
+}
+
+.step-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 0.25) 0%,
+    rgba(0, 0, 0, 0.55) 55%,
+    rgba(0, 0, 0, 0.78) 100%
+  );
+}
+
+.step-body {
+  position: relative;
+  z-index: 1;
+  color: #fff;
+}
+
+.step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: #198754;
+  color: #fff;
+  font-weight: 700;
+  font-size: 1rem;
+}
+
+.step-sub {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.step-chevron {
+  display: inline-block;
+  font-size: 1.4rem;
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.9);
+  transition: transform 0.2s ease;
+}
+
+.step-chevron.rot {
+  transform: rotate(180deg);
+}
+
+/* ---- Looping silent demo: Hindi ↔ Telugu speech bubbles ---- */
+.demo-stage {
+  position: relative;
+  height: 142px;
+}
+
+.demo-exchange {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  animation: demoFade 9s ease-in-out infinite both;
+}
+
+.demo-exchange-2 {
+  animation-delay: 4.5s;
+}
+
+@keyframes demoFade {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  8% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  42% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
+.demo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.demo-row-end {
+  justify-content: flex-end;
+}
+
+.demo-avatar {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: #fff;
+  font-weight: 700;
+  font-size: 0.95rem;
+}
+
+.demo-avatar-hi {
+  background: #198754;
+}
+
+.demo-avatar-te {
+  background: #0d6efd;
+}
+
+.demo-bubble {
+  max-width: 68%;
+  padding: 6px 12px;
+  border-radius: 16px;
+  background: #e7f6ec;
+  color: #14532d;
+  font-size: 1.05rem;
+  line-height: 1.35;
+}
+
+.demo-bubble-te {
+  background: #e7eefc;
+  color: #0b3d91;
+}
+
+.demo-tag {
+  font-size: 0.7rem;
+  color: var(--bs-secondary-color, #6c757d);
+  white-space: nowrap;
+}
+
+.demo-mid {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 22px;
+}
+
+.demo-mid-text {
+  margin-left: 4px;
+  font-size: 0.75rem;
+  color: var(--bs-secondary-color, #6c757d);
+  font-style: italic;
+}
+
+@keyframes demoDots {
+  0%,
+  60%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.35;
+  }
+  30% {
+    transform: translateY(-3px);
+    opacity: 1;
+  }
+}
+
+.demo-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #198754;
+  animation: demoDots 1.2s infinite;
+}
+
+.demo-dot:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.demo-dot:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@media (max-width: 360px) {
+  .display-4 {
+    font-size: 2.1rem;
+  }
+}
