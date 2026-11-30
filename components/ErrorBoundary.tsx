@@ -33,7 +33,7 @@ export default class ErrorBoundary extends Component<
           <div className="card-body text-center">
             <h2 className="h5 fw-bold">Something went wrong</h2>
             <p className="text-muted">
-              BhashaCall hit an error and couldn&apos;t show this screen. Your call, if
+              JusTalk hit an error and couldn&apos;t show this screen. Your call, if
               any, is still listed below — reload to try again.
             </p>
             <p className="text-muted small">{error.message}</p>

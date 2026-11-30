@@ -429,8 +429,12 @@ export default function Home() {
     (state: "mine" | "yours" | "open") => {
       if (state === "mine") {
         // They took the floor — unless I hold it too and I am the
-        // host (tie-break: host keeps it, joiner yields).
+        // host (tie-break: host keeps it, joiner yields). Their
+        // claim itself is evidence they just spoke: stamp the
+        // remote clock so the watchdog gives them a fresh 4 s
+        // window instead of freeing the floor on the next tick.
         if (floorRef.current === "mine" && isHostRef.current) return;
+        lastRemoteSpeechAtRef.current = Date.now();
         setFloorState("theirs");
       } else if (state === "yours") {
         // They handed the floor to me. Stamp the local-speech
@@ -1079,9 +1083,17 @@ export default function Home() {
         }
       } else if (floorNow === "mine") {
         // I hold it; a natural pause hands it to the other side.
+        // Stamp the remote clock on the handover: the watchdog
+        // below must give the new holder a fresh 4 s window to
+        // start speaking. Without the stamp it measures from the
+        // last observed remote speech — which can be arbitrarily
+        // old (or never) — and frees the floor on the next tick,
+        // so the handover only lasts ~200 ms and a 500 ms poll
+        // usually misses it entirely.
         if (now - lastLocalSpeechAtRef.current >= 2000) {
           setFloorState("theirs");
           sendFloor("yours");
+          lastRemoteSpeechAtRef.current = now;
         }
       } else {
         // They hold it; if they have been silent long past the
@@ -2427,7 +2439,7 @@ export default function Home() {
 
   const shareWhatsApp = useCallback(() => {
     const link = shareLink();
-    const text = `Join my BhashaCall — we talk, each of us hears it in our own language. Room code ${roomCode.toUpperCase()}: ${link}`;
+    const text = `Join my JusTalk — we talk, each of us hears it in our own language. Room code ${roomCode.toUpperCase()}: ${link}`;
     // Round 6: prefer the native share sheet. window.open(wa.me)
     // creates a NEW tab, and on iOS returning from WhatsApp can
     // land the user on that tab — blank, address bar empty —
@@ -2594,7 +2606,7 @@ export default function Home() {
       />
       <header className="d-flex align-items-center justify-content-between mb-3">
         <div>
-          <h1 className="h4 mb-0 fw-bold">BhashaCall</h1>
+          <h1 className="h4 mb-0 fw-bold">JusTalk</h1>
           <div className="text-muted small">Talk. Each hears their own language.</div>
         </div>
         <span className="badge bg-success fs-6" data-testid="free-badge">Free</span>

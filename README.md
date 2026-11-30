@@ -1,4 +1,4 @@
-# BhashaCall — free live translated voice calls
+# JusTalk — free live translated voice calls
 
 Two people, two languages, one call. One person creates a call and shares
 the link; the other opens it, picks their language, and joins. Each of you

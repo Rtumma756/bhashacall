@@ -5,14 +5,14 @@ import PwaRegister from "@/components/PwaRegister";
 import ErrorBoundary from "@/components/ErrorBoundary";
 
 export const metadata: Metadata = {
-  title: "BhashaCall — Free translated calls",
+  title: "JusTalk — Free translated calls",
   description:
     "Two people, two languages, one call. Speak Hindi, Telugu or English — each of you hears the other in your own language. Free, no account.",
   manifest: "/manifest.webmanifest",
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",
-    title: "BhashaCall",
+    title: "JusTalk",
   },
   formatDetection: { telephone: false },
 };
