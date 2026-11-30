@@ -225,6 +225,18 @@ export interface CallLiveOptions {
   /** Proactive-resumption override (tests only) — defaults to LIVE_MAX_SESSION_MS. */
   maxSessionMs?: number;
   /**
+   * Two translation modes (user, Nov 30): when false, the
+   * translation is text-only — the Live session still produces the
+   * text, but no translated audio is ever queued or played, the
+   * state never goes "speaking" for a turn (so the raw voice is
+   * never ducked while nothing speaks), and the mic gate never
+   * closes for playback. When true (default), today's
+   * display-first-then-speak behaviour. Changeable mid-call via
+   * setSpeakTranslation(); audio dropped while off stays dropped —
+   * its text is already on screen.
+   */
+  speakTranslation?: boolean;
+  /**
    * AudioContext created during the Create/Join tap gesture (the page
    * owns it). The session MUST reuse it — creating a second context
    * seconds later, outside any gesture, leaves it suspended on iOS
@@ -287,6 +299,10 @@ export class CallLiveSession {
   private queuedPlaybackActive = false;
   /** Count of turn audio sets actually spoken (suite + diagnostics). */
   private playedTurnCount = 0;
+  /** Text-only mode (two translation modes): when false, translated
+   * audio is never queued or played — the text is the translation.
+   * Defaults to true (today's text + voice). */
+  private speakTranslation = true;
   /** First time of the current loud-speech burst (interrupt sustain). */
   private remoteSpeechBurstSince = 0;
   /** Test-only override for the remote-speech signal (null = real
@@ -302,6 +318,25 @@ export class CallLiveSession {
 
   constructor(opts: CallLiveOptions) {
     this.opts = opts;
+    this.speakTranslation = opts.speakTranslation ?? true;
+  }
+
+  /**
+   * Switch translation modes mid-call. Turning voice off stops any
+   * spoken translation at once, drops queued/buffered audio (its
+   * text is already on screen), and returns the state to "listening"
+   * so the raw voice is never ducked while nothing speaks. Turning
+   * it back on only affects later turns.
+   */
+  setSpeakTranslation(v: boolean) {
+    if (this.speakTranslation === v) return;
+    this.speakTranslation = v;
+    if (!v) {
+      this.stopPlayback();
+      this.clearQueuedSpeech();
+      if (this.state === "speaking") this.setState("listening");
+    }
+    this.debug();
   }
 
   private setState(s: CallLiveState) {
@@ -327,6 +362,7 @@ export class CallLiveSession {
       ctxState: this.audioCtx?.state ?? null,
       playLeadS: PLAYBACK_LEAD_S,
       playedTurns: this.playedTurnCount,
+      speakTranslation: this.speakTranslation,
       // Live values (getters, so the suite reads them fresh):
       get remotePaused() {
         return self.isRemotePaused();
@@ -614,13 +650,19 @@ export class CallLiveSession {
     if (content?.outputTranscription?.text) {
       const text = content.outputTranscription.text;
       this.translatedTranscript = (this.translatedTranscript + " " + text).trim();
-      this.setState("speaking");
+      // Text-only mode: the text still flows, but the state never
+      // goes "speaking" for it — nothing is spoken, so the raw
+      // voice must never duck.
+      if (this.speakTranslation) this.setState("speaking");
       this.opts.callbacks.onTranslatedText(this.translatedTranscript, !!content.outputTranscription.finished);
     }
     const parts = content?.modelTurn?.parts ?? [];
     for (const part of parts) {
       const inline = (part as { inlineData?: { data?: string; mimeType?: string } }).inlineData;
       if (inline?.data && (inline.mimeType ?? "").startsWith("audio/")) {
+        // Text-only mode: the audio is never buffered — the text is
+        // the translation, and nothing is spoken.
+        if (!this.speakTranslation) continue;
         this.setState("speaking");
         // Display first, then speak: hold this turn's audio until
         // its text is final and on screen (turnComplete) instead of
@@ -693,6 +735,9 @@ export class CallLiveSession {
    * whatever is queued — the older one stays text-only, never spoken. */
   private queueOrPlaySpeech(chunks: string[]) {
     if (chunks.length === 0) return;
+    // Belt and braces: the mode can flip while audio is buffered —
+    // a turn that arrives after the switch stays text-only.
+    if (!this.speakTranslation) return;
     if (this.isRemotePaused()) {
       this.playedTurnCount++;
       for (const data of chunks) this.playAudio(data);
@@ -721,6 +766,12 @@ export class CallLiveSession {
   /** Speak the queued turn now that a pause has arrived. */
   private playQueuedSpeech() {
     if (!this.queuedSpeech) return;
+    // The mode flipped while this turn was queued — it stays
+    // text-only; its text is already on screen.
+    if (!this.speakTranslation) {
+      this.clearQueuedSpeech();
+      return;
+    }
     const chunks = this.queuedSpeech;
     this.queuedSpeech = null;
     if (this.pauseCheckTimer) {

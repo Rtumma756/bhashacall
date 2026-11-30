@@ -466,7 +466,20 @@ export async function getPeerConfig(): Promise<PeerConfig> {
 
 export type HelloMessage = { type: "hello"; lang: Lang };
 export type ByeMessage = { type: "bye" };
-export type PeerMessage = HelloMessage | ByeMessage;
+// Moderated mode: the floor. "mine" = the sender holds the floor,
+// "yours" = the floor is handed to the receiver, "open" = nobody
+// holds it. Sent over the data channel; both sides converge on the
+// same floor state.
+export type FloorMessage = { type: "floor"; state: "mine" | "yours" | "open" };
+export type PeerMessage = HelloMessage | ByeMessage | FloorMessage;
+
+export function isFloorMessage(m: unknown): m is FloorMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; state?: unknown };
+  return (
+    o.type === "floor" && (o.state === "mine" || o.state === "yours" || o.state === "open")
+  );
+}
 
 export function isHelloMessage(m: unknown): m is HelloMessage {
   return (

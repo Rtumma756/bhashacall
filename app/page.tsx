@@ -15,6 +15,7 @@ import {
   getResolvedIceServers,
   hostPeerId,
   isByeMessage,
+  isFloorMessage,
   isHelloMessage,
   isValidRoomCode,
   makeJoinerId,
@@ -360,6 +361,82 @@ export default function Home() {
   // (capture alive) and did the model ever speak (playback has data)?
   const [heardAny, setHeardAny] = useState(false);
   const [spokeAny, setSpokeAny] = useState(false);
+  // Four call modes (user, Nov 30, confirmed; default Call only):
+  // "call" = a plain voice call — no text, no translation, no Live
+  // session at all; "text" = raw voice + text translation, no
+  // voice-over (the fallback when the spoken translation sounds
+  // off); "translated" = text + spoken voice-over, raw voice muted
+  // entirely (the clean mode for talking over each other — one voice
+  // only); "moderated" = turn-taking with the app as moderator,
+  // paired with translated-only audio. Per phone: each side picks
+  // their own. The choice persists across calls in the tab.
+  // The mode gates the Live session (call mode never starts one),
+  // the spoken playback of translated turns (engine) and the raw
+  // playback element (page); the text pipeline and the remote
+  // stream feeding the engine are unchanged in the translation
+  // modes.
+  type VoiceMode = "call" | "text" | "translated" | "moderated";
+  const [voiceMode, setVoiceModeState] = useState<VoiceMode>("call");
+  const voiceModeRef = useRef<VoiceMode>("call");
+  // Moderated mode — the floor. "open": nobody is speaking, either
+  // side can take it by speaking. "mine": my turn to speak.
+  // "theirs": their turn — I wait. Synced over the data channel;
+  // the holder releases on a natural pause (2 s silence) and the
+  // floor passes to the other side. The ref is the synchronous copy
+  // the floor tick and the data handler read.
+  type FloorState = "open" | "mine" | "theirs";
+  const [floor, setFloor] = useState<FloorState>("open");
+  const floorRef = useRef<FloorState>("open");
+  // Am I the host of this call? Set when the data connection is
+  // wired; the floor tie-break (both sides take the floor at once)
+  // lets the host keep it and the joiner yield.
+  const isHostRef = useRef(false);
+  // Last voice-activity timestamps (page meters, not the engine's
+  // VAD): local mic and remote stream. The floor tick reads them.
+  const lastLocalSpeechAtRef = useRef(0);
+  const lastRemoteSpeechAtRef = useRef(0);
+  // Local-mic level meter for the floor tick (the remote one already
+  // exists as analyserRef for the sound meter).
+  const localAnalyserRef = useRef<AnalyserNode | null>(null);
+  const localAnalyserSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+
+  // Floor helpers (Moderated mode). setFloorState keeps the ref and
+  // the rendered state in step. sendFloor is best-effort over the
+  // data channel — a lost message is repaired by the other side's
+  // own meter (speculative take) and by the watchdog. applyFloorMessage
+  // translates the sender's claim into my side of the floor.
+  const setFloorState = useCallback((f: FloorState) => {
+    floorRef.current = f;
+    setFloor(f);
+  }, []);
+  const sendFloor = useCallback((state: "mine" | "yours" | "open") => {
+    const conn = dataConnRef.current;
+    if (!conn?.open) return;
+    try {
+      conn.send({ type: "floor", state });
+    } catch {
+      /* conn closing */
+    }
+  }, []);
+  const applyFloorMessage = useCallback(
+    (state: "mine" | "yours" | "open") => {
+      if (state === "mine") {
+        // They took the floor — unless I hold it too and I am the
+        // host (tie-break: host keeps it, joiner yields).
+        if (floorRef.current === "mine" && isHostRef.current) return;
+        setFloorState("theirs");
+      } else if (state === "yours") {
+        // They handed the floor to me. Stamp the local-speech
+        // clock so the floor tick gives me a fresh 2 s window to
+        // start speaking instead of releasing it on the next tick.
+        lastLocalSpeechAtRef.current = Date.now();
+        setFloorState("mine");
+      } else {
+        setFloorState("open");
+      }
+    },
+    [setFloorState],
+  );
   // How the media is actually flowing (direct / STUN / TURN relay).
   const [icePair, setIcePair] = useState<IcePairInfo | null>(null);
   // Synchronous copy of the latest pair info: the ICE-failure effect
@@ -595,6 +672,19 @@ export default function Home() {
       // current pc? The suite asserts the "connected" card stays
       // honest (waiting for audio) while this is false.
       mediaFlowing,
+      // Translation mode for this phone (Call only / Text only /
+      // Translated only / Moderated). Default "call".
+      voiceMode,
+      // The floor in Moderated mode: "open" (nobody speaking),
+      // "mine" (my turn), "theirs" (their turn — please wait).
+      floor,
+      // Test-only: simulate receiving a floor message from the other
+      // side (the data channel never opens in the VM, so the wire
+      // itself is untestable here — the two-phone test must confirm
+      // real sync). Exposed on the state hook, not on
+      // __BHASHACALL_TEST__, so the suite always reads the live
+      // function instead of a stale object it replaced.
+      injectFloor: applyFloorMessage,
       rawFallback,
       remoteAudioBlocked,
       audioLocked,
@@ -719,6 +809,22 @@ export default function Home() {
   const syncRemoteAudioDuck = useCallback(() => {
     const el = remoteAudioRef.current;
     if (!el) return;
+    // Translated-only / Moderated modes: the raw voice is muted
+    // entirely, at all times — one clean translated voice, no
+    // ducking dance, no bleed under the voice-over. The element is
+    // muted AND at volume 0; the remote stream itself is untouched
+    // and still feeds the translation engine.
+    if (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") {
+      if (remoteVolumeTimerRef.current) {
+        clearInterval(remoteVolumeTimerRef.current);
+        remoteVolumeTimerRef.current = null;
+      }
+      remoteVolumeTargetRef.current = 0;
+      remoteVolumeRef.current = 0;
+      el.volume = 0;
+      el.muted = true;
+      return;
+    }
     // The element itself is never muted — ducking is by volume only,
     // so the stream is never paused or cut.
     el.muted = false;
@@ -751,8 +857,12 @@ export default function Home() {
   /** Interrupt snap: the peer started talking over the spoken
    * translation, so the raw voice goes back to full volume AT ONCE
    * (no ~200 ms ramp) — the peer is mid-sentence and must be heard
-   * immediately. The normal turn-end return stays a smooth ramp. */
+   * immediately. The normal turn-end return stays a smooth ramp.
+   * Translated-only / Moderated: the raw voice stays muted even
+   * when the peer talks over the translation — one voice only, no
+   * bleed. */
   const snapRemoteVolumeFull = useCallback(() => {
+    if (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") return;
     const el = remoteAudioRef.current;
     remoteVolumeTargetRef.current = 1;
     remoteVolumeRef.current = 1;
@@ -871,6 +981,11 @@ export default function Home() {
         liveStateRef.current !== "speaking" &&
         remoteStreamRef.current &&
         !rawFallbackRef.current &&
+        // Only Text-only mode has both a raw voice to hear AND a
+        // translation to fall back from. In Call only there is no
+        // translation at all; in Translated-only / Moderated the raw
+        // is muted by design — the note would be a lie in all three.
+        voiceModeRef.current === "text" &&
         // Only when remote sound has actually arrived at some point:
         // "Hearing them directly" while nothing was ever heard is a
         // lie (round-3 screenshot: the note showed, silence reigned).
@@ -885,6 +1000,102 @@ export default function Home() {
     }, 1000);
     return () => clearInterval(id);
   }, [screen, callState]);
+
+  // Moderated mode — the floor tick. Every 200 ms while the call is
+  // connected and the mode is Moderated, the app moderates by voice
+  // activity: whoever starts speaking holds the floor; the other
+  // side waits; a natural pause hands the floor over. No tap-to-talk
+  // and no manual pass — the pause does it. The turn ends on 2 s of
+  // silence (longer than the 900 ms translation pause gate, so a
+  // sentence is never cut mid-thought); a 4 s remote-silence
+  // watchdog frees a floor whose release message was lost. The
+  // floor is strict alternation: the holder hands it to the other
+  // side, never back to "open" mid-conversation. No speech is ever
+  // blocked technically — the floor is social moderation: the UI
+  // asks the waiting side to wait, and translation still flows both
+  // ways. Only one voice ever plays (translated-only audio).
+  useEffect(() => {
+    if (screen !== "calling" || callState !== "connected" || voiceMode !== "moderated") return;
+    const rmsOf = (an: AnalyserNode | null): number => {
+      if (!an) return 0;
+      const arr = new Float32Array(an.fftSize);
+      an.getFloatTimeDomainData(arr);
+      let sum = 0;
+      for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
+      return Math.sqrt(sum / arr.length);
+    };
+    const id = setInterval(() => {
+      // Lazy local-mic meter: the remote one already exists as
+      // analyserRef for the sound meter. Deliberately NOT connected
+      // to the destination — the local mic must never play back to
+      // the speaker; the analyser still pulls levels from the live
+      // source.
+      if (!localAnalyserRef.current && localStreamRef.current && sharedAudioCtxRef.current) {
+        try {
+          const ctx = sharedAudioCtxRef.current;
+          const src = ctx.createMediaStreamSource(localStreamRef.current);
+          const an = ctx.createAnalyser();
+          an.fftSize = 2048;
+          src.connect(an);
+          localAnalyserRef.current = an;
+          localAnalyserSourceRef.current = src;
+        } catch {
+          /* analyser unavailable — the test override still works */
+        }
+      }
+      // Test-only overrides: the VM's fake mic tone reads as
+      // permanent speech and the fake remote oscillator likewise,
+      // so deterministic floor tests drive the meters directly.
+      const override = (
+        window as unknown as {
+          __BHASHACALL_TEST__?: { floorSpeech?: { local?: boolean | null; remote?: boolean | null } };
+        }
+      ).__BHASHACALL_TEST__?.floorSpeech;
+      const now = Date.now();
+      const localSpeech = override?.local ?? rmsOf(localAnalyserRef.current) > 0.02;
+      const remoteSpeech = override?.remote ?? rmsOf(analyserRef.current) > 0.02;
+      if (localSpeech) lastLocalSpeechAtRef.current = now;
+      if (remoteSpeech) lastRemoteSpeechAtRef.current = now;
+      // While the translated voice-over is speaking, the other side
+      // is mid-turn — don't take the floor over it.
+      const iSpeak = localSpeech && liveStateRef.current !== "speaking";
+      const floorNow = floorRef.current;
+      if (floorNow === "open") {
+        if (iSpeak && !remoteSpeech) {
+          setFloorState("mine");
+          sendFloor("mine");
+        } else if (iSpeak && remoteSpeech) {
+          // Both started at once: the host keeps the floor, the
+          // joiner yields (same tie-break as applyFloorMessage).
+          if (isHostRef.current) {
+            setFloorState("mine");
+            sendFloor("mine");
+          } else {
+            setFloorState("theirs");
+          }
+        } else if (remoteSpeech) {
+          // Speculative take: wait regardless of whether the other
+          // side's claim message has arrived yet.
+          setFloorState("theirs");
+        }
+      } else if (floorNow === "mine") {
+        // I hold it; a natural pause hands it to the other side.
+        if (now - lastLocalSpeechAtRef.current >= 2000) {
+          setFloorState("theirs");
+          sendFloor("yours");
+        }
+      } else {
+        // They hold it; if they have been silent long past the
+        // release point, their release message was lost — free it.
+        if (now - lastRemoteSpeechAtRef.current >= 4000) {
+          setFloorState("open");
+          sendFloor("open");
+        }
+      }
+    }, 200);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen, callState, voiceMode]);
 
   // The moment the translation speaks again, the raw fallback ends —
   // the user goes back to hearing the translation only.
@@ -902,6 +1113,10 @@ export default function Home() {
   }, []);
 
   const maybeStartTranslator = useCallback(() => {
+    // Call only: a plain voice call — no Live session at all, no
+    // text, no translation. Every call site funnels through here,
+    // so the mode check belongs here, not at each site.
+    if (voiceModeRef.current === "call") return;
     if (liveRef.current) return;
     const remote = remoteStreamRef.current;
     const from = peerLangRef.current;
@@ -920,6 +1135,12 @@ export default function Home() {
       // script does not match the peer's language.
       sourceLanguageCode: LANG_BCP47[from],
       targetLanguageCode: LANG_BCP47[to],
+      // Four call modes: this phone's current choice (default Call
+      // only — which never reaches here). The spoken translation is
+      // on in Translated-only and Moderated, off in Text-only.
+      // Mid-call switches go through setVoiceMode, which calls the
+      // session's setter directly.
+      speakTranslation: voiceModeRef.current !== "text",
       // The gesture-created AudioContext — the session reuses it for
       // capture and playback (see unlockAudio). Never let the session
       // create a second context later: on iOS it would stay suspended
@@ -946,7 +1167,9 @@ export default function Home() {
         onTranslatedText: (text) => {
           if (text.trim()) {
             lastSpokeAtRef.current = Date.now();
-            setSpokeAny(true);
+            // "Translation spoke" must mean spoken: in text-only
+            // mode the text arrives but nothing speaks.
+            if (voiceModeRef.current !== "text") setSpokeAny(true);
           }
           setTranslatedCaption(text);
         },
@@ -1357,6 +1580,7 @@ export default function Home() {
   const wireDataConn = useCallback(
     (conn: DataConnection, isHost: boolean) => {
       dataConnRef.current = conn;
+      isHostRef.current = isHost;
       const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
       const trackIce = () => {
         const dc = (conn as unknown as { dataChannel?: RTCDataChannel }).dataChannel;
@@ -1380,6 +1604,10 @@ export default function Home() {
       conn.on("open", () => {
         setDataReady(true);
         trackIce();
+        // A (re)connection is a natural turn boundary: the floor
+        // opens on both sides (each side resets on its own open, so
+        // no message is needed to converge).
+        setFloorState("open");
         // The joiner announces its language first; the host answers
         // with its own, so both sides learn the pair.
         if (!isHost) {
@@ -1391,7 +1619,10 @@ export default function Home() {
         }
       });
       conn.on("data", (data: unknown) => {
-        if (isHelloMessage(data)) {
+        if (isFloorMessage(data)) {
+          // Moderated mode: the other side's floor claim / handover.
+          applyFloorMessage(data.state);
+        } else if (isHelloMessage(data)) {
           setPeerLang(data.lang);
           peerLangRef.current = data.lang;
           if (isHost) {
@@ -1544,6 +1775,20 @@ export default function Home() {
     setMuted(false);
     setTranslatedCaption("");
     setHeardCaption("");
+    // Moderated mode: the floor dies with the call.
+    floorRef.current = "open";
+    setFloor("open");
+    if (localAnalyserSourceRef.current) {
+      try {
+        localAnalyserSourceRef.current.disconnect();
+      } catch {
+        /* ignore */
+      }
+      localAnalyserSourceRef.current = null;
+    }
+    localAnalyserRef.current = null;
+    lastLocalSpeechAtRef.current = 0;
+    lastRemoteSpeechAtRef.current = 0;
   }, [endLive, stopTimer]);
 
   const endCall = useCallback(
@@ -2098,6 +2343,66 @@ export default function Home() {
     setMuted(next);
   }, [muted]);
 
+  /**
+   * Four call modes (user, Nov 30, confirmed; default Call only):
+   * switch this phone between Call only (a plain voice call — the
+   * Live session stops, no text, no translation), Text only (raw
+   * voice + text, no voice-over — the fallback when the spoken
+   * translation sounds off), Translated only (text + voice-over,
+   * raw voice muted entirely — the clean mode when both sides talk
+   * at once) and Moderated (turn-taking, translated-only audio).
+   * Per phone: the other side's choice is untouched. The engine
+   * stops any spoken turn at once when voice goes off and never
+   * ducks the raw voice while nothing speaks; turning voice back
+   * on only affects later turns. Translated-only / Moderated mute
+   * only the raw playback element — the remote stream itself is
+   * never touched and still feeds the translation engine — and
+   * clear the "hearing them directly" fallback, which has no raw
+   * audio to fall back to. Switching into or out of Call only
+   * stops / (re)starts the Live session; switching into or out
+   * of Moderated resets the floor to open on both sides.
+   */
+  const setVoiceMode = useCallback(
+    (mode: VoiceMode) => {
+      const prev = voiceModeRef.current;
+      voiceModeRef.current = mode;
+      setVoiceModeState(mode);
+      if (mode === "call") {
+        // Plain voice call: stop the Live session and clear any
+        // stale translation so nothing lingers on screen.
+        endLive();
+        setTranslatedCaption("");
+        setHeardCaption("");
+        rawFallbackRef.current = false;
+        setRawFallback(false);
+      } else {
+        // Voice-over on in Translated-only and Moderated, off in
+        // Text-only.
+        liveRef.current?.setSpeakTranslation(mode !== "text");
+        // Leaving Call only for a translation mode: (re)start the
+        // session. A no-op until the remote stream / peer language
+        // is in — the onRemoteStream / hello paths start it then.
+        if (prev === "call") maybeStartTranslator();
+      }
+      if (mode === "translated" || mode === "moderated") {
+        rawFallbackRef.current = false;
+        setRawFallback(false);
+      }
+      // Entering or leaving Moderated resets the floor to open on
+      // both sides — a mode switch is a turn boundary.
+      if (mode === "moderated" || prev === "moderated") {
+        setFloorState("open");
+        sendFloor("open");
+      }
+      // Translated-only / Moderated mute the raw element at once
+      // (no ducking dance); leaving them restores the duck in step
+      // with the translation state. Call only never ducks — nothing
+      // speaks.
+      syncRemoteAudioDuck();
+    },
+    [syncRemoteAudioDuck, endLive, maybeStartTranslator, setFloorState, sendFloor],
+  );
+
   /** The share link carries the host's language (?hostLang=te) so the
    * joiner is asked one question on open. The room code is unchanged. */
   const shareLink = useCallback(() => {
@@ -2187,14 +2492,19 @@ export default function Home() {
     (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
       (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
 
+  // In Call only there is no translation session at all, so the
+  // pill says so instead of "Starting translation…" (the Live
+  // state sits at "connecting" with no session behind it).
   const livePill =
-    liveState === "listening" || liveState === "speaking"
-      ? { label: "Translating • Live", cls: "bg-success" }
-      : liveState === "connecting"
-        ? { label: "Starting translation…", cls: "bg-warning text-dark" }
-        : liveFailed
-          ? { label: "Translation paused", cls: "bg-danger" }
-          : { label: "Translation off", cls: "bg-secondary" };
+    voiceMode === "call"
+      ? { label: "Call only", cls: "bg-secondary" }
+      : liveState === "listening" || liveState === "speaking"
+        ? { label: "Translating • Live", cls: "bg-success" }
+        : liveState === "connecting"
+          ? { label: "Starting translation…", cls: "bg-warning text-dark" }
+          : liveFailed
+            ? { label: "Translation paused", cls: "bg-danger" }
+            : { label: "Translation off", cls: "bg-secondary" };
 
   // Diagnostics line (plain words, small text under the timer): how
   // the call connected, how the audio is flowing, whether translation
@@ -2235,13 +2545,16 @@ export default function Home() {
               ? `Audio: still connecting… (no relay found; candidates: ${gatheredTypes.join(" + ")})`
               : "Audio: still connecting… (no relay found; no candidates gathered)"
             : "Audio: still connecting…";
-  const translationLabel = liveFailed
-    ? "Translation paused"
-    : liveState === "speaking"
-      ? "Translation speaking"
-      : liveState === "listening"
-        ? "Translation live"
-        : "Starting translation…";
+  const translationLabel =
+    voiceMode === "call"
+      ? "No translation"
+      : liveFailed
+        ? "Translation paused"
+        : liveState === "speaking"
+          ? "Translation speaking"
+          : liveState === "listening"
+            ? "Translation live"
+            : "Starting translation…";
   const soundLabel =
     remoteSound === null ? "Sound: …" : remoteSound ? "Hearing sound" : "No sound arriving";
 
@@ -2697,7 +3010,15 @@ export default function Home() {
                     {"  →  "}
                     {`You hear ${LANG_NAME[myLang]}`}
                   </div>
-                  <div className="text-muted small">Speak in short sentences — the translation plays after each one.</div>
+                  <div className="text-muted small">
+                    {voiceMode === "call"
+                      ? "Just talk — a plain voice call, no translation."
+                      : voiceMode === "text"
+                        ? "Speak in short sentences — the translation shows as text."
+                        : voiceMode === "translated"
+                          ? "Speak in short sentences — you hear only the translated voice."
+                          : "Speak in short sentences — take turns, you hear only the translated voice."}
+                  </div>
                 </>
               ) : audioConnected ? (
                 <>
@@ -2714,21 +3035,99 @@ export default function Home() {
             </div>
           </div>
 
-          <div className="card mb-3" style={{ minHeight: 180 }}>
-            <div className="card-body">
-              <div className="text-muted small mb-1">Translation — in {LANG_NAME[myLang]}</div>
-              <p className="fs-4 mb-2" data-testid="translated-caption" style={{ minHeight: 60 }}>
-                {translatedCaption || (audioConnected && mediaFlowing ? "Listening…" : "Waiting for audio…")}
-              </p>
-              {heardCaption && (
-                <p className="text-muted small mb-0" data-testid="heard-caption">
-                  They said ({peerLang ? LANG_NAME[peerLang] : ""}): {heardCaption}
+          {/* Call only has no translation UI at all — no Live
+            session, no captions. The other three modes show the
+            translation card. */}
+          {voiceMode !== "call" && (
+            <div className="card mb-3" style={{ minHeight: 180 }}>
+              <div className="card-body">
+                <div className="text-muted small mb-1">Translation — in {LANG_NAME[myLang]}</div>
+                <p className="fs-4 mb-2" data-testid="translated-caption" style={{ minHeight: 60 }}>
+                  {translatedCaption || (audioConnected && mediaFlowing ? "Listening…" : "Waiting for audio…")}
                 </p>
-              )}
+                {heardCaption && (
+                  <p className="text-muted small mb-0" data-testid="heard-caption">
+                    They said ({peerLang ? LANG_NAME[peerLang] : ""}): {heardCaption}
+                  </p>
+                )}
+              </div>
             </div>
+          )}
+
+          {/* Four call modes (user, Nov 30): Call only (default — a
+            plain voice call), Text only (the fallback when the
+            spoken translation sounds off), Translated only (one
+            clean translated voice, raw muted) and Moderated (the
+            app hands the floor back and forth). Per phone: each
+            side picks their own, one tap, mid-call. */}
+          <div className="mb-3" data-testid="voice-mode-toggle">
+            <div className="d-grid gap-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
+              <button
+                type="button"
+                data-testid="voice-mode-call"
+                className={`btn btn-sm ${voiceMode === "call" ? "btn-success" : "btn-outline-secondary"}`}
+                aria-pressed={voiceMode === "call"}
+                onClick={() => setVoiceMode("call")}
+              >
+                Call only
+              </button>
+              <button
+                type="button"
+                data-testid="voice-mode-text"
+                className={`btn btn-sm ${voiceMode === "text" ? "btn-success" : "btn-outline-secondary"}`}
+                aria-pressed={voiceMode === "text"}
+                onClick={() => setVoiceMode("text")}
+              >
+                Text only
+              </button>
+              <button
+                type="button"
+                data-testid="voice-mode-translated"
+                className={`btn btn-sm ${voiceMode === "translated" ? "btn-success" : "btn-outline-secondary"}`}
+                aria-pressed={voiceMode === "translated"}
+                onClick={() => setVoiceMode("translated")}
+              >
+                Translated only
+              </button>
+              <button
+                type="button"
+                data-testid="voice-mode-moderated"
+                className={`btn btn-sm ${voiceMode === "moderated" ? "btn-success" : "btn-outline-secondary"}`}
+                aria-pressed={voiceMode === "moderated"}
+                onClick={() => setVoiceMode("moderated")}
+              >
+                Moderated
+              </button>
+            </div>
+            <p className="text-muted small text-center mt-1 mb-0">
+              {voiceMode === "call"
+                ? "A plain voice call — no text, no translation."
+                : voiceMode === "text"
+                  ? "You hear their voice and read the translation. Use this if the spoken translation sounds off."
+                  : voiceMode === "translated"
+                    ? "You hear just the translated voice — the raw voice is muted. Cleanest when you talk over each other."
+                    : "The app moderates: one person speaks at a time, the floor passes on a pause, and you hear only the translated voice."}
+            </p>
           </div>
 
-          {liveFailed && (
+          {/* Moderated mode — the floor indicator. Green: my turn.
+            Amber: their turn, I wait. Grey: nobody is speaking. */}
+          {voiceMode === "moderated" && (
+            <div
+              className={`alert ${floor === "mine" ? "alert-success" : floor === "theirs" ? "alert-warning" : "alert-secondary"}`}
+              role="status"
+              data-testid="floor-indicator"
+              data-floor={floor}
+            >
+              {floor === "mine"
+                ? "Your turn — speak now. They'll hear the translation."
+                : floor === "theirs"
+                  ? "Their turn — the other person is speaking. Please wait."
+                  : "No one is speaking — speak to take your turn."}
+            </div>
+          )}
+
+          {liveFailed && voiceMode !== "call" && (
             <div className="alert alert-warning" role="alert" data-testid="live-error">
               {liveFailed === "no-key"
                 ? "Translation is not set up on this site yet — the call itself still works, but you will hear the other person untranslated."
@@ -2752,13 +3151,17 @@ export default function Home() {
             </div>
           )}
 
-          {rawFallback && !liveFailed && !audioStuck && (
+          {rawFallback && voiceMode === "text" && !liveFailed && !audioStuck && (
             <div className="alert alert-info" role="note" data-testid="raw-fallback-note">
               Hearing them directly — translation is quiet right now.
             </div>
           )}
 
-          {remoteAudioBlocked && (
+          {/* Tap-to-hear is for the raw voice. In Translated-only /
+            Moderated the raw is muted by design — there is nothing
+            to hear by tapping — so the button only shows in Call
+            only and Text only. */}
+          {remoteAudioBlocked && voiceMode !== "translated" && voiceMode !== "moderated" && (
             <div className="d-grid mb-3">
               <button
                 type="button"
