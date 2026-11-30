@@ -59,16 +59,38 @@ export function isValidRoomCode(code: string): boolean {
  * ICE servers for the media connection. STUN alone cannot build a
  * media path on mobile data / carrier-grade NAT / symmetric NAT — the
  * call joins (signaling works) but no voice ever flows. So the media
- * path uses free public TURN relays: OpenRelay first (metered.ca's
- * public demo relay), then bistri and AnyFirewall as fallbacks — all
- * public demo credentials, best-effort, no signup, no key of ours.
- * If none of the relays is reachable from a phone's network, the
- * diagnostics line on the call screen says so (see getIcePairInfo).
+ * path uses free public TURN relays, in this order (UDP, then TCP,
+ * then TLS — the most firewall-friendly last):
+ *
+ * - PeerJS's own TURN (eu-0 / us-0.turn.peerjs.com:3478,
+ *   peerjs/peerjsp) — shipped as PeerJS's DEFAULT config, which our
+ *   `config:` here REPLACES (PeerJS merges options shallowly), so it
+ *   has to be listed explicitly or the call loses it entirely. This
+ *   was the round-3 diagnosis: until now the app had FEWER relay
+ *   options than PeerJS out of the box.
+ * - OpenRelay (metered.ca's public demo relay, openrelayproject /
+ *   openrelayproject, 20 GB/mo free) on 80 and 443, UDP + TCP, plus
+ *   TURNS (TLS on 443) for networks that only pass HTTPS-shaped
+ *   traffic.
+ * - bistri (homeo/homeo) and AnyFirewall (webrtc/webrtc) as
+ *   fallbacks — old public demo credentials, still cited in the
+ *   PeerJS docs, but never verified live from here (AnyFirewall is
+ *   even reported not to connect from Canada).
+ *
+ * None of these was verifiable by allocation from the build VM (its
+ * egress fabric intercepts direct TCP and refuses CONNECT tunnels to
+ * these hosts), so "no relay found" on a phone is diagnosed from the
+ * phone's own diagnostics line (see getIcePairInfo), not from here.
  */
 export const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
+  {
+    urls: ["turn:eu-0.turn.peerjs.com:3478", "turn:us-0.turn.peerjs.com:3478"],
+    username: "peerjs",
+    credential: "peerjsp",
+  },
   {
     urls: "turn:openrelay.metered.ca:80",
     username: "openrelayproject",
@@ -99,6 +121,11 @@ export const ICE_SERVERS: RTCIceServer[] = [
     username: "webrtc",
     credential: "webrtc",
   },
+  {
+    urls: "turns:openrelay.metered.ca:443?transport=tcp",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
 ];
 
 /**
@@ -114,6 +141,13 @@ export interface IcePairInfo {
   /** True when a relay (TURN) candidate was gathered at all — i.e.
    * a TURN allocation succeeded and a relay path exists. */
   relayAvailable: boolean;
+  /** Which candidate types ICE actually gathered (either side).
+   * Distinguishes "gathered host/srflx but no relay" from "gathered
+   * nothing at all" — the two failure modes look identical in the
+   * pair state but have different causes. */
+  hasHost: boolean;
+  hasSrflx: boolean;
+  hasRelay: boolean;
 }
 
 type PairStat = {
@@ -127,7 +161,14 @@ type PairStat = {
 export async function getIcePairInfo(
   pc: RTCPeerConnection | null | undefined,
 ): Promise<IcePairInfo> {
-  const none: IcePairInfo = { kind: null, protocol: null, relayAvailable: false };
+  const none: IcePairInfo = {
+    kind: null,
+    protocol: null,
+    relayAvailable: false,
+    hasHost: false,
+    hasSrflx: false,
+    hasRelay: false,
+  };
   if (!pc) return none;
   let report: RTCStatsReport;
   try {
@@ -136,6 +177,9 @@ export async function getIcePairInfo(
     return none;
   }
   let relayAvailable = false;
+  let hasHost = false;
+  let hasSrflx = false;
+  let hasRelay = false;
   const candTypes = new Map<string, string>();
   report.forEach((stat) => {
     const s = stat as unknown as { type?: string; id?: string; candidateType?: string };
@@ -144,7 +188,14 @@ export async function getIcePairInfo(
       // Either side having a relay allocation means a relay path
       // exists — the peer's allocation can carry the media even when
       // this side's own allocation failed.
-      if (s.candidateType === "relay") relayAvailable = true;
+      if (s.candidateType === "relay") {
+        relayAvailable = true;
+        hasRelay = true;
+      } else if (s.candidateType === "srflx") {
+        hasSrflx = true;
+      } else if (s.candidateType === "host") {
+        hasHost = true;
+      }
     }
   });
   // Holder object (not a plain variable): TS does not track
@@ -158,7 +209,8 @@ export async function getIcePairInfo(
     else if (!pairHolder.current && s.nominated) pairHolder.current = s;
   });
   const pair = pairHolder.current;
-  if (!pair) return { kind: null, protocol: null, relayAvailable };
+  if (!pair)
+    return { kind: null, protocol: null, relayAvailable, hasHost, hasSrflx, hasRelay };
   const localType = pair.localCandidateId ? candTypes.get(pair.localCandidateId) : undefined;
   const remoteType = pair.remoteCandidateId ? candTypes.get(pair.remoteCandidateId) : undefined;
   const kind =
@@ -167,7 +219,7 @@ export async function getIcePairInfo(
       : localType === "srflx" || remoteType === "srflx"
         ? "srflx"
         : "direct";
-  return { kind, protocol: pair.protocol ?? null, relayAvailable };
+  return { kind, protocol: pair.protocol ?? null, relayAvailable, hasHost, hasSrflx, hasRelay };
 }
 
 export function createPeer(id: string, config: PeerConfig = DEFAULT_PEER_CONFIG): Peer {

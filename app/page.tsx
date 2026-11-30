@@ -104,6 +104,10 @@ export default function Home() {
   // has produced no audio for a while — hear the other person raw
   // instead of sitting on "Listening…" in silence.
   const [rawFallback, setRawFallback] = useState(false);
+  // The media path never built (stream arrived but ICE never
+  // connected and no audio flows): say so plainly instead of leaving
+  // the user on "Connecting audio…" forever.
+  const [audioStuck, setAudioStuck] = useState(false);
   // The hidden <audio> element's play() was rejected (iOS autoplay
   // policy) — offer a tap-to-hear button instead of silent failure.
   const [remoteAudioBlocked, setRemoteAudioBlocked] = useState(false);
@@ -153,6 +157,12 @@ export default function Home() {
   // and a single 10 ms sample can land in a gap — remember the last
   // loud sample for 3 s instead of flickering "No sound arriving".
   const lastSoundAtRef = useRef(0);
+  // True once the sound meter has ever detected remote audio in this
+  // call. The "Hearing them directly" note only makes sense once
+  // there was something to hear — when ICE never connects and no
+  // sound ever arrives, it must NOT show (round-3 bug: it did, while
+  // the user heard nothing at all).
+  const everHeardSoundRef = useRef(false);
   const diagTickRef = useRef(0);
   const screenRef = useRef<Screen>("home");
   const myLangRef = useRef<Lang>("te");
@@ -179,6 +189,13 @@ export default function Home() {
       peerConfigRef.current = c;
     });
   }, []);
+
+  // The media path is REALLY up only once ICE is connected (or a
+  // candidate pair has succeeded). The remote-stream event fires
+  // before any RTP flows — it is NOT "connected", and the screen must
+  // not say so until audio can actually flow.
+  const audioConnected =
+    mediaIce === "connected" || mediaIce === "completed" || icePair?.kind != null;
 
   // Test hook (no production effect): expose live state for Playwright.
   useEffect(() => {
@@ -208,6 +225,14 @@ export default function Home() {
       spokeAny,
       icePair,
       audioCtxState: sharedAudioCtxRef.current?.state ?? null,
+      audioConnected,
+      audioStuck,
+      everHeardSound: everHeardSoundRef.current,
+      // The ICE servers the live RTCPeerConnection was actually built
+      // with — proves the TURN config reached the connection (a
+      // config PeerJS dropped would show up here as STUN-only).
+      pcIceServers:
+        mediaPcRef.current?.getConfiguration().iceServers ?? null,
     };
   });
 
@@ -329,8 +354,23 @@ export default function Home() {
         analyserRef.current.getFloatTimeDomainData(arr);
         let sum = 0;
         for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
-        if (Math.sqrt(sum / arr.length) > 0.01) lastSoundAtRef.current = Date.now();
+        if (Math.sqrt(sum / arr.length) > 0.01) {
+          lastSoundAtRef.current = Date.now();
+          everHeardSoundRef.current = true;
+        }
         setRemoteSound(Date.now() - lastSoundAtRef.current < 3000);
+      }
+      // Test-only: this VM's ICE never completes (0 RTP bytes), so
+      // the meter can never fire here; the suite simulates "sound was
+      // heard" via __BHASHACALL_TEST__.forceHeardSound to exercise
+      // the silence-fallback path. On a real phone the meter fires
+      // from real speech. The flag only stands in for the ever-heard
+      // latch — the meter display itself stays honest.
+      if (
+        (window as unknown as { __BHASHACALL_TEST__?: { forceHeardSound?: boolean } })
+          .__BHASHACALL_TEST__?.forceHeardSound
+      ) {
+        everHeardSoundRef.current = true;
       }
       diagTickRef.current += 1;
       if (diagTickRef.current % 2 === 0) {
@@ -342,7 +382,11 @@ export default function Home() {
         !liveFailedRef.current &&
         liveStateRef.current !== "speaking" &&
         remoteStreamRef.current &&
-        !rawFallbackRef.current
+        !rawFallbackRef.current &&
+        // Only when remote sound has actually arrived at some point:
+        // "Hearing them directly" while nothing was ever heard is a
+        // lie (round-3 screenshot: the note showed, silence reigned).
+        everHeardSoundRef.current
       ) {
         const silenceMs =
           (window as unknown as { __BHASHACALL_TEST__?: { silenceMs?: number } })
@@ -464,6 +508,8 @@ export default function Home() {
       connectedAtRef.current = Date.now();
       lastSpokeAtRef.current = 0;
       setRawFallback(false);
+      setAudioStuck(false);
+      everHeardSoundRef.current = false;
       setHeardAny(false);
       setSpokeAny(false);
       // Raw-audio fallback: attach the remote stream to the hidden
@@ -552,7 +598,14 @@ export default function Home() {
       // call-metadata path is still exercised for real on the host.
       const hook = (
         window as unknown as {
-          __BHASHACALL_TEST__?: { fakeRemote?: boolean; fakePeerLang?: Lang };
+          __BHASHACALL_TEST__?: {
+            fakeRemote?: boolean;
+            fakePeerLang?: Lang;
+            /** Test only: fake remote stream carries no sound, so the
+             * silence note must NOT appear and the audio-stuck note
+             * must appear instead. */
+            fakeSilent?: boolean;
+          };
         }
       ).__BHASHACALL_TEST__;
       if (hook?.fakeRemote) {
@@ -577,11 +630,13 @@ export default function Home() {
               (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
             if (!AC) return;
             const ac = new AC();
-            const osc = ac.createOscillator();
-            osc.frequency.value = 440;
             const dest = ac.createMediaStreamDestination();
-            osc.connect(dest);
-            osc.start();
+            if (!hook.fakeSilent) {
+              const osc = ac.createOscillator();
+              osc.frequency.value = 440;
+              osc.connect(dest);
+              osc.start();
+            }
             (dest.stream as unknown as { __bhashaFake?: boolean }).__bhashaFake = true;
             onRemoteStream(dest.stream, true);
           } catch {
@@ -781,6 +836,8 @@ export default function Home() {
     connectedAtRef.current = 0;
     lastSpokeAtRef.current = 0;
     setRawFallback(false);
+    setAudioStuck(false);
+    everHeardSoundRef.current = false;
     setRemoteAudioBlocked(false);
     setAudioLocked(false);
     setRemoteSound(null);
@@ -845,6 +902,30 @@ export default function Home() {
     }, 5000);
     return () => clearTimeout(t);
   }, [mediaIce, screen, callState]);
+
+  // Audio stuck: the remote stream arrived but ICE never connects —
+  // no pair succeeds and no audio flows. After a grace period, say
+  // so plainly instead of leaving the user on "Connecting audio…"
+  // forever. The call stays up (the user can end or retry); the
+  // screen just stops pretending. Test hook:
+  // __BHASHACALL_TEST__.audioStuckMs shortens the grace (production
+  // default 20 s).
+  useEffect(() => {
+    if (audioConnected) {
+      setAudioStuck(false);
+      return;
+    }
+    if (screen !== "calling" || callState !== "connected") return;
+    const grace =
+      (window as unknown as { __BHASHACALL_TEST__?: { audioStuckMs?: number } })
+        .__BHASHACALL_TEST__?.audioStuckMs ?? 20000;
+    const t = setTimeout(() => {
+      if (screenRef.current === "calling" && callStateRef.current === "connected") {
+        setAudioStuck(true);
+      }
+    }, grace);
+    return () => clearTimeout(t);
+  }, [screen, callState, audioConnected]);
 
   // ICE failure BEFORE the call ever connects: signaling worked (the
   // link/code joined both sides) but no media path could be built —
@@ -1041,12 +1122,20 @@ export default function Home() {
   // second line separating capture-dead from playback-dead (did we
   // hear them at all? did the model ever speak? is audio locked?).
   // This is what the user reports back if the call still fails.
-  const mediaLabel =
-    callState === "connected"
-      ? "Call connected"
-      : everConnectedRef.current
+  // "Call connected" means audio can actually flow (ICE connected or
+  // a pair succeeded) — NOT merely that the remote-stream event
+  // fired, which happens before any RTP flows.
+  const mediaLabel = audioConnected
+    ? "Call connected"
+    : audioStuck
+      ? "Audio couldn't connect"
+      : everConnectedRef.current && callState !== "connected"
         ? "Call dropped"
         : "Connecting audio…";
+  const gatheredTypes = [
+    icePair?.hasHost ? "host" : null,
+    icePair?.hasSrflx ? "srflx" : null,
+  ].filter(Boolean);
   const audioLabel =
     icePair?.kind === "relay"
       ? "Audio: via relay"
@@ -1055,7 +1144,9 @@ export default function Home() {
         : icePair?.kind === "direct"
           ? "Audio: direct"
           : icePair && !icePair.relayAvailable
-            ? "Audio: still connecting… (no relay found)"
+            ? gatheredTypes.length > 0
+              ? `Audio: still connecting… (no relay found; candidates: ${gatheredTypes.join(" + ")})`
+              : "Audio: still connecting… (no relay found; no candidates gathered)"
             : "Audio: still connecting…";
   const translationLabel = liveFailed
     ? "Translation paused"
@@ -1416,7 +1507,7 @@ export default function Home() {
 
           <div className="card mb-3">
             <div className="card-body text-center">
-              {callState === "connected" ? (
+              {audioConnected ? (
                 <>
                   <div className="fs-5 fw-semibold mb-1">
                     {peerLang ? `They speak ${LANG_NAME[peerLang]}` : "Connected"}
@@ -1428,7 +1519,7 @@ export default function Home() {
               ) : (
                 <>
                   <div className="spinner-border text-success mb-2" role="status" aria-label="Connecting" />
-                  <div className="fw-semibold">Connecting…</div>
+                  <div className="fw-semibold">Connecting audio…</div>
                   <div className="text-muted small">Room {roomCode.toUpperCase()}</div>
                 </>
               )}
@@ -1439,7 +1530,7 @@ export default function Home() {
             <div className="card-body">
               <div className="text-muted small mb-1">Translation — in {LANG_NAME[myLang]}</div>
               <p className="fs-4 mb-2" data-testid="translated-caption" style={{ minHeight: 60 }}>
-                {translatedCaption || (callState === "connected" ? "Listening…" : "—")}
+                {translatedCaption || (audioConnected ? "Listening…" : "Waiting for audio…")}
               </p>
               {heardCaption && (
                 <p className="text-muted small mb-0" data-testid="heard-caption">
@@ -1467,7 +1558,14 @@ export default function Home() {
             </div>
           )}
 
-          {rawFallback && !liveFailed && (
+          {audioStuck && (
+            <div className="alert alert-danger" role="alert" data-testid="audio-failed-note">
+              The audio couldn&apos;t connect — the network blocked the call. Try again, ideally on
+              Wi-Fi.
+            </div>
+          )}
+
+          {rawFallback && !liveFailed && !audioStuck && (
             <div className="alert alert-info" role="note" data-testid="raw-fallback-note">
               Hearing them directly — translation is quiet right now.
             </div>
