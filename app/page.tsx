@@ -222,9 +222,11 @@ type SavedSession = {
   peerId: string | null;
   /** Unix ms when the session was saved (localStorage expiry). */
   savedAt?: number;
-  /** Where this restore came from — session storage, the
-   * localStorage mirror, or the room URL alone (round 6). */
-  source?: "session" | "local" | "url";
+  /** Where this restore came from — session storage or the
+   * localStorage mirror (round 6). The URL alone never restores:
+   * ?host=1 without a matching stored host session is a joiner
+   * (host-only restore rule, Nov 30). */
+  source?: "session" | "local";
 };
 
 function saveSession(s: SavedSession): void {
@@ -558,42 +560,34 @@ export default function Home() {
       // An unknown/missing value falls back to the normal home flow.
       if (hostLang) setInviteHostLang(hostLang);
     }
-    // Reload restore (round 5, extended round 6): a call was live in
-    // this tab when the page went away — iOS discards background
-    // tabs, and the room used to live only in React state, so a
-    // reload silently lost the whole call. Offer to rejoin the same
-    // room instead.
-    // Round 6 — the host's own tab carries ?host=1 (createCall
-    // writes it; the share link does NOT). A fresh tab with an empty
-    // sessionStorage — the share-and-return blank — still restores
-    // as host from the URL alone, so Rejoin re-registers the same
-    // peer id and the live call survives. A DIFFERENT room in the
-    // URL wins over a stale saved session (a fresh link opened in
-    // this tab); the same room (or no room in the URL) restores the
-    // saved call, and a saved host session suppresses the joiner
-    // question its own link would otherwise show.
+    // Reload restore (round 5, extended round 6) — HOST ONLY (user
+    // rule, Nov 30): the "Your call was interrupted" card belongs
+    // ONLY to the person who created the session, on the device
+    // that created it, for that same room. A joiner arriving on a
+    // room link must always get the normal join flow — the stored
+    // session history must never leak the card to them.
+    // - The stored session must be a HOST session for the same
+    //   room (or no room in the URL — this device's own host
+    //   session, e.g. a bare reload).
+    // - A room in the URL WITHOUT ?host=1 is a join-link arrival:
+    //   never a restore card, whatever storage holds.
+    // - ?host=1 alone proves nothing: it must ALSO match a stored
+    //   host session for the same room (a joiner opening a shared
+    //   address-bar URL carries ?host=1 too) — otherwise the
+    //   visitor is a joiner.
+    // - A stored room that differs from the URL room is stale:
+    //   drop it so it can never surface a card later.
+    // The localStorage mirror (round 6) still covers the host's
+    // own fresh tab (share-and-return blank): the stored session
+    // IS there, so the host restores from the mirror — the URL
+    // alone no longer restores anything.
     const saved = readSession();
-    if (room && isValidRoomCode(room) && params.get("host") === "1") {
-      if (saved && saved.room !== room) clearSession();
-      const myLangFromUrl = hostLang ?? (saved && saved.room === room ? saved.myLang : "te");
-      setRestoreSession({
-        role: "host",
-        room,
-        myLang: myLangFromUrl,
-        peerLang: saved && saved.room === room ? saved.peerLang : null,
-        peerId: saved && saved.room === room ? saved.peerId : null,
-        source: saved && saved.room === room ? saved.source : "url",
-      });
-      setJoinCode(room);
-      setRoomCode(room);
-      setMyLang(myLangFromUrl);
-      myLangRef.current = myLangFromUrl;
-      if (saved && saved.room === room && saved.peerLang) {
-        setPeerLang(saved.peerLang);
-        peerLangRef.current = saved.peerLang;
-      }
-      setInviteHostLang(null);
-    } else if (saved && (!room || room === saved.room)) {
+    const hostFlag = params.get("host") === "1";
+    const isHostRestore =
+      saved !== null &&
+      saved.role === "host" &&
+      (!room || (room === saved.room && hostFlag));
+    if (isHostRestore) {
       setRestoreSession(saved);
       setJoinCode(saved.room);
       setRoomCode(saved.room);
@@ -603,7 +597,7 @@ export default function Home() {
         setPeerLang(saved.peerLang);
         peerLangRef.current = saved.peerLang;
       }
-      if (saved.role === "host") setInviteHostLang(null);
+      setInviteHostLang(null);
     } else if (saved && room && room !== saved.room) {
       clearSession();
     }
@@ -701,8 +695,8 @@ export default function Home() {
       restoreSession: restoreSession !== null,
       restoreRoom: restoreSession?.room ?? null,
       restoreRole: restoreSession?.role ?? null,
-      // Round 6 — where the restore came from (session storage, the
-      // localStorage mirror, or the room URL alone).
+      // Round 6 — where the restore came from (session storage or
+      // the localStorage mirror). The URL alone never restores.
       restoreSource: restoreSession?.source ?? null,
       recoveryRecalls: totalRecallsRef.current,
       recoveryActive: recoveryRef.current?.episodeActive ?? false,
@@ -2147,10 +2141,12 @@ export default function Home() {
     setRoomCode(code);
     // The room rides in the URL too (round 5): a tab reload keeps
     // the code, and the saved session restores the rest. Round 6:
-    // &host=1 marks the HOST's own tab, so a fresh tab with empty
-    // storage still restores as host from the URL alone. The share
-    // link never carries it — a joiner opening it must get the
-    // one-question screen, not a host restore.
+    // &host=1 marks the HOST's own tab, so a reload of that tab
+    // restores as host — but only together with a matching stored
+    // host session (host-only restore rule, Nov 30: the flag alone
+    // proves nothing). The share link never carries it — a joiner
+    // opening it must get the one-question screen, not a host
+    // restore.
     try {
       window.history.replaceState(null, "", `/?room=${code}&hostLang=${myLangRef.current}&host=1`);
     } catch {
@@ -2471,11 +2467,13 @@ export default function Home() {
   }, [teardown]);
 
   /** Rejoin the saved call after a reload (round 5): the same room,
-   * the same role — the host re-registers as bc-<code>, the joiner
-   * dials the same room with the SAME peer id it had before, so the
-   * host recognises the re-call as the same peer (and the re-call
-   * carries recall:true in its metadata as a second signal). A tap,
-   * so getUserMedia has its gesture. */
+   * the same role — the host re-registers as bc-<code>. The restore
+   * card itself is host-only (Nov 30), so in practice this is only
+   * ever reached as host; the joiner branch is kept so the function
+   * stays correct if ever called with a joiner session, but no UI
+   * path offers a joiner a rejoin — a joiner reloads into the
+   * normal join flow instead. A tap, so getUserMedia has its
+   * gesture. */
   const rejoinCall = useCallback(async () => {
     const saved = restoreSession ?? readSession();
     if (!saved) return;
