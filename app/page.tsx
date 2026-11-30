@@ -30,6 +30,87 @@ type LiveFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported"
 const FREE_NOTE =
   "Free — calls run on Gemini's free tier. Fair use applies; if the free tier is busy, translation pauses and you can retry.";
 
+/** Per-language display for the big tap cards (5-year-old test): a
+ * big script glyph in a coloured circle — Hindi and Telugu share
+ * the 🇮🇳 flag, so the glyph is what tells them apart — plus the
+ * flag, the name in its own script, and the greeting the card plays
+ * aloud when tapped. `speech` is the BCP-47 tag for speechSynthesis. */
+const LANG_META: Record<
+  Lang,
+  { glyph: string; glyphClass: string; flag: string; speech: string; hello: string }
+> = {
+  hi: { glyph: "हि", glyphClass: "lang-glyph-hi", flag: "🇮🇳", speech: "hi-IN", hello: "नमस्ते" },
+  te: { glyph: "తె", glyphClass: "lang-glyph-te", flag: "🇮🇳", speech: "te-IN", hello: "నమస్తే" },
+  en: { glyph: "En", glyphClass: "lang-glyph-en", flag: "🇬🇧", speech: "en-US", hello: "Hello" },
+};
+
+function parseLang(value: string | null): Lang | null {
+  return value === "hi" || value === "te" || value === "en" ? value : null;
+}
+
+/** Tap-to-hear: say "Hello" in the language. Best-effort only — if
+ * speech synthesis is unavailable it silently does nothing and
+ * never blocks the tap. */
+function speakHello(lang: Lang): void {
+  try {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const synth = window.speechSynthesis;
+    synth.cancel();
+    const u = new SpeechSynthesisUtterance(LANG_META[lang].hello);
+    u.lang = LANG_META[lang].speech;
+    synth.speak(u);
+  } catch {
+    /* tap-to-hear is a nicety, never a blocker */
+  }
+}
+
+/** One big tap card per language: glyph + flag + name in its own
+ * script + "hear it" speaker. Tapping a card plays "Hello" in that
+ * language and calls onPick. No dropdowns, no typing, no small print. */
+function LangCards({
+  selected,
+  onPick,
+  testIdPrefix,
+}: {
+  selected: Lang | null;
+  onPick: (lang: Lang) => void;
+  testIdPrefix: string;
+}) {
+  return (
+    <div className="d-grid gap-2" role="group" aria-label="Language">
+      {LANGS.map((l) => {
+        const meta = LANG_META[l.code];
+        return (
+          <button
+            key={l.code}
+            type="button"
+            data-testid={`${testIdPrefix}-${l.code}`}
+            className={`lang-card ${selected === l.code ? "selected" : ""}`}
+            onClick={() => {
+              speakHello(l.code);
+              onPick(l.code);
+            }}
+          >
+            <span className={`lang-glyph ${meta.glyphClass}`} aria-hidden="true">
+              {meta.glyph}
+            </span>
+            <span className="flex-fill">
+              <span className="d-block fs-5 fw-bold lh-1">{l.native}</span>
+              <span className="d-block text-muted">{l.label}</span>
+            </span>
+            <span className="fs-4" aria-hidden="true">
+              {meta.flag}
+            </span>
+            <span className="fs-5" aria-hidden="true">
+              🔊
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 function buildInstruction(fromLang: Lang, toLang: Lang): string {
   return (
     `You are a live call translator on a phone call. ` +
@@ -100,6 +181,11 @@ export default function Home() {
   const [remoteIsFake, setRemoteIsFake] = useState(false);
   const [mediaIce, setMediaIce] = useState<string | null>(null);
   const [openStep, setOpenStep] = useState(1);
+  // The host's language, carried in the share link (?hostLang=te):
+  // the joiner opens the link and is asked ONE question instead of
+  // the home screen. Null = no language in the link (old links) —
+  // the joiner gets the normal home screen and picks their own.
+  const [inviteHostLang, setInviteHostLang] = useState<Lang | null>(null);
   // Silence auto-fallback: the call is connected but the translation
   // has produced no audio for a while — hear the other person raw
   // instead of sitting on "Listening…" in silence.
@@ -183,7 +269,14 @@ export default function Home() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const room = (params.get("room") ?? "").trim().toLowerCase();
-    if (room && isValidRoomCode(room)) setJoinCode(room);
+    if (room && isValidRoomCode(room)) {
+      setJoinCode(room);
+      // The host's language rides in the link (?hostLang=te): the
+      // joiner is asked one question instead of the home screen.
+      // An unknown/missing value falls back to the normal home flow.
+      const hostLang = parseLang(params.get("hostLang"));
+      if (hostLang) setInviteHostLang(hostLang);
+    }
     // Signaling config (defaults to the free PeerJS cloud).
     void getPeerConfig().then((c) => {
       peerConfigRef.current = c;
@@ -207,6 +300,7 @@ export default function Home() {
       roomCode,
       peerLang,
       myLang,
+      inviteHostLang,
       dataReady,
       dataDebug,
       remoteIsFake,
@@ -1018,9 +1112,9 @@ export default function Home() {
     });
   }, [getMic, handleIncomingCall, teardown, unlockAudio, wireDataConn]);
 
-  const joinCall = useCallback(async () => {
+  const joinCall = useCallback(async (codeOverride?: string) => {
     unlockAudio(); // gesture-time unlock for iOS Safari
-    const code = joinCode.trim().toLowerCase();
+    const code = (codeOverride ?? joinCode).trim().toLowerCase();
     if (!isValidRoomCode(code)) {
       setError("Enter the 6-character room code from the other person.");
       return;
@@ -1076,8 +1170,14 @@ export default function Home() {
     setMuted(next);
   }, [muted]);
 
+  /** The share link carries the host's language (?hostLang=te) so the
+   * joiner is asked one question on open. The room code is unchanged. */
+  const shareLink = useCallback(() => {
+    return `${window.location.origin}/?room=${roomCode}&hostLang=${myLang}`;
+  }, [roomCode, myLang]);
+
   const copyLink = useCallback(async () => {
-    const link = `${window.location.origin}/?room=${roomCode}`;
+    const link = shareLink();
     try {
       await navigator.clipboard.writeText(link);
       setCopied(true);
@@ -1085,13 +1185,13 @@ export default function Home() {
     } catch {
       setError("Copy didn't work — long-press the link to copy it.");
     }
-  }, [roomCode]);
+  }, [shareLink]);
 
   const shareWhatsApp = useCallback(() => {
-    const link = `${window.location.origin}/?room=${roomCode}`;
+    const link = shareLink();
     const text = `Join my BhashaCall — we talk, each of us hears it in our own language. Room code ${roomCode.toUpperCase()}: ${link}`;
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank");
-  }, [roomCode]);
+  }, [roomCode, shareLink]);
 
   const newCall = useCallback(() => {
     teardown();
@@ -1181,7 +1281,46 @@ export default function Home() {
         <span className="badge bg-success fs-6" data-testid="free-badge">Free</span>
       </header>
 
-      {screen === "home" && (
+      {screen === "home" && inviteHostLang && (
+        <div data-testid="joiner-question">
+          <div className="card mb-3">
+            <div className="card-body">
+              <h2 className="h4 fw-bold mb-1">They speak {LANG_NAME[inviteHostLang]}.</h2>
+              <p className="fs-5 mb-3">What do you speak?</p>
+              <LangCards
+                selected={null}
+                testIdPrefix="joiner-lang"
+                onPick={(l) => {
+                  // One tap joins directly with the right pair: my
+                  // language is the card just tapped; theirs came in
+                  // the link. Set the ref too — joinCall reads it for
+                  // the handshake metadata.
+                  setMyLang(l);
+                  myLangRef.current = l;
+                  void joinCall(joinCode);
+                }}
+              />
+              <p className="text-muted small mt-3 mb-2">Room {joinCode.toUpperCase()}</p>
+              <button
+                type="button"
+                data-testid="joiner-back"
+                className="btn btn-link btn-sm p-0"
+                onClick={() => setInviteHostLang(null)}
+              >
+                ← Not this call? Go back
+              </button>
+            </div>
+          </div>
+          {error && (
+            <div className="alert alert-danger" role="alert" data-testid="error">
+              {error}
+            </div>
+          )}
+          <p className="text-muted small">{FREE_NOTE}</p>
+        </div>
+      )}
+
+      {screen === "home" && !inviteHostLang && (
         <div>
           {/* Looping silent demo: Hindi ↔ Telugu, translated live. */}
           <div className="card mb-3" data-testid="demo-animation">
@@ -1252,8 +1391,8 @@ export default function Home() {
               <div className="d-flex align-items-start justify-content-between">
                 <div>
                   <span className="step-num">1</span>
-                  <h2 className="h5 mb-0 mt-2 fw-bold">Pick your language</h2>
-                  <div className="small step-sub">Hindi, Telugu or English — then create the call.</div>
+                  <h2 className="h5 mb-0 mt-2 fw-bold">I speak…</h2>
+                  <div className="small step-sub">Tap your language — then create the call.</div>
                 </div>
                 <span className={`step-chevron ${openStep === 1 ? "rot" : ""}`} aria-hidden="true">
                   ▾
@@ -1261,26 +1400,17 @@ export default function Home() {
               </div>
               {openStep === 1 && (
                 <div data-testid="step-1-detail" className="mt-3" onClick={(e) => e.stopPropagation()}>
-                  <div className="d-flex gap-2" role="group" aria-label="My language">
-                    {LANGS.map((l) => (
-                      <button
-                        key={l.code}
-                        type="button"
-                        data-testid={`lang-${l.code}`}
-                        className={`btn flex-fill py-2 ${myLang === l.code ? "btn-success" : "btn-light"}`}
-                        onClick={() => {
-                          // Set the ref directly as well as the state: a
-                          // tap on Join can follow within milliseconds,
-                          // before React has re-rendered and synced the ref.
-                          setMyLang(l.code);
-                          myLangRef.current = l.code;
-                        }}
-                      >
-                        <span className="d-block fs-5">{l.native}</span>
-                        <span className="d-block small">{l.label}</span>
-                      </button>
-                    ))}
-                  </div>
+                  <LangCards
+                    selected={myLang}
+                    testIdPrefix="lang"
+                    onPick={(l) => {
+                      // Set the ref directly as well as the state: a
+                      // tap on Create can follow within milliseconds,
+                      // before React has re-rendered and synced the ref.
+                      setMyLang(l);
+                      myLangRef.current = l;
+                    }}
+                  />
                   <button
                     type="button"
                     data-testid="create-btn"
@@ -1440,7 +1570,7 @@ export default function Home() {
                 {roomCode.toUpperCase()}
               </div>
               <div className="text-muted small mb-3" data-testid="call-link">
-                {typeof window !== "undefined" ? `${window.location.origin}/?room=${roomCode}` : ""}
+                {typeof window !== "undefined" ? shareLink() : ""}
               </div>
               <div className="d-grid gap-2">
                 <button
@@ -1465,7 +1595,7 @@ export default function Home() {
           <div className="spinner-border text-success mb-2" role="status" aria-label="Waiting" />
           <p className="fw-semibold">Waiting for the other person…</p>
           <p className="text-muted small">
-            They open the link, pick their language, and join. Your language:{" "}
+            They open the link, tap their language, and join. Your language:{" "}
             <strong>{LANG_NAME[myLang]}</strong>.
           </p>
           {error && (

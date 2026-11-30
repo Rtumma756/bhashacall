@@ -241,6 +241,60 @@ body {
   animation-delay: 0.3s;
 }
 
+/* ---- Language cards: one big tap per language (5-year-old test) ---- */
+.lang-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 1rem;
+  border: 2px solid #dee2e6;
+  background: #fff;
+  color: #212529;
+  cursor: pointer;
+  transition:
+    transform 0.15s ease,
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.lang-card:active {
+  transform: scale(0.98);
+}
+
+.lang-card.selected {
+  border-color: #198754;
+  box-shadow: 0 0 0 3px rgba(25, 135, 84, 0.25);
+  background: #e7f6ec;
+}
+
+.lang-glyph {
+  flex: 0 0 auto;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-weight: 700;
+  font-size: 1.35rem;
+}
+
+.lang-glyph-hi {
+  background: #198754;
+}
+
+.lang-glyph-te {
+  background: #0d6efd;
+}
+
+.lang-glyph-en {
+  background: #6f42c1;
+}
+
 @media (max-width: 360px) {
   .display-4 {
     font-size: 2.1rem;
