@@ -10,7 +10,9 @@ import {
   ICE_SERVERS,
   createPeer,
   getIcePairInfo,
+  getIceServers,
   getPeerConfig,
+  getResolvedIceServers,
   hostPeerId,
   isByeMessage,
   isHelloMessage,
@@ -32,6 +34,20 @@ type LiveFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported"
 
 const FREE_NOTE =
   "Free — calls run on Gemini's free tier. Fair use applies; if the free tier is busy, translation pauses and you can retry.";
+
+/**
+ * Plain-words advice when the audio path cannot be built (round 7).
+ * The old "Try again, ideally on Wi-Fi" was wrong: on the user's
+ * network Wi-Fi is the one blocking the relay and mobile data is
+ * the path that works — so a failure with NO relay ever gathered
+ * advises switching networks (mobile data named), and only a
+ * failure where a relay WAS available keeps the neutral retry.
+ */
+function audioBlockedAdvice(noRelay: boolean): string {
+  return noRelay
+    ? "the network blocked the call and no relay answered. Try switching networks — mobile data often works when Wi-Fi blocks the call."
+    : "the network blocked the call. Try again, or switch networks (Wi-Fi / mobile data).";
+}
 
 /** ICE-flap recovery (round 5): a mobile network wobble — or the
  * tab freezing while the user shares the link — must not end a
@@ -346,6 +362,23 @@ export default function Home() {
   const [spokeAny, setSpokeAny] = useState(false);
   // How the media is actually flowing (direct / STUN / TURN relay).
   const [icePair, setIcePair] = useState<IcePairInfo | null>(null);
+  // Synchronous copy of the latest pair info: the ICE-failure effect
+  // (round 7) picks the advice from whether a relay was ever
+  // gathered, and React state lags a render behind the effect.
+  const icePairRef = useRef<IcePairInfo | null>(null);
+  // Data-connection errors seen this page (round 7): the suite
+  // asserts the error really fired while the call screen survived
+  // it — the count is the positive signal, not the absence of a
+  // banner.
+  const dataConnErrorsRef = useRef(0);
+  // Media actually flowing (round 7 follow-up): true once inbound
+  // RTP bytes have ever arrived on the current media pc. ICE
+  // "connected" alone is not a call — the Nov 30 4:37 p.m. test
+  // showed a "connected direct" pair carrying zero audio in both
+  // directions. The label gates on this, and the host's dead-retry
+  // acceptance (handleIncomingCall) reads the ref.
+  const [mediaFlowing, setMediaFlowing] = useState(false);
+  const mediaFlowingRef = useRef(false);
   // ICE-flap recovery (round 5): the call is wobbling and we are
   // trying to bring it back — the screen stays up, the timer keeps
   // running, and the call only ends if the grace runs out.
@@ -501,6 +534,12 @@ export default function Home() {
     void getPeerConfig().then((c) => {
       peerConfigRef.current = c;
     });
+    // Warm the TURN resolution (round 7): the static-auth credential
+    // is computed and /api/turn is fetched once at load, so the
+    // first Create/Join tap does not wait on them — and the page
+    // hook shows the resolved list (with the live TURN entries) to
+    // the suite from the start.
+    void getIceServers();
   }, []);
 
   // The media path is REALLY up only once ICE is connected (or a
@@ -545,7 +584,17 @@ export default function Home() {
       muted,
       elapsed,
       error,
-      iceServers: ICE_SERVERS,
+      // The ICE servers the last created peer was actually built
+      // with (round 7: STUN + live TURN entries), falling back to
+      // the static baseline before any peer exists.
+      iceServers: getResolvedIceServers() ?? ICE_SERVERS,
+      // Data-connection errors seen this page (round 7): the suite
+      // asserts the error really fired while the call survived it.
+      dataConnErrors: dataConnErrorsRef.current,
+      // Round 7 follow-up: has any RTP media ever flowed on the
+      // current pc? The suite asserts the "connected" card stays
+      // honest (waiting for audio) while this is false.
+      mediaFlowing,
       rawFallback,
       remoteAudioBlocked,
       audioLocked,
@@ -802,7 +851,19 @@ export default function Home() {
       diagTickRef.current += 1;
       if (diagTickRef.current % 2 === 0) {
         void getIcePairInfo(mediaPcRef.current)
-          .then((info) => setIcePair(info))
+          .then((info) => {
+            icePairRef.current = info;
+            setIcePair(info);
+            // Latch media flow: once any RTP bytes arrive on this
+            // pc, media is flowing. Bytes are cumulative per pc, so
+            // a stall after flow started is an ICE/recovery matter,
+            // not a "never flowed" one — the latch is reset per
+            // connection in wireMediaConn and in teardown.
+            if (info.remoteBytesReceived > 0 && !mediaFlowingRef.current) {
+              mediaFlowingRef.current = true;
+              setMediaFlowing(true);
+            }
+          })
           .catch(() => undefined);
       }
       if (
@@ -952,6 +1013,10 @@ export default function Home() {
       remoteStreamRef.current = stream;
       setRemoteIsFake(isFake);
       everConnectedRef.current = true;
+      // A stream arriving proves the room was reached — any earlier
+      // "could not reach that room" text is stale and must not sit
+      // under a live call (round 7).
+      setError("");
       // Arm the silence-fallback clock for this call.
       connectedAtRef.current = Date.now();
       lastSpokeAtRef.current = 0;
@@ -981,6 +1046,16 @@ export default function Home() {
           const analyser = ctx.createAnalyser();
           analyser.fftSize = 512;
           src.connect(analyser);
+          // The analyser must reach the destination to pull audio
+          // on Safari — a graph that ends at the analyser can read
+          // flat zeros even while RTP flows (round 7 follow-up:
+          // "No sound arriving" must measure the real stream, not
+          // a stalled graph). A zero-gain node keeps it silent
+          // while making the graph live in every browser.
+          const sink = ctx.createGain();
+          sink.gain.value = 0;
+          analyser.connect(sink);
+          sink.connect(ctx.destination);
           analyserSourceRef.current = src;
           analyserRef.current = analyser;
         } catch {
@@ -1041,6 +1116,10 @@ export default function Home() {
   const wireMediaConn = useCallback(
     (conn: MediaConnection) => {
       mediaConnRef.current = conn;
+      // A new connection means a new pc and new stats — the media
+      // flow latch restarts at 0 bytes (round 7 follow-up).
+      mediaFlowingRef.current = false;
+      setMediaFlowing(false);
       // Track the media ICE state for diagnostics (addEventListener —
       // never overwrite PeerJS's own oniceconnectionstatechange).
       const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
@@ -1237,6 +1316,35 @@ export default function Home() {
         wireMediaConn(incoming);
         return;
       }
+      // Round 7 follow-up (Nov 30, 4:37 p.m. test — both phones on
+      // mobile data, Wi-Fi off): the host showed "Call connected •
+      // Audio: direct" while hearing NOTHING, and the joiner was
+      // stuck "still connecting" — the host's pair was a dead first
+      // attempt (its joiner had gone) and the live retry was closed
+      // here as a "third caller". A retry must replace a connection
+      // that is carrying no media. Dead = no RTP bytes ever arrived
+      // on the current pc, or the remote track ended, or ICE is
+      // disconnected/failed/closed. Host-only: on the joiner side
+      // an incoming call with no media yet is the host's return
+      // call (language handshake), which must still be closed.
+      // (In the first ~2 s of a healthy call no bytes have been
+      // polled yet, so a second caller in that window also replaces
+      // the first — acceptable: the first attempt had carried no
+      // media yet, and a retry is far likelier than a third caller
+      // in a two-person call.)
+      const remoteTrack = remoteStreamRef.current?.getAudioTracks()[0];
+      const currentDead =
+        !mediaFlowingRef.current ||
+        remoteTrack?.readyState === "ended" ||
+        mediaIceRef.current === "disconnected" ||
+        mediaIceRef.current === "failed" ||
+        mediaIceRef.current === "closed";
+      if (roleRef.current === "host" && currentDead) {
+        expectReplacementRef.current = true;
+        incoming.answer(localStream);
+        wireMediaConn(incoming);
+        return;
+      }
       try {
         incoming.close();
       } catch {
@@ -1258,7 +1366,15 @@ export default function Home() {
         });
       };
       if (pc) {
-        pc.oniceconnectionstatechange = trackIce;
+        // addEventListener — never overwrite PeerJS's own
+        // oniceconnectionstatechange (round 7 follow-up): the
+        // negotiator emits the "connection-closed" error the app
+        // classifies, and overwriting it silently killed the whole
+        // data-error path — the suite's killDataConn close fired no
+        // error at all, which is why check 29b timed out. The media
+        // connection already uses addEventListener for the same
+        // reason; the data connection must too.
+        pc.addEventListener("iceconnectionstatechange", trackIce);
         trackIce();
       }
       conn.on("open", () => {
@@ -1305,6 +1421,32 @@ export default function Home() {
       conn.on("error", () => {
         /* media path carries the call; data errors alone are not fatal */
       });
+      // TEST ONLY (round 7): drive a REAL DataConnection error, so
+      // the suite can prove the call screen survives it. PeerJS
+      // emits the error when send() is called before the channel
+      // opens ("not-open") — the same conn.on("error") path an ICE
+      // failure (negotiation-failed / connection-closed) takes.
+      // Closing the data pc cannot drive it: Chrome does not
+      // dispatch iceconnectionstatechange on close(), so the
+      // negotiator's "connection-closed" never fires from a local
+      // close (proven with a probe Nov 30 — the pc reaches state
+      // "closed" with no event at all). The send is deferred 500 ms
+      // so joinCall's own error handler (registered after
+      // wireDataConn) is in place first, and guarded on !conn.open
+      // so a channel that did open is never spammed. Production
+      // never sets this flag.
+      const testHook = (
+        window as unknown as { __BHASHACALL_TEST__?: { failDataConn?: boolean } }
+      ).__BHASHACALL_TEST__;
+      if (testHook?.failDataConn) {
+        setTimeout(() => {
+          try {
+            if (!conn.open) conn.send({ type: "hello", lang: myLangRef.current });
+          } catch {
+            /* send on a closing connection */
+          }
+        }, 500);
+      }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [maybeStartTranslator],
@@ -1382,6 +1524,9 @@ export default function Home() {
     setHeardAny(false);
     setSpokeAny(false);
     setIcePair(null);
+    icePairRef.current = null;
+    mediaFlowingRef.current = false;
+    setMediaFlowing(false);
     if (sharedAudioCtxRef.current) {
       const ctx = sharedAudioCtxRef.current;
       sharedAudioCtxRef.current = null;
@@ -1512,6 +1657,10 @@ export default function Home() {
     (reason: string) => {
       if (tearingDownRef.current) return;
       if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+      // A recovery episode means the call is live and being retried
+      // — a stale "room unreachable" banner under "Reconnecting…"
+      // would be a contradiction (round 7).
+      setError("");
       // Signaling first: a dead socket unregisters the peer id, so
       // no re-call can reach us until it is back.
       try {
@@ -1691,7 +1840,7 @@ export default function Home() {
         !everConnectedRef.current
       ) {
         endCallRef.current(
-          "Couldn't connect the audio — the network blocked the direct call. Try again, ideally on Wi-Fi.",
+          `Couldn't connect the audio — ${audioBlockedAdvice(!icePairRef.current?.hasRelay)}`,
         );
       }
     }, 5000);
@@ -1732,6 +1881,14 @@ export default function Home() {
   }, []);
 
   const createCall = useCallback(async (codeOverride?: string, attempt = 0) => {
+    // A previous peer left registered answers stale rooms (round 7
+    // follow-up): creating a second call without destroying the
+    // first leaves the old peer id live on the server, so a joiner
+    // dialing the old room still reaches a peer whose screen has
+    // moved on — the host's screen can then show a stale pair while
+    // the live joiner never completes. Tear it down first; the fresh
+    // call re-saves its own session when the screen changes.
+    teardown();
     unlockAudio(); // gesture-time unlock for iOS Safari
     tearingDownRef.current = false;
     setError("");
@@ -1756,7 +1913,7 @@ export default function Home() {
     }
     setCallState("connecting");
     setScreen("waiting");
-    const peer = createPeer(hostPeerId(code), peerConfigRef.current ?? undefined);
+    const peer = await createPeer(hostPeerId(code), peerConfigRef.current ?? undefined);
     peerRef.current = peer;
     peer.on("open", () => {
       // A reconnect re-firing "open" mid-call must not knock the
@@ -1817,6 +1974,11 @@ export default function Home() {
 
   const joinCall = useCallback(
     async (codeOverride?: string, peerIdOverride?: string, attempt = 0) => {
+      // Same stale-peer rule as createCall (round 7 follow-up): a
+      // double-tap on a language card must not leave two live
+      // joiner peers — the first one's continuation stalls harmlessly
+      // (a destroyed peer never opens) and the second owns the call.
+      teardown();
       unlockAudio(); // gesture-time unlock for iOS Safari
       tearingDownRef.current = false;
       const code = (codeOverride ?? joinCode).trim().toLowerCase();
@@ -1834,7 +1996,7 @@ export default function Home() {
       // A rejoin re-registers with the SAME peer id (round 5) so the
       // host recognises the re-call as the same peer. If the old
       // registration has not expired yet, retry once with a fresh id.
-      const peer = createPeer(peerIdOverride ?? makeJoinerId(), peerConfigRef.current ?? undefined);
+      const peer = await createPeer(peerIdOverride ?? makeJoinerId(), peerConfigRef.current ?? undefined);
       peerRef.current = peer;
       const hostId = hostPeerId(code);
       // Incoming calls: the host's return call, which carries the host's
@@ -1865,9 +2027,21 @@ export default function Home() {
         });
         wireMediaConn(call);
         conn.on("error", () => {
-          // During recovery a data-connection error is just the flap —
-          // the recovery owns the outcome, not this error path.
+          // A data-connection error is NOT a room failure (round 7):
+          // the data channel has its own peer connection, and its
+          // ICE can fail — no relay, no direct path — while the
+          // media call is already placed and the room demonstrably
+          // reached (signaling worked, the media call went out, the
+          // language handshake rides the media path). The data
+          // channel is best-effort — wireDataConn's own error
+          // handler is a no-op for the same reason — so a data
+          // error while a media connection exists is ignored and
+          // the media path (ICE effects, audio-stuck note) governs
+          // the outcome. Only when no media connection was ever
+          // placed is this a setup failure.
+          dataConnErrorsRef.current++;
           if (reconnectingRef.current) return;
+          if (mediaConnRef.current) return;
           setError("Could not reach that room — check the code and try again.");
           teardown();
           setScreen("home");
@@ -2028,18 +2202,23 @@ export default function Home() {
   // second line separating capture-dead from playback-dead (did we
   // hear them at all? did the model ever speak? is audio locked?).
   // This is what the user reports back if the call still fails.
-  // "Call connected" means audio can actually flow (ICE connected or
-  // a pair succeeded) — NOT merely that the remote-stream event
-  // fired, which happens before any RTP flows.
+  // "Call connected" means audio can actually flow (ICE connected
+  // or a pair succeeded) — NOT merely that the remote-stream event
+  // fired, which happens before any RTP flows. Round 7 follow-up:
+  // ICE connected with zero RTP bytes is "Connected — waiting for
+  // audio…", never "Call connected" (Nov 30 4:37 p.m. test: host
+  // showed connected/direct while hearing nothing, both sides).
   const mediaLabel = reconnecting
     ? "Reconnecting…"
-    : audioConnected
+    : audioConnected && mediaFlowing
       ? "Call connected"
-      : audioStuck
-        ? "Audio couldn't connect"
-        : everConnectedRef.current && callState !== "connected"
-          ? "Call dropped"
-          : "Connecting audio…";
+      : audioConnected
+        ? "Connected — waiting for audio…"
+        : audioStuck
+          ? "Audio couldn't connect"
+          : everConnectedRef.current && callState !== "connected"
+            ? "Call dropped"
+            : "Connecting audio…";
   const gatheredTypes = [
     icePair?.hasHost ? "host" : null,
     icePair?.hasSrflx ? "srflx" : null,
@@ -2511,7 +2690,7 @@ export default function Home() {
 
           <div className="card mb-3">
             <div className="card-body text-center">
-              {audioConnected ? (
+              {audioConnected && mediaFlowing ? (
                 <>
                   <div className="fs-5 fw-semibold mb-1">
                     {peerLang ? `They speak ${LANG_NAME[peerLang]}` : "Connected"}
@@ -2519,6 +2698,11 @@ export default function Home() {
                     {`You hear ${LANG_NAME[myLang]}`}
                   </div>
                   <div className="text-muted small">Speak in short sentences — the translation plays after each one.</div>
+                </>
+              ) : audioConnected ? (
+                <>
+                  <div className="fw-semibold">Connected — waiting for audio…</div>
+                  <div className="text-muted small">The connection is up but no audio has arrived yet. Room {roomCode.toUpperCase()}</div>
                 </>
               ) : (
                 <>
@@ -2534,7 +2718,7 @@ export default function Home() {
             <div className="card-body">
               <div className="text-muted small mb-1">Translation — in {LANG_NAME[myLang]}</div>
               <p className="fs-4 mb-2" data-testid="translated-caption" style={{ minHeight: 60 }}>
-                {translatedCaption || (audioConnected ? "Listening…" : "Waiting for audio…")}
+                {translatedCaption || (audioConnected && mediaFlowing ? "Listening…" : "Waiting for audio…")}
               </p>
               {heardCaption && (
                 <p className="text-muted small mb-0" data-testid="heard-caption">
@@ -2564,8 +2748,7 @@ export default function Home() {
 
           {audioStuck && !reconnecting && (
             <div className="alert alert-danger" role="alert" data-testid="audio-failed-note">
-              The audio couldn&apos;t connect — the network blocked the call. Try again, ideally on
-              Wi-Fi.
+              The audio couldn&apos;t connect — {audioBlockedAdvice(!icePair?.hasRelay)}
             </div>
           )}
 

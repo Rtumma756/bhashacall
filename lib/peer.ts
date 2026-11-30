@@ -111,74 +111,180 @@ export function isValidRoomCode(code: string): boolean {
  * ICE servers for the media connection. STUN alone cannot build a
  * media path on mobile data / carrier-grade NAT / symmetric NAT — the
  * call joins (signaling works) but no voice ever flows. So the media
- * path uses free public TURN relays, in this order (UDP, then TCP,
- * then TLS — the most firewall-friendly last):
+ * path needs a TURN relay. What actually relays, as of round 7
+ * (Nov 30, 2026) — verified by public evidence, NOT by allocation
+ * from the build VM (its egress fabric intercepts all TURN traffic,
+ * so no server could be proven alive or dead from here):
  *
  * - PeerJS's own TURN (eu-0 / us-0.turn.peerjs.com:3478,
- *   peerjs/peerjsp) — shipped as PeerJS's DEFAULT config, which our
- *   `config:` here REPLACES (PeerJS merges options shallowly), so it
- *   has to be listed explicitly or the call loses it entirely. This
- *   was the round-3 diagnosis: until now the app had FEWER relay
- *   options than PeerJS out of the box.
- * - OpenRelay (metered.ca's public demo relay, openrelayproject /
- *   openrelayproject, 20 GB/mo free) on 80 and 443, UDP + TCP, plus
- *   TURNS (TLS on 443) for networks that only pass HTTPS-shaped
- *   traffic.
- * - bistri (homeo/homeo) and AnyFirewall (webrtc/webrtc) as
- *   fallbacks — old public demo credentials, still cited in the
- *   PeerJS docs, but never verified live from here (AnyFirewall is
- *   even reported not to connect from Canada).
+ *   peerjs/peerjsp) is DEAD: PeerJS decommissioned its free relay
+ *   and the whole turn.peerjs.com subdomain is NXDOMAIN (confirmed
+ *   independently Jul + Sep 2026; signaling on 0.peerjs.com still
+ *   works, which is why rooms are found but relaying fails). The
+ *   entries are REMOVED — dead TURN entries only slow ICE
+ *   gathering. PeerJS 1.5.5 still ships them as its defaults.
+ * - The OpenRelay static pair (openrelayproject /
+ *   openrelayproject on openrelay.metered.ca) is STALE: Metered's
+ *   own page no longer documents it and requires signup + an API
+ *   key for that host. The no-signup mechanism Metered DOES still
+ *   document is STATIC AUTH on staticauth.openrelay.metered.ca
+ *   (the coturn TURN-REST / use-auth-secret scheme Nextcloud Talk
+ *   and Jitsi use): the client computes a TIME-LIMITED credential
+ *   — username "<expiry>:<label>", credential =
+ *   base64(HMAC-SHA1(secret, username)) — with the published
+ *   shared secret. The secret is public by design (in Metered's
+ *   docs); the credential expires, so a stale credential can never
+ *   linger. Whether the endpoint actually allocates on a real
+ *   network is UNVERIFIED from here — it is best-effort, and the
+ *   call falls back gracefully (STUN-only) if it does not.
+ * - bistri (homeo/homeo) and AnyFirewall (webrtc/webrtc) are
+ *   2013-era demo credentials, long dead — REMOVED.
+ * - Cloudflare Realtime TURN (1,000 GB/mo free egress, then
+ *   $0.05/GB) is the verified free tier with real headroom, but it
+ *   needs the user's own TURN key: the server mints short-lived
+ *   credentials via /api/turn (CF_TURN_KEY_ID +
+ *   CF_TURN_KEY_API_TOKEN in Vercel env). Unconfigured, the route
+ *   answers {configured:false} and the client just uses the
+ *   no-signup relay above.
  *
- * None of these was verifiable by allocation from the build VM (its
- * egress fabric intercepts direct TCP and refuses CONNECT tunnels to
- * these hosts), so "no relay found" on a phone is diagnosed from the
- * phone's own diagnostics line (see getIcePairInfo), not from here.
+ * Order: STUN first, then the no-signup relay (UDP, TCP, TLS on
+ * 443), then the minted Cloudflare relay when configured.
  */
-export const ICE_SERVERS: RTCIceServer[] = [
+export const STUN_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
-  {
-    urls: ["turn:eu-0.turn.peerjs.com:3478", "turn:us-0.turn.peerjs.com:3478"],
-    username: "peerjs",
-    credential: "peerjsp",
-  },
-  {
-    urls: "turn:openrelay.metered.ca:80",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
-  {
-    urls: "turn:openrelay.metered.ca:443",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
-  {
-    urls: "turn:openrelay.metered.ca:443?transport=tcp",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
-  {
-    urls: "turn:turn.bistri.com:80",
-    username: "homeo",
-    credential: "homeo",
-  },
-  {
-    urls: "turn:turn.bistri.com:80?transport=tcp",
-    username: "homeo",
-    credential: "homeo",
-  },
-  {
-    urls: "turn:turn.anyfirewall.com:443?transport=tcp",
-    username: "webrtc",
-    credential: "webrtc",
-  },
-  {
-    urls: "turns:openrelay.metered.ca:443?transport=tcp",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
 ];
+
+/**
+ * Back-compat name for the static baseline (STUN only). The list a
+ * peer is ACTUALLY built with — baseline + live TURN entries — is
+ * getIceServers() / getResolvedIceServers().
+ */
+export const ICE_SERVERS: RTCIceServer[] = STUN_SERVERS;
+
+/** No-signup relay (round 7): Metered's static-auth endpoint. */
+const STATIC_AUTH_HOST = "staticauth.openrelay.metered.ca";
+/** Published shared secret from Metered's own Open Relay docs —
+ * public by design (the same value Nextcloud Talk ships), not a
+ * private credential. The derived credential is time-limited. */
+const STATIC_AUTH_SECRET = "openrelayprojectsecret";
+const STATIC_AUTH_LABEL = "bhashacall";
+const STATIC_AUTH_TTL_S = 24 * 3600;
+
+type StaticAuthCred = { username: string; credential: string; expiresAtMs: number };
+let cachedStaticAuth: StaticAuthCred | null = null;
+
+/**
+ * Compute a time-limited TURN credential for the static-auth relay
+ * (TURN REST API scheme: username "<expiry>:<label>", credential
+ * base64(HMAC-SHA1(secret, username))). Cached until near expiry.
+ * Returns null when WebCrypto is unavailable or the computation
+ * fails — the caller then just omits the relay.
+ */
+async function computeStaticAuth(): Promise<StaticAuthCred | null> {
+  if (typeof window === "undefined" || !window.crypto?.subtle) return null;
+  if (cachedStaticAuth && Date.now() < cachedStaticAuth.expiresAtMs - 60_000) {
+    return cachedStaticAuth;
+  }
+  try {
+    const expiry = Math.floor(Date.now() / 1000) + STATIC_AUTH_TTL_S;
+    const username = `${expiry}:${STATIC_AUTH_LABEL}`;
+    const enc = new TextEncoder();
+    const key = await window.crypto.subtle.importKey(
+      "raw",
+      enc.encode(STATIC_AUTH_SECRET),
+      { name: "HMAC", hash: "SHA-1" },
+      false,
+      ["sign"],
+    );
+    const sig = await window.crypto.subtle.sign("HMAC", key, enc.encode(username));
+    let bin = "";
+    for (const b of new Uint8Array(sig)) bin += String.fromCharCode(b);
+    const credential = btoa(bin);
+    cachedStaticAuth = { username, credential, expiresAtMs: expiry * 1000 };
+    return cachedStaticAuth;
+  } catch {
+    return null;
+  }
+}
+
+type MintedTurnCache = { iceServers: RTCIceServer[]; expiresAtMs: number };
+let cachedMintedTurn: MintedTurnCache | null = null;
+
+/**
+ * Short-lived Cloudflare TURN credentials minted server-side by
+ * /api/turn (only when CF_TURN_KEY_ID + CF_TURN_KEY_API_TOKEN are
+ * set in Vercel env). Any failure — unconfigured route, network,
+ * timeout — returns [] so call setup falls back to the no-signup
+ * relay instead of hanging. Cached 1 h (the minted credentials
+ * themselves live 24 h).
+ */
+async function fetchMintedTurn(): Promise<RTCIceServer[]> {
+  if (typeof window === "undefined") return [];
+  if (cachedMintedTurn && Date.now() < cachedMintedTurn.expiresAtMs) {
+    return cachedMintedTurn.iceServers;
+  }
+  try {
+    const ctrl = new AbortController();
+    const to = setTimeout(() => ctrl.abort(), 4000);
+    let res: Response;
+    try {
+      res = await fetch("/api/turn", { signal: ctrl.signal });
+    } finally {
+      clearTimeout(to);
+    }
+    if (!res.ok) return [];
+    const data: unknown = await res.json();
+    const servers = (data as { iceServers?: unknown })?.iceServers;
+    if (!Array.isArray(servers)) return [];
+    const valid = servers.filter(
+      (s): s is RTCIceServer =>
+        !!s && typeof s === "object" && "urls" in (s as Record<string, unknown>),
+    );
+    if (valid.length > 0) {
+      cachedMintedTurn = { iceServers: valid, expiresAtMs: Date.now() + 3600_000 };
+    }
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+let resolvedIceServers: RTCIceServer[] | null = null;
+
+/**
+ * The full ICE list a peer is built with: STUN baseline + the
+ * no-signup static-auth relay (computed time-limited credentials)
+ * + server-minted Cloudflare TURN when /api/turn is configured.
+ * Safe to call repeatedly (both dynamic parts are cached).
+ */
+export async function getIceServers(): Promise<RTCIceServer[]> {
+  const servers: RTCIceServer[] = [...STUN_SERVERS];
+  const [staticAuth, minted] = await Promise.all([computeStaticAuth(), fetchMintedTurn()]);
+  if (staticAuth) {
+    const cred = { username: staticAuth.username, credential: staticAuth.credential };
+    servers.push(
+      { urls: `turn:${STATIC_AUTH_HOST}:80`, ...cred },
+      { urls: `turn:${STATIC_AUTH_HOST}:443`, ...cred },
+      { urls: `turn:${STATIC_AUTH_HOST}:80?transport=tcp`, ...cred },
+      { urls: `turn:${STATIC_AUTH_HOST}:443?transport=tcp`, ...cred },
+      { urls: `turns:${STATIC_AUTH_HOST}:443?transport=tcp`, ...cred },
+    );
+  }
+  servers.push(...minted);
+  resolvedIceServers = servers;
+  return servers;
+}
+
+/**
+ * The list the last created peer was actually built with (null
+ * before any peer exists). The page hook exposes this so the suite
+ * can assert the live TURN config without reading bundle text.
+ */
+export function getResolvedIceServers(): RTCIceServer[] | null {
+  return resolvedIceServers;
+}
 
 /**
  * How the media is actually flowing, read from the live
@@ -200,6 +306,12 @@ export interface IcePairInfo {
   hasHost: boolean;
   hasSrflx: boolean;
   hasRelay: boolean;
+  /** Inbound RTP bytes received on the media pc (sum over
+   * inbound-rtp audio stats). 0 while ICE is connected but no
+   * media has ever flowed — the 4:37 p.m. Nov 30 test showed a
+   * "connected direct" pair carrying zero audio, so the call
+   * screen must not claim "Call connected" on ICE state alone. */
+  remoteBytesReceived: number;
 }
 
 type PairStat = {
@@ -220,6 +332,7 @@ export async function getIcePairInfo(
     hasHost: false,
     hasSrflx: false,
     hasRelay: false,
+    remoteBytesReceived: 0,
   };
   if (!pc) return none;
   let report: RTCStatsReport;
@@ -232,6 +345,7 @@ export async function getIcePairInfo(
   let hasHost = false;
   let hasSrflx = false;
   let hasRelay = false;
+  let remoteBytesReceived = 0;
   const candTypes = new Map<string, string>();
   report.forEach((stat) => {
     const s = stat as unknown as { type?: string; id?: string; candidateType?: string };
@@ -249,6 +363,12 @@ export async function getIcePairInfo(
         hasHost = true;
       }
     }
+    // Inbound RTP bytes: the only proof media is actually flowing.
+    // ICE "connected" with 0 bytes is a silent pair, not a call.
+    if (s.type === "inbound-rtp") {
+      const bytes = (stat as unknown as { bytesReceived?: unknown }).bytesReceived;
+      if (typeof bytes === "number") remoteBytesReceived += bytes;
+    }
   });
   // Holder object (not a plain variable): TS does not track
   // assignments to an outer variable made inside a forEach callback,
@@ -262,7 +382,7 @@ export async function getIcePairInfo(
   });
   const pair = pairHolder.current;
   if (!pair)
-    return { kind: null, protocol: null, relayAvailable, hasHost, hasSrflx, hasRelay };
+    return { kind: null, protocol: null, relayAvailable, hasHost, hasSrflx, hasRelay, remoteBytesReceived };
   const localType = pair.localCandidateId ? candTypes.get(pair.localCandidateId) : undefined;
   const remoteType = pair.remoteCandidateId ? candTypes.get(pair.remoteCandidateId) : undefined;
   const kind =
@@ -271,17 +391,28 @@ export async function getIcePairInfo(
       : localType === "srflx" || remoteType === "srflx"
         ? "srflx"
         : "direct";
-  return { kind, protocol: pair.protocol ?? null, relayAvailable, hasHost, hasSrflx, hasRelay };
+  return { kind, protocol: pair.protocol ?? null, relayAvailable, hasHost, hasSrflx, hasRelay, remoteBytesReceived };
 }
 
-export function createPeer(id: string, config: PeerConfig = DEFAULT_PEER_CONFIG): Peer {
+/**
+ * Create a PeerJS peer with the resolved ICE list (STUN + live TURN
+ * entries). Async because the static-auth credential is computed
+ * with WebCrypto and the minted Cloudflare credentials are fetched
+ * from /api/turn — both cached, so the common path is fast. Callers
+ * are all async (createCall / joinCall).
+ */
+export async function createPeer(
+  id: string,
+  config: PeerConfig = DEFAULT_PEER_CONFIG,
+): Promise<Peer> {
+  const iceServers = await getIceServers();
   return new Peer(id, {
     host: config.host,
     port: config.port,
     path: config.path,
     secure: config.secure,
     config: {
-      iceServers: ICE_SERVERS,
+      iceServers,
     },
   });
 }
