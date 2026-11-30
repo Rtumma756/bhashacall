@@ -5,6 +5,8 @@ import { CallLiveSession, type CallLiveState } from "@/lib/call-live";
 import {
   LANGS,
   LANG_NAME,
+  LANG_BCP47,
+  LANG_SCRIPT,
   ICE_SERVERS,
   createPeer,
   getIcePairInfo,
@@ -15,6 +17,7 @@ import {
   isValidRoomCode,
   makeJoinerId,
   makeRoomCode,
+  textMatchesLangScript,
   type DataConnection,
   type IcePairInfo,
   type Lang,
@@ -33,10 +36,13 @@ const FREE_NOTE =
 function buildInstruction(fromLang: Lang, toLang: Lang): string {
   return (
     `You are a live call translator on a phone call. ` +
+    `The person you hear speaks ONLY ${LANG_NAME[fromLang]}. Every word they say is in ${LANG_NAME[fromLang]}. ` +
     `Translate everything you hear from ${LANG_NAME[fromLang]} into ${LANG_NAME[toLang]}. ` +
     `Speak ONLY the translation, in ${LANG_NAME[toLang]}. ` +
     `Never add explanations, greetings, or commentary. ` +
     `Never speak in ${LANG_NAME[fromLang]}. ` +
+    `Transcribe what they said in ${LANG_SCRIPT[fromLang]} script, exactly as you heard it. ` +
+    `If a word is unclear, leave it out — never invent a word, and never substitute a word from another language. ` +
     `If you hear silence or unclear speech, say nothing. ` +
     `Translate sentence by sentence, as the person speaks.`
   );
@@ -228,6 +234,11 @@ export default function Home() {
       audioConnected,
       audioStuck,
       everHeardSound: everHeardSoundRef.current,
+      // Raw-audio ducking (round 4): current + target volume of the
+      // hidden remote <audio> element — full (1) while listening,
+      // ducked (~0.15) while the translation speaks, never muted.
+      remoteVolume: remoteVolumeRef.current,
+      remoteVolumeTarget: remoteVolumeTargetRef.current,
       // The ICE servers the live RTCPeerConnection was actually built
       // with — proves the TURN config reached the connection (a
       // config PeerJS dropped would show up here as STUN-only).
@@ -273,27 +284,60 @@ export default function Home() {
   }, []);
 
   /**
-   * Raw-audio fallback: the remote stream is also attached to a hidden
-   * <audio> element (see onRemoteStream). BASE CALL FIRST: the raw
-   * voice is audible whenever the model is NOT speaking — from the
-   * moment the call connects, whether or not translation ever starts.
-   * It mutes only while the translation is actively speaking, so the
-   * user never hears the original AND the translation at once. If
-   * translation fails, raw is never muted. (Muting through the whole
-   * "listening" state was the round-2 bug: a session stuck on
-   * "listening" with no audio kept the raw call muted forever.)
+   * Raw-audio ducking (round 4): the raw voice NEVER cuts out. While
+   * the translation speaks it dips to a quiet bed under the
+   * translation (so the translation is clearly heard on top); when
+   * the model stops it ramps back to full volume. The old hard mute
+   * toggle cut the raw voice mid-word every time the model started
+   * or stopped — in a real conversation that fires after every
+   * sentence, which is exactly the choppiness the user heard on
+   * mobile data. The volume ramps in small steps (~200 ms) instead
+   * of flipping, and the element itself is never muted or paused.
+   * If translation fails, raw is never ducked.
    */
-  const syncRemoteAudioMute = useCallback(() => {
+  const DUCKED_VOLUME = 0.15;
+  const VOLUME_RAMP_STEP = 0.1;
+  const VOLUME_RAMP_TICK_MS = 30;
+  const remoteVolumeRef = useRef(1);
+  const remoteVolumeTargetRef = useRef(1);
+  const remoteVolumeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const syncRemoteAudioDuck = useCallback(() => {
     const el = remoteAudioRef.current;
     if (!el) return;
-    el.muted = liveFailedRef.current === null && liveStateRef.current === "speaking";
-    if (!el.muted) tryPlayRemoteAudio();
+    // The element itself is never muted — ducking is by volume only,
+    // so the stream is never paused or cut.
+    el.muted = false;
+    remoteVolumeTargetRef.current =
+      liveFailedRef.current === null && liveStateRef.current === "speaking" ? DUCKED_VOLUME : 1;
+    if (!remoteVolumeTimerRef.current) {
+      remoteVolumeTimerRef.current = setInterval(() => {
+        const el2 = remoteAudioRef.current;
+        if (!el2) {
+          if (remoteVolumeTimerRef.current) clearInterval(remoteVolumeTimerRef.current);
+          remoteVolumeTimerRef.current = null;
+          return;
+        }
+        const cur = remoteVolumeRef.current;
+        const target = remoteVolumeTargetRef.current;
+        const diff = target - cur;
+        const next =
+          Math.abs(diff) <= VOLUME_RAMP_STEP ? target : cur + Math.sign(diff) * VOLUME_RAMP_STEP;
+        remoteVolumeRef.current = next;
+        el2.volume = next;
+        if (next === target) {
+          if (remoteVolumeTimerRef.current) clearInterval(remoteVolumeTimerRef.current);
+          remoteVolumeTimerRef.current = null;
+        }
+      }, VOLUME_RAMP_TICK_MS);
+    }
+    if (remoteVolumeTargetRef.current === 1) tryPlayRemoteAudio();
   }, [tryPlayRemoteAudio]);
 
-  // Keep the raw-audio mute in step with the translation state.
+  // Keep the raw-audio duck in step with the translation state.
   useEffect(() => {
-    syncRemoteAudioMute();
-  }, [liveState, liveFailed, syncRemoteAudioMute]);
+    syncRemoteAudioDuck();
+  }, [liveState, liveFailed, syncRemoteAudioDuck]);
 
   /**
    * iOS Safari locks audio until a user gesture resumes an
@@ -338,8 +382,8 @@ export default function Home() {
    * state, and the silence note — if the translation has produced no
    * audio for a while, the screen says so ("Hearing them directly —
    * translation is quiet right now"). The raw voice itself is audible
-   * whenever the model is not speaking (see syncRemoteAudioMute), so
-   * this tick only drives the note, never the mute. (Test hook: set
+   * whenever the model is not speaking (see syncRemoteAudioDuck), so
+   * this tick only drives the note, never the duck. (Test hook: set
    * window.__BHASHACALL_TEST__.silenceMs to shorten the threshold;
    * production default is 10 s.)
    */
@@ -426,6 +470,12 @@ export default function Home() {
         return { error: mapTokenError(r.error) };
       },
       systemInstruction: buildInstruction(from, to),
+      // Pin the transcription language: auto-detection mis-detects
+      // on short utterances (Spanish "debería" as the Telugu
+      // original). The engine also drops any transcribed chunk whose
+      // script does not match the peer's language.
+      sourceLanguageCode: LANG_BCP47[from],
+      targetLanguageCode: LANG_BCP47[to],
       // The gesture-created AudioContext — the session reuses it for
       // capture and playback (see unlockAudio). Never let the session
       // create a second context later: on iOS it would stay suspended
@@ -440,6 +490,12 @@ export default function Home() {
           setLiveState(s);
         },
         onHeardText: (text) => {
+          const from = peerLangRef.current;
+          // Second net behind the engine's chunk guard: never show
+          // text as the peer's words when it reads as another
+          // language (the "debería" case — a Spanish word labelled
+          // Telugu). The previous caption stays until real words land.
+          if (text.trim() && from && !textMatchesLangScript(text, from)) return;
           if (text.trim()) setHeardAny(true);
           setHeardCaption(text);
         },
@@ -520,7 +576,7 @@ export default function Home() {
       const audioEl = remoteAudioRef.current;
       if (audioEl) {
         audioEl.srcObject = stream;
-        syncRemoteAudioMute();
+        syncRemoteAudioDuck();
         tryPlayRemoteAudio();
       }
       // Remote-sound level meter for the diagnostics line: an
@@ -560,7 +616,7 @@ export default function Home() {
     // out of the deps: it is defined below this callback (TDZ at
     // render time) and is stable — its own deps never change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [maybeStartTranslator, startTimer, syncRemoteAudioMute, tryPlayRemoteAudio],
+    [maybeStartTranslator, startTimer, syncRemoteAudioDuck, tryPlayRemoteAudio],
   );
 
   /**
@@ -822,7 +878,14 @@ export default function Home() {
     remoteStreamRef.current = null;
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = null;
+      remoteAudioRef.current.volume = 1;
     }
+    if (remoteVolumeTimerRef.current) {
+      clearInterval(remoteVolumeTimerRef.current);
+      remoteVolumeTimerRef.current = null;
+    }
+    remoteVolumeRef.current = 1;
+    remoteVolumeTargetRef.current = 1;
     if (analyserSourceRef.current) {
       try {
         analyserSourceRef.current.disconnect();
@@ -1162,9 +1225,10 @@ export default function Home() {
     <main className="container py-3" style={{ maxWidth: 560 }}>
       {/* Raw-audio fallback (hidden): the remote stream is attached
           here, so the call carries voice from the moment it connects.
-          Audible whenever the translation is not actively speaking;
-          muted only while the model speaks, so the user never hears
-          the original AND the translation at once. */}
+          It plays continuously — while the translation speaks it
+          only dips to a quiet bed under the translation (volume
+          ducking with a smooth ramp, round 4), never muted or
+          paused, so the raw voice is never cut mid-word. */}
       <audio
         ref={remoteAudioRef}
         data-testid="remote-audio"

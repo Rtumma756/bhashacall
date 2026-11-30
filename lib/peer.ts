@@ -27,6 +27,58 @@ export const LANG_NAME: Record<Lang, string> = {
   en: "English",
 };
 
+/** BCP-47 code for the Gemini Live transcription language hint
+ * (input/outputAudioTranscription.languageCodes). */
+export const LANG_BCP47: Record<Lang, string> = {
+  hi: "hi-IN",
+  te: "te-IN",
+  en: "en-IN",
+};
+
+/** Script name used in the translator instruction. */
+export const LANG_SCRIPT: Record<Lang, string> = {
+  hi: "Devanagari",
+  te: "Telugu",
+  en: "Latin",
+};
+
+/** Language from a BCP-47 code ("te-IN" -> "te"), or null if unknown. */
+export function langFromBcp47(code: string | undefined): Lang | null {
+  if (!code) return null;
+  const prefix = code.split("-")[0]?.toLowerCase();
+  return prefix === "hi" || prefix === "te" || prefix === "en" ? prefix : null;
+}
+
+const SCRIPT_RANGES: Record<Lang, Array<[number, number]>> = {
+  te: [[0x0c00, 0x0c7f]],
+  hi: [[0x0900, 0x097f]],
+  en: [
+    [0x0041, 0x005a],
+    [0x0061, 0x007a],
+    [0x00c0, 0x00ff],
+    [0x0100, 0x017f],
+  ],
+};
+
+/**
+ * Does this text read as the expected language? The Live ASR can
+ * mis-detect the language on short utterances (observed in the wild:
+ * the Spanish word "debería" transcribed as the Telugu original) —
+ * text with letters but none in the expected script is a
+ * mis-transcription, not the peer's words, and must never be shown
+ * as the original. Text with no letters at all (punctuation /
+ * numbers) passes — there is nothing to judge.
+ */
+export function textMatchesLangScript(text: string, lang: Lang): boolean {
+  const letters = text.match(/\p{L}/gu) ?? [];
+  if (letters.length === 0) return true;
+  const ranges = SCRIPT_RANGES[lang];
+  return letters.some((ch) => {
+    const cp = ch.codePointAt(0) ?? 0;
+    return ranges.some(([lo, hi]) => cp >= lo && cp <= hi);
+  });
+}
+
 const CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"; // no 0/o/1/l
 const RAND_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 

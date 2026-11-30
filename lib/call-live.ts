@@ -39,16 +39,29 @@ import {
   type LiveServerMessage,
   type Session,
 } from "@google/genai";
+import { langFromBcp47, textMatchesLangScript } from "./peer";
 
 export const LIVE_MODEL = "gemini-3.8-live";
 /** Remote audio in: 16 kHz 16-bit PCM mono. Model out: 24 kHz PCM mono. */
 export const LIVE_INPUT_RATE = 16000;
 export const LIVE_OUTPUT_RATE = 24000;
+/** Lead time for scheduled model-audio buffers — a jitter buffer so
+ * chunks arriving late over a mobile link do not leave audible gaps
+ * between them. The 20 ms lead before this was tighter than LTE
+ * WebSocket jitter, so the translation voice sounded choppy. */
+export const PLAYBACK_LEAD_S = 0.2;
+/** If the scheduled cursor drifts this far ahead (e.g. after a stall
+ * or a long turn), resync instead of letting latency grow. */
+export const PLAYBACK_MAX_AHEAD_S = 1.0;
 /** Proactive resumption reconnect before the server ends a long call. */
 export const LIVE_MAX_SESSION_MS = 9 * 60 * 1000;
 /** After the last model buffer drains, hold the input gate this long
  * so the speaker echo dies before frames flow again. */
 export const MIC_GATE_TAIL_MS = 250;
+/** Buffered model audio is held until its turn completes (display
+ * first, then speak) — if turnComplete never arrives, flush after
+ * this long rather than holding the speech forever. */
+export const PENDING_AUDIO_FLUSH_MS = 8000;
 /** A resumption held back because the model was speaking reconnects
  * no later than this after it fell due (server session cap). */
 export const RESUMPTION_GRACE_MS = 60_000;
@@ -179,6 +192,14 @@ export interface CallLiveOptions {
   fetchToken: () => Promise<CallLiveFetchTokenResult>;
   systemInstruction: string;
   callbacks: CallLiveCallbacks;
+  /** BCP-47 code of the peer's language — pins the Live ASR to that
+   * language instead of auto-detection, which mis-detects on short
+   * utterances (observed: Spanish "debería" transcribed as the
+   * Telugu original). */
+  sourceLanguageCode?: string;
+  /** BCP-47 code of my language — the same hint for the output
+   * transcription. */
+  targetLanguageCode?: string;
   /** Proactive-resumption override (tests only) — defaults to LIVE_MAX_SESSION_MS. */
   maxSessionMs?: number;
   /**
@@ -218,6 +239,16 @@ export class CallLiveSession {
   private resumptionPending = false;
   private resumptionDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPlaybackStopReason: "interrupt" | null = null;
+  /** Model audio buffered for the current turn — held until the
+   * turn's text is final and displayed (display first, then speak),
+   * then played in order. The spoken turn is the displayed turn,
+   * never an earlier or different version. */
+  private pendingAudio: string[] = [];
+  /** turnComplete arrived for the current turn; the session goes back
+   * to "listening" only once its buffered audio has drained. */
+  private turnCompleteSeen = false;
+  /** Safety flush for buffered audio whose turnComplete never arrives. */
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
   /** False when the AudioContext was handed in (page-owned) — the
    * session must never close a context it does not own. */
   private ownsAudioCtx = true;
@@ -249,6 +280,7 @@ export class CallLiveSession {
       gated: !this.inputSendAllowed(),
       resumptionPending: this.resumptionPending,
       ctxState: this.audioCtx?.state ?? null,
+      playLeadS: PLAYBACK_LEAD_S,
     };
   }
 
@@ -371,8 +403,16 @@ export class CallLiveSession {
       responseModalities: [Modality.AUDIO],
       systemInstruction: this.opts.systemInstruction,
       sessionResumption: resumptionHandle ? { handle: resumptionHandle } : {},
-      inputAudioTranscription: {},
-      outputAudioTranscription: {},
+      // Pin the transcription language: auto-detection mis-detects
+      // on short utterances (Spanish "debería" as the Telugu
+      // original). Without a code, the field stays empty and the
+      // server auto-detects as before.
+      inputAudioTranscription: this.opts.sourceLanguageCode
+        ? { languageCodes: [this.opts.sourceLanguageCode] }
+        : {},
+      outputAudioTranscription: this.opts.targetLanguageCode
+        ? { languageCodes: [this.opts.targetLanguageCode] }
+        : {},
     };
     const callbacks = {
       onopen: () => {
@@ -431,8 +471,16 @@ export class CallLiveSession {
     }
     if (content?.inputTranscription?.text) {
       const text = content.inputTranscription.text;
-      this.heardTranscript = (this.heardTranscript + " " + text).trim();
-      this.opts.callbacks.onHeardText(this.heardTranscript, !!content.inputTranscription.finished);
+      // The ASR can mis-detect the language on short utterances
+      // (observed: Spanish "debería" as the Telugu original). A chunk
+      // with letters but none in the peer's script is a
+      // mis-transcription — drop it rather than showing it as their
+      // words. The page keeps a second guard on the caption itself.
+      const srcLang = langFromBcp47(this.opts.sourceLanguageCode);
+      if (!srcLang || textMatchesLangScript(text, srcLang)) {
+        this.heardTranscript = (this.heardTranscript + " " + text).trim();
+        this.opts.callbacks.onHeardText(this.heardTranscript, !!content.inputTranscription.finished);
+      }
     }
     if (content?.outputTranscription?.text) {
       const text = content.outputTranscription.text;
@@ -445,17 +493,24 @@ export class CallLiveSession {
       const inline = (part as { inlineData?: { data?: string; mimeType?: string } }).inlineData;
       if (inline?.data && (inline.mimeType ?? "").startsWith("audio/")) {
         this.setState("speaking");
-        this.playAudio(inline.data);
+        // Display first, then speak: hold this turn's audio until
+        // its text is final and on screen (turnComplete) instead of
+        // playing it the instant it arrives. The spoken turn is the
+        // displayed turn — never an earlier or different version.
+        this.pendingAudio.push(inline.data);
+        this.armFlushTimer();
+        this.debug();
       }
     }
     if (content?.interrupted) {
-      // The peer spoke over the translation — stop playback at once.
-      // The gate opens immediately (no echo tail): the peer is
-      // speaking right now and their first words must not be dropped.
+      // The peer spoke over the translation — stop playback at once
+      // and drop any buffered audio for the abandoned turn.
       this.stopPlayback("interrupt");
       this.setState("listening");
     }
     if (content?.turnComplete) {
+      this.turnCompleteSeen = true;
+      this.flushPendingAudio();
       this.finishTurn();
     }
   }
@@ -463,16 +518,62 @@ export class CallLiveSession {
   private finishTurn() {
     this.heardTranscript = "";
     this.translatedTranscript = "";
+    // Display first: if the turn's audio is still queued or playing,
+    // stay "speaking" until it drains — and hold any pending
+    // resumption until then too, so the reconnect cannot drop speech
+    // the user has not heard yet. The drain handler finishes the turn.
+    if (this.pendingAudio.length > 0 || this.playSources.size > 0) return;
+    this.turnCompleteSeen = false;
     this.setState("listening");
-    // A resumption held back while the model spoke happens now.
-    if (this.resumptionPending) {
-      this.resumptionPending = false;
-      if (this.resumptionDeadlineTimer) {
-        clearTimeout(this.resumptionDeadlineTimer);
-        this.resumptionDeadlineTimer = null;
-      }
-      void this.reconnectWithResumption();
+    this.maybeResumeAfterTurn();
+  }
+
+  /** A resumption held back while the model spoke happens once the
+   * turn (including its spoken audio) is fully done. */
+  private maybeResumeAfterTurn() {
+    if (!this.resumptionPending) return;
+    this.resumptionPending = false;
+    if (this.resumptionDeadlineTimer) {
+      clearTimeout(this.resumptionDeadlineTimer);
+      this.resumptionDeadlineTimer = null;
     }
+    void this.reconnectWithResumption();
+  }
+
+  /** Play the buffered audio for the turn whose text is now final and
+   * displayed — the spoken turn is the displayed turn, in order. */
+  private flushPendingAudio() {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (this.pendingAudio.length === 0) return;
+    const chunks = this.pendingAudio;
+    this.pendingAudio = [];
+    for (const data of chunks) this.playAudio(data);
+  }
+
+  /** Safety: a turn whose turnComplete never arrives must not hold
+   * its audio forever — flush what is buffered so the user hears the
+   * translation for the text already shown. */
+  private armFlushTimer() {
+    if (this.flushTimer || this.pendingAudio.length === 0) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      if (this.ended) return;
+      this.flushPendingAudio();
+    }, PENDING_AUDIO_FLUSH_MS);
+  }
+
+  /** Drop buffered audio (interrupt / end / reconnect): the turn is
+   * abandoned, its speech must not play later out of order. */
+  private clearPendingAudio() {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    this.pendingAudio = [];
+    this.turnCompleteSeen = false;
   }
 
   private async reconnectWithResumption() {
@@ -674,7 +775,15 @@ export class CallLiveSession {
     const src = ctx.createBufferSource();
     src.buffer = buffer;
     src.connect(ctx.destination);
-    const startAt = Math.max(this.playCursor, ctx.currentTime + 0.02);
+    // Jitter buffer: schedule ahead of "now" so chunks arriving late
+    // over a mobile link still queue smoothly. If the cursor is
+    // behind now (underrun) or has drifted too far ahead (after a
+    // stall), resync to a fresh lead instead of gaping or lagging.
+    const now = ctx.currentTime;
+    if (this.playCursor < now || this.playCursor - now > PLAYBACK_MAX_AHEAD_S) {
+      this.playCursor = now + PLAYBACK_LEAD_S;
+    }
+    const startAt = this.playCursor;
     try {
       src.start(startAt);
     } catch {
@@ -691,13 +800,25 @@ export class CallLiveSession {
         // after an interruption stop — the peer is speaking now.
         this.gateUntil =
           Date.now() + (this.lastPlaybackStopReason === "interrupt" ? 0 : MIC_GATE_TAIL_MS);
+        // Display-first: the turn's spoken translation has finished
+        // — only now does the session go back to listening (and any
+        // held resumption runs).
+        if (this.turnCompleteSeen && this.pendingAudio.length === 0) {
+          this.turnCompleteSeen = false;
+          this.setState("listening");
+          this.maybeResumeAfterTurn();
+        }
       }
       this.debug();
     };
   }
 
-  /** Stop every scheduled playback buffer at once. */
+  /** Stop every scheduled playback buffer at once. Also drops any
+   * buffered audio for the current turn: an interrupted / ended /
+   * reconnecting turn is abandoned, and its speech must not play
+   * later out of order. */
   private stopPlayback(reason: "interrupt" | null = null) {
+    this.clearPendingAudio();
     this.lastPlaybackStopReason = reason;
     for (const src of this.playSources) {
       try {
