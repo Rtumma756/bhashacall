@@ -65,7 +65,12 @@ const ICE_RECOVERY_GRACE_MS = 30000;
 const ICE_RECOVERY_ATTEMPT_MS = 2500;
 const ICE_MAX_RECALLS_PER_CALL = 3;
 /** sessionStorage key for the live call — a tab reload (iOS
- * discards background tabs) restores it instead of losing the call. */
+ * discards background tabs) restores it instead of losing the call.
+ * Privacy rule (Nov 30): the entry holds ONLY what the host needs
+ * to rejoin their own live call (room, role, languages, peer id) —
+ * never transcript content, never a previous call's details — and
+ * teardown clears it the moment the call ends. No chat history,
+ * no call history, anywhere. */
 const SESSION_KEY = "bhashacall-session";
 
 /** Per-language display for the big tap cards (5-year-old test): a
@@ -1682,6 +1687,10 @@ export default function Home() {
     endRecoveryEpisodeRef.current();
     clearSession();
     stopTimer();
+    // Privacy rule (Nov 30): no record of the call survives it —
+    // the elapsed time is cleared with the captions, so nothing
+    // about the ended call lingers in state.
+    setElapsed(0);
     endLive();
     if (dataConnRef.current) {
       try {
@@ -3212,7 +3221,10 @@ export default function Home() {
             <div className="card-body">
               <h2 className="h5">Call ended</h2>
               <p className="text-muted mb-1">{endReason || "The call has ended."}</p>
-              <p className="text-muted small">Duration: {formatElapsed(elapsed)}</p>
+              {/* No duration, no room, no transcript: once a call
+                  ends there is no record of it anywhere in the app
+                  (privacy rule, Nov 30 — no chat history, no call
+                  history). The timer is visible during the call. */}
               <button
                 type="button"
                 data-testid="new-call-btn"
