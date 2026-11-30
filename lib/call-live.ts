@@ -575,6 +575,12 @@ export class CallLiveSession {
   private playAudio(base64: string) {
     if (!this.audioCtx || this.ended) return;
     const ctx = this.audioCtx;
+    if (ctx.state === "suspended") {
+      // iOS Safari: buffers scheduled while the context is suspended
+      // never play. Resume first — the Create/Join tap already
+      // unlocked audio on the page, so this normally resolves at once.
+      void ctx.resume().catch(() => undefined);
+    }
     let pcm: Int16Array;
     try {
       pcm = base64ToPcm(base64);

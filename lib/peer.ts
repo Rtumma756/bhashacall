@@ -4,9 +4,12 @@
  * A room is a short 6-character code. The host's PeerJS peer id is
  * derived from the code (`bc-<code>`), so the joiner needs nothing but
  * the code — no account, no server of ours. Signaling runs on the free
- * PeerJS public cloud (0.peerjs.com); media is peer-to-peer WebRTC
- * (Google public STUN only — NO TURN in v1, so a small share of
- * strict corporate networks may fail to connect; the UI says so).
+ * PeerJS public cloud (0.peerjs.com); media is peer-to-peer WebRTC.
+ * STUN alone fails on mobile data / carrier-grade NAT / symmetric NAT
+ * — the exact symptom of a call that joins but never carries voice —
+ * so the media path also uses the free public OpenRelay TURN relay
+ * (openrelay.metered.ca, public demo credentials): when no direct
+ * peer-to-peer path can be built, the relay carries the audio.
  */
 import { Peer, type DataConnection, type MediaConnection } from "peerjs";
 
@@ -52,6 +55,35 @@ export function isValidRoomCode(code: string): boolean {
   return /^[a-z0-9]{6}$/i.test(code.trim());
 }
 
+/**
+ * ICE servers for the media connection. STUN alone cannot build a
+ * media path on mobile data / carrier-grade NAT / symmetric NAT — the
+ * call joins (signaling works) but no voice ever flows. The free
+ * public OpenRelay TURN (openrelay.metered.ca, public demo
+ * credentials) relays the media when a direct peer-to-peer path
+ * cannot be built. No paid service, no key of ours.
+ */
+export const ICE_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
+  {
+    urls: "turn:openrelay.metered.ca:80",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:443",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:443?transport=tcp",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+];
+
 export function createPeer(id: string, config: PeerConfig = DEFAULT_PEER_CONFIG): Peer {
   return new Peer(id, {
     host: config.host,
@@ -59,7 +91,7 @@ export function createPeer(id: string, config: PeerConfig = DEFAULT_PEER_CONFIG)
     path: config.path,
     secure: config.secure,
     config: {
-      iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+      iceServers: ICE_SERVERS,
     },
   });
 }

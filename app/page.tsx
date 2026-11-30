@@ -5,6 +5,7 @@ import { CallLiveSession, type CallLiveState } from "@/lib/call-live";
 import {
   LANGS,
   LANG_NAME,
+  ICE_SERVERS,
   createPeer,
   getPeerConfig,
   hostPeerId,
@@ -102,6 +103,14 @@ export default function Home() {
   const peerConfigRef = useRef<PeerConfig | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
+  // Raw-audio fallback element (hidden <audio> in the JSX below).
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  // Gesture-time AudioContext unlock for iOS Safari (see unlockAudio).
+  const audioUnlockRef = useRef<AudioContext | null>(null);
+  // True once a remote stream has ever arrived in this call.
+  const everConnectedRef = useRef(false);
+  // True when the far side sent a graceful bye over the data channel.
+  const byeReceivedRef = useRef(false);
   const mediaConnRef = useRef<MediaConnection | null>(null);
   const dataConnRef = useRef<DataConnection | null>(null);
   const liveRef = useRef<CallLiveSession | null>(null);
@@ -110,11 +119,15 @@ export default function Home() {
   const myLangRef = useRef<Lang>("te");
   const peerLangRef = useRef<Lang | null>(null);
   const callStateRef = useRef<CallState>("idle");
+  const liveStateRef = useRef<CallLiveState>("connecting");
+  const liveFailedRef = useRef<LiveFailureKind | null>(null);
 
   screenRef.current = screen;
   myLangRef.current = myLang;
   peerLangRef.current = peerLang;
   callStateRef.current = callState;
+  liveStateRef.current = liveState;
+  liveFailedRef.current = liveFailed;
 
   // Deep link: ?room=XXXXXX prefills the join code.
   useEffect(() => {
@@ -146,6 +159,7 @@ export default function Home() {
       muted,
       elapsed,
       error,
+      iceServers: ICE_SERVERS,
     };
   });
 
@@ -163,6 +177,50 @@ export default function Home() {
     setElapsed(0);
     timerRef.current = setInterval(() => setElapsed((e) => e + 1), 1000);
   }, [stopTimer]);
+
+  /**
+   * Raw-audio fallback: the remote stream is also attached to a hidden
+   * <audio> element (see onRemoteStream). While translation is live the
+   * raw audio is muted — otherwise the user hears the original AND the
+   * translation, and the speaker echo trips the mic gate. Whenever
+   * translation has failed, paused, or never started, the raw audio is
+   * unmuted so the call still works as a plain call.
+   */
+  const syncRemoteAudioMute = useCallback(() => {
+    const el = remoteAudioRef.current;
+    if (!el) return;
+    const translationLive =
+      liveFailedRef.current === null &&
+      (liveStateRef.current === "listening" || liveStateRef.current === "speaking");
+    el.muted = translationLive;
+  }, []);
+
+  // Keep the raw-audio mute in step with the translation state.
+  useEffect(() => {
+    syncRemoteAudioMute();
+  }, [liveState, liveFailed, syncRemoteAudioMute]);
+
+  /**
+   * iOS Safari locks audio until a user gesture resumes an
+   * AudioContext. Create + resume one inside the Create/Join tap (a
+   * gesture) so the page's audio stays unlocked for the call — both
+   * the translation playback and the raw-audio element need it.
+   */
+  const unlockAudio = useCallback(() => {
+    try {
+      const AC =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AC) return;
+      const ctx = audioUnlockRef.current ?? new AC();
+      audioUnlockRef.current = ctx;
+      if (ctx.state === "suspended") {
+        void ctx.resume().catch(() => undefined);
+      }
+    } catch {
+      /* audio unlock is best-effort */
+    }
+  }, []);
 
   const endLive = useCallback(() => {
     if (liveRef.current) {
@@ -238,6 +296,18 @@ export default function Home() {
       }
       remoteStreamRef.current = stream;
       setRemoteIsFake(isFake);
+      everConnectedRef.current = true;
+      // Raw-audio fallback: attach the remote stream to the hidden
+      // <audio> element so the call still carries voice when
+      // translation is down. (The only sound before this was the
+      // Gemini translation audio — if that failed, the user heard
+      // silence even though the call was up.)
+      const audioEl = remoteAudioRef.current;
+      if (audioEl) {
+        audioEl.srcObject = stream;
+        syncRemoteAudioMute();
+        void audioEl.play().catch(() => undefined);
+      }
       // Hangup detection that needs no signaling and no data channel:
       // when the other side closes its peer connection, our inbound
       // track ends. (PeerJS MediaConnection.close() is local-only and
@@ -259,7 +329,7 @@ export default function Home() {
     // out of the deps: it is defined below this callback (TDZ at
     // render time) and is stable — its own deps never change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [maybeStartTranslator, startTimer],
+    [maybeStartTranslator, startTimer, syncRemoteAudioMute],
   );
 
   /**
@@ -451,6 +521,10 @@ export default function Home() {
           }
           maybeStartTranslator();
         } else if (isByeMessage(data)) {
+          // Graceful hangup from the far side — remember it, so an ICE
+          // disconnect afterwards is reported as a hangup, not a
+          // network failure.
+          byeReceivedRef.current = true;
           endCall("The other person left the call.");
         }
       });
@@ -505,6 +579,16 @@ export default function Home() {
       localStreamRef.current = null;
     }
     remoteStreamRef.current = null;
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.srcObject = null;
+    }
+    if (audioUnlockRef.current) {
+      const ctx = audioUnlockRef.current;
+      audioUnlockRef.current = null;
+      void ctx.close().catch(() => undefined);
+    }
+    everConnectedRef.current = false;
+    byeReceivedRef.current = false;
     setCallState("idle");
     setPeerLang(null);
     setRemoteIsFake(false);
@@ -532,12 +616,13 @@ export default function Home() {
     [teardown],
   );
 
-  // Hangup via ICE: when the far side closes its peer connection,
-  // ICE consent expiry takes ~15 s to surface as "disconnected".
-  // Give it a short grace (a blip can recover), then end the call.
-  // This is the path that actually carries a hangup in the wild:
-  // MediaConnection.close() is local-only and the server sends no
-  // LEAVE, so neither side is ever told directly.
+  // Hangup vs network failure via ICE: when the far side closes its
+  // peer connection, ICE consent expiry takes ~15 s to surface as
+  // "disconnected". Give it a short grace (a blip can recover), then
+  // end the call. But an ICE disconnect with no bye from the far side
+  // is NOT a hangup — it is the network blocking the media path (the
+  // exact failure real phones hit on mobile data / symmetric NAT).
+  // Report it honestly instead of "the other person left".
   const endCallRef = useRef(endCall);
   endCallRef.current = endCall;
   useEffect(() => {
@@ -546,7 +631,33 @@ export default function Home() {
     if (mediaIce !== "disconnected" && mediaIce !== "failed" && mediaIce !== "closed") return;
     const t = setTimeout(() => {
       if (screenRef.current === "calling" || screenRef.current === "waiting") {
-        endCallRef.current("The other person left the call.");
+        endCallRef.current(
+          byeReceivedRef.current
+            ? "The other person left the call."
+            : "Couldn't connect the audio — the network blocked the direct call. Try again, ideally on Wi-Fi.",
+        );
+      }
+    }, 5000);
+    return () => clearTimeout(t);
+  }, [mediaIce, screen, callState]);
+
+  // ICE failure BEFORE the call ever connects: signaling worked (the
+  // link/code joined both sides) but no media path could be built —
+  // the network blocked the audio. End with the honest message
+  // instead of leaving the user on "Connecting…" forever.
+  useEffect(() => {
+    if (screen !== "calling" && screen !== "waiting") return;
+    if (callState === "connected" || everConnectedRef.current) return;
+    if (mediaIce !== "disconnected" && mediaIce !== "failed" && mediaIce !== "closed") return;
+    const t = setTimeout(() => {
+      if (
+        (screenRef.current === "calling" || screenRef.current === "waiting") &&
+        callStateRef.current !== "connected" &&
+        !everConnectedRef.current
+      ) {
+        endCallRef.current(
+          "Couldn't connect the audio — the network blocked the direct call. Try again, ideally on Wi-Fi.",
+        );
       }
     }, 5000);
     return () => clearTimeout(t);
@@ -588,6 +699,7 @@ export default function Home() {
   }, []);
 
   const createCall = useCallback(async () => {
+    unlockAudio(); // gesture-time unlock for iOS Safari
     setError("");
     const stream = await getMic();
     if (!stream) return;
@@ -618,9 +730,10 @@ export default function Home() {
         setScreen("home");
       }
     });
-  }, [getMic, handleIncomingCall, teardown, wireDataConn]);
+  }, [getMic, handleIncomingCall, teardown, unlockAudio, wireDataConn]);
 
   const joinCall = useCallback(async () => {
+    unlockAudio(); // gesture-time unlock for iOS Safari
     const code = joinCode.trim().toLowerCase();
     if (!isValidRoomCode(code)) {
       setError("Enter the 6-character room code from the other person.");
@@ -667,7 +780,7 @@ export default function Home() {
         setScreen("home");
       }
     });
-  }, [getMic, handleIncomingCall, joinCode, teardown, wireDataConn, wireMediaConn]);
+  }, [getMic, handleIncomingCall, joinCode, teardown, unlockAudio, wireDataConn, wireMediaConn]);
 
   const toggleMute = useCallback(() => {
     const stream = localStreamRef.current;
@@ -719,6 +832,18 @@ export default function Home() {
 
   return (
     <main className="container py-3" style={{ maxWidth: 560 }}>
+      {/* Raw-audio fallback (hidden): the remote stream is attached
+          here, so the call still carries voice when translation is
+          down. Muted while translation is live; unmuted whenever
+          translation has failed or never started. */}
+      <audio
+        ref={remoteAudioRef}
+        data-testid="remote-audio"
+        autoPlay
+        playsInline
+        aria-hidden="true"
+        style={{ position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }}
+      />
       <header className="d-flex align-items-center justify-content-between mb-3">
         <div>
           <h1 className="h4 mb-0 fw-bold">BhashaCall</h1>
@@ -968,10 +1093,11 @@ export default function Home() {
           )}
 
           <p className="text-muted small">
-            No account. No recording, no stored calls. Calls are peer-to-peer; a few strict
-            office networks may fail to connect (no relay server yet). For the clearest
-            translation, use earphones — speakerphone can echo the translation back.
-            Speak in short sentences and pause — the translation plays after each sentence.
+            No account. No recording, no stored calls. Calls are peer-to-peer, with a relay
+            server to help on strict networks — a few very strict office networks may still
+            fail to connect. For the clearest translation, use earphones — speakerphone can
+            echo the translation back. Speak in short sentences and pause — the translation
+            plays after each sentence.
           </p>
         </div>
       )}
