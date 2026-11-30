@@ -33,6 +33,24 @@ type LiveFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported"
 const FREE_NOTE =
   "Free — calls run on Gemini's free tier. Fair use applies; if the free tier is busy, translation pauses and you can retry.";
 
+/** ICE-flap recovery (round 5): a mobile network wobble — or the
+ * tab freezing while the user shares the link — must not end a
+ * call. ICE consent freshness expires after ~15 s (RFC 8445), so a
+ * frozen tab surfaces as "disconnected" and then "failed" — and
+ * PeerJS 1.5.5 closes the media connection itself on "failed".
+ * The old code ended the call 5 s after "disconnected" and
+ * immediately when the connection closed, so one flap killed the
+ * call and reported it as a hangup. Now a flap starts a recovery
+ * episode instead: the call stays up, the media call is re-placed
+ * once, and the call only ends if nothing comes back within the
+ * grace. */
+const ICE_RECOVERY_GRACE_MS = 30000;
+const ICE_RECOVERY_ATTEMPT_MS = 2500;
+const ICE_MAX_RECALLS_PER_CALL = 3;
+/** sessionStorage key for the live call — a tab reload (iOS
+ * discards background tabs) restores it instead of losing the call. */
+const SESSION_KEY = "bhashacall-session";
+
 /** Per-language display for the big tap cards (5-year-old test): a
  * big script glyph in a coloured circle — Hindi and Telugu share
  * the 🇮🇳 flag, so the glyph is what tells them apart — plus the
@@ -162,6 +180,62 @@ function formatElapsed(totalSeconds: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+/** The live call, persisted so a tab reload restores it (round 5):
+ * the room code alone is not enough — the role and both languages
+ * decide which screen comes back. */
+type SavedSession = {
+  role: "host" | "joiner";
+  room: string;
+  myLang: Lang;
+  peerLang: Lang | null;
+  /** The peer id this side registered as. Rejoining with the SAME
+   * id is what lets the other side recognise the rejoin as the
+   * same peer (the host's recovery acceptance matches on peer id,
+   * and the re-call carries recall:true as a second signal). */
+  peerId: string | null;
+};
+
+function saveSession(s: SavedSession): void {
+  try {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(s));
+  } catch {
+    /* private mode — the call still works, it just cannot be restored */
+  }
+}
+
+function clearSession(): void {
+  try {
+    sessionStorage.removeItem(SESSION_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+function readSession(): SavedSession | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const d = JSON.parse(raw) as Partial<SavedSession>;
+    if (
+      (d.role === "host" || d.role === "joiner") &&
+      typeof d.room === "string" &&
+      isValidRoomCode(d.room) &&
+      (d.myLang === "hi" || d.myLang === "te" || d.myLang === "en")
+    ) {
+      return {
+        role: d.role,
+        room: d.room.toLowerCase(),
+        myLang: d.myLang,
+        peerLang: d.peerLang === "hi" || d.peerLang === "te" || d.peerLang === "en" ? d.peerLang : null,
+        peerId: typeof d.peerId === "string" && d.peerId.length > 0 ? d.peerId : null,
+      };
+    }
+  } catch {
+    /* corrupt entry — treat as no session */
+  }
+  return null;
+}
+
 export default function Home() {
   const [screen, setScreen] = useState<Screen>("home");
   const [myLang, setMyLang] = useState<Lang>("te");
@@ -214,6 +288,13 @@ export default function Home() {
   const [spokeAny, setSpokeAny] = useState(false);
   // How the media is actually flowing (direct / STUN / TURN relay).
   const [icePair, setIcePair] = useState<IcePairInfo | null>(null);
+  // ICE-flap recovery (round 5): the call is wobbling and we are
+  // trying to bring it back — the screen stays up, the timer keeps
+  // running, and the call only ends if the grace runs out.
+  const [reconnecting, setReconnecting] = useState(false);
+  // A call was live in this tab when the page went away (reload,
+  // discarded background tab) — offer to rejoin it.
+  const [restoreSession, setRestoreSession] = useState<SavedSession | null>(null);
 
   const peerRef = useRef<Peer | null>(null);
   const peerConfigRef = useRef<PeerConfig | null>(null);
@@ -262,6 +343,32 @@ export default function Home() {
   const callStateRef = useRef<CallState>("idle");
   const liveStateRef = useRef<CallLiveState>("connecting");
   const liveFailedRef = useRef<LiveFailureKind | null>(null);
+  // Round 5 mirrors (read inside event handlers, where React state
+  // may lag a render behind the real ICE/socket state).
+  const reconnectingRef = useRef(false);
+  const mediaIceRef = useRef<string | null>(null);
+  const tearingDownRef = useRef(false);
+  // A new real stream should swap in for the current one (a
+  // recovery re-call landed) instead of being ignored.
+  const expectReplacementRef = useRef(false);
+  // Recovery episode (round 5): ONE record per call — the end timer
+  // is armed once, at the first flap, and is not re-armed by later
+  // flaps in the same call; only a clean ICE recovery clears it.
+  const recoveryRef = useRef<{
+    firstFlapAt: number;
+    recalls: number;
+    recallTimer: ReturnType<typeof setTimeout> | null;
+    endTimer: ReturnType<typeof setTimeout> | null;
+    episodeActive: boolean;
+  } | null>(null);
+  // Cumulative re-call count for the test hook: recoveryRef is
+  // nulled when an episode closes, so the per-episode count is
+  // lost exactly when a recovery succeeds — the hook must read
+  // this instead (round 5).
+  const totalRecallsRef = useRef(0);
+  const roleRef = useRef<"host" | "joiner" | null>(null);
+  const startRecoveryRef = useRef<(reason: string) => void>(() => {});
+  const endRecoveryEpisodeRef = useRef<() => void>(() => {});
 
   screenRef.current = screen;
   myLangRef.current = myLang;
@@ -283,6 +390,30 @@ export default function Home() {
       const hostLang = parseLang(params.get("hostLang"));
       if (hostLang) setInviteHostLang(hostLang);
     }
+    // Reload restore (round 5): a call was live in this tab when
+    // the page went away — iOS discards background tabs, and the
+    // room used to live only in React state, so a reload silently
+    // lost the whole call. Offer to rejoin the same room instead.
+    // A DIFFERENT room in the URL wins over a stale saved session
+    // (a fresh link opened in this tab); the same room (or no room
+    // in the URL) restores the saved call, and a saved host session
+    // suppresses the joiner question its own link would otherwise
+    // show.
+    const saved = readSession();
+    if (saved && (!room || room === saved.room)) {
+      setRestoreSession(saved);
+      setJoinCode(saved.room);
+      setRoomCode(saved.room);
+      setMyLang(saved.myLang);
+      myLangRef.current = saved.myLang;
+      if (saved.peerLang) {
+        setPeerLang(saved.peerLang);
+        peerLangRef.current = saved.peerLang;
+      }
+      if (saved.role === "host") setInviteHostLang(null);
+    } else if (saved && room && room !== saved.room) {
+      clearSession();
+    }
     // Signaling config (defaults to the free PeerJS cloud).
     void getPeerConfig().then((c) => {
       peerConfigRef.current = c;
@@ -295,6 +426,21 @@ export default function Home() {
   // not say so until audio can actually flow.
   const audioConnected =
     mediaIce === "connected" || mediaIce === "completed" || icePair?.kind != null;
+
+  // Persist the live call (round 5): a tab reload or a discarded
+  // background tab restores it instead of losing the room. Saved on
+  // every change while in a call; cleared by teardown.
+  useEffect(() => {
+    if ((screen === "waiting" || screen === "calling") && roomCode && roleRef.current) {
+      saveSession({
+        role: roleRef.current,
+        room: roomCode,
+        myLang,
+        peerLang,
+        peerId: peerRef.current?.id ?? null,
+      });
+    }
+  }, [screen, roomCode, myLang, peerLang]);
 
   // Test hook (no production effect): expose live state for Playwright.
   useEffect(() => {
@@ -328,6 +474,13 @@ export default function Home() {
       audioConnected,
       audioStuck,
       everHeardSound: everHeardSoundRef.current,
+      // Round 5 — ICE-flap recovery + reload restore.
+      reconnecting,
+      restoreSession: restoreSession !== null,
+      restoreRoom: restoreSession?.room ?? null,
+      restoreRole: restoreSession?.role ?? null,
+      recoveryRecalls: totalRecallsRef.current,
+      recoveryActive: recoveryRef.current?.episodeActive ?? false,
       // Raw-audio ducking (round 4): current + target volume of the
       // hidden remote <audio> element — full (1) while listening,
       // ducked (~0.2) while the translation speaks, never muted.
@@ -340,6 +493,38 @@ export default function Home() {
         mediaPcRef.current?.getConfiguration().iceServers ?? null,
     };
   });
+
+  // Test-only (no production effect): let the suite drive the media
+  // ICE state. This VM's ICE never completes, so a real flap cannot
+  // be produced here — the suite flips the state by hand and asserts
+  // the recovery behaviour. iceGraceMs shortens the 30 s grace the
+  // same way audioStuckMs shortens the stuck grace. setIceState
+  // also sets iceDriven: while it is true, the real pc's
+  // trackIce listener does NOT overwrite the driven state (the
+  // pair can complete mid-flap and would otherwise heal the
+  // driven "disconnected" before the re-call fires, so the
+  // recovery would never be exercised). The suite clears it by
+  // setting __BHASHACALL_TEST__.iceDriven = false.
+  useEffect(() => {
+    const hook = (
+      window as unknown as {
+        __BHASHACALL_TEST__?: { setIceState?: (s: string) => void; iceGraceMs?: number; iceDriven?: boolean };
+      }
+    ).__BHASHACALL_TEST__;
+    if (!hook) return;
+    hook.setIceState = (s: string) => {
+      // Driving a bad state pins it (iceDriven) so the real pc
+      // cannot heal it before the re-call fires; driving a good
+      // state releases the pin, so the suite can reset to
+      // "connected" between two driven flaps (otherwise the second
+      // setIceState("disconnected") would be a no-op — same value —
+      // and the ICE effect would never re-run).
+      hook.iceDriven =
+        s === "disconnected" || s === "failed" || s === "closed";
+      mediaIceRef.current = s;
+      setMediaIce(s as RTCIceConnectionState);
+    };
+  }, []);
 
   const stopTimer = useCallback(() => {
     if (timerRef.current) {
@@ -655,11 +840,17 @@ export default function Home() {
       if (existing) {
         const existingIsFake =
           (existing as unknown as { __bhashaFake?: boolean }).__bhashaFake === true;
-        if (!existingIsFake) return; // real stream already driving the call
+        // A recovery re-call landed: its stream replaces the current
+        // one even when the current one is real (round 5). The old
+        // path is dead or dying — the new pc is the live path now.
+        const replacing = expectReplacementRef.current === true;
+        if (!existingIsFake && !replacing) return; // real stream already driving the call
         if (isFake) return; // fake fallback already in place
-        // The real stream arrived after the fake fallback: swap to it
-        // (the fake track never ends, so hangup detection and the
-        // translator must move to the real track).
+        // The real stream arrived after the fake fallback (or after a
+        // recovery re-call): swap to it (the fake track never ends,
+        // so hangup detection and the translator must move to the
+        // real track).
+        expectReplacementRef.current = false;
         for (const t of existing.getTracks()) {
           try {
             t.stop();
@@ -714,17 +905,33 @@ export default function Home() {
       // when the other side closes its peer connection, our inbound
       // track ends. (PeerJS MediaConnection.close() is local-only and
       // the server does not broadcast LEAVE, so the media 'close'
-      // event alone cannot carry a hangup.)
+      // event alone cannot carry a hangup.) A track ending is only a
+      // hangup when ICE is still healthy: after an ICE failure
+      // PeerJS closes the connection itself, which closes the pc and
+      // ends the track as a side effect — that is the local close
+      // cascade, not the other person hanging up, so it recovers
+      // instead of ending (round 5).
       for (const track of stream.getAudioTracks()) {
         track.onended = () => {
+          if (tearingDownRef.current) return;
+          if (remoteStreamRef.current !== stream) return; // superseded by a re-call swap
           if (screenRef.current === "calling" || screenRef.current === "waiting") {
-            endCall("The other person left the call.");
+            const ice = mediaIceRef.current;
+            const iceBad = ice === "failed" || ice === "disconnected" || ice === "closed";
+            if (byeReceivedRef.current || !iceBad) {
+              endCall("The other person left the call.");
+            } else {
+              startRecoveryRef.current("track-ended");
+            }
           }
         };
       }
       setCallState("connected");
       setScreen("calling");
       startTimer();
+      // A stream arriving means the media path is live again — a
+      // recovery re-call that delivered closes its episode (round 5).
+      endRecoveryEpisodeRef.current();
       maybeStartTranslator();
     },
     // endCall is referenced in the track handler but intentionally left
@@ -753,7 +960,26 @@ export default function Home() {
       const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
       if (pc) {
         mediaPcRef.current = pc;
-        const trackIce = () => setMediaIce(pc.iceConnectionState);
+        // addEventListener — never overwrite PeerJS's own
+        // oniceconnectionstatechange (it closes the connection on
+        // ICE "failed"). The ref is the synchronous copy the
+        // close/error classifiers read (React state lags a render).
+        // Ignore state changes from a pc this connection has been
+        // superseded by a re-call (round 5) — the abandoned pc must
+        // not drive the flap logic.
+        const trackIce = () => {
+          if (mediaPcRef.current !== pc) return;
+          // Test-only: while the suite drives the ICE state
+          // (iceDriven), the real pc must not overwrite it — the
+          // pair completing mid-flap would otherwise heal the
+          // driven "disconnected" before the re-call fires.
+          const driven = (
+            window as unknown as { __BHASHACALL_TEST__?: { iceDriven?: boolean } }
+          ).__BHASHACALL_TEST__?.iceDriven;
+          if (driven) return;
+          mediaIceRef.current = pc.iceConnectionState;
+          setMediaIce(pc.iceConnectionState);
+        };
         pc.addEventListener("iceconnectionstatechange", trackIce);
         trackIce();
       }
@@ -816,12 +1042,32 @@ export default function Home() {
         }, 800);
       }
       conn.on("close", () => {
-        if (screenRef.current === "calling" || screenRef.current === "waiting") {
-          endCall("The other person left the call.");
-        }
+        if (tearingDownRef.current) return;
+        if (conn !== mediaConnRef.current) return; // superseded by a re-call
+        if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+        if (callStateRef.current !== "connected" && !everConnectedRef.current) return; // setup failure — the pre-connect ICE effect governs
+        // A close is never, by itself, a hangup (round 5): it fires
+        // when PeerJS closes the connection on an ICE failure, when
+        // the server reports the peer gone (LEAVE — which is also
+        // what a tab reload looks like), and when the far side hangs
+        // up. The hangup is delivered by the explicit bye and by the
+        // remote track ending — both of which end the call at once —
+        // so a close only ever starts recovery here. Ending on it
+        // would kill the call on every reload.
+        startRecoveryRef.current("media-close");
       });
       conn.on("error", () => {
-        if (screenRef.current === "calling" || screenRef.current === "waiting") {
+        if (tearingDownRef.current) return;
+        if (conn !== mediaConnRef.current) return; // superseded by a re-call
+        if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+        // PeerJS emits an error (then closes the connection) when ICE
+        // fails — that is the flap path, not a hangup. The close that
+        // follows classifies it; start recovery here so the re-call
+        // is already queued. Before the call ever connects an error
+        // is a setup failure, as before.
+        if (callStateRef.current === "connected" || everConnectedRef.current) {
+          startRecoveryRef.current("media-error");
+        } else {
           endCall("The call dropped. Try again.");
         }
       });
@@ -883,6 +1129,28 @@ export default function Home() {
         peerLangRef.current = validMetaLang;
         maybeStartTranslator();
       }
+      // Recovery re-call (round 5): a second media call from the
+      // SAME peer while the call is up is the other side re-placing
+      // the call after an ICE flap — accept it as a replacement
+      // instead of closing it. The return call (host -> joiner, for
+      // the language handshake) arrives BEFORE the call is connected
+      // and is not a re-call, so it still takes the close path below.
+      // A rejoin also flags recall:true in its metadata (round 5):
+      // it is the same peer even if its id had to change because the
+      // old registration had not expired yet. A third caller —
+      // neither the same peer nor a recall — is closed, as before.
+      const metaRecall = (incoming.metadata as { recall?: unknown } | undefined)?.recall === true;
+      if (
+        (incoming.peer === mediaConnRef.current.peer || metaRecall) &&
+        (callStateRef.current === "connected" ||
+          everConnectedRef.current ||
+          reconnectingRef.current)
+      ) {
+        expectReplacementRef.current = true;
+        incoming.answer(localStream);
+        wireMediaConn(incoming);
+        return;
+      }
       try {
         incoming.close();
       } catch {
@@ -941,9 +1209,12 @@ export default function Home() {
         }
       });
       conn.on("close", () => {
-        if (screenRef.current === "calling") {
-          endCall("The other person left the call.");
-        }
+        if (conn !== dataConnRef.current) return; // superseded by a rejoin
+        // The data channel has its own peer connection and can flap
+        // on its own — its close is not a hangup. Only an explicit
+        // bye ends the call; the media path (and the recovery around
+        // it) governs the call lifetime (round 5).
+        setDataReady(false);
       });
       conn.on("error", () => {
         /* media path carries the call; data errors alone are not fatal */
@@ -954,6 +1225,9 @@ export default function Home() {
   );
 
   const teardown = useCallback(() => {
+    tearingDownRef.current = true;
+    endRecoveryEpisodeRef.current();
+    clearSession();
     stopTimer();
     endLive();
     if (dataConnRef.current) {
@@ -1033,6 +1307,7 @@ export default function Home() {
     setPeerLang(null);
     setRemoteIsFake(false);
     setMediaIce(null);
+    mediaIceRef.current = null;
     setDataReady(false);
     setDataDebug({ ice: null, dc: null });
     setMuted(false);
@@ -1056,30 +1331,213 @@ export default function Home() {
     [teardown],
   );
 
-  // Hangup vs network failure via ICE: when the far side closes its
-  // peer connection, ICE consent expiry takes ~15 s to surface as
-  // "disconnected". Give it a short grace (a blip can recover), then
-  // end the call. But an ICE disconnect with no bye from the far side
-  // is NOT a hangup — it is the network blocking the media path (the
-  // exact failure real phones hit on mobile data / symmetric NAT).
-  // Report it honestly instead of "the other person left".
+  // ICE-flap recovery (round 5). The old code ended the call 5 s
+  // after ICE "disconnected" — but consent freshness expires after
+  // ~15 s (RFC 8445), so a frozen tab (user switched apps to share
+  // the link) surfaces as "disconnected" then "failed", and PeerJS
+  // closes the media connection itself on "failed". One flap killed
+  // the call and reported it as a hangup. Now a flap starts a
+  // recovery episode: the call stays up, the media call is re-placed,
+  // and the call only ends if nothing comes back within the grace.
   const endCallRef = useRef(endCall);
   endCallRef.current = endCall;
+
+  const setReconnectingBoth = useCallback((v: boolean) => {
+    reconnectingRef.current = v;
+    setReconnecting(v);
+  }, []);
+
+  /** Close the recovery episode (ICE good again, or a replacement
+   * stream arrived). The per-call record is cleared only on a clean
+   * recovery — the end timer is armed once, at the first flap. */
+  const endRecoveryEpisode = useCallback(() => {
+    const rec = recoveryRef.current;
+    if (rec) {
+      if (rec.recallTimer) clearTimeout(rec.recallTimer);
+      if (rec.endTimer) clearTimeout(rec.endTimer);
+    }
+    recoveryRef.current = null;
+    setReconnectingBoth(false);
+  }, [setReconnectingBoth]);
+  endRecoveryEpisodeRef.current = endRecoveryEpisode;
+
+  /** Re-place the media call after a flap. PeerJS has no ICE-restart
+   * renegotiation path (it never listens for negotiationneeded), so
+   * the recovery is a fresh media call to the same peer — the other
+   * side accepts it as a replacement (see handleIncomingCall). */
+  const attemptRecall = useCallback(() => {
+    const rec = recoveryRef.current;
+    if (!rec || !rec.episodeActive || tearingDownRef.current) return;
+    if (rec.recalls >= ICE_MAX_RECALLS_PER_CALL) return;
+    const peer = peerRef.current;
+    const target = mediaConnRef.current?.peer;
+    const stream = localStreamRef.current;
+    if (!peer || peer.destroyed || !target || !stream) return;
+    if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+    rec.recalls++;
+    totalRecallsRef.current++;
+    // Signaling first: if the socket died while the tab was frozen,
+    // the peer id is unregistered and an offer has nowhere to go
+    // (PeerJS drops sends on a dead socket). Re-register, then place
+    // the call once the socket is open again.
+    let placed = false;
+    const placeOnce = () => {
+      if (placed) return;
+      placed = true;
+      if (!recoveryRef.current || !recoveryRef.current.episodeActive || tearingDownRef.current) return;
+      if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+      const p = peerRef.current;
+      const t = mediaConnRef.current?.peer;
+      const s = localStreamRef.current;
+      if (!p || p.destroyed || !t || !s) return;
+      expectReplacementRef.current = true;
+      try {
+        // recall:true flags the re-call as the same peer (round 5):
+        // the far side accepts it as a replacement even if the peer
+        // id changed since the call started.
+        const rec2 = p.call(t, s, { metadata: { lang: myLangRef.current, recall: true } });
+        wireMediaConn(rec2);
+      } catch {
+        /* the grace timer governs the end */
+      }
+    };
+    let socketWasDown = false;
+    try {
+      if (peer.disconnected) {
+        peer.reconnect();
+        socketWasDown = true;
+      }
+    } catch {
+      /* the grace timer governs the end */
+    }
+    if (socketWasDown) {
+      try {
+        peer.once("open", () => setTimeout(placeOnce, 100));
+      } catch {
+        /* fall through to the timeout */
+      }
+      setTimeout(placeOnce, 2500);
+    } else {
+      placeOnce();
+    }
+  }, [wireMediaConn]);
+
+  const startRecovery = useCallback(
+    (reason: string) => {
+      if (tearingDownRef.current) return;
+      if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+      // Signaling first: a dead socket unregisters the peer id, so
+      // no re-call can reach us until it is back.
+      try {
+        const peer = peerRef.current;
+        if (peer && !peer.destroyed && peer.disconnected) peer.reconnect();
+      } catch {
+        /* the recall attempt retries it */
+      }
+      if (recoveryRef.current?.episodeActive) return; // already recovering
+      const rec = {
+        firstFlapAt: Date.now(),
+        recalls: recoveryRef.current?.recalls ?? 0,
+        recallTimer: null as ReturnType<typeof setTimeout> | null,
+        endTimer: null as ReturnType<typeof setTimeout> | null,
+        episodeActive: true,
+      };
+      recoveryRef.current = rec;
+      setReconnectingBoth(true);
+      // Give ICE a moment to self-recover (a sub-second blip needs
+      // no re-call), then re-place the media call, with a little
+      // jitter so both sides do not re-call at the same instant.
+      rec.recallTimer = setTimeout(
+        () => attemptRecall(),
+        ICE_RECOVERY_ATTEMPT_MS + Math.floor(Math.random() * 1500),
+      );
+      // One grace per call, armed at the FIRST flap: if nothing has
+      // come back by then, end honestly. Re-checks the state at fire
+      // time — a recovery that landed in the meantime just closes
+      // the episode instead of ending the call.
+      const hookGrace = (
+        window as unknown as { __BHASHACALL_TEST__?: { iceGraceMs?: number } }
+      ).__BHASHACALL_TEST__?.iceGraceMs;
+      const grace =
+        typeof hookGrace === "number" && hookGrace > 0 ? hookGrace : ICE_RECOVERY_GRACE_MS;
+      rec.endTimer = setTimeout(() => {
+        if (recoveryRef.current !== rec) return;
+        if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+        endRecoveryEpisode();
+        // The episode is still active: in 30 s no re-call delivered
+        // a stream and ICE never came back to connected — the media
+        // path has not come back, so this is a sustained failure.
+        // The ICE state itself cannot be the test (round 5 fix):
+        // when the peer vanishes before a pair is ever nominated,
+        // ICE sits at "checking" forever — it never turns bad, yet
+        // nothing can flow. A landed recovery closes the episode
+        // first (a stream arrival, or ICE back to connected), so an
+        // episode still active here means nothing landed.
+        if (screenRef.current === "calling") {
+          endCallRef.current(
+            "The call dropped — the connection didn't come back. Try again.",
+          );
+          return;
+        }
+        // Waiting screen (no media yet): only a still-dead socket
+        // ends the wait — a recovered socket means keep waiting for
+        // the joiner to arrive.
+        const p = peerRef.current;
+        const socketDown = !p || p.destroyed || p.disconnected;
+        if (socketDown) {
+          endCallRef.current(
+            "The call dropped — the connection didn't come back. Try again.",
+          );
+        }
+      }, grace);
+      void reason; // the reason is for diagnostics; the behaviour is the same
+    },
+    [attemptRecall, endRecoveryEpisode, setReconnectingBoth],
+  );
+  startRecoveryRef.current = startRecovery;
+
   useEffect(() => {
     if (screen !== "calling" && screen !== "waiting") return;
-    if (callState !== "connected") return;
+    if (callState !== "connected" && !everConnectedRef.current) return;
+    if (mediaIce === "connected" || mediaIce === "completed") {
+      // ICE self-healed after a brief freeze — close the episode.
+      endRecoveryEpisode();
+      return;
+    }
     if (mediaIce !== "disconnected" && mediaIce !== "failed" && mediaIce !== "closed") return;
-    const t = setTimeout(() => {
-      if (screenRef.current === "calling" || screenRef.current === "waiting") {
-        endCallRef.current(
-          byeReceivedRef.current
-            ? "The other person left the call."
-            : "Couldn't connect the audio — the network blocked the direct call. Try again, ideally on Wi-Fi.",
-        );
+    startRecovery(`ice-${mediaIce}`);
+  }, [mediaIce, screen, callState, endRecoveryEpisode, startRecovery]);
+
+  // iOS freezes the tab's JS when it is backgrounded (e.g. while the
+  // user shares the link in WhatsApp) — the PeerJS socket dies and
+  // ICE consent stops. On return, re-register the peer id and run
+  // recovery if the media path is down. A reload (pageshow from the
+  // back/forward cache) restores via the saved session instead.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+      const peer = peerRef.current;
+      try {
+        if (peer && !peer.destroyed && peer.disconnected) peer.reconnect();
+      } catch {
+        /* recovery owns the outcome */
       }
-    }, 5000);
-    return () => clearTimeout(t);
-  }, [mediaIce, screen, callState]);
+      if (sharedAudioCtxRef.current?.state === "suspended") {
+        void sharedAudioCtxRef.current.resume().catch(() => undefined);
+      }
+      const ice = mediaIceRef.current;
+      if (ice === "disconnected" || ice === "failed" || ice === "closed") {
+        startRecoveryRef.current("visible");
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("pageshow", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("pageshow", onVisible);
+    };
+  }, []);
 
   // Audio stuck: the remote stream arrived but ICE never connects —
   // no pair succeeds and no audio flows. After a grace period, say
@@ -1126,19 +1584,17 @@ export default function Home() {
     }, 5000);
     return () => clearTimeout(t);
   }, [mediaIce, screen, callState]);
+  // Teardown on unmount. NOTE (round 5): there is deliberately NO
+  // bye on beforeunload. A tab reload fires beforeunload, and a bye
+  // would make the other side end the call at once — exactly the
+  // failure a reload-restore is supposed to survive. A graceful
+  // hangup still sends bye explicitly from the End button; a tab
+  // going away (close or reload) looks like a network flap to the
+  // other side, and the recovery grace decides: a rejoin within the
+  // grace resumes the call, a tab that never comes back ends it
+  // after 30 s with the honest "didn't come back" message.
   useEffect(() => {
-    const onUnload = () => {
-      if (dataConnRef.current) {
-        try {
-          dataConnRef.current.send({ type: "bye" });
-        } catch {
-          /* ignore */
-        }
-      }
-    };
-    window.addEventListener("beforeunload", onUnload);
     return () => {
-      window.removeEventListener("beforeunload", onUnload);
       teardown();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1162,18 +1618,33 @@ export default function Home() {
     }
   }, []);
 
-  const createCall = useCallback(async () => {
+  const createCall = useCallback(async (codeOverride?: string, attempt = 0) => {
     unlockAudio(); // gesture-time unlock for iOS Safari
+    tearingDownRef.current = false;
     setError("");
     const stream = await getMic();
     if (!stream) return;
-    const code = makeRoomCode();
+    // A rejoin reuses the saved room code (the peer id is derived
+    // from it, so the joiner can reach the same room); a fresh call
+    // makes a new one.
+    const code = codeOverride ?? makeRoomCode();
+    roleRef.current = "host";
     setRoomCode(code);
+    // The room rides in the URL too (round 5): a tab reload keeps
+    // the code, and the saved session restores the rest.
+    try {
+      window.history.replaceState(null, "", `/?room=${code}&hostLang=${myLangRef.current}`);
+    } catch {
+      /* history unavailable — the session still restores */
+    }
     setCallState("connecting");
     setScreen("waiting");
     const peer = createPeer(hostPeerId(code), peerConfigRef.current ?? undefined);
     peerRef.current = peer;
     peer.on("open", () => {
+      // A reconnect re-firing "open" mid-call must not knock the
+      // call back to "connecting".
+      if (callStateRef.current === "connected") return;
       setCallState("connecting");
     });
     peer.on("connection", (conn) => {
@@ -1183,12 +1654,43 @@ export default function Home() {
     peer.on("error", (err: unknown) => {
       const type = (err as { type?: string })?.type ?? "";
       if (type === "unavailable-id") {
+        // Rejoining a room whose old registration has not expired
+        // on the server yet — retry once with the same code before
+        // giving up (round 5).
+        if (codeOverride && attempt === 0) {
+          try {
+            peer.destroy();
+          } catch {
+            /* ignore */
+          }
+          peerRef.current = null;
+          if (localStreamRef.current) {
+            for (const t of localStreamRef.current.getTracks()) {
+              try {
+                t.stop();
+              } catch {
+                /* ignore */
+              }
+            }
+            localStreamRef.current = null;
+          }
+          setTimeout(() => void createCall(codeOverride, 1), 2500);
+          return;
+        }
         setError("That room code is busy — tap Create again for a new one.");
         teardown();
         setScreen("home");
       } else if (type === "peer-unavailable") {
         // Host side: the joiner is gone; keep waiting.
       } else if (type === "network" || type === "socket-error" || type === "server-error") {
+        // A dead socket mid-call is a flap, not a failure: recover
+        // (re-register the peer id) instead of tearing the call
+        // down. Before any call exists it is a setup failure.
+        if (reconnectingRef.current) return;
+        if (screenRef.current === "calling" || screenRef.current === "waiting") {
+          startRecoveryRef.current("peer-network");
+          return;
+        }
         setError("Could not reach the call server. Check your connection and try again.");
         teardown();
         setScreen("home");
@@ -1196,49 +1698,100 @@ export default function Home() {
     });
   }, [getMic, handleIncomingCall, teardown, unlockAudio, wireDataConn]);
 
-  const joinCall = useCallback(async (codeOverride?: string) => {
-    unlockAudio(); // gesture-time unlock for iOS Safari
-    const code = (codeOverride ?? joinCode).trim().toLowerCase();
-    if (!isValidRoomCode(code)) {
-      setError("Enter the 6-character room code from the other person.");
-      return;
-    }
-    setError("");
-    const stream = await getMic();
-    if (!stream) return;
-    setRoomCode(code);
-    setCallState("connecting");
-    setScreen("calling");
-    const peer = createPeer(makeJoinerId(), peerConfigRef.current ?? undefined);
-    peerRef.current = peer;
-    const hostId = hostPeerId(code);
-    // Incoming calls: the host's return call, which carries the host's
-    // language in its metadata. Without this the joiner would never
-    // learn the host's language when the data channel cannot open.
-    peer.on("call", (incoming) => handleIncomingCall(incoming, stream));
-    peer.on("open", () => {
-      const conn = peer.connect(hostId, { reliable: true });
-      wireDataConn(conn, false);
-      // Place the media call immediately, in parallel with the data
-      // channel — the call must not wait for the data channel to open.
-      // The language handshake rides on the call metadata both ways;
-      // the translator starts once both the remote stream and the
-      // peer's language are known.
-      const call = peer.call(hostId, stream, { metadata: { lang: myLangRef.current } });
-      wireMediaConn(call);
-      conn.on("error", () => {
-        setError("Could not reach that room — check the code and try again.");
-        teardown();
-        setScreen("home");
+  const joinCall = useCallback(
+    async (codeOverride?: string, peerIdOverride?: string, attempt = 0) => {
+      unlockAudio(); // gesture-time unlock for iOS Safari
+      tearingDownRef.current = false;
+      const code = (codeOverride ?? joinCode).trim().toLowerCase();
+      if (!isValidRoomCode(code)) {
+        setError("Enter the 6-character room code from the other person.");
+        return;
+      }
+      setError("");
+      const stream = await getMic();
+      if (!stream) return;
+      roleRef.current = "joiner";
+      setRoomCode(code);
+      setCallState("connecting");
+      setScreen("calling");
+      // A rejoin re-registers with the SAME peer id (round 5) so the
+      // host recognises the re-call as the same peer. If the old
+      // registration has not expired yet, retry once with a fresh id.
+      const peer = createPeer(peerIdOverride ?? makeJoinerId(), peerConfigRef.current ?? undefined);
+      peerRef.current = peer;
+      const hostId = hostPeerId(code);
+      // Incoming calls: the host's return call, which carries the host's
+      // language in its metadata. Without this the joiner would never
+      // learn the host's language when the data channel cannot open.
+      peer.on("call", (incoming) => handleIncomingCall(incoming, stream));
+      peer.on("open", () => {
+        // A reconnect re-firing "open" mid-call must not place a second
+        // media call — the recovery re-call (attemptRecall) owns that.
+        // Only place the call when there is no live one yet.
+        if (
+          mediaConnRef.current &&
+          (callStateRef.current === "connected" || reconnectingRef.current)
+        ) {
+          return;
+        }
+        const conn = peer.connect(hostId, { reliable: true });
+        wireDataConn(conn, false);
+        // Place the media call immediately, in parallel with the data
+        // channel — the call must not wait for the data channel to open.
+        // The language handshake rides on the call metadata both ways;
+        // the translator starts once both the remote stream and the
+        // peer's language are known. A rejoin flags recall:true so the
+        // host accepts it as the same peer even if the id had to change
+        // (round 5).
+        const call = peer.call(hostId, stream, {
+          metadata: { lang: myLangRef.current, ...(peerIdOverride ? { recall: true } : {}) },
+        });
+        wireMediaConn(call);
+        conn.on("error", () => {
+          // During recovery a data-connection error is just the flap —
+          // the recovery owns the outcome, not this error path.
+          if (reconnectingRef.current) return;
+          setError("Could not reach that room — check the code and try again.");
+          teardown();
+          setScreen("home");
+        });
       });
-    });
-    peer.on("error", (err: unknown) => {
-      const type = (err as { type?: string })?.type ?? "";
-      if (type === "peer-unavailable") {
+      peer.on("error", (err: unknown) => {
+        const type = (err as { type?: string })?.type ?? "";
+        if (type === "unavailable-id") {
+          // Rejoining with a peer id whose old registration has not
+          // expired on the server yet — retry once with a fresh id
+          // (round 5). The re-call still carries recall:true, so the
+          // host accepts it as the same peer.
+          if (peerIdOverride && attempt === 0) {
+            try {
+              peer.destroy();
+            } catch {
+              /* ignore */
+            }
+            peerRef.current = null;
+            setTimeout(() => void joinCall(codeOverride, undefined, 1), 2500);
+            return;
+          }
+          setError("Could not reach that room — check the code and try again.");
+          teardown();
+          setScreen("home");
+        } else if (type === "peer-unavailable") {
+        // During recovery a failed re-call to a gone peer is not a
+        // setup failure — the grace timer governs the end.
+        if (reconnectingRef.current) return;
         setError("Nobody is waiting in that room yet — check the code with the other person.");
         teardown();
         setScreen("home");
       } else if (type === "network" || type === "socket-error" || type === "server-error") {
+        // A dead socket mid-call is a flap, not a failure: recover
+        // (re-register the peer id) instead of tearing the call
+        // down. Before any call exists it is a setup failure.
+        if (reconnectingRef.current) return;
+        if (screenRef.current === "calling" || screenRef.current === "waiting") {
+          startRecoveryRef.current("peer-network");
+          return;
+        }
         setError("Could not reach the call server. Check your connection and try again.");
         teardown();
         setScreen("home");
@@ -1279,12 +1832,31 @@ export default function Home() {
 
   const newCall = useCallback(() => {
     teardown();
+    tearingDownRef.current = false;
+    setRestoreSession(null);
     setScreen("home");
     setRoomCode("");
     setJoinCode("");
     setEndReason("");
     setElapsed(0);
   }, [teardown]);
+
+  /** Rejoin the saved call after a reload (round 5): the same room,
+   * the same role — the host re-registers as bc-<code>, the joiner
+   * dials the same room with the SAME peer id it had before, so the
+   * host recognises the re-call as the same peer (and the re-call
+   * carries recall:true in its metadata as a second signal). A tap,
+   * so getUserMedia has its gesture. */
+  const rejoinCall = useCallback(async () => {
+    const saved = restoreSession ?? readSession();
+    if (!saved) return;
+    setRestoreSession(null);
+    if (saved.role === "host") {
+      await createCall(saved.room);
+    } else {
+      await joinCall(saved.room, saved.peerId ?? undefined);
+    }
+  }, [restoreSession, createCall, joinCall]);
 
   const isIOS =
     typeof navigator !== "undefined" &&
@@ -1309,13 +1881,15 @@ export default function Home() {
   // "Call connected" means audio can actually flow (ICE connected or
   // a pair succeeded) — NOT merely that the remote-stream event
   // fired, which happens before any RTP flows.
-  const mediaLabel = audioConnected
-    ? "Call connected"
-    : audioStuck
-      ? "Audio couldn't connect"
-      : everConnectedRef.current && callState !== "connected"
-        ? "Call dropped"
-        : "Connecting audio…";
+  const mediaLabel = reconnecting
+    ? "Reconnecting…"
+    : audioConnected
+      ? "Call connected"
+      : audioStuck
+        ? "Audio couldn't connect"
+        : everConnectedRef.current && callState !== "connected"
+          ? "Call dropped"
+          : "Connecting audio…";
   const gatheredTypes = [
     icePair?.hasHost ? "host" : null,
     icePair?.hasSrflx ? "srflx" : null,
@@ -1342,6 +1916,17 @@ export default function Home() {
   const soundLabel =
     remoteSound === null ? "Sound: …" : remoteSound ? "Hearing sound" : "No sound arriving";
 
+  // Test-only: force a render crash to prove the error boundary
+  // renders a message + reload button instead of a white page.
+  if (
+    typeof window !== "undefined" &&
+    (
+      window as unknown as { __BHASHACALL_TEST__?: { crashRender?: boolean } }
+    ).__BHASHACALL_TEST__?.crashRender
+  ) {
+    throw new Error("test render crash (crashRender hook)");
+  }
+
   return (
     <main className="container py-3" style={{ maxWidth: 560 }}>
       {/* Raw-audio fallback (hidden): the remote stream is attached
@@ -1366,7 +1951,44 @@ export default function Home() {
         <span className="badge bg-success fs-6" data-testid="free-badge">Free</span>
       </header>
 
-      {screen === "home" && inviteHostLang && (
+      {/* Reload restore (round 5): a call was live in this tab when
+          the page went away (reload, discarded background tab).
+          Offer to rejoin the same room instead of silently losing it. */}
+      {screen === "home" && restoreSession && (
+        <div className="card mb-3 border-warning" data-testid="restore-call">
+          <div className="card-body">
+            <h2 className="h5 fw-bold mb-1">Your call was interrupted</h2>
+            <p className="mb-3">
+              Room {restoreSession.room.toUpperCase()} — you were{" "}
+              {restoreSession.role === "host" ? "the host" : "in the call"} as{" "}
+              {LANG_NAME[restoreSession.myLang]}. Tap to rejoin the same room.
+            </p>
+            <div className="d-grid gap-2">
+              <button
+                type="button"
+                data-testid="rejoin-btn"
+                className="btn btn-success btn-lg fw-bold"
+                onClick={() => void rejoinCall()}
+              >
+                📞 Rejoin the call
+              </button>
+              <button
+                type="button"
+                data-testid="restore-dismiss-btn"
+                className="btn btn-outline-secondary"
+                onClick={() => {
+                  clearSession();
+                  setRestoreSession(null);
+                }}
+              >
+                Start a new call instead
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {screen === "home" && inviteHostLang && !restoreSession && (
         <div data-testid="joiner-question">
           <div className="card mb-3">
             <div className="card-body">
@@ -1378,10 +2000,16 @@ export default function Home() {
                 onPick={(l) => {
                   // One tap joins directly with the right pair: my
                   // language is the card just tapped; theirs came in
-                  // the link. Set the ref too — joinCall reads it for
-                  // the handshake metadata.
+                  // the link. Set the refs too — joinCall reads them
+                  // for the handshake metadata, and the translator
+                  // starts as soon as the stream arrives (the pair
+                  // is already known — no round-trip needed).
                   setMyLang(l);
                   myLangRef.current = l;
+                  if (inviteHostLang) {
+                    setPeerLang(inviteHostLang);
+                    peerLangRef.current = inviteHostLang;
+                  }
                   void joinCall(joinCode);
                 }}
               />
@@ -1679,6 +2307,11 @@ export default function Home() {
           </div>
           <div className="spinner-border text-success mb-2" role="status" aria-label="Waiting" />
           <p className="fw-semibold">Waiting for the other person…</p>
+          {reconnecting && (
+            <p className="text-warning fw-semibold" data-testid="reconnecting-note">
+              Connection wobbled — reconnecting…
+            </p>
+          )}
           <p className="text-muted small">
             They open the link, tap their language, and join. Your language:{" "}
             <strong>{LANG_NAME[myLang]}</strong>.
@@ -1719,6 +2352,12 @@ export default function Home() {
             Heard them: {heardAny ? "yes" : "no"} • Translation spoke: {spokeAny ? "yes" : "no"} • Audio:{" "}
             {audioLocked ? "locked — tap the screen" : "unlocked"}
           </div>
+
+          {reconnecting && (
+            <div className="alert alert-warning" role="status" data-testid="reconnecting-note">
+              Connection wobbled — reconnecting… The call stays up while we retry.
+            </div>
+          )}
 
           <div className="card mb-3">
             <div className="card-body text-center">
@@ -1773,7 +2412,7 @@ export default function Home() {
             </div>
           )}
 
-          {audioStuck && (
+          {audioStuck && !reconnecting && (
             <div className="alert alert-danger" role="alert" data-testid="audio-failed-note">
               The audio couldn&apos;t connect — the network blocked the call. Try again, ideally on
               Wi-Fi.
