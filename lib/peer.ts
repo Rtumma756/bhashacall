@@ -58,10 +58,12 @@ export function isValidRoomCode(code: string): boolean {
 /**
  * ICE servers for the media connection. STUN alone cannot build a
  * media path on mobile data / carrier-grade NAT / symmetric NAT — the
- * call joins (signaling works) but no voice ever flows. The free
- * public OpenRelay TURN (openrelay.metered.ca, public demo
- * credentials) relays the media when a direct peer-to-peer path
- * cannot be built. No paid service, no key of ours.
+ * call joins (signaling works) but no voice ever flows. So the media
+ * path uses free public TURN relays: OpenRelay first (metered.ca's
+ * public demo relay), then bistri and AnyFirewall as fallbacks — all
+ * public demo credentials, best-effort, no signup, no key of ours.
+ * If none of the relays is reachable from a phone's network, the
+ * diagnostics line on the call screen says so (see getIcePairInfo).
  */
 export const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
@@ -82,7 +84,91 @@ export const ICE_SERVERS: RTCIceServer[] = [
     username: "openrelayproject",
     credential: "openrelayproject",
   },
+  {
+    urls: "turn:turn.bistri.com:80",
+    username: "homeo",
+    credential: "homeo",
+  },
+  {
+    urls: "turn:turn.bistri.com:80?transport=tcp",
+    username: "homeo",
+    credential: "homeo",
+  },
+  {
+    urls: "turn:turn.anyfirewall.com:443?transport=tcp",
+    username: "webrtc",
+    credential: "webrtc",
+  },
 ];
+
+/**
+ * How the media is actually flowing, read from the live
+ * RTCPeerConnection stats — so the call screen can say in plain
+ * words whether the audio is direct, via the internet (STUN), or via
+ * a relay (TURN), and whether a relay was even reachable.
+ */
+export interface IcePairInfo {
+  /** "direct" (host-host) | "srflx" (STUN) | "relay" (TURN) | null (no pair selected yet) */
+  kind: "direct" | "srflx" | "relay" | null;
+  protocol: string | null;
+  /** True when a relay (TURN) candidate was gathered at all — i.e.
+   * a TURN allocation succeeded and a relay path exists. */
+  relayAvailable: boolean;
+}
+
+type PairStat = {
+  state?: string;
+  nominated?: boolean;
+  localCandidateId?: string;
+  remoteCandidateId?: string;
+  protocol?: string;
+};
+
+export async function getIcePairInfo(
+  pc: RTCPeerConnection | null | undefined,
+): Promise<IcePairInfo> {
+  const none: IcePairInfo = { kind: null, protocol: null, relayAvailable: false };
+  if (!pc) return none;
+  let report: RTCStatsReport;
+  try {
+    report = await pc.getStats();
+  } catch {
+    return none;
+  }
+  let relayAvailable = false;
+  const candTypes = new Map<string, string>();
+  report.forEach((stat) => {
+    const s = stat as unknown as { type?: string; id?: string; candidateType?: string };
+    if ((s.type === "local-candidate" || s.type === "remote-candidate") && s.id && s.candidateType) {
+      candTypes.set(s.id, s.candidateType);
+      // Either side having a relay allocation means a relay path
+      // exists — the peer's allocation can carry the media even when
+      // this side's own allocation failed.
+      if (s.candidateType === "relay") relayAvailable = true;
+    }
+  });
+  // Holder object (not a plain variable): TS does not track
+  // assignments to an outer variable made inside a forEach callback,
+  // so the selected pair is kept on an object property instead.
+  const pairHolder: { current: PairStat | null } = { current: null };
+  report.forEach((stat) => {
+    const s = stat as unknown as PairStat & { type?: string };
+    if (s.type !== "candidate-pair") return;
+    if (s.state === "succeeded") pairHolder.current = s;
+    else if (!pairHolder.current && s.nominated) pairHolder.current = s;
+  });
+  const pair = pairHolder.current;
+  if (!pair) return { kind: null, protocol: null, relayAvailable };
+  const localType = pair.localCandidateId ? candTypes.get(pair.localCandidateId) : undefined;
+  const remoteType = pair.remoteCandidateId ? candTypes.get(pair.remoteCandidateId) : undefined;
+  const kind =
+    localType === "relay" || remoteType === "relay"
+      ? "relay"
+      : localType === "srflx" || remoteType === "srflx"
+        ? "srflx"
+        : "direct";
+  return { kind, protocol: pair.protocol ?? null, relayAvailable };
+}
 
 export function createPeer(id: string, config: PeerConfig = DEFAULT_PEER_CONFIG): Peer {
   return new Peer(id, {

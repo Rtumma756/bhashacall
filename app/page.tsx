@@ -7,6 +7,7 @@ import {
   LANG_NAME,
   ICE_SERVERS,
   createPeer,
+  getIcePairInfo,
   getPeerConfig,
   hostPeerId,
   isByeMessage,
@@ -15,6 +16,7 @@ import {
   makeJoinerId,
   makeRoomCode,
   type DataConnection,
+  type IcePairInfo,
   type Lang,
   type MediaConnection,
   type PeerConfig,
@@ -98,6 +100,24 @@ export default function Home() {
   const [remoteIsFake, setRemoteIsFake] = useState(false);
   const [mediaIce, setMediaIce] = useState<string | null>(null);
   const [openStep, setOpenStep] = useState(1);
+  // Silence auto-fallback: the call is connected but the translation
+  // has produced no audio for a while — hear the other person raw
+  // instead of sitting on "Listening…" in silence.
+  const [rawFallback, setRawFallback] = useState(false);
+  // The hidden <audio> element's play() was rejected (iOS autoplay
+  // policy) — offer a tap-to-hear button instead of silent failure.
+  const [remoteAudioBlocked, setRemoteAudioBlocked] = useState(false);
+  // The shared AudioContext is still suspended (iOS lock not lifted).
+  const [audioLocked, setAudioLocked] = useState(false);
+  // Remote sound actually arriving? Measured by an AnalyserNode on
+  // the remote stream (null = not measured yet).
+  const [remoteSound, setRemoteSound] = useState<boolean | null>(null);
+  // Capture vs playback, for diagnostics: did any heard text arrive
+  // (capture alive) and did the model ever speak (playback has data)?
+  const [heardAny, setHeardAny] = useState(false);
+  const [spokeAny, setSpokeAny] = useState(false);
+  // How the media is actually flowing (direct / STUN / TURN relay).
+  const [icePair, setIcePair] = useState<IcePairInfo | null>(null);
 
   const peerRef = useRef<Peer | null>(null);
   const peerConfigRef = useRef<PeerConfig | null>(null);
@@ -105,16 +125,35 @@ export default function Home() {
   const remoteStreamRef = useRef<MediaStream | null>(null);
   // Raw-audio fallback element (hidden <audio> in the JSX below).
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
-  // Gesture-time AudioContext unlock for iOS Safari (see unlockAudio).
-  const audioUnlockRef = useRef<AudioContext | null>(null);
+  // ONE AudioContext for the whole call, created during the Create /
+  // Join tap gesture and reused by the translation session for capture
+  // AND playback. A second context created later, outside any gesture,
+  // starts suspended on iOS — capture receives no frames and scheduled
+  // playback buffers never sound, while the UI still says
+  // "Translating • Live".
+  const sharedAudioCtxRef = useRef<AudioContext | null>(null);
   // True once a remote stream has ever arrived in this call.
   const everConnectedRef = useRef(false);
   // True when the far side sent a graceful bye over the data channel.
   const byeReceivedRef = useRef(false);
   const mediaConnRef = useRef<MediaConnection | null>(null);
+  const mediaPcRef = useRef<RTCPeerConnection | null>(null);
   const dataConnRef = useRef<DataConnection | null>(null);
   const liveRef = useRef<CallLiveSession | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Silence-fallback clock: when the call connected, and when the
+  // translation last spoke.
+  const connectedAtRef = useRef(0);
+  const lastSpokeAtRef = useRef(0);
+  const rawFallbackRef = useRef(false);
+  // Remote-sound analyser (level meter on the remote stream).
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const analyserSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  // Peak-hold for the sound meter: speech (and the test tone) pulses,
+  // and a single 10 ms sample can land in a gap — remember the last
+  // loud sample for 3 s instead of flickering "No sound arriving".
+  const lastSoundAtRef = useRef(0);
+  const diagTickRef = useRef(0);
   const screenRef = useRef<Screen>("home");
   const myLangRef = useRef<Lang>("te");
   const peerLangRef = useRef<Lang | null>(null);
@@ -128,6 +167,7 @@ export default function Home() {
   callStateRef.current = callState;
   liveStateRef.current = liveState;
   liveFailedRef.current = liveFailed;
+  rawFallbackRef.current = rawFallback;
 
   // Deep link: ?room=XXXXXX prefills the join code.
   useEffect(() => {
@@ -160,6 +200,14 @@ export default function Home() {
       elapsed,
       error,
       iceServers: ICE_SERVERS,
+      rawFallback,
+      remoteAudioBlocked,
+      audioLocked,
+      remoteSound,
+      heardAny,
+      spokeAny,
+      icePair,
+      audioCtxState: sharedAudioCtxRef.current?.state ?? null,
     };
   });
 
@@ -179,21 +227,43 @@ export default function Home() {
   }, [stopTimer]);
 
   /**
+   * Play the hidden remote <audio> element. play() can reject on iOS
+   * (autoplay policy) — never swallow that silently: flag it so the
+   * call screen offers a "Tap to hear them" button that retries from
+   * a tap gesture.
+   */
+  const tryPlayRemoteAudio = useCallback(() => {
+    const el = remoteAudioRef.current;
+    if (!el || !el.srcObject) return;
+    let p: Promise<void> | undefined;
+    try {
+      p = el.play();
+    } catch {
+      setRemoteAudioBlocked(true);
+      return;
+    }
+    if (p) {
+      p.then(() => setRemoteAudioBlocked(false)).catch(() => setRemoteAudioBlocked(true));
+    }
+  }, []);
+
+  /**
    * Raw-audio fallback: the remote stream is also attached to a hidden
-   * <audio> element (see onRemoteStream). While translation is live the
-   * raw audio is muted — otherwise the user hears the original AND the
-   * translation, and the speaker echo trips the mic gate. Whenever
-   * translation has failed, paused, or never started, the raw audio is
-   * unmuted so the call still works as a plain call.
+   * <audio> element (see onRemoteStream). BASE CALL FIRST: the raw
+   * voice is audible whenever the model is NOT speaking — from the
+   * moment the call connects, whether or not translation ever starts.
+   * It mutes only while the translation is actively speaking, so the
+   * user never hears the original AND the translation at once. If
+   * translation fails, raw is never muted. (Muting through the whole
+   * "listening" state was the round-2 bug: a session stuck on
+   * "listening" with no audio kept the raw call muted forever.)
    */
   const syncRemoteAudioMute = useCallback(() => {
     const el = remoteAudioRef.current;
     if (!el) return;
-    const translationLive =
-      liveFailedRef.current === null &&
-      (liveStateRef.current === "listening" || liveStateRef.current === "speaking");
-    el.muted = translationLive;
-  }, []);
+    el.muted = liveFailedRef.current === null && liveStateRef.current === "speaking";
+    if (!el.muted) tryPlayRemoteAudio();
+  }, [tryPlayRemoteAudio]);
 
   // Keep the raw-audio mute in step with the translation state.
   useEffect(() => {
@@ -202,9 +272,11 @@ export default function Home() {
 
   /**
    * iOS Safari locks audio until a user gesture resumes an
-   * AudioContext. Create + resume one inside the Create/Join tap (a
-   * gesture) so the page's audio stays unlocked for the call — both
-   * the translation playback and the raw-audio element need it.
+   * AudioContext. Create + resume ONE context inside the Create/Join
+   * tap (a gesture) and keep it for the whole call — the translation
+   * session reuses it for capture and playback. Verify it is actually
+   * "running" afterwards: on iOS resume() can silently fail, and a
+   * suspended context means no capture frames and no playback sound.
    */
   const unlockAudio = useCallback(() => {
     try {
@@ -212,15 +284,81 @@ export default function Home() {
         window.AudioContext ??
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AC) return;
-      const ctx = audioUnlockRef.current ?? new AC();
-      audioUnlockRef.current = ctx;
+      const ctx = sharedAudioCtxRef.current ?? new AC();
+      sharedAudioCtxRef.current = ctx;
       if (ctx.state === "suspended") {
-        void ctx.resume().catch(() => undefined);
+        void ctx
+          .resume()
+          .then(() => setAudioLocked(ctx.state !== "running"))
+          .catch(() => setAudioLocked(true));
+      } else {
+        setAudioLocked(ctx.state !== "running");
       }
     } catch {
-      /* audio unlock is best-effort */
+      setAudioLocked(true);
     }
   }, []);
+
+  // Retry the audio unlock from any tap on the call screen — the
+  // user's tap IS a gesture, so it can lift an iOS audio lock that
+  // the Create/Join tap failed to lift.
+  const retryAudioOnTap = useCallback(() => {
+    if (sharedAudioCtxRef.current?.state === "suspended") unlockAudio();
+    if (remoteAudioBlocked) tryPlayRemoteAudio();
+  }, [remoteAudioBlocked, tryPlayRemoteAudio, unlockAudio]);
+
+  /**
+   * Diagnostics tick (1 s while on a connected call): remote-sound
+   * level, the ICE pair the audio is actually using, the audio-lock
+   * state, and the silence note — if the translation has produced no
+   * audio for a while, the screen says so ("Hearing them directly —
+   * translation is quiet right now"). The raw voice itself is audible
+   * whenever the model is not speaking (see syncRemoteAudioMute), so
+   * this tick only drives the note, never the mute. (Test hook: set
+   * window.__BHASHACALL_TEST__.silenceMs to shorten the threshold;
+   * production default is 10 s.)
+   */
+  useEffect(() => {
+    if (screen !== "calling" || callState !== "connected") return;
+    lastSoundAtRef.current = 0;
+    const id = setInterval(() => {
+      const ctx = sharedAudioCtxRef.current;
+      if (ctx) setAudioLocked(ctx.state !== "running");
+      if (analyserRef.current) {
+        const arr = new Float32Array(analyserRef.current.fftSize);
+        analyserRef.current.getFloatTimeDomainData(arr);
+        let sum = 0;
+        for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
+        if (Math.sqrt(sum / arr.length) > 0.01) lastSoundAtRef.current = Date.now();
+        setRemoteSound(Date.now() - lastSoundAtRef.current < 3000);
+      }
+      diagTickRef.current += 1;
+      if (diagTickRef.current % 2 === 0) {
+        void getIcePairInfo(mediaPcRef.current)
+          .then((info) => setIcePair(info))
+          .catch(() => undefined);
+      }
+      if (
+        !liveFailedRef.current &&
+        liveStateRef.current !== "speaking" &&
+        remoteStreamRef.current &&
+        !rawFallbackRef.current
+      ) {
+        const silenceMs =
+          (window as unknown as { __BHASHACALL_TEST__?: { silenceMs?: number } })
+            .__BHASHACALL_TEST__?.silenceMs ?? 10000;
+        const since = Date.now() - Math.max(lastSpokeAtRef.current, connectedAtRef.current);
+        if (since > silenceMs) setRawFallback(true);
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [screen, callState]);
+
+  // The moment the translation speaks again, the raw fallback ends —
+  // the user goes back to hearing the translation only.
+  useEffect(() => {
+    if (liveState === "speaking" && rawFallbackRef.current) setRawFallback(false);
+  }, [liveState]);
 
   const endLive = useCallback(() => {
     if (liveRef.current) {
@@ -244,10 +382,30 @@ export default function Home() {
         return { error: mapTokenError(r.error) };
       },
       systemInstruction: buildInstruction(from, to),
+      // The gesture-created AudioContext — the session reuses it for
+      // capture and playback (see unlockAudio). Never let the session
+      // create a second context later: on iOS it would stay suspended
+      // and the call would be silent while the pill says live.
+      audioCtx: sharedAudioCtxRef.current ?? undefined,
       callbacks: {
-        onState: (s) => setLiveState(s),
-        onHeardText: (text) => setHeardCaption(text),
-        onTranslatedText: (text) => setTranslatedCaption(text),
+        onState: (s) => {
+          if (s === "speaking") {
+            lastSpokeAtRef.current = Date.now();
+            setSpokeAny(true);
+          }
+          setLiveState(s);
+        },
+        onHeardText: (text) => {
+          if (text.trim()) setHeardAny(true);
+          setHeardCaption(text);
+        },
+        onTranslatedText: (text) => {
+          if (text.trim()) {
+            lastSpokeAtRef.current = Date.now();
+            setSpokeAny(true);
+          }
+          setTranslatedCaption(text);
+        },
         onFailure: (kind) => {
           setLiveFailed(kind);
           setLiveState("ended");
@@ -268,6 +426,11 @@ export default function Home() {
     }
     setLiveFailed(null);
     setLiveState("connecting");
+    // Re-arm the silence clock for the fresh session.
+    setRawFallback(false);
+    setSpokeAny(false);
+    lastSpokeAtRef.current = 0;
+    connectedAtRef.current = Date.now();
     maybeStartTranslator();
   }, [maybeStartTranslator]);
 
@@ -297,6 +460,12 @@ export default function Home() {
       remoteStreamRef.current = stream;
       setRemoteIsFake(isFake);
       everConnectedRef.current = true;
+      // Arm the silence-fallback clock for this call.
+      connectedAtRef.current = Date.now();
+      lastSpokeAtRef.current = 0;
+      setRawFallback(false);
+      setHeardAny(false);
+      setSpokeAny(false);
       // Raw-audio fallback: attach the remote stream to the hidden
       // <audio> element so the call still carries voice when
       // translation is down. (The only sound before this was the
@@ -306,7 +475,23 @@ export default function Home() {
       if (audioEl) {
         audioEl.srcObject = stream;
         syncRemoteAudioMute();
-        void audioEl.play().catch(() => undefined);
+        tryPlayRemoteAudio();
+      }
+      // Remote-sound level meter for the diagnostics line: an
+      // AnalyserNode on the remote stream, driven by the shared
+      // gesture-created AudioContext.
+      const ctx = sharedAudioCtxRef.current;
+      if (ctx) {
+        try {
+          const src = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 512;
+          src.connect(analyser);
+          analyserSourceRef.current = src;
+          analyserRef.current = analyser;
+        } catch {
+          /* level meter is diagnostics only */
+        }
       }
       // Hangup detection that needs no signaling and no data channel:
       // when the other side closes its peer connection, our inbound
@@ -329,7 +514,7 @@ export default function Home() {
     // out of the deps: it is defined below this callback (TDZ at
     // render time) and is stable — its own deps never change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [maybeStartTranslator, startTimer, syncRemoteAudioMute],
+    [maybeStartTranslator, startTimer, syncRemoteAudioMute, tryPlayRemoteAudio],
   );
 
   /**
@@ -350,6 +535,7 @@ export default function Home() {
       // never overwrite PeerJS's own oniceconnectionstatechange).
       const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
       if (pc) {
+        mediaPcRef.current = pc;
         const trackIce = () => setMediaIce(pc.iceConnectionState);
         pc.addEventListener("iceconnectionstatechange", trackIce);
         trackIce();
@@ -582,9 +768,28 @@ export default function Home() {
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = null;
     }
-    if (audioUnlockRef.current) {
-      const ctx = audioUnlockRef.current;
-      audioUnlockRef.current = null;
+    if (analyserSourceRef.current) {
+      try {
+        analyserSourceRef.current.disconnect();
+      } catch {
+        /* ignore */
+      }
+      analyserSourceRef.current = null;
+    }
+    analyserRef.current = null;
+    mediaPcRef.current = null;
+    connectedAtRef.current = 0;
+    lastSpokeAtRef.current = 0;
+    setRawFallback(false);
+    setRemoteAudioBlocked(false);
+    setAudioLocked(false);
+    setRemoteSound(null);
+    setHeardAny(false);
+    setSpokeAny(false);
+    setIcePair(null);
+    if (sharedAudioCtxRef.current) {
+      const ctx = sharedAudioCtxRef.current;
+      sharedAudioCtxRef.current = null;
       void ctx.close().catch(() => undefined);
     }
     everConnectedRef.current = false;
@@ -830,12 +1035,45 @@ export default function Home() {
           ? { label: "Translation paused", cls: "bg-danger" }
           : { label: "Translation off", cls: "bg-secondary" };
 
+  // Diagnostics line (plain words, small text under the timer): how
+  // the call connected, how the audio is flowing, whether translation
+  // is producing, and whether remote sound is arriving — plus a
+  // second line separating capture-dead from playback-dead (did we
+  // hear them at all? did the model ever speak? is audio locked?).
+  // This is what the user reports back if the call still fails.
+  const mediaLabel =
+    callState === "connected"
+      ? "Call connected"
+      : everConnectedRef.current
+        ? "Call dropped"
+        : "Connecting audio…";
+  const audioLabel =
+    icePair?.kind === "relay"
+      ? "Audio: via relay"
+      : icePair?.kind === "srflx"
+        ? "Audio: via internet"
+        : icePair?.kind === "direct"
+          ? "Audio: direct"
+          : icePair && !icePair.relayAvailable
+            ? "Audio: still connecting… (no relay found)"
+            : "Audio: still connecting…";
+  const translationLabel = liveFailed
+    ? "Translation paused"
+    : liveState === "speaking"
+      ? "Translation speaking"
+      : liveState === "listening"
+        ? "Translation live"
+        : "Starting translation…";
+  const soundLabel =
+    remoteSound === null ? "Sound: …" : remoteSound ? "Hearing sound" : "No sound arriving";
+
   return (
     <main className="container py-3" style={{ maxWidth: 560 }}>
       {/* Raw-audio fallback (hidden): the remote stream is attached
-          here, so the call still carries voice when translation is
-          down. Muted while translation is live; unmuted whenever
-          translation has failed or never started. */}
+          here, so the call carries voice from the moment it connects.
+          Audible whenever the translation is not actively speaking;
+          muted only while the model speaks, so the user never hears
+          the original AND the translation at once. */}
       <audio
         ref={remoteAudioRef}
         data-testid="remote-audio"
@@ -1159,7 +1397,7 @@ export default function Home() {
       )}
 
       {screen === "calling" && (
-        <div>
+        <div onClick={retryAudioOnTap}>
           <div className="d-flex align-items-center justify-content-between mb-2">
             <span className={`badge fs-6 ${livePill.cls}`} data-testid="live-pill">
               {livePill.label}
@@ -1167,6 +1405,13 @@ export default function Home() {
             <span className="fw-bold fs-5" data-testid="timer">
               {formatElapsed(elapsed)}
             </span>
+          </div>
+
+          <div className="text-muted small mb-2" data-testid="call-diag">
+            {mediaLabel} • {audioLabel} • {translationLabel} • {soundLabel}
+            <br />
+            Heard them: {heardAny ? "yes" : "no"} • Translation spoke: {spokeAny ? "yes" : "no"} • Audio:{" "}
+            {audioLocked ? "locked — tap the screen" : "unlocked"}
           </div>
 
           <div className="card mb-3">
@@ -1218,6 +1463,28 @@ export default function Home() {
                 onClick={retryTranslation}
               >
                 Retry translation
+              </button>
+            </div>
+          )}
+
+          {rawFallback && !liveFailed && (
+            <div className="alert alert-info" role="note" data-testid="raw-fallback-note">
+              Hearing them directly — translation is quiet right now.
+            </div>
+          )}
+
+          {remoteAudioBlocked && (
+            <div className="d-grid mb-3">
+              <button
+                type="button"
+                data-testid="tap-to-hear-btn"
+                className="btn btn-warning btn-lg fw-bold"
+                onClick={() => {
+                  unlockAudio();
+                  tryPlayRemoteAudio();
+                }}
+              >
+                🔊 Tap to hear them
               </button>
             </div>
           )}

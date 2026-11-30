@@ -52,6 +52,10 @@ export const MIC_GATE_TAIL_MS = 250;
 /** A resumption held back because the model was speaking reconnects
  * no later than this after it fell due (server session cap). */
 export const RESUMPTION_GRACE_MS = 60_000;
+/** Token fetch + Live connect must reach "listening" within this —
+ * otherwise the session fails loudly instead of hanging on
+ * "Starting translation…" forever with no sound. */
+export const LIVE_CONNECT_TIMEOUT_MS = 15_000;
 
 export type CallLiveState = "connecting" | "listening" | "speaking" | "ended";
 export type CallLiveFailureKind =
@@ -97,6 +101,8 @@ interface TestHook {
   connect?: LiveTransport["connect"];
   /** Proactive-resumption override (tests only) — defaults to LIVE_MAX_SESSION_MS. */
   maxSessionMs?: number;
+  /** Connect-timeout override (tests only) — defaults to LIVE_CONNECT_TIMEOUT_MS. */
+  connectTimeoutMs?: number;
 }
 
 function getTestHook(): TestHook | null {
@@ -175,6 +181,16 @@ export interface CallLiveOptions {
   callbacks: CallLiveCallbacks;
   /** Proactive-resumption override (tests only) — defaults to LIVE_MAX_SESSION_MS. */
   maxSessionMs?: number;
+  /**
+   * AudioContext created during the Create/Join tap gesture (the page
+   * owns it). The session MUST reuse it — creating a second context
+   * seconds later, outside any gesture, leaves it suspended on iOS
+   * and both capture and playback go silent. When absent, the session
+   * creates (and owns) its own context as before.
+   */
+  audioCtx?: AudioContext;
+  /** Connect-timeout override (tests only) — defaults to LIVE_CONNECT_TIMEOUT_MS. */
+  connectTimeoutMs?: number;
 }
 
 export class CallLiveSession {
@@ -202,6 +218,12 @@ export class CallLiveSession {
   private resumptionPending = false;
   private resumptionDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPlaybackStopReason: "interrupt" | null = null;
+  /** False when the AudioContext was handed in (page-owned) — the
+   * session must never close a context it does not own. */
+  private ownsAudioCtx = true;
+  /** Connect watchdog: token fetch + Live connect must reach
+   * "listening" before this fires, or the session fails loudly. */
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: CallLiveOptions) {
     this.opts = opts;
@@ -210,6 +232,8 @@ export class CallLiveSession {
   private setState(s: CallLiveState) {
     if (this.state === s) return;
     this.state = s;
+    // The session is live — the connect watchdog has done its job.
+    if (s === "listening") this.clearConnectTimeout();
     this.opts.callbacks.onState(s);
     this.debug();
   }
@@ -224,7 +248,29 @@ export class CallLiveSession {
       hasResumptionHandle: this.resumptionHandle !== null,
       gated: !this.inputSendAllowed(),
       resumptionPending: this.resumptionPending,
+      ctxState: this.audioCtx?.state ?? null,
     };
+  }
+
+  /** Arm the connect watchdog: if the session has not reached
+   * "listening" within the timeout, fail loudly instead of hanging
+   * on "Starting translation…" forever with no sound. */
+  private armConnectTimeout() {
+    this.clearConnectTimeout();
+    const hook = getTestHook();
+    const ms = this.opts.connectTimeoutMs ?? hook?.connectTimeoutMs ?? LIVE_CONNECT_TIMEOUT_MS;
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null;
+      if (this.ended) return;
+      if (this.state === "connecting") this.fail("unavailable");
+    }, ms);
+  }
+
+  private clearConnectTimeout() {
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
   }
 
   /** May remote audio flow to the server right now? Closed while the
@@ -262,6 +308,34 @@ export class CallLiveSession {
       this.fail("unsupported");
       return;
     }
+    // Resolve the AudioContext FIRST, from the gesture-created one the
+    // page hands in. Creating a second context here, seconds after
+    // the tap, leaves it suspended on iOS — capture receives no
+    // frames and scheduled playback buffers never sound, while the UI
+    // still says "Translating • Live". A closed handed-in context
+    // (torn down by an earlier call) falls back to a fresh one.
+    const AC =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AC) {
+      this.fail("unsupported");
+      return;
+    }
+    const shared = this.opts.audioCtx;
+    if (shared && shared.state !== "closed") {
+      this.audioCtx = shared;
+      this.ownsAudioCtx = false;
+    } else {
+      this.audioCtx = new AC();
+      this.ownsAudioCtx = true;
+    }
+    if (this.audioCtx.state === "suspended") {
+      try {
+        await this.audioCtx.resume();
+      } catch {
+        /* resume on next gesture; diagnostics show the lock */
+      }
+    }
     const tokenResult = await this.opts.fetchToken();
     if (this.ended) return;
     if (!tokenResult.token) {
@@ -292,6 +366,7 @@ export class CallLiveSession {
   }
 
   private async connectLive(token: string, resumptionHandle: string | null): Promise<void> {
+    this.armConnectTimeout();
     const config: Record<string, unknown> = {
       responseModalities: [Modality.AUDIO],
       systemInstruction: this.opts.systemInstruction,
@@ -413,6 +488,10 @@ export class CallLiveSession {
       clearTimeout(this.resumptionDeadlineTimer);
       this.resumptionDeadlineTimer = null;
     }
+    // Back to "connecting" — the watchdog applies to the reconnect
+    // too, so a hung reconnect fails loudly instead of leaving the
+    // UI on "Translating • Live" with no sound.
+    this.setState("connecting");
     this.closeSessionOnly();
     this.stopPlayback();
     const tokenResult = await this.opts.fetchToken();
@@ -476,19 +555,19 @@ export class CallLiveSession {
     }, RESUMPTION_GRACE_MS);
   }
 
-  /** Capture the REMOTE stream (never the local mic) into 16 kHz PCM. */
+  /** Capture the REMOTE stream (never the local mic) into 16 kHz PCM.
+   * Uses the session's AudioContext — the gesture-created one handed
+   * in by the page, or the one start() created. Never creates a
+   * second context here: on iOS it would start suspended and the
+   * capture worklet would receive no frames at all. */
   private async startCapture(): Promise<void> {
     const stream = this.inputStream;
     if (!stream) return;
-    const AC =
-      window.AudioContext ??
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AC) {
+    const ctx = this.audioCtx;
+    if (!ctx) {
       this.fail("unsupported");
       return;
     }
-    const ctx = new AC();
-    this.audioCtx = ctx;
     if (ctx.state === "suspended") {
       try {
         await ctx.resume();
@@ -662,6 +741,7 @@ export class CallLiveSession {
       return;
     }
     this.ended = true;
+    this.clearConnectTimeout();
     if (this.maxSessionTimer) {
       clearTimeout(this.maxSessionTimer);
       this.maxSessionTimer = null;
@@ -687,7 +767,10 @@ export class CallLiveSession {
     if (this.audioCtx) {
       const ctx = this.audioCtx;
       this.audioCtx = null;
-      void ctx.close().catch(() => undefined);
+      // A page-owned (gesture-created) context outlives the session —
+      // the page closes it on teardown. Only close one this session
+      // created itself.
+      if (this.ownsAudioCtx) void ctx.close().catch(() => undefined);
     }
     this.setState("ended");
   }
