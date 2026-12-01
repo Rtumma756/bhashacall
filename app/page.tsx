@@ -431,6 +431,39 @@ export default function Home() {
   // Remote sound actually arriving? Measured by an AnalyserNode on
   // the remote stream (null = not measured yet).
   const [remoteSound, setRemoteSound] = useState<boolean | null>(null);
+  // Media-path diagnostics, third line under the timer (round 10):
+  // which side of the call is silent — my mic, the RTP flow, the
+  // remote track, or the playback element. Each token names one
+  // failure point, so the next two-phone test settles it without
+  // guessing. mic: "live" (level present) / "silent" (track live
+  // and enabled but no level) / "off" (no live enabled track) /
+  // "—" (meter unavailable). rtpDelta: inbound RTP bytes grown
+  // since the last 2 s poll — +0 for 10 s while connected means
+  // the pair is stalled, not flowing (the round-7 "Call connected"
+  // latch hid this).
+  type MediaDiag = {
+    mic: "live" | "silent" | "off" | "—";
+    rtpBytes: number;
+    rtpDelta: number;
+    rtpStalled: boolean;
+    rxTrack: "live" | "muted" | "ended" | "none";
+    play: "playing" | "paused" | "none";
+    playMuted: boolean;
+    // Raw local-mic level (not rendered on the line) — exposed in
+    // __BHASHACALL__ so a test can tell a dead meter from a quiet
+    // room.
+    localRms: number;
+  };
+  const [mediaDiag, setMediaDiag] = useState<MediaDiag>({
+    mic: "—",
+    rtpBytes: 0,
+    rtpDelta: 0,
+    rtpStalled: false,
+    rxTrack: "none",
+    play: "none",
+    playMuted: false,
+    localRms: 0,
+  });
   // Capture vs playback, for diagnostics: did any heard text arrive
   // (capture alive) and did the model ever speak (playback has data)?
   const [heardAny, setHeardAny] = useState(false);
@@ -649,6 +682,27 @@ export default function Home() {
   // acceptance (handleIncomingCall) reads the ref.
   const [mediaFlowing, setMediaFlowing] = useState(false);
   const mediaFlowingRef = useRef(false);
+  // RTP growth tracking (round 10): the round-7 mediaFlowing latch
+  // stays true forever once any bytes arrive, so a pair that stops
+  // carrying media still reads as flowing — and the host's dead-
+  // retry acceptance (which reads the latch) then closes the live
+  // retry as a "third caller" while the host hears nothing (the
+  // Nov 30 4:37 p.m. pattern). Bytes grown since the last poll and
+  // when they last grew at all: no growth for 10 s while connected
+  // is a stalled pair.
+  const prevRemoteBytesRef = useRef(0);
+  const rtpDeltaRef = useRef(0);
+  const lastRemoteBytesGrowthAtRef = useRef(0);
+  const rtpStalledRef = useRef(false);
+  // Audio-element kick (round 10, WebKit bug 198545): iOS Safari
+  // sometimes wedges remote-audio playback — the track is live,
+  // RTP flows, the element reports playing, yet nothing sounds.
+  // The documented workaround is .pause() then .play() (a plain
+  // .play() does nothing once wedged). Bounded: only while no
+  // sound has ever been heard, at most once per 10 s, max 3 kicks.
+  const lastAudioKickAtRef = useRef(0);
+  const audioKickCountRef = useRef(0);
+  const [audioKicks, setAudioKicks] = useState(0);
   // ICE-flap recovery (round 5): the call is wobbling and we are
   // trying to bring it back — the screen stays up, the timer keeps
   // running, and the call only ends if the grace runs out.
@@ -700,6 +754,12 @@ export default function Home() {
   // and a single 10 ms sample can land in a gap — remember the last
   // loud sample for 3 s instead of flickering "No sound arriving".
   const lastSoundAtRef = useRef(0);
+  const lastLocalSoundAtRef = useRef(0);
+  // Same peak-hold for the LOCAL mic meter (round 10): the VM's
+  // fake mic tone beeps with gaps, and real speech has pauses —
+  // without it the "Mic:" token flickers live/silent sample to
+  // sample. The meter reads "live" while a loud sample landed
+  // within the last 3 s.
   // True once the sound meter has ever detected remote audio in this
   // call. The "Hearing them directly" note only makes sense once
   // there was something to hear — when ICE never connects and no
@@ -874,6 +934,12 @@ export default function Home() {
       // current pc? The suite asserts the "connected" card stays
       // honest (waiting for audio) while this is false.
       mediaFlowing,
+      // Round 10 — media-path diagnostics: which side is silent
+      // (local mic / RTP flow / remote track / playback element),
+      // the RTP stall flag, and how many element kicks fired.
+      mediaDiag,
+      rtpStalled: rtpStalledRef.current,
+      audioKicks,
       // Translation mode for this phone (Call only / Text only /
       // Translated only / Moderated). Default "call".
       voiceMode,
@@ -1023,6 +1089,63 @@ export default function Home() {
   }, []);
 
   /**
+   * Audio-element kick (round 10): the WebKit 198545 workaround —
+   * when iOS Safari wedges remote playback (track live, RTP
+   * flowing, element "playing", no sound), a plain play() does
+   * nothing; pause() then play() re-primes the element. Only used
+   * when the call is up and no sound has ever been heard, bounded
+   * by the diagnostics tick (max 3 kicks per call, ≥10 s apart),
+   * and from a real tap (retryAudioOnTap) when playback was
+   * blocked. Never pauses an element with no stream attached.
+   */
+  const kickRemoteAudio = useCallback(() => {
+    const el = remoteAudioRef.current;
+    if (!el || !el.srcObject) return;
+    try {
+      el.pause();
+    } catch {
+      /* already paused — play() below still re-primes */
+    }
+    let p: Promise<void> | undefined;
+    try {
+      p = el.play();
+    } catch {
+      setRemoteAudioBlocked(true);
+      return;
+    }
+    if (p) {
+      p.then(() => setRemoteAudioBlocked(false)).catch(() => setRemoteAudioBlocked(true));
+    }
+    audioKickCountRef.current += 1;
+    setAudioKicks(audioKickCountRef.current);
+    lastAudioKickAtRef.current = Date.now();
+  }, []);
+
+  /**
+   * Lazy local-mic level meter, shared by the Moderated floor tick
+   * and the diagnostics tick (round 10: the mic level is part of
+   * the media diagnostics in every mode, not just Moderated).
+   * Deliberately NOT connected to the destination — the local mic
+   * must never play back to the speaker; the analyser still pulls
+   * levels from the live source.
+   */
+  const ensureLocalAnalyser = useCallback(() => {
+    if (localAnalyserRef.current) return;
+    if (!localStreamRef.current || !sharedAudioCtxRef.current) return;
+    try {
+      const ctx = sharedAudioCtxRef.current;
+      const src = ctx.createMediaStreamSource(localStreamRef.current);
+      const an = ctx.createAnalyser();
+      an.fftSize = 2048;
+      src.connect(an);
+      localAnalyserRef.current = an;
+      localAnalyserSourceRef.current = src;
+    } catch {
+      /* analyser unavailable — the meter reads "—" */
+    }
+  }, []);
+
+  /**
    * Raw-audio ducking (round 4): the raw voice NEVER cuts out. While
    * the translation speaks it dips to a quiet bed under the
    * translation (so the translation is clearly heard on top); when
@@ -1150,8 +1273,11 @@ export default function Home() {
   // the Create/Join tap failed to lift.
   const retryAudioOnTap = useCallback(() => {
     if (sharedAudioCtxRef.current?.state === "suspended") unlockAudio();
-    if (remoteAudioBlocked) tryPlayRemoteAudio();
-  }, [remoteAudioBlocked, tryPlayRemoteAudio, unlockAudio]);
+    // A tap is a real gesture — the strongest re-prime for a
+    // wedged element (round 10, WebKit 198545): pause()+play(),
+    // not just play().
+    if (remoteAudioBlocked) kickRemoteAudio();
+  }, [remoteAudioBlocked, kickRemoteAudio, unlockAudio]);
 
   /**
    * Diagnostics tick (1 s while on a connected call): remote-sound
@@ -1167,6 +1293,7 @@ export default function Home() {
   useEffect(() => {
     if (screen !== "calling" || callState !== "connected") return;
     lastSoundAtRef.current = 0;
+    lastLocalSoundAtRef.current = 0;
     const id = setInterval(() => {
       const ctx = sharedAudioCtxRef.current;
       if (ctx) setAudioLocked(ctx.state !== "running");
@@ -1180,6 +1307,98 @@ export default function Home() {
           everHeardSoundRef.current = true;
         }
         setRemoteSound(Date.now() - lastSoundAtRef.current < 3000);
+      }
+      // Round 10 — media-path diagnostics (one short line) + the
+      // two self-heals. Local mic: live (level present) / silent
+      // (track live+enabled but no level) / off (no live enabled
+      // track) / — (meter unavailable). Remote track: live /
+      // muted / ended / none. Element: playing / paused / none
+      // (+muted when the element is muted). RTP delta: bytes grown
+      // since the last 2 s poll.
+      ensureLocalAnalyser();
+      const localTrack = localStreamRef.current?.getAudioTracks()[0];
+      let localRms = 0;
+      if (localAnalyserRef.current) {
+        const arr = new Float32Array(localAnalyserRef.current.fftSize);
+        localAnalyserRef.current.getFloatTimeDomainData(arr);
+        let sum = 0;
+        for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
+        localRms = Math.sqrt(sum / arr.length);
+      }
+      // Local-mic threshold is LOWER than the remote meter's 0.01:
+      // the track is also sent through the PeerConnection, whose
+      // noise suppression progressively kills a steady tone — the
+      // VM's fake tone decays from ~0.3 to a ~0.007 plateau (the
+      // remote meter reads the peer's stream, which is not
+      // suppressed the same way). Speech is 0.05+ and digital
+      // silence is ~0.000, so 0.003 separates "capturing" from
+      // "capturing nothing" on both.
+      if (localRms > 0.003) lastLocalSoundAtRef.current = Date.now();
+      const mic: MediaDiag["mic"] =
+        !localTrack || localTrack.readyState !== "live" || !localTrack.enabled
+          ? "off"
+          : !localAnalyserRef.current
+            ? "—"
+            : Date.now() - lastLocalSoundAtRef.current < 3000
+              ? "live"
+              : "silent";
+      const remoteTrack = remoteStreamRef.current?.getAudioTracks()[0];
+      const rxTrack: MediaDiag["rxTrack"] = !remoteTrack
+        ? "none"
+        : remoteTrack.readyState === "ended"
+          ? "ended"
+          : remoteTrack.muted
+            ? "muted"
+            : "live";
+      const el = remoteAudioRef.current;
+      const play: MediaDiag["play"] =
+        !el || !el.srcObject ? "none" : el.paused ? "paused" : "playing";
+      const rtpBytes = icePairRef.current?.remoteBytesReceived ?? 0;
+      // A stalled pair still shows the old "Call connected" label
+      // (the latch), but the diagnostics line says +0 · stalled,
+      // and the dead-retry check treats it as dead.
+      const stalled =
+        callStateRef.current === "connected" &&
+        icePairRef.current !== null &&
+        rtpBytes > 0 &&
+        Date.now() - lastRemoteBytesGrowthAtRef.current > 10000;
+      rtpStalledRef.current = stalled;
+      setMediaDiag({
+        mic,
+        rtpBytes,
+        rtpDelta: rtpDeltaRef.current,
+        rtpStalled: stalled,
+        rxTrack,
+        play,
+        playMuted: el ? el.muted : false,
+        localRms: Math.round(localRms * 1000) / 1000,
+      });
+      // Self-heal 1 — a paused element with a stream attached is
+      // never intentional (nothing in the app pauses it; iOS
+      // backgrounding does). Re-play it at once; the blocked flag
+      // only rises if play() actually rejects.
+      if (el && el.srcObject && el.paused) tryPlayRemoteAudio();
+      // Self-heal 2 — the WebKit 198545 kick: connected, RTP
+      // flowing, raw audible in this mode, but no sound has EVER
+      // been heard. The element claims to be playing while silent;
+      // pause()+play() re-primes it. Bounded: ≥10 s apart, max 3.
+      // (Test hook: audioKickMs shortens the first-kick delay;
+      // production default is 5 s.)
+      const kickMs =
+        (window as unknown as { __BHASHACALL_TEST__?: { audioKickMs?: number } })
+          .__BHASHACALL_TEST__?.audioKickMs ?? 5000;
+      if (
+        el &&
+        el.srcObject &&
+        !el.paused &&
+        (voiceModeRef.current === "call" || voiceModeRef.current === "text") &&
+        !everHeardSoundRef.current &&
+        connectedAtRef.current > 0 &&
+        Date.now() - connectedAtRef.current > kickMs &&
+        Date.now() - lastAudioKickAtRef.current > 10000 &&
+        audioKickCountRef.current < 3
+      ) {
+        kickRemoteAudio();
       }
       // Test-only: this VM's ICE never completes (0 RTP bytes), so
       // the meter can never fire here; the suite simulates "sound was
@@ -1199,11 +1418,19 @@ export default function Home() {
           .then((info) => {
             icePairRef.current = info;
             setIcePair(info);
+            // RTP growth (round 10): bytes are cumulative per pc.
+            // The delta since the last poll is what the diagnostics
+            // line shows; the last growth time is the stall signal.
+            // A stall after flow started is NOT just an ICE matter
+            // any more — the dead-retry check reads it (round 10).
+            const delta = Math.max(0, info.remoteBytesReceived - prevRemoteBytesRef.current);
+            prevRemoteBytesRef.current = info.remoteBytesReceived;
+            rtpDeltaRef.current = delta;
+            if (delta > 0) lastRemoteBytesGrowthAtRef.current = Date.now();
             // Latch media flow: once any RTP bytes arrive on this
-            // pc, media is flowing. Bytes are cumulative per pc, so
-            // a stall after flow started is an ICE/recovery matter,
-            // not a "never flowed" one — the latch is reset per
-            // connection in wireMediaConn and in teardown.
+            // pc, media is flowing. The latch is reset per
+            // connection in wireMediaConn and in teardown; the
+            // stall signal above is what ages it.
             if (info.remoteBytesReceived > 0 && !mediaFlowingRef.current) {
               mediaFlowingRef.current = true;
               setMediaFlowing(true);
@@ -1234,7 +1461,7 @@ export default function Home() {
       }
     }, 1000);
     return () => clearInterval(id);
-  }, [screen, callState]);
+  }, [screen, callState, ensureLocalAnalyser, tryPlayRemoteAudio, kickRemoteAudio]);
 
   // Moderated mode — the floor tick, and the REAL mic handover
   // (user, Nov 30). Every 200 ms while the call is connected and
@@ -1274,27 +1501,13 @@ export default function Home() {
       return Math.sqrt(sum / arr.length);
     };
     const id = setInterval(() => {
-      // Lazy local-mic meter: the remote one already exists as
-      // analyserRef for the sound meter. Deliberately NOT connected
-      // to the destination — the local mic must never play back to
-      // the speaker; the analyser still pulls levels from the live
-      // source. NOTE: while my mic is held (floor "theirs") the
-      // track is disabled, so this meter reads silence — by
-      // design: I cannot take the floor by speaking while I wait;
-      // the handover comes from the completed translation.
-      if (!localAnalyserRef.current && localStreamRef.current && sharedAudioCtxRef.current) {
-        try {
-          const ctx = sharedAudioCtxRef.current;
-          const src = ctx.createMediaStreamSource(localStreamRef.current);
-          const an = ctx.createAnalyser();
-          an.fftSize = 2048;
-          src.connect(an);
-          localAnalyserRef.current = an;
-          localAnalyserSourceRef.current = src;
-        } catch {
-          /* analyser unavailable — the test override still works */
-        }
-      }
+      // Lazy local-mic meter (shared helper — the diagnostics tick
+      // uses the same meter in every mode). NOTE: while my mic is
+      // held (floor "theirs") the track is disabled, so this meter
+      // reads silence — by design: I cannot take the floor by
+      // speaking while I wait; the handover comes from the
+      // completed translation.
+      ensureLocalAnalyser();
       // Test-only overrides: the VM's fake mic tone reads as
       // permanent speech and the fake remote oscillator likewise,
       // so deterministic floor tests drive the meters directly.
@@ -1407,7 +1620,7 @@ export default function Home() {
     }, 200);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [screen, callState, voiceMode]);
+  }, [screen, callState, voiceMode, ensureLocalAnalyser]);
 
   // The mic gate, kept in step with the floor and the mode (an
   // effect below re-runs it on every floor / mode / mute change):
@@ -1615,6 +1828,12 @@ export default function Home() {
       setRawFallback(false);
       setAudioStuck(false);
       everHeardSoundRef.current = false;
+      // A fresh stream restarts the RTP stall clock — the first
+      // poll has not run yet, so the pair is not stalled.
+      lastRemoteBytesGrowthAtRef.current = Date.now();
+      prevRemoteBytesRef.current = 0;
+      rtpDeltaRef.current = 0;
+      rtpStalledRef.current = false;
       setHeardAny(false);
       setSpokeAny(false);
       // Raw-audio fallback: attach the remote stream to the hidden
@@ -1712,6 +1931,11 @@ export default function Home() {
       // flow latch restarts at 0 bytes (round 7 follow-up).
       mediaFlowingRef.current = false;
       setMediaFlowing(false);
+      // Round 10: the RTP growth/stall trackers restart with the pc.
+      prevRemoteBytesRef.current = 0;
+      rtpDeltaRef.current = 0;
+      lastRemoteBytesGrowthAtRef.current = 0;
+      rtpStalledRef.current = false;
       // Track the media ICE state for diagnostics (addEventListener —
       // never overwrite PeerJS's own oniceconnectionstatechange).
       const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
@@ -1938,9 +2162,13 @@ export default function Home() {
       // here as a "third caller". A retry must replace a connection
       // that is carrying no media. Dead = no RTP bytes ever arrived
       // on the current pc, or the remote track ended, or ICE is
-      // disconnected/failed/closed. Host-only: on the joiner side
-      // an incoming call with no media yet is the host's return
-      // call (language handshake), which must still be closed.
+      // disconnected/failed/closed. Round 10: the latch alone is
+      // not enough — a first attempt can deliver a few bytes and
+      // then die, leaving the latch true on a dead pair — so no
+      // RTP growth for 10 s (rtpStalled) is dead too. Host-only: on
+      // the joiner side an incoming call with no media yet is the
+      // host's return call (language handshake), which must still
+      // be closed.
       // (In the first ~2 s of a healthy call no bytes have been
       // polled yet, so a second caller in that window also replaces
       // the first — acceptable: the first attempt had carried no
@@ -1948,6 +2176,7 @@ export default function Home() {
       // in a two-person call.)
       const remoteTrack = remoteStreamRef.current?.getAudioTracks()[0];
       const currentDead =
+        rtpStalledRef.current ||
         !mediaFlowingRef.current ||
         remoteTrack?.readyState === "ended" ||
         mediaIceRef.current === "disconnected" ||
@@ -2178,6 +2407,26 @@ export default function Home() {
     icePairRef.current = null;
     mediaFlowingRef.current = false;
     setMediaFlowing(false);
+    // Round 10: the RTP growth/stall trackers and the kick count
+    // die with the call; the diagnostics line resets with them.
+    prevRemoteBytesRef.current = 0;
+    rtpDeltaRef.current = 0;
+    lastRemoteBytesGrowthAtRef.current = 0;
+    rtpStalledRef.current = false;
+    lastAudioKickAtRef.current = 0;
+    audioKickCountRef.current = 0;
+    lastLocalSoundAtRef.current = 0;
+    setAudioKicks(0);
+    setMediaDiag({
+      mic: "—",
+      rtpBytes: 0,
+      rtpDelta: 0,
+      rtpStalled: false,
+      rxTrack: "none",
+      play: "none",
+      playMuted: false,
+      localRms: 0,
+    });
     if (sharedAudioCtxRef.current) {
       const ctx = sharedAudioCtxRef.current;
       sharedAudioCtxRef.current = null;
@@ -3504,6 +3753,12 @@ export default function Home() {
             <br />
             Heard them: {heardAny ? "yes" : "no"} • Translation spoke: {spokeAny ? "yes" : "no"} • Audio:{" "}
             {audioLocked ? "locked — tap the screen" : "unlocked"}
+            <br />
+            <span data-testid="call-diag-media">
+              Mic: {mediaDiag.mic} • RTP {mediaDiag.rtpBytes.toLocaleString()} (+{mediaDiag.rtpDelta.toLocaleString()}
+              {mediaDiag.rtpStalled ? " · stalled" : ""}) • Rx: {mediaDiag.rxTrack} • Play: {mediaDiag.play}
+              {mediaDiag.playMuted ? " (muted)" : ""}
+            </span>
           </div>
 
           {reconnecting && (
