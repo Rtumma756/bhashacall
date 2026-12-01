@@ -39,7 +39,7 @@ import {
   type LiveServerMessage,
   type Session,
 } from "@google/genai";
-import { langFromBcp47, textMatchesLangScript } from "./peer";
+import { textMatchesSupportedScripts } from "./peer";
 
 export const LIVE_MODEL = "gemini-3.8-live";
 /** Remote audio in: 16 kHz 16-bit PCM mono. Model out: 24 kHz PCM mono. */
@@ -112,6 +112,11 @@ export interface CallLiveCallbacks {
    * uses this to snap the raw voice back to full volume immediately
    * instead of ramping it. */
   onInterrupted?: () => void;
+  /** A turn's audio was queued for a pause (true) or is no longer
+   * queued (false — it played, was dropped, or the mode flipped).
+   * The page uses this for the pill ("Translation queued — speaks
+   * at the next pause"). */
+  onQueuedChange?: (queued: boolean) => void;
 }
 
 export interface CallLiveFetchTokenResult {
@@ -220,14 +225,26 @@ export interface CallLiveOptions {
   fetchToken: () => Promise<CallLiveFetchTokenResult>;
   systemInstruction: string;
   callbacks: CallLiveCallbacks;
-  /** BCP-47 code of the peer's language — pins the Live ASR to that
-   * language instead of auto-detection, which mis-detects on short
-   * utterances (observed: Spanish "debería" transcribed as the
-   * Telugu original). */
-  sourceLanguageCode?: string;
+  /** BCP-47 codes of the languages the peer may speak, the peer's
+   * chosen language first — the Live ASR candidate list (mixed
+   * speech, Dec 1, 2026: people mix languages mid-sentence, so
+   * one pinned code under-recognises the mixed-in words).
+   * A non-empty list biases recognition toward those languages;
+   * empty means the field stays unset and the server auto-detects
+   * (never used — auto-detect mis-detects on short utterances,
+   * the "debería" case). */
+  sourceLanguageCodes?: string[];
   /** BCP-47 code of my language — the same hint for the output
    * transcription. */
   targetLanguageCode?: string;
+  /**
+   * Is the LOCAL user speaking right now? The page supplies this
+   * from its local-mic meter (same 0.02 threshold as the Moderated
+   * floor tick). The voice-over never starts while I am speaking —
+   * it waits for my pause too (Bug 7). Absent = not speaking
+   * (falls back to the remote-only pause gate).
+   */
+  isLocalSpeaking?: () => boolean;
   /** Proactive-resumption override (tests only) — defaults to LIVE_MAX_SESSION_MS. */
   maxSessionMs?: number;
   /**
@@ -282,6 +299,10 @@ export class CallLiveSession {
   private inputStream: MediaStream | null = null;
   private captureNode: AudioWorkletNode | ScriptProcessorNode | null = null;
   private playSources = new Set<AudioBufferSourceNode>();
+  /** Sounding window per scheduled source (Bug 6: the debug hook's
+   * playingCount counts only sources whose window covers "now" —
+   * scheduled-but-future buffers don't count). */
+  private playSourceWindows = new Map<AudioBufferSourceNode, { startAt: number; endAt: number }>();
   private playCursor = 0;
   private resumptionHandle: string | null = null;
   private state: CallLiveState = "connecting";
@@ -351,6 +372,10 @@ export class CallLiveSession {
    * RMS signal). The VM's fake mic tone never stops, so a real pause
    * cannot be produced here. */
   private testSpeechActive: boolean | null = null;
+  /** Test-only override for the LOCAL-speech signal (null = the
+   * page's isLocalSpeaking callback). Mirrors testSpeechActive for
+   * the Bug 7 gate: the suite drives both sides of the pause. */
+  private testLocalSpeechActive: boolean | null = null;
   /** False when the AudioContext was handed in (page-owned) — the
    * session must never close a context it does not own. */
   private ownsAudioCtx = true;
@@ -440,6 +465,19 @@ export class CallLiveSession {
     (window as unknown as { __CALL_LIVE_DEBUG__?: unknown }).__CALL_LIVE_DEBUG__ = {
       state: this.state,
       playing: this.playSources.size > 0,
+      // How many model buffers are SOUNDING at once (Bug 6: a
+      // folded turn shows up to 7 here; a healthy turn shows 1).
+      // playSources alone would count merely-scheduled buffers —
+      // a batched turn schedules all its chunks up front, so that
+      // number is the chunk count, not the overlap.
+      playingCount: (() => {
+        const now = this.audioCtx?.currentTime ?? 0;
+        let n = 0;
+        for (const w of this.playSourceWindows.values()) {
+          if (now >= w.startAt && now < w.endAt) n++;
+        }
+        return n;
+      })(),
       hasResumptionHandle: this.resumptionHandle !== null,
       gated: !this.inputSendAllowed(),
       resumptionPending: this.resumptionPending,
@@ -456,12 +494,21 @@ export class CallLiveSession {
       get remotePaused() {
         return self.isRemotePaused();
       },
+      get localSpeaking() {
+        return self.isLocalSpeaking();
+      },
+      get paused() {
+        return self.isPaused();
+      },
       get remoteSpeechMsAgo() {
         return Date.now() - self.lastRemoteSpeechAt;
       },
       get queuedSpeech() {
         return self.queuedSpeech !== null;
       },
+      // Test-only: force the session into the failed state (the
+      // suite's Bug 4/5 checks need a liveFailed banner to act on).
+      forceEnd: () => self.fail("unavailable"),
     };
   }
 
@@ -566,6 +613,34 @@ export class CallLiveSession {
     return Date.now() - this.lastRemoteSpeechAt >= PAUSE_GATE_MS;
   }
 
+  /** Am I speaking right now (page's local-mic meter, or the test
+   * override)? The voice-over must never start over my own voice. */
+  private isLocalSpeaking(): boolean {
+    if (this.testLocalSpeechActive !== null) return this.testLocalSpeechActive;
+    try {
+      return this.opts.isLocalSpeaking?.() ?? false;
+    } catch {
+      return false;
+    }
+  }
+
+  /** True when BOTH sides are quiet — the only moment a queued
+   * translation may start speaking (Bug 7: the old gate read only
+   * the remote side, so a queued voice-over fired into my ear
+   * mid-sentence whenever the peer was silent — i.e. whenever I
+   * was the one talking). */
+  private isPaused(): boolean {
+    return this.isRemotePaused() && !this.isLocalSpeaking();
+  }
+
+  /** Test-only: drive the local-speech signal directly (mirrors
+   * testSetRemoteSpeechActive). Null hands it back to the page's
+   * real local-mic meter. */
+  testSetLocalSpeechActive(active: boolean | null) {
+    this.testLocalSpeechActive = active;
+    this.debug();
+  }
+
   /** Test-only: drive the remote-speech signal directly. The VM's
    * fake mic tone never stops, so a real pause cannot be produced
    * here; null hands the signal back to the real RMS measurement. */
@@ -665,13 +740,16 @@ export class CallLiveSession {
       responseModalities: [Modality.AUDIO],
       systemInstruction: this.opts.systemInstruction,
       sessionResumption: resumptionHandle ? { handle: resumptionHandle } : {},
-      // Pin the transcription language: auto-detection mis-detects
-      // on short utterances (Spanish "debería" as the Telugu
-      // original). Without a code, the field stays empty and the
-      // server auto-detects as before.
-      inputAudioTranscription: this.opts.sourceLanguageCode
-        ? { languageCodes: [this.opts.sourceLanguageCode] }
-        : {},
+      // Mixed speech (Dec 1, 2026): the peer's words arrive in
+      // several languages at once, so the session gets the full
+      // candidate list, their chosen language first — not one
+      // pinned code (which under-recognises the mixed-in words)
+      // and never an empty list (auto-detect mis-detects on short
+      // utterances, the "debería" case).
+      inputAudioTranscription:
+        this.opts.sourceLanguageCodes && this.opts.sourceLanguageCodes.length > 0
+          ? { languageCodes: [...this.opts.sourceLanguageCodes] }
+          : {},
       outputAudioTranscription: this.opts.targetLanguageCode
         ? { languageCodes: [this.opts.targetLanguageCode] }
         : {},
@@ -733,13 +811,16 @@ export class CallLiveSession {
     }
     if (content?.inputTranscription?.text) {
       const text = content.inputTranscription.text;
-      // The ASR can mis-detect the language on short utterances
-      // (observed: Spanish "debería" as the Telugu original). A chunk
-      // with letters but none in the peer's script is a
-      // mis-transcription — drop it rather than showing it as their
-      // words. The page keeps a second guard on the caption itself.
-      const srcLang = langFromBcp47(this.opts.sourceLanguageCode);
-      if (!srcLang || textMatchesLangScript(text, srcLang)) {
+      // Mixed speech (Dec 1, 2026): the peer's sentence can hold
+      // words in several of the app's languages at once, so the
+      // chunk guard accepts any supported script — a chunk with
+      // letters but none in a supported script is a
+      // mis-transcription, not the peer's words, and is dropped
+      // rather than shown as their words. (Script cannot tell
+      // Spanish from English — both Latin — so a "debería"-class
+      // word can pass this guard now; the multi-language ASR pin
+      // plus the rewritten instruction carry that protection.)
+      if (textMatchesSupportedScripts(text)) {
         this.heardTranscript = (this.heardTranscript + " " + text).trim();
         this.opts.callbacks.onHeardText(this.heardTranscript, !!content.inputTranscription.finished);
       }
@@ -795,6 +876,10 @@ export class CallLiveSession {
       if (this.uninterruptiblePlayback) {
         if (this.playSources.size === 0) {
           this.clearPendingAudio();
+          // (Bug 2: an abandoned turn's QUEUED audio is dropped
+          // here too — otherwise it plays at the next pause, out
+          // of order, after the interruption.)
+          this.clearQueuedSpeech();
           if (this.state === "speaking") this.setState("listening");
         }
       } else {
@@ -823,7 +908,10 @@ export class CallLiveSession {
     // stay "speaking" until it drains — and hold any pending
     // resumption until then too, so the reconnect cannot drop speech
     // the user has not heard yet. The drain handler finishes the turn.
-    if (this.pendingAudio.length > 0 || this.playSources.size > 0) return;
+    // (Bug 1: a pause-queued turn counts too — without it the
+    // session dropped to "listening" the moment turnComplete arrived
+    // and the Moderated take fired ~1.3 s into a 6 s voice-over.)
+    if (this.pendingAudio.length > 0 || this.playSources.size > 0 || this.queuedSpeech) return;
     this.turnCompleteSeen = false;
     this.setState("listening");
     // If the turn's speech is queued for a pause, hold the
@@ -881,20 +969,20 @@ export class CallLiveSession {
     this.queueOrPlaySpeech(chunks);
   }
 
-  /** Speak a turn's audio now if the remote side is paused, else
-   * queue it for the next pause. Queue cap: a newer turn replaces
+  /** Speak a turn's audio now if BOTH sides are paused, else queue
+   * it for the next pause. Queue cap: a newer turn replaces
    * whatever is queued — the older one stays text-only, never spoken. */
   private queueOrPlaySpeech(chunks: string[]) {
     if (chunks.length === 0) return;
     // Belt and braces: the mode can flip while audio is buffered —
     // a turn that arrives after the switch stays text-only.
     if (!this.speakTranslation) return;
-    if (this.isRemotePaused()) {
+    if (this.isPaused()) {
       this.playedTurnCount++;
       for (const data of chunks) this.playAudio(data);
       return;
     }
-    this.queuedSpeech = chunks;
+    this.setQueuedSpeech(chunks);
     this.armPauseCheck();
   }
 
@@ -910,7 +998,7 @@ export class CallLiveSession {
         }
         return;
       }
-      if (this.isRemotePaused()) this.playQueuedSpeech();
+      if (this.isPaused()) this.playQueuedSpeech();
     }, PAUSE_CHECK_MS);
   }
 
@@ -924,7 +1012,7 @@ export class CallLiveSession {
       return;
     }
     const chunks = this.queuedSpeech;
-    this.queuedSpeech = null;
+    this.setQueuedSpeech(null);
     if (this.pauseCheckTimer) {
       clearInterval(this.pauseCheckTimer);
       this.pauseCheckTimer = null;
@@ -935,10 +1023,26 @@ export class CallLiveSession {
     for (const data of chunks) this.playAudio(data);
   }
 
+  /** Set the pause-queued turn (or clear it), notifying the page
+   * when the queued state changes — the pill reads it. */
+  private setQueuedSpeech(chunks: string[] | null) {
+    const wasQueued = this.queuedSpeech !== null;
+    this.queuedSpeech = chunks;
+    const isQueued = chunks !== null;
+    if (wasQueued !== isQueued) {
+      try {
+        this.opts.callbacks.onQueuedChange?.(isQueued);
+      } catch {
+        /* pill only — never break playback */
+      }
+    }
+    this.debug();
+  }
+
   /** Drop a queued translation (end / reconnect): its text is
    * already on screen, so nothing is lost. */
   private clearQueuedSpeech() {
-    this.queuedSpeech = null;
+    this.setQueuedSpeech(null);
     if (this.pauseCheckTimer) {
       clearInterval(this.pauseCheckTimer);
       this.pauseCheckTimer = null;
@@ -1172,11 +1276,21 @@ export class CallLiveSession {
     src.buffer = buffer;
     src.connect(ctx.destination);
     // Jitter buffer: schedule ahead of "now" so chunks arriving late
-    // over a mobile link still queue smoothly. If the cursor is
-    // behind now (underrun) or has drifted too far ahead (after a
-    // stall), resync to a fresh lead instead of gaping or lagging.
+    // over a mobile link still queue smoothly. The cursor is resynced
+    // ONLY at the start of a playback run (nothing scheduled yet):
+    // a turn is scheduled as one synchronous batch loop, and
+    // resyncing mid-batch folds it — every chunk past ~1 s of audio
+    // was re-stacked on top of already-scheduled ones, so a 6 s
+    // turn drained in ~1.2 s with up to 7 chunks playing at once
+    // (Bug 6, the "fast forward"). Within a run the cursor runs
+    // purely contiguously; a batch's cursor running far ahead is
+    // correct — the audio IS that long, and it must play over its
+    // full duration.
     const now = ctx.currentTime;
-    if (this.playCursor < now || this.playCursor - now > PLAYBACK_MAX_AHEAD_S) {
+    if (
+      this.playSources.size === 0 &&
+      (this.playCursor < now || this.playCursor - now > PLAYBACK_MAX_AHEAD_S)
+    ) {
       this.playCursor = now + PLAYBACK_LEAD_S;
     }
     const startAt = this.playCursor;
@@ -1187,9 +1301,11 @@ export class CallLiveSession {
     }
     this.playCursor = startAt + buffer.duration;
     this.playSources.add(src);
+    this.playSourceWindows.set(src, { startAt, endAt: startAt + buffer.duration });
     this.debug();
     src.onended = () => {
       this.playSources.delete(src);
+      this.playSourceWindows.delete(src);
       if (this.playSources.size === 0) {
         // Last model buffer drained: hold the input gate a short tail
         // so the speaker echo dies before frames flow again. No tail
@@ -1215,9 +1331,11 @@ export class CallLiveSession {
   /** Stop every scheduled playback buffer at once. Also drops any
    * buffered audio for the current turn: an interrupted / ended /
    * reconnecting turn is abandoned, and its speech must not play
-   * later out of order. */
+   * later out of order. (Bug 2: the queued turn is dropped here
+   * too — stopPlayback is the one stop site for every path.) */
   private stopPlayback(reason: "interrupt" | null = null) {
     this.clearPendingAudio();
+    this.clearQueuedSpeech();
     this.queuedPlaybackActive = false;
     this.lastPlaybackStopReason = reason;
     for (const src of this.playSources) {
@@ -1233,6 +1351,7 @@ export class CallLiveSession {
       }
     }
     this.playSources.clear();
+    this.playSourceWindows.clear();
     if (this.audioCtx) this.playCursor = this.audioCtx.currentTime;
     this.debug();
   }

@@ -7,7 +7,7 @@ import ErrorBoundary from "@/components/ErrorBoundary";
 export const metadata: Metadata = {
   title: "JusTalk — Free translated calls",
   description:
-    "Two people, two languages, one call. Speak Hindi, Telugu or English — each of you hears the other in your own language. Free, no account.",
+    "Two people, two languages, one call. Speak Hindi, Telugu, Gujarati or English — each of you hears the other in your own language. Free, no account.",
   manifest: "/manifest.webmanifest",
   appleWebApp: {
     capable: true,

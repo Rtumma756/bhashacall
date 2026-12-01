@@ -6,7 +6,6 @@ import {
   LANGS,
   LANG_NAME,
   LANG_BCP47,
-  LANG_SCRIPT,
   ICE_SERVERS,
   createPeer,
   getIcePairInfo,
@@ -26,7 +25,8 @@ import {
   makeJoinerId,
   makeRoomCode,
   MAX_PARTICIPANTS,
-  textMatchesLangScript,
+  asrLanguageCodes,
+  textMatchesSupportedScripts,
   type DataConnection,
   type FloorMessage,
   type FloorStateMessage,
@@ -131,11 +131,12 @@ const LANG_META: Record<
 > = {
   hi: { glyph: "हि", glyphClass: "lang-glyph-hi", flag: "🇮🇳", speech: "hi-IN", hello: "नमस्ते" },
   te: { glyph: "తె", glyphClass: "lang-glyph-te", flag: "🇮🇳", speech: "te-IN", hello: "నమస్తే" },
+  gu: { glyph: "ગુ", glyphClass: "lang-glyph-gu", flag: "🇮🇳", speech: "gu-IN", hello: "નમસ્તે" },
   en: { glyph: "En", glyphClass: "lang-glyph-en", flag: "🇬🇧", speech: "en-US", hello: "Hello" },
 };
 
 function parseLang(value: string | null): Lang | null {
-  return value === "hi" || value === "te" || value === "en" ? value : null;
+  return value === "hi" || value === "te" || value === "gu" || value === "en" ? value : null;
 }
 
 /** Tap-to-hear: say "Hello" in the language. Best-effort only — if
@@ -204,19 +205,33 @@ function LangCards({
 function buildInstruction(fromLang: Lang, toLang: Lang): string {
   return (
     `You are a live call translator on a phone call. ` +
-    `The person you hear speaks ONLY ${LANG_NAME[fromLang]}. Every word they say is in ${LANG_NAME[fromLang]}. ` +
-    `Translate everything you hear from ${LANG_NAME[fromLang]} into ${LANG_NAME[toLang]}. ` +
+    // Mixed speech (Dec 1, 2026): the person speaks MAINLY their
+    // chosen language but mixes in words from other languages —
+    // especially English and Hindi — mid-sentence. Every word,
+    // whatever language it was spoken in, is transcribed and
+    // translated; nothing is dropped for being the "wrong"
+    // language, and nothing is invented.
+    `The person you hear speaks mainly ${LANG_NAME[fromLang]}, but they often mix in words from other languages — especially English and Hindi. Expect mixed speech. ` +
+    `Translate EVERYTHING you hear — every word, whatever language it was spoken in — into ${LANG_NAME[toLang]}. ` +
     `Speak ONLY the translation, in ${LANG_NAME[toLang]}. ` +
     `Never add explanations, greetings, or commentary. ` +
     `Never speak in ${LANG_NAME[fromLang]}. ` +
-    `Transcribe what they said in ${LANG_SCRIPT[fromLang]} script, exactly as you heard it. ` +
-    `If a word is unclear, leave it out — never invent a word, and never substitute a word from another language. ` +
+    `Transcribe what they said exactly as you heard it, each word in the script of the language it was spoken in — Hindi words in Devanagari, Telugu words in Telugu script, English words in Latin script, Gujarati words in Gujarati script. ` +
+    `If a word is unclear, leave it out — never invent a word, and never drop a word because it was spoken in another language. ` +
     `If you hear silence or unclear speech, say nothing. ` +
     `Translate sentence by sentence, as the person speaks.`
   );
 }
 
 async function fetchLiveToken(): Promise<{ token?: string; error?: string }> {
+  // Test-only: force a token error (e.g. "not_configured") so the
+  // suite can drive the no-key banner without unsetting the key.
+  if (typeof window !== "undefined") {
+    const forced = (
+      window as unknown as { __BHASHACALL_TEST__?: { forceTokenError?: string } }
+    ).__BHASHACALL_TEST__?.forceTokenError;
+    if (typeof forced === "string" && forced) return { error: forced };
+  }
   try {
     const res = await fetch("/api/live-token", { method: "POST" });
     const data: unknown = await res.json().catch(() => ({}));
@@ -348,7 +363,7 @@ function parseSaved(raw: string | null, source: "session" | "local"): SavedSessi
       (d.role === "host" || d.role === "joiner") &&
       typeof d.room === "string" &&
       isValidRoomCode(d.room) &&
-      (d.myLang === "hi" || d.myLang === "te" || d.myLang === "en")
+      (d.myLang === "hi" || d.myLang === "te" || d.myLang === "gu" || d.myLang === "en")
     ) {
       // The localStorage mirror expires: a call cannot be rejoined
       // an hour later, and a stale card on a fresh visit would be a
@@ -361,7 +376,7 @@ function parseSaved(raw: string | null, source: "session" | "local"): SavedSessi
         role: d.role,
         room: d.room.toLowerCase(),
         myLang: d.myLang,
-        peerLang: d.peerLang === "hi" || d.peerLang === "te" || d.peerLang === "en" ? d.peerLang : null,
+        peerLang: d.peerLang === "hi" || d.peerLang === "te" || d.peerLang === "gu" || d.peerLang === "en" ? d.peerLang : null,
         peerId: typeof d.peerId === "string" && d.peerId.length > 0 ? d.peerId : null,
         savedAt: typeof d.savedAt === "number" ? d.savedAt : undefined,
         source,
@@ -400,6 +415,10 @@ export default function Home() {
   const [callState, setCallState] = useState<CallState>("idle");
   const [peerLang, setPeerLang] = useState<Lang | null>(null);
   const [liveState, setLiveState] = useState<CallLiveState>("connecting");
+  // Is a completed turn's voice-over queued for the next pause?
+  // Drives the pill ("Translation queued — speaks at the next
+  // pause"). Set by the primary session's onQueuedChange.
+  const [translationQueued, setTranslationQueued] = useState(false);
   const [liveFailed, setLiveFailed] = useState<LiveFailureKind | null>(null);
   const [translatedCaption, setTranslatedCaption] = useState("");
   const [heardCaption, setHeardCaption] = useState("");
@@ -600,6 +619,13 @@ export default function Home() {
   // re-take it by speaking — the floor ping-pongs. Reset on every
   // floor change.
   const remoteSpokeSinceFloorRef = useRef(false);
+  // Round 12 (Bug 3): consecutive SILENT 12 s fallback transfers
+  // in a row. In a quiet call both sides are silent, so each
+  // side's fallback hands the floor to the other every 12 s
+  // forever. After 2 silent transfers the floor settles to
+  // "open" instead — either side can take it by speaking. Reset
+  // whenever anyone speaks, or on a legitimate take.
+  const silentFallbackCountRef = useRef(0);
   // The listener's translation of the current turn completed (its
   // text is final and its voice-over drained) while I was waiting
   // — the signal that lets my side TAKE the floor. Set in the
@@ -813,6 +839,10 @@ export default function Home() {
   const lastMicSwapAtRef = useRef(0);
   const micSilentSinceRef = useRef(0);
   const silentSwapCountRef = useRef(0);
+  // Since when has the mic read STRONG (RMS > 0.01)? The silence
+  // clock resets only after ~5 s of sustained strong level — a
+  // single loud flicker must not starve the watchdog.
+  const micStrongSinceRef = useRef(0);
   const [micSwaps, setMicSwaps] = useState(0);
   // What navigator.audioSession is set to ('auto' = untouched
   // default; 'play-and-record' = the round-11 kick ran;
@@ -1354,11 +1384,45 @@ export default function Home() {
       const an = ctx.createAnalyser();
       an.fftSize = 2048;
       src.connect(an);
+      // A graph that ends at the analyser can read flat zeros on
+      // Safari even while the mic is live (same as the remote
+      // analyser) — a zero-gain sink keeps it live in every browser
+      // while staying silent. The Bug 7 local-speech gate and the
+      // watchdog's low-RMS reading both depend on this meter.
+      const sink = ctx.createGain();
+      sink.gain.value = 0;
+      an.connect(sink);
+      sink.connect(ctx.destination);
       localAnalyserRef.current = an;
       localAnalyserSourceRef.current = src;
     } catch {
       /* analyser unavailable — the meter reads "—" */
     }
+  }, []);
+
+  /**
+   * Local-mic speech signal for the translation engine (Bug 7):
+   * the voice-over must not start while I am speaking. Same 0.02
+   * threshold as the Moderated floor tick. No analyser = not
+   * speaking (the engine falls back to the remote-only pause gate).
+   * Test-only: __BHASHACALL_TEST__.localSpeech forces the signal
+   * (true = speaking, false = quiet) so the suite can drive the
+   * gate deterministically — the VM's fake tone never stops.
+   */
+  const localSpeechActive = useCallback((): boolean => {
+    if (typeof window !== "undefined") {
+      const forced = (
+        window as unknown as { __BHASHACALL_TEST__?: { localSpeech?: boolean } }
+      ).__BHASHACALL_TEST__?.localSpeech;
+      if (typeof forced === "boolean") return forced;
+    }
+    const an = localAnalyserRef.current;
+    if (!an) return false;
+    const arr = new Float32Array(an.fftSize);
+    an.getFloatTimeDomainData(arr);
+    let sum = 0;
+    for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
+    return Math.sqrt(sum / arr.length) > 0.02;
   }, []);
 
   /**
@@ -1636,6 +1700,14 @@ export default function Home() {
         for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
         localRms = Math.sqrt(sum / arr.length);
       }
+      // Test-only: force the level reading (the suite drives the
+      // gray-zone watchdog deterministically — the VM's fake tone
+      // sits in the gray zone itself). Applied before the mic
+      // state below so the override drives "live"/"silent" too.
+      const rmsOverride = (
+        window as unknown as { __BHASHACALL_TEST__?: { localRmsOverride?: number } }
+      ).__BHASHACALL_TEST__?.localRmsOverride;
+      if (typeof rmsOverride === "number") localRms = rmsOverride;
       // Local-mic threshold is LOWER than the remote meter's 0.01:
       // the track is also sent through the PeerConnection, whose
       // noise suppression progressively kills a steady tone — the
@@ -1721,23 +1793,39 @@ export default function Home() {
       ) {
         kickRemoteAudio();
       }
-      // Round 11 — silent-mic watchdog: a mic that reads silent
-      // while the peer is audibly talking back is a dead capture,
-      // not a quiet user — the user is mid-conversation and
-      // nothing is leaving this phone. Re-acquire (standard
-      // constraints first, relaxed on the second swap of the same
-      // episode); at most 2 swaps per episode, then the
-      // diagnostics line keeps saying silent and the user retries
-      // by hand. Gated on the peer being heard recently so a quiet
-      // listener never churns the mic — and the mic must read
-      // "silent", never "off" (muted/held reads "off" by design).
-      // Test hook micSilentMs shortens the window;
+      // Round 11 + 12 — silent/weak-mic watchdog: a dead capture
+      // is either "silent" (no level at all) or WEAK — level
+      // present but below 0.01, the level the peer can actually
+      // hear (the speakerphone AEC gray zone: the phone reads
+      // "Mic: live" while nothing audible leaves it). Re-acquire
+      // (standard constraints first, relaxed — explicit
+      // unprocessed — on the second swap of the same episode); at
+      // most 2 swaps per episode, then the diagnostics line keeps
+      // saying silent and the user retries by hand. Gated on the
+      // peer being heard recently (or the first 30 s) so a quiet
+      // listener never churns the mic — and the mic must not read
+      // "off" (muted/held reads "off" by design).
+      // The silence clock resets ONLY after sustained strong level
+      // (~5 s above 0.01): a single loud flicker — an echo burst
+      // or a half-word slipping past the AEC suppressor — must not
+      // starve the watchdog by resetting the clock.
+      // Test hooks: micSilentMs shortens the window;
       // forceMicWatchdog drops the peer-heard gate (the VM never
-      // hears the peer — no RTP flows here).
-      if (mic === "live") {
+      // hears the peer — no RTP flows here); localRmsOverride
+      // forces the level reading (gray-zone test).
+      const micDead = mic === "silent" || (mic === "live" && localRms <= 0.01);
+      if (localRms > 0.01) {
+        if (!micStrongSinceRef.current) micStrongSinceRef.current = Date.now();
+      } else {
+        micStrongSinceRef.current = 0;
+      }
+      const sustainedLive =
+        micStrongSinceRef.current > 0 && Date.now() - micStrongSinceRef.current > 5000;
+      if (sustainedLive) {
         micSilentSinceRef.current = 0;
         silentSwapCountRef.current = 0;
-      } else if (mic === "silent" && callStateRef.current === "connected") {
+      }
+      if (micDead && callStateRef.current === "connected") {
         if (!micSilentSinceRef.current) micSilentSinceRef.current = Date.now();
         const silentMs =
           (window as unknown as { __BHASHACALL_TEST__?: { micSilentMs?: number } })
@@ -1916,6 +2004,7 @@ export default function Home() {
           __BHASHACALL_TEST__?: {
             floorSpeech?: { local?: boolean | null; remote?: boolean | null };
             moderatedMaxTurnMs?: number;
+            moderatedHolderSilenceMs?: number;
           };
         }
       ).__BHASHACALL_TEST__;
@@ -1924,10 +2013,18 @@ export default function Home() {
         typeof testHook?.moderatedMaxTurnMs === "number" && testHook.moderatedMaxTurnMs > 0
           ? testHook.moderatedMaxTurnMs
           : MODERATED_MAX_TURN_MS;
+      // Test-only: shorten the 12 s holder-silence fallback (the
+      // round-12 quiet-call settle test) the same way.
+      const holderSilenceMs =
+        typeof testHook?.moderatedHolderSilenceMs === "number" &&
+        testHook.moderatedHolderSilenceMs > 0
+          ? testHook.moderatedHolderSilenceMs
+          : MODERATED_HOLDER_SILENCE_MS;
       const now = Date.now();
       const localSpeech = override?.local ?? rmsOf(localAnalyserRef.current) > 0.02;
       const remoteSpeech = override?.remote ?? rmsOf(analyserRef.current) > 0.02;
       if (localSpeech) lastLocalSpeechAtRef.current = now;
+      if (localSpeech || remoteSpeech) silentFallbackCountRef.current = 0;
       if (remoteSpeech) {
         lastRemoteSpeechAtRef.current = now;
         remoteSpokeSinceFloorRef.current = true;
@@ -1963,10 +2060,21 @@ export default function Home() {
         // listener takes it once my turn's translation is
         // complete. Only the long-silence fallback hands over
         // from my side (I stopped long ago, no take arrived).
-        if (now - lastLocalSpeechAtRef.current >= MODERATED_HOLDER_SILENCE_MS) {
-          setFloorState("theirs");
-          sendFloor("yours");
-          lastRemoteSpeechAtRef.current = now;
+        // Round 12 (Bug 3): in a QUIET call the fallback fires
+        // on both sides in turn, forever — so after 2 silent
+        // transfers the floor settles to "open" instead of
+        // handing over again. Either side takes it by speaking.
+        if (now - lastLocalSpeechAtRef.current >= holderSilenceMs) {
+          if (silentFallbackCountRef.current >= 1) {
+            silentFallbackCountRef.current = 0;
+            setFloorState("open");
+            sendFloor("open");
+          } else {
+            silentFallbackCountRef.current += 1;
+            setFloorState("theirs");
+            sendFloor("yours");
+            lastRemoteSpeechAtRef.current = now;
+          }
         }
       } else {
         // They hold it; I wait, mic held. The handover is mine
@@ -2301,12 +2409,17 @@ export default function Home() {
         return { error: mapTokenError(r.error) };
       },
       systemInstruction: buildInstruction(from, to),
-      // Pin the transcription language: auto-detection mis-detects
-      // on short utterances (Spanish "debería" as the Telugu
-      // original). The engine also drops any transcribed chunk whose
-      // script does not match the peer's language.
-      sourceLanguageCode: LANG_BCP47[from],
+      // Mixed speech (Dec 1, 2026): the peer's words arrive in
+      // several languages at once, so the session gets the full
+      // candidate list, their chosen language first — not one
+      // pinned code, and never empty-list auto-detect (the
+      // "debería" case). The engine drops transcribed chunks in
+      // scripts outside the app's world.
+      sourceLanguageCodes: asrLanguageCodes(from),
       targetLanguageCode: LANG_BCP47[to],
+      // Bug 7: the voice-over must not start while I am speaking —
+      // the engine reads my local-mic meter through this callback.
+      isLocalSpeaking: localSpeechActive,
       // Four call modes: this phone's current choice (default Call
       // only — which never reaches here). The spoken translation is
       // on in Translated-only and Moderated, off in Text-only.
@@ -2368,10 +2481,12 @@ export default function Home() {
         onHeardText: (text) => {
           const fromLang = rec.lang;
           // Second net behind the engine's chunk guard: never show
-          // text as the peer's words when it reads as another
-          // language (the "debería" case — a Spanish word labelled
-          // Telugu). The previous caption stays until real words land.
-          if (text.trim() && fromLang && !textMatchesLangScript(text, fromLang)) return;
+          // text as the peer's words when it reads as no language
+          // the app supports (mixed speech: a Telugu sentence can
+          // hold English and Hindi words — the guard accepts any
+          // supported script). The previous caption stays until
+          // real words land.
+          if (text.trim() && fromLang && !textMatchesSupportedScripts(text)) return;
           if (text.trim()) {
             setHeardAny(true);
             // A turn is in flight — the Moderated watchdog must not
@@ -2411,6 +2526,11 @@ export default function Home() {
         onInterrupted: () => {
           snapRemoteVolumeFull();
         },
+        // Item 5 — the pill reads the primary session's queued
+        // state ("Translation queued — speaks at the next pause").
+        onQueuedChange: (queued) => {
+          if (isPrimary) setTranslationQueued(queued);
+        },
       },
     });
     rec.live = session;
@@ -2423,7 +2543,7 @@ export default function Home() {
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, []);
+  }, [localSpeechActive]);
 
   const maybeStartTranslator = useCallback(() => {
     const pid = primaryPeerIdRef.current;
@@ -2431,12 +2551,27 @@ export default function Home() {
   }, [maybeStartTranslatorFor]);
 
   const retryTranslation = useCallback(() => {
+    // Clear the primary peer's record too — maybeStartTranslatorFor
+    // refuses to start a session while rec.live is set, so leaving
+    // the ended session there made the retry button a no-op (the UI
+    // sat on "connecting" forever after a failure). Found by the
+    // round-12 Bug-5 suite check.
+    const pid = primaryPeerIdRef.current;
+    if (pid) {
+      const rec = peersRef.current.get(pid);
+      if (rec?.live) {
+        rec.live.end("user");
+        rec.live = null;
+        rec.liveState = "ended";
+      }
+    }
     if (liveRef.current) {
       liveRef.current.end("user");
       liveRef.current = null;
     }
     setLiveFailed(null);
     setLiveState("connecting");
+    setTranslationQueued(false);
     // Re-arm the silence clock for the fresh session.
     setRawFallback(false);
     setSpokeAny(false);
@@ -3509,7 +3644,7 @@ export default function Home() {
         | undefined;
       const metaLang = meta?.lang;
       const validMetaLang =
-        metaLang === "hi" || metaLang === "te" || metaLang === "en" ? metaLang : null;
+        metaLang === "hi" || metaLang === "te" || metaLang === "gu" || metaLang === "en" ? metaLang : null;
       const fromId = incoming.peer;
       // Round 11: answer with the CURRENT mic — a Bluetooth swap
       // before connect (devicechange while waiting) replaces
@@ -4081,6 +4216,7 @@ export default function Home() {
     lastMicSwapAtRef.current = 0;
     micSilentSinceRef.current = 0;
     silentSwapCountRef.current = 0;
+    micStrongSinceRef.current = 0;
     setMicSwaps(0);
     setMicSession("auto");
     remoteStreamRef.current = null;
@@ -4340,6 +4476,18 @@ export default function Home() {
     (reason: string) => {
       if (tearingDownRef.current) return;
       if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+      // Test-only: long Translated sessions in the suite (round 12)
+      // outlive the VM's ICE consent — with no RTP the pair goes
+      // "disconnected" ~17 s in and the recovery would re-call,
+      // ending the Live session mid-test. The recovery itself is
+      // covered by the round-5/8 sections; here it is silenced so
+      // the session (and its test overrides) survive the section.
+      // No production effect: the hook is only set by the suite.
+      if (
+        (window as unknown as { __BHASHACALL_TEST__?: { disableRecovery?: boolean } })
+          .__BHASHACALL_TEST__?.disableRecovery === true
+      )
+        return;
       // Group mode, host side: a flap is scoped to one peer — the
       // per-peer close/error handlers re-dial that peer, and a
       // global recovery episode (which ends the whole call after
@@ -4576,7 +4724,11 @@ export default function Home() {
     // (b) constraint fallback — Safari iOS handles
     // echoCancellation/noiseSuppression inconsistently with an
     // HFP (Bluetooth hands-free) mic; if the processed grant
-    // fails, retry plain {audio:true} before giving up.
+    // fails, retry with processing EXPLICITLY off. Plain
+    // {audio:true} does NOT turn the voice-processing unit off
+    // on iOS Safari — only an explicit echoCancellation: false
+    // disables the primary AEC filter (WebKit 179411) — so the
+    // fallback spells all three off.
     engageRecordAudioSession();
     let stream: MediaStream | null = null;
     try {
@@ -4585,7 +4737,9 @@ export default function Home() {
       });
     } catch {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        });
       } catch (e) {
         const name = e instanceof Error ? e.name : "";
         setError(
@@ -4613,7 +4767,13 @@ export default function Home() {
    * relaxed constraints on the second attempt of the same episode —
    * Safari iOS handles echoCancellation/noiseSuppression
    * inconsistently with an HFP (Bluetooth hands-free) mic, and
-   * plain {audio:true} is the most compatible grant.
+   * plain {audio:true} does NOT actually leave the voice-processing
+   * unit (WebKit 179411) — so "relaxed" means processing
+   * EXPLICITLY off: { echoCancellation: false,
+   * noiseSuppression: false, autoGainControl: false }. That is the
+   * speakerphone fix (round 12): the AEC that over-suppresses a
+   * speakerphone mic is only escaped by an explicit off, never by
+   * an unconstrained grant.
    */
   const reacquireMic = useCallback(
     async (reason: "devicechange" | "silent"): Promise<boolean> => {
@@ -4631,13 +4791,15 @@ export default function Home() {
         try {
           next = await navigator.mediaDevices.getUserMedia(
             relaxed
-              ? { audio: true }
+              ? { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } }
               : { audio: { echoCancellation: true, noiseSuppression: true } },
           );
         } catch {
           if (!relaxed) {
             try {
-              next = await navigator.mediaDevices.getUserMedia({ audio: true });
+              next = await navigator.mediaDevices.getUserMedia({
+                audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+              });
             } catch {
               next = null;
             }
@@ -5218,16 +5380,26 @@ export default function Home() {
   // In Call only there is no translation session at all, so the
   // pill says so instead of "Starting translation…" (the Live
   // state sits at "connecting" with no session behind it).
+  // Item 5 — the pill says what translation is actually doing,
+  // not just that it is on (the user's contract: show they spoke
+  // + translation ongoing, and only the clear translated voice is
+  // heard). "Speaking" = the voice-over is playing now; "queued" =
+  // a finished turn waits for the next pause; "Listening" = waiting
+  // for the peer to speak.
   const livePill =
     voiceMode === "call"
       ? { label: "Call only", cls: "bg-secondary" }
-      : liveState === "listening" || liveState === "speaking"
-        ? { label: "Translating • Live", cls: "bg-success" }
-        : liveState === "connecting"
-          ? { label: "Starting translation…", cls: "bg-warning text-dark" }
-          : liveFailed
-            ? { label: "Translation paused", cls: "bg-danger" }
-            : { label: "Translation off", cls: "bg-secondary" };
+      : liveState === "connecting"
+        ? { label: "Starting translation…", cls: "bg-warning text-dark" }
+        : liveFailed
+          ? { label: "Translation paused", cls: "bg-danger" }
+          : translationQueued
+            ? { label: "Translation queued — speaks at the next pause", cls: "bg-warning text-dark" }
+            : liveState === "speaking"
+              ? { label: "Translating • Speaking…", cls: "bg-success" }
+              : liveState === "listening"
+                ? { label: "Translating • Listening", cls: "bg-success" }
+                : { label: "Translation off", cls: "bg-secondary" };
 
   // Diagnostics line (plain words, small text under the timer): how
   // the call connected, how the audio is flowing, whether translation
@@ -5294,8 +5466,19 @@ export default function Home() {
           : liveState === "listening"
             ? "Translation live"
             : "Starting translation…";
+  // Bug 4: the sound label must describe what is AUDIBLE, not
+  // just the remote stream. In Translated-only / Moderated the raw
+  // is muted by design, so when translation is dead there is no
+  // voice-over either — "Hearing sound" would be a lie even while
+  // the peer's stream carries audio.
+  const translationAudible =
+    voiceMode !== "translated" && voiceMode !== "moderated" ? true : liveFailed === null;
   const soundLabel =
-    remoteSound === null ? "Sound: …" : remoteSound ? "Hearing sound" : "No sound arriving";
+    remoteSound === null
+      ? "Sound: …"
+      : remoteSound && translationAudible
+        ? "Hearing sound"
+        : "No sound arriving";
 
   // Test-only: force a render crash to prove the error boundary
   // renders a message + reload button instead of a white page.
@@ -5753,7 +5936,7 @@ export default function Home() {
             <br />
             <span data-testid="call-diag-media">
               Mic: {mediaDiag.mic}
-              {mediaDiag.micLabel ? ` (${mediaDiag.micLabel})` : ""} • RTP{" "}
+              {mediaDiag.micLabel ? ` (${mediaDiag.micLabel})` : ""} rms {mediaDiag.localRms} • RTP{" "}
               {mediaDiag.rtpBytes.toLocaleString()} (+{mediaDiag.rtpDelta.toLocaleString()}
               {mediaDiag.rtpStalled ? " · stalled" : ""}) • Rx: {mediaDiag.rxTrack} • Play: {mediaDiag.play}
               {mediaDiag.playMuted ? " (muted)" : ""}
@@ -5984,7 +6167,9 @@ export default function Home() {
           {liveFailed && voiceMode !== "call" && (
             <div className="alert alert-warning" role="alert" data-testid="live-error">
               {liveFailed === "no-key"
-                ? "Translation is not set up on this site yet — the call itself still works, but you will hear the other person untranslated."
+                ? voiceMode === "translated" || voiceMode === "moderated"
+                  ? "Translation is not set up on this site yet — in this mode you won't hear the other person's words at all (the raw voice is muted by design). Switch to Call only to talk without translation."
+                  : "Translation is not set up on this site yet — the call itself still works, but you will hear the other person untranslated."
                 : liveFailed === "rate-limited"
                   ? "The free translation tier is busy right now. The call continues — tap Retry to restart translation."
                   : "Translation dropped. The call continues — tap Retry to restart translation."}{" "}

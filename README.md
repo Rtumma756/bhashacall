@@ -2,7 +2,7 @@
 
 Two people, two languages, one call. One person creates a call and shares
 the link; the other opens it, picks their language, and joins. Each of you
-hears the other in your own language — Hindi, Telugu, or English — translated
+hears the other in your own language — Hindi, Telugu, Gujarati, or English — translated
 live, both ways. Free. No account, no recording, no stored calls.
 
 ## How it works

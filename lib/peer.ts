@@ -13,17 +13,19 @@
  */
 import { Peer, type DataConnection, type MediaConnection } from "peerjs";
 
-export type Lang = "hi" | "te" | "en";
+export type Lang = "hi" | "te" | "gu" | "en";
 
 export const LANGS: Array<{ code: Lang; label: string; native: string }> = [
   { code: "hi", label: "Hindi", native: "हिन्दी" },
   { code: "te", label: "Telugu", native: "తెలుగు" },
+  { code: "gu", label: "Gujarati", native: "ગુજરાતી" },
   { code: "en", label: "English", native: "English" },
 ];
 
 export const LANG_NAME: Record<Lang, string> = {
   hi: "Hindi",
   te: "Telugu",
+  gu: "Gujarati",
   en: "English",
 };
 
@@ -32,6 +34,7 @@ export const LANG_NAME: Record<Lang, string> = {
 export const LANG_BCP47: Record<Lang, string> = {
   hi: "hi-IN",
   te: "te-IN",
+  gu: "gu-IN",
   en: "en-IN",
 };
 
@@ -39,6 +42,7 @@ export const LANG_BCP47: Record<Lang, string> = {
 export const LANG_SCRIPT: Record<Lang, string> = {
   hi: "Devanagari",
   te: "Telugu",
+  gu: "Gujarati",
   en: "Latin",
 };
 
@@ -46,12 +50,27 @@ export const LANG_SCRIPT: Record<Lang, string> = {
 export function langFromBcp47(code: string | undefined): Lang | null {
   if (!code) return null;
   const prefix = code.split("-")[0]?.toLowerCase();
-  return prefix === "hi" || prefix === "te" || prefix === "en" ? prefix : null;
+  return prefix === "hi" || prefix === "te" || prefix === "gu" || prefix === "en" ? prefix : null;
+}
+
+/**
+ * ASR language codes for one speaker (mixed speech, Dec 1, 2026):
+ * people mix languages mid-sentence (Telugu with English and Hindi
+ * words in it), so the Live session gets the full candidate list,
+ * the speaker's chosen language first. A non-empty list biases
+ * recognition toward those languages; an empty list would be
+ * auto-detect, which mis-detects on short utterances (the "debería"
+ * case) — never used here.
+ */
+export function asrLanguageCodes(primary: Lang): string[] {
+  const rest = LANGS.map((l) => l.code).filter((c) => c !== primary);
+  return [LANG_BCP47[primary], ...rest.map((c) => LANG_BCP47[c])];
 }
 
 const SCRIPT_RANGES: Record<Lang, Array<[number, number]>> = {
   te: [[0x0c00, 0x0c7f]],
   hi: [[0x0900, 0x097f]],
+  gu: [[0x0a80, 0x0aff]],
   en: [
     [0x0041, 0x005a],
     [0x0061, 0x007a],
@@ -76,6 +95,31 @@ export function textMatchesLangScript(text: string, lang: Lang): boolean {
   return letters.some((ch) => {
     const cp = ch.codePointAt(0) ?? 0;
     return ranges.some(([lo, hi]) => cp >= lo && cp <= hi);
+  });
+}
+
+/**
+ * Does this text read as ANY language the app supports? Mixed speech
+ * (Dec 1, 2026): a Telugu speaker's sentence can hold English words
+ * (Latin) and Hindi words (Devanagari) — a chunk with letters but
+ * none in the peer's own script is still their words, not a
+ * mis-transcription. The guard's remaining job is dropping text in
+ * scripts outside the app's world (Cyrillic, Arabic, CJK…).
+ *
+ * Accepted trade-off: script cannot distinguish Spanish from
+ * English (both Latin), so a Spanish mis-transcription like
+ * "debería" passes this guard now. Protection against that moves to
+ * the multi-language ASR pin (the model is biased to the four app
+ * languages) plus the rewritten instruction — not the guard. This is
+ * a caption-only risk; the translation itself is audio-derived.
+ */
+export function textMatchesSupportedScripts(text: string): boolean {
+  const letters = text.match(/\p{L}/gu) ?? [];
+  if (letters.length === 0) return true;
+  const allRanges = (Object.values(SCRIPT_RANGES) as Array<Array<[number, number]>>).flat();
+  return letters.some((ch) => {
+    const cp = ch.codePointAt(0) ?? 0;
+    return allRanges.some(([lo, hi]) => cp >= lo && cp <= hi);
   });
 }
 
@@ -594,7 +638,7 @@ export function isHelloMessage(m: unknown): m is HelloMessage {
     !!m &&
     typeof m === "object" &&
     (m as { type?: unknown }).type === "hello" &&
-    ["hi", "te", "en"].includes((m as { lang?: unknown }).lang as string)
+    ["hi", "te", "gu", "en"].includes((m as { lang?: unknown }).lang as string)
   );
 }
 
@@ -617,6 +661,7 @@ export function isRosterMessage(m: unknown): m is RosterMessage {
         ((p as { lang?: unknown }).lang === null ||
           (p as { lang?: unknown }).lang === "hi" ||
           (p as { lang?: unknown }).lang === "te" ||
+          (p as { lang?: unknown }).lang === "gu" ||
           (p as { lang?: unknown }).lang === "en"),
     )
   );

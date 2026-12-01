@@ -1,7 +1,7 @@
 {
   "name": "bhashacall",
   "version": "1.0.0",
-  "description": "BhashaCall — free live translated voice calls between two people. Hindi, Telugu, English. WebRTC + Gemini Live translation, both ends.",
+  "description": "BhashaCall — free live translated voice calls between two people. Hindi, Telugu, Gujarati, English. WebRTC + Gemini Live translation, both ends.",
   "private": true,
   "scripts": {
     "build": "next build",
