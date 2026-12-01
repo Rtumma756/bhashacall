@@ -16,20 +16,30 @@ import {
   hostPeerId,
   isByeMessage,
   isFloorMessage,
+  isFloorStateMessage,
+  isFloorTakeMessage,
+  isFullMessage,
   isHelloMessage,
   isModeMessage,
+  isRosterMessage,
   isValidRoomCode,
   makeJoinerId,
   makeRoomCode,
+  MAX_PARTICIPANTS,
   textMatchesLangScript,
   type DataConnection,
   type FloorMessage,
+  type FloorStateMessage,
+  type FloorTakeMessage,
   type IceCandidateErrorInfo,
   type IcePairInfo,
   type Lang,
   type MediaConnection,
   type ModeMessage,
   type PeerConfig,
+  type PeerMessage,
+  type RosterMessage,
+  type RosterPeer,
   type VoiceMode,
 } from "@/lib/peer";
 import type { Peer } from "peerjs";
@@ -461,6 +471,75 @@ export default function Home() {
     // level is the truth.
     micLabel: string;
   };
+  // Group calls (max 4, mesh): one record per REMOTE participant.
+  // The FIRST peer connected is the "primary" — the single-peer
+  // refs below (mediaConnRef, remoteStreamRef, liveRef, peerLang,
+  // analyserRef, mediaPcRef) mirror it, so every 1:1 code path
+  // reads the primary exactly as before. Additional peers live
+  // only in this map, with their own media/data connections,
+  // remote stream, audio element, analyser and translation
+  // session. When the primary leaves and others remain, another
+  // peer is promoted to primary (setPrimaryPeer) and the mirrors
+  // re-point at it.
+  type PeerRecord = {
+    id: string;
+    lang: Lang | null;
+    mediaConn: MediaConnection | null;
+    dataConn: DataConnection | null;
+    pc: RTCPeerConnection | null;
+    iceState: string | null;
+    stream: MediaStream | null;
+    isFake: boolean;
+    live: CallLiveSession | null;
+    liveState: CallLiveState;
+    /** Previous live state (per-peer Moderated handover signal:
+     * speaking -> listening while waiting = turn done). */
+    prevLiveState: CallLiveState;
+    analyser: AnalyserNode | null;
+    analyserSource: MediaStreamAudioSourceNode | null;
+    /** Speaking right now (RMS over the 0.02 threshold, 3 s
+     * peak-hold like the remote meter) — drives the per-peer
+     * speaking dot in the roster. */
+    speaking: boolean;
+    lastSpeechAt: number;
+    lastSoundAt: number;
+    mediaFlowing: boolean;
+    heardAny: boolean;
+    /** This peer's translation turn completed (text final +
+     * voice-over drained) — the Moderated handover signal, per
+     * peer (the 1:1 turnDoneRef mirrors the primary's). */
+    turnDone: boolean;
+    rtpStalled: boolean;
+    prevBytes: number;
+    rtpDelta: number;
+    lastGrowthAt: number;
+    /** An outbound dial to this peer is in flight (glare guard). */
+    dialing: boolean;
+    /** A re-call / replacement stream for this peer is expected —
+     * the next stream replaces the current one (round 5). */
+    expectReplacement: boolean;
+    /** When this peer's translation last had activity (a turn in
+     * flight — the Moderated watchdog must not fire while the
+     * translation is still generating). */
+    lastTurnActivityAt: number;
+    /** When this peer's turn last completed (text final +
+     * voice-over drained). */
+    lastTurnCompletedAt: number;
+    /** This peer sent a graceful bye over the data channel. */
+    byeReceived: boolean;
+    /** Failed re-dial attempts for this peer (bounded — a peer
+     * that never comes back is dropped, not re-dialed forever). */
+    redialAttempts: number;
+  };
+  /** What the roster card renders: one row per participant. */
+  type ParticipantView = {
+    id: string;
+    lang: Lang | null;
+    speaking: boolean;
+    isHost: boolean;
+    isMe: boolean;
+    isPrimary: boolean;
+  };
   const [mediaDiag, setMediaDiag] = useState<MediaDiag>({
     mic: "—",
     rtpBytes: 0,
@@ -581,6 +660,17 @@ export default function Home() {
     setFloor(f);
   }, []);
   const sendFloor = useCallback((state: FloorMessage["state"]) => {
+    // Group mode: the legacy floor protocol does not apply — the
+    // host arbitrates via floor-state. Only the "open" state has a
+    // group meaning (entering/leaving Moderated): the host
+    // broadcasts it; a joiner does nothing (the host broadcasts
+    // when it applies the mode switch).
+    if (peersRef.current.size >= 2) {
+      if (state === "open" && roleRef.current === "host") {
+        broadcastFloorStateRef.current(null);
+      }
+      return;
+    }
     // Record the decision even when the channel is down — the
     // suite reads this to prove the floor tick DECIDED to take
     // the floor (the wire itself is untestable in the VM).
@@ -646,16 +736,16 @@ export default function Home() {
   // setVoiceMode, reached here through its ref so the data
   // handler, defined earlier, can call it).
   const sendMode = useCallback((mode: VoiceMode, at: number) => {
-    const conn = dataConnRef.current;
-    if (conn?.open) {
-      try {
-        conn.send({ type: "mode", mode, at });
-        lastModeSentRef.current = mode;
-        pendingModeRef.current = null;
-        return;
-      } catch {
-        /* conn closing — fall through to pending */
-      }
+    // Fan out to every open data conn (in 1:1 that is just the
+    // one). The mode is pending only if NO conn was open — it
+    // goes out when the next channel opens (see wireDataConn);
+    // a peer whose channel was down during the switch converges
+    // via the roster re-sync instead.
+    const sent = sendToAllDataConnsRef.current({ type: "mode", mode, at });
+    if (sent) {
+      lastModeSentRef.current = mode;
+      pendingModeRef.current = null;
+      return;
     }
     pendingModeRef.current = mode;
   }, []);
@@ -762,6 +852,57 @@ export default function Home() {
   const mediaConnRef = useRef<MediaConnection | null>(null);
   const mediaPcRef = useRef<RTCPeerConnection | null>(null);
   const dataConnRef = useRef<DataConnection | null>(null);
+  // Group calls (max 4, mesh): every remote participant, primary
+  // included. The primary is the first peer connected; the
+  // single-peer refs above mirror it. `myPeerId` is this tab's own
+  // PeerJS id (set when the peer opens); `hostId` is the room
+  // host's id (bc-<code>). The roster is the participant list as
+  // I know it — the host owns it, joiners apply what the host
+  // broadcasts (versioned, so a late duplicate never rewinds it).
+  const peersRef = useRef(new Map<string, PeerRecord>());
+  const primaryPeerIdRef = useRef<string | null>(null);
+  const myPeerIdRef = useRef<string | null>(null);
+  const hostIdRef = useRef<string | null>(null);
+  const rosterRef = useRef<RosterPeer[]>([]);
+  const rosterVersionRef = useRef(0);
+  const lastRosterVersionRef = useRef(0);
+  const [participants, setParticipants] = useState<ParticipantView[]>([]);
+  // Per-peer hidden <audio> elements (additional peers only — the
+  // primary plays through remoteAudioRef above). Callback refs
+  // fill this map; teardown clears it.
+  const remoteAudioElsRef = useRef(new Map<string, HTMLAudioElement>());
+  // Re-dial timers for a peer whose media conn flapped (the peer
+  // is still on the roster — they may re-dial us, or we re-dial
+  // them; glare is settled by peer-id order).
+  const redialTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  // How many data connections are currently open (any peer).
+  // setDataReady is true while at least one is open.
+  const dataOpenCountRef = useRef(0);
+  // "This call is full" arrived (data channel or return-call
+  // metadata) — a media close after it is the full path, not a
+  // flap: no recovery, just the honest message.
+  const fullRef = useRef(false);
+  // Host only: peer ids turned away at the cap (handleIncomingCall
+  // step 3). Their data channel, if it opens, gets {type:"full"}
+  // too — the media-path return call is the primary delivery, this
+  // is the belt-and-braces one (a data conn can open before the
+  // host has admitted a legitimate peer, so "not in the roster
+  // yet" alone must never mean "rejected" — only this set does).
+  const fullRejectedRef = useRef<Set<string>>(new Set());
+  // Group Moderated mode — host arbitration. The host holds the
+  // floor state and broadcasts it; everyone else only applies it.
+  // `floorHolder` is the holding peer's id, or null = open. The
+  // take queue is first-come-first-served; a take from the current
+  // holder is ignored. `holderSpeechRunSince` tracks the holder's
+  // continuous speech for the 60 s safeguard.
+  const floorHolderRef = useRef<string | null>(null);
+  const floorTakeQueueRef = useRef<string[]>([]);
+  const holderSpeechRunSinceRef = useRef(0);
+  // The heard-caption line names the peer whose turn is on screen
+  // ("They said (Hindi): …") — in a group the latest turn can come
+  // from any peer, so the label rides with the turn, not the
+  // primary's language.
+  const [heardCaptionLang, setHeardCaptionLang] = useState<Lang | null>(null);
   // How many times a data connection has opened in this call.
   // The floor resets on a RE-open only (count > 1): a first open
   // that lands late — the VM's ICE negotiates the channel seconds
@@ -1016,6 +1157,38 @@ export default function Home() {
       // __BHASHACALL_TEST__, so the suite always reads the live
       // function instead of a stale object it replaced.
       injectFloor: applyFloorMessage,
+      // Group calls (max 4, mesh): who is in the call, my id, the
+      // host's id, the floor holder + take queue (Moderated), the
+      // roster version, and per-peer media state (flow / stall /
+      // heard / speaking / translation state).
+      participants,
+      peerCount: participants.length,
+      myPeerId: myPeerIdRef.current,
+      hostId: hostIdRef.current,
+      floorHolder: floorHolderRef.current,
+      floorTakeQueue: [...floorTakeQueueRef.current],
+      rosterVersion: rosterVersionRef.current,
+      peers: [...peersRef.current.values()].map((r) => ({
+        id: r.id,
+        lang: r.lang,
+        mediaFlowing: r.mediaFlowing,
+        rtpStalled: r.rtpStalled,
+        rtpDelta: r.rtpDelta,
+        heardAny: r.heardAny,
+        speaking: r.speaking,
+        liveState: r.liveState,
+      })),
+      // Test-only: simulate receiving a roster from the host (the
+      // data channel never opens in the VM). Goes through the same
+      // applyRoster as the wire, including the version check.
+      injectRoster: (msg: RosterMessage) => applyRoster(msg),
+      // Test-only: simulate the host saying the room is full.
+      injectFull: () => handleFull(),
+      // Test-only (group Moderated): simulate receiving a
+      // floor-state from the host, and a floor-take from a peer
+      // (host-side queue). Same handlers as the wire.
+      injectFloorState: (holder: string | null) => applyFloorHolder(holder),
+      injectFloorTake: (from: string) => enqueueFloorTake(from),
       rawFallback,
       remoteAudioBlocked,
       audioLocked,
@@ -1109,23 +1282,25 @@ export default function Home() {
   }, [stopTimer]);
 
   /**
-   * Play the hidden remote <audio> element. play() can reject on iOS
-   * (autoplay policy) — never swallow that silently: flag it so the
-   * call screen offers a "Tap to hear them" button that retries from
-   * a tap gesture.
+   * Play the hidden remote <audio> elements (primary + one per
+   * additional peer). play() can reject on iOS (autoplay policy)
+   * — never swallow that silently: flag it so the call screen
+   * offers a "Tap to hear them" button that retries from a tap
+   * gesture. Elements with no stream attached are skipped.
    */
   const tryPlayRemoteAudio = useCallback(() => {
-    const el = remoteAudioRef.current;
-    if (!el || !el.srcObject) return;
-    let p: Promise<void> | undefined;
-    try {
-      p = el.play();
-    } catch {
-      setRemoteAudioBlocked(true);
-      return;
-    }
-    if (p) {
-      p.then(() => setRemoteAudioBlocked(false)).catch(() => setRemoteAudioBlocked(true));
+    for (const el of allRemoteAudioEls()) {
+      if (!el.srcObject) continue;
+      let p: Promise<void> | undefined;
+      try {
+        p = el.play();
+      } catch {
+        setRemoteAudioBlocked(true);
+        return;
+      }
+      if (p) {
+        p.then(() => setRemoteAudioBlocked(false)).catch(() => setRemoteAudioBlocked(true));
+      }
     }
   }, []);
 
@@ -1206,13 +1381,13 @@ export default function Home() {
   const remoteVolumeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const syncRemoteAudioDuck = useCallback(() => {
-    const el = remoteAudioRef.current;
-    if (!el) return;
+    const els = allRemoteAudioEls();
+    if (els.length === 0) return;
     // Translated-only / Moderated modes: the raw voice is muted
     // entirely, at all times — one clean translated voice, no
-    // ducking dance, no bleed under the voice-over. The element is
-    // muted AND at volume 0; the remote stream itself is untouched
-    // and still feeds the translation engine.
+    // ducking dance, no bleed under the voice-over. The elements
+    // are muted AND at volume 0; the remote streams themselves
+    // are untouched and still feed the translation engines.
     if (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") {
       if (remoteVolumeTimerRef.current) {
         clearInterval(remoteVolumeTimerRef.current);
@@ -1220,19 +1395,21 @@ export default function Home() {
       }
       remoteVolumeTargetRef.current = 0;
       remoteVolumeRef.current = 0;
-      el.volume = 0;
-      el.muted = true;
+      for (const el of els) {
+        el.volume = 0;
+        el.muted = true;
+      }
       return;
     }
-    // The element itself is never muted — ducking is by volume only,
-    // so the stream is never paused or cut.
-    el.muted = false;
+    // The elements themselves are never muted — ducking is by volume
+    // only, so the streams are never paused or cut.
+    for (const el of els) el.muted = false;
     remoteVolumeTargetRef.current =
       liveFailedRef.current === null && liveStateRef.current === "speaking" ? DUCKED_VOLUME : 1;
     if (!remoteVolumeTimerRef.current) {
       remoteVolumeTimerRef.current = setInterval(() => {
-        const el2 = remoteAudioRef.current;
-        if (!el2) {
+        const els2 = allRemoteAudioEls();
+        if (els2.length === 0) {
           if (remoteVolumeTimerRef.current) clearInterval(remoteVolumeTimerRef.current);
           remoteVolumeTimerRef.current = null;
           return;
@@ -1243,7 +1420,7 @@ export default function Home() {
         const next =
           Math.abs(diff) <= VOLUME_RAMP_STEP ? target : cur + Math.sign(diff) * VOLUME_RAMP_STEP;
         remoteVolumeRef.current = next;
-        el2.volume = next;
+        for (const el2 of els2) el2.volume = next;
         if (next === target) {
           if (remoteVolumeTimerRef.current) clearInterval(remoteVolumeTimerRef.current);
           remoteVolumeTimerRef.current = null;
@@ -1262,14 +1439,14 @@ export default function Home() {
    * bleed. */
   const snapRemoteVolumeFull = useCallback(() => {
     if (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") return;
-    const el = remoteAudioRef.current;
+    const els = allRemoteAudioEls();
     remoteVolumeTargetRef.current = 1;
     remoteVolumeRef.current = 1;
     if (remoteVolumeTimerRef.current) {
       clearInterval(remoteVolumeTimerRef.current);
       remoteVolumeTimerRef.current = null;
     }
-    if (el) {
+    for (const el of els) {
       el.volume = 1;
       el.muted = false;
     }
@@ -1279,6 +1456,25 @@ export default function Home() {
   useEffect(() => {
     syncRemoteAudioDuck();
   }, [liveState, liveFailed, syncRemoteAudioDuck]);
+
+  // Group calls: the ref callback for a per-peer hidden <audio>
+  // element (stable identity — an inline arrow would re-fire on
+  // every render and re-attach the stream). The peer id rides on
+  // a data attribute. A stream that arrived before the element
+  // rendered is attached on mount. Unmount cleanup is in
+  // removePeer / teardown (the map entry is deleted there).
+  const remoteAudioElRef = useCallback((el: HTMLAudioElement | null) => {
+    if (!el) return;
+    const id = el.getAttribute("data-peer-id");
+    if (!id) return;
+    remoteAudioElsRef.current.set(id, el);
+    const rec = peersRef.current.get(id);
+    if (rec?.stream && !el.srcObject) {
+      el.srcObject = rec.stream;
+      syncRemoteAudioDuck();
+      tryPlayRemoteAudio();
+    }
+  }, [syncRemoteAudioDuck, tryPlayRemoteAudio]);
 
   /**
    * iOS Safari locks audio until a user gesture resumes an
@@ -1394,6 +1590,35 @@ export default function Home() {
         }
         setRemoteSound(Date.now() - lastSoundAtRef.current < 3000);
       }
+      // Group: the same meter per peer (their speaking dot + the
+      // "heard them" latch). The test hook groupFloorSpeech can
+      // drive a peer's speaking state in the suite.
+      const groupSpeech = (
+        window as unknown as {
+          __BHASHACALL_TEST__?: {
+            groupFloorSpeech?: { local?: boolean; peers?: Record<string, boolean> };
+          };
+        }
+      ).__BHASHACALL_TEST__?.groupFloorSpeech;
+      for (const rec of peersRef.current.values()) {
+        let loud = false;
+        if (rec.analyser) {
+          const arr = new Float32Array(rec.analyser.fftSize);
+          rec.analyser.getFloatTimeDomainData(arr);
+          let sum = 0;
+          for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
+          loud = Math.sqrt(sum / arr.length) > 0.01;
+        }
+        if (groupSpeech?.peers && rec.id in groupSpeech.peers) {
+          loud = groupSpeech.peers[rec.id] === true;
+        }
+        if (loud) {
+          rec.lastSoundAt = Date.now();
+          rec.heardAny = true;
+        }
+        // 3 s peak-hold, like the primary meter.
+        rec.speaking = Date.now() - rec.lastSoundAt < 3000;
+      }
       // Round 10 — media-path diagnostics (one short line) + the
       // two self-heals. Local mic: live (level present) / silent
       // (track live+enabled but no level) / off (no live enabled
@@ -1466,8 +1691,14 @@ export default function Home() {
       // Self-heal 1 — a paused element with a stream attached is
       // never intentional (nothing in the app pauses it; iOS
       // backgrounding does). Re-play it at once; the blocked flag
-      // only rises if play() actually rejects.
-      if (el && el.srcObject && el.paused) tryPlayRemoteAudio();
+      // only rises if play() actually rejects. (All elements —
+      // a backgrounded tab pauses every peer's element.)
+      for (const el2 of allRemoteAudioEls()) {
+        if (el2.srcObject && el2.paused) {
+          tryPlayRemoteAudio();
+          break;
+        }
+      }
       // Self-heal 2 — the WebKit 198545 kick: connected, RTP
       // flowing, raw audible in this mode, but no sound has EVER
       // been heard. The element claims to be playing while silent;
@@ -1573,7 +1804,29 @@ export default function Home() {
             }
           })
           .catch(() => undefined);
+        // Group: the same RTP accounting per peer (their stall
+        // signal feeds the dead-retry check + the per-peer
+        // diagnostics in the state hook).
+        for (const rec of peersRef.current.values()) {
+          if (!rec.pc || rec.pc === mediaPcRef.current) continue;
+          void getIcePairInfo(rec.pc)
+            .then((info) => {
+              const delta = Math.max(0, info.remoteBytesReceived - rec.prevBytes);
+              rec.prevBytes = info.remoteBytesReceived;
+              rec.rtpDelta = delta;
+              if (delta > 0) rec.lastGrowthAt = Date.now();
+              rec.rtpStalled =
+                rec.lastGrowthAt > 0 &&
+                info.remoteBytesReceived > 0 &&
+                Date.now() - rec.lastGrowthAt > 10000;
+              if (info.remoteBytesReceived > 0) rec.mediaFlowing = true;
+            })
+            .catch(() => undefined);
+        }
       }
+      // Refresh the participants card (speaking dots + peer count)
+      // once a second — the tick is the only 1 s clock in a call.
+      syncParticipants();
       if (
         !liveFailedRef.current &&
         liveStateRef.current !== "speaking" &&
@@ -1627,7 +1880,17 @@ export default function Home() {
   //   so the take (checked first, in the same tick) always
   //   pre-empts it.
   useEffect(() => {
-    if (screen !== "calling" || callState !== "connected" || voiceMode !== "moderated") return;
+    // 1:1 only: in a group call the host arbitrates the floor
+    // (group tick below) and the legacy floor protocol is off.
+    // participants.length is a dep so the interval tears down the
+    // moment a second peer joins (the group tick takes over).
+    if (
+      screen !== "calling" ||
+      callState !== "connected" ||
+      voiceMode !== "moderated" ||
+      peersRef.current.size >= 2
+    )
+      return;
     const rmsOf = (an: AnalyserNode | null): number => {
       if (!an) return 0;
       const arr = new Float32Array(an.fftSize);
@@ -1756,7 +2019,162 @@ export default function Home() {
     }, 200);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [screen, callState, voiceMode, ensureLocalAnalyser]);
+  }, [screen, callState, voiceMode, ensureLocalAnalyser, participants.length]);
+
+  // Group Moderated mode — the floor tick (host arbitration +
+  // waiter takes), every 200 ms while the call is connected and
+  // the mode is Moderated. Same turn rules as 1:1, but the HOST
+  // owns the floor state and broadcasts it:
+  // - floor "open": the host grants it to whoever is speaking
+  //   (first speaker wins; the host's own speech counts too).
+  // - holder speaking: the floor stays theirs. A waiter takes it
+  //   ONLY when the holder's translation completed (their turn's
+  //   text is final and its voice-over drained — turnDone on the
+  //   holder's session) AND the holder has then been silent for
+  //   a short gap, or when the 60 s monologue safeguard fires.
+  //   Waiters ask with floor-take (first-come, first-served);
+  //   the host grants the first queued take when the condition
+  //   is met. The host, as a waiter, enqueues itself the same way.
+  // - 12 s holder silence with no take queued: the host opens
+  //   the floor (deadlock breaker — their engine produced
+  //   nothing or the take was lost).
+  // - the 4 s lost-take watchdog does NOT run in a group: the
+  //   host's 12 s fallback is the only repair, so a floor can
+  //   never be freed by a waiter's local guess.
+  useEffect(() => {
+    if (
+      screen !== "calling" ||
+      callState !== "connected" ||
+      voiceMode !== "moderated" ||
+      peersRef.current.size < 2
+    )
+      return;
+    const rmsOf = (an: AnalyserNode | null): number => {
+      if (!an) return 0;
+      const arr = new Float32Array(an.fftSize);
+      an.getFloatTimeDomainData(arr);
+      let sum = 0;
+      for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
+      return Math.sqrt(sum / arr.length);
+    };
+    const id = setInterval(() => {
+      ensureLocalAnalyser();
+      const testHook = (
+        window as unknown as {
+          __BHASHACALL_TEST__?: {
+            floorSpeech?: { local?: boolean | null; remote?: boolean | null };
+            groupFloorSpeech?: { local?: boolean; peers?: Record<string, boolean> };
+            moderatedMaxTurnMs?: number;
+          };
+        }
+      ).__BHASHACALL_TEST__;
+      const override = testHook?.floorSpeech;
+      const groupOverride = testHook?.groupFloorSpeech;
+      const maxTurnMs =
+        typeof testHook?.moderatedMaxTurnMs === "number" && testHook.moderatedMaxTurnMs > 0
+          ? testHook.moderatedMaxTurnMs
+          : MODERATED_MAX_TURN_MS;
+      const now = Date.now();
+      const amHost = roleRef.current === "host";
+      const myId = myPeerIdRef.current ?? "";
+      // Who is speaking right now (local + each peer)? The VM's
+      // fake tones read as permanent speech, so the suite drives
+      // these with groupFloorSpeech (per-peer) / floorSpeech.
+      const localSpeaking = groupOverride?.local ?? override?.local ?? rmsOf(localAnalyserRef.current) >= 0.03;
+      const peerSpeaking = new Map<string, boolean>();
+      for (const rec of peersRef.current.values()) {
+        const o =
+          groupOverride?.peers && rec.id in groupOverride.peers
+            ? groupOverride.peers[rec.id]
+            : undefined;
+        peerSpeaking.set(
+          rec.id,
+          o ?? (rec.id === primaryPeerIdRef.current ? (override?.remote ?? rmsOf(rec.analyser) >= 0.03) : rmsOf(rec.analyser) >= 0.03),
+        );
+      }
+      const isSpeaking = (id: string) =>
+        id === myId ? localSpeaking : (peerSpeaking.get(id) ?? false);
+      // Track each speaker's last-speech clock (the holder's
+      // silence gap + continuous run are measured from these).
+      if (localSpeaking) lastLocalSpeechAtRef.current = now;
+      for (const rec of peersRef.current.values()) {
+        if (peerSpeaking.get(rec.id)) rec.lastSpeechAt = now;
+      }
+      const holder = floorHolderRef.current;
+      if (holder === null) {
+        // Open floor: the host grants it to the first speaker.
+        // (A non-host does nothing here — the host's grant is the
+        // only claim; speaking into an open floor is the claim.)
+        if (!amHost) return;
+        const speakers: string[] = [];
+        if (localSpeaking) speakers.push(myId);
+        for (const rec of peersRef.current.values()) {
+          if (peerSpeaking.get(rec.id)) speakers.push(rec.id);
+        }
+        if (speakers.length === 0) return;
+        // Prefer the host's own speech on a tie (first speaker
+        // wins; the host is listed first).
+        broadcastFloorStateRef.current(speakers[0]);
+        holderSpeechRunSinceRef.current = now;
+        return;
+      }
+      // A holder exists. Track their continuous speech run.
+      const holderSpeaking = isSpeaking(holder);
+      if (holderSpeaking) {
+        if (holderSpeechRunSinceRef.current === 0) holderSpeechRunSinceRef.current = now;
+      } else {
+        holderSpeechRunSinceRef.current = 0;
+      }
+      const holderRec = holder === myId ? null : peersRef.current.get(holder);
+      const holderSilentMs = now - (holder === myId ? lastLocalSpeechAtRef.current : (holderRec?.lastSpeechAt ?? 0));
+      const holderRunMs =
+        holderSpeechRunSinceRef.current > 0 ? now - holderSpeechRunSinceRef.current : 0;
+      const turnComplete =
+        holderRec != null
+          ? holderRec.turnDone && holderSilentMs >= MODERATED_TAKE_SILENCE_MS
+          : // The host holding the floor: my own turn completes when
+            // my translation... the host has no session for itself —
+            // its turn is "complete" when it has been silent for the
+            // gap (the waiters' translations are what matter, and
+            // they signal with takes).
+            holderSilentMs >= MODERATED_TAKE_SILENCE_MS;
+      const maxTurn = holderRunMs >= maxTurnMs;
+      if (amHost) {
+        // The host, as a waiter, joins the queue like anyone else
+        // (back of the line — no jumping).
+        if (holder !== myId && (turnComplete || maxTurn)) {
+          enqueueFloorTake(myId);
+        }
+        // Host arbitration: grant the first queued take when the
+        // holder's turn completed or the safeguard fired; else
+        // open the floor after 12 s of holder silence.
+        const queue = floorTakeQueueRef.current;
+        if (queue.length > 0 && (turnComplete || maxTurn)) {
+          const next = queue.shift() as string;
+          broadcastFloorStateRef.current(next);
+          holderSpeechRunSinceRef.current = 0;
+          return;
+        }
+        if (queue.length === 0 && holderSilentMs >= MODERATED_HOLDER_SILENCE_MS) {
+          broadcastFloorStateRef.current(null);
+          floorTakeQueueRef.current = [];
+          holderSpeechRunSinceRef.current = 0;
+          return;
+        }
+        return;
+      }
+      // Non-host waiter: I am waiting (floor "theirs") — ask for
+      // the floor when the holder's turn completed or the
+      // safeguard fired. (When the floor is open or mine, nothing
+      // to ask for; when the holder is me, I hold it.)
+      if (floorRef.current !== "theirs") return;
+      if (turnComplete || maxTurn) {
+        sendFloorTake();
+      }
+    }, 200);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen, callState, voiceMode, ensureLocalAnalyser, participants.length]);
 
   // The mic gate, kept in step with the floor and the mode (an
   // effect below re-runs it on every floor / mode / mute change):
@@ -1777,8 +2195,17 @@ export default function Home() {
     const held = mode === "moderated" && f === "theirs";
     const track = localStreamRef.current?.getAudioTracks()[0];
     if (track) track.enabled = !mutedRef.current && !held;
-    liveRef.current?.setRemoteInputAllowed(!(mode === "moderated" && f === "mine"));
-    liveRef.current?.setUninterruptiblePlayback(mode === "translated" || mode === "moderated");
+    // Every peer's session gets the same gates (the receiver-side
+    // gate drops a waiting peer's frames; the voice-over gate
+    // keeps Translated/Moderated turns uninterruptible).
+    const uninterruptible = mode === "translated" || mode === "moderated";
+    const remoteInputAllowed = !(mode === "moderated" && f === "mine");
+    for (const rec of peersRef.current.values()) {
+      rec.live?.setRemoteInputAllowed(remoteInputAllowed);
+      rec.live?.setUninterruptiblePlayback(uninterruptible);
+    }
+    liveRef.current?.setRemoteInputAllowed(remoteInputAllowed);
+    liveRef.current?.setUninterruptiblePlayback(uninterruptible);
   }, []);
 
   useEffect(() => {
@@ -1791,7 +2218,54 @@ export default function Home() {
     if (liveState === "speaking" && rawFallbackRef.current) setRawFallback(false);
   }, [liveState]);
 
+  // Aggregate translation state across all peer sessions (group
+  // calls): speaking if ANY session speaks, else listening if any
+  // listens, else connecting if any is connecting, else ended.
+  // With no sessions at all it is "connecting" (the idle state).
+  // Stored in a ref so per-peer session callbacks (which close
+  // over the first render's bindings) always reach the current
+  // implementation.
+  const aggregateLiveStateRef = useRef<() => void>(() => {});
+  const aggregateLiveState = useCallback(() => {
+    const states: CallLiveState[] = [];
+    for (const rec of peersRef.current.values()) {
+      if (rec.live) states.push(rec.liveState);
+    }
+    if (states.length === 0) {
+      setLiveState("connecting");
+      return;
+    }
+    if (states.includes("speaking")) setLiveState("speaking");
+    else if (states.includes("listening")) setLiveState("listening");
+    else if (states.includes("connecting")) setLiveState("connecting");
+    else setLiveState("ended");
+  }, []);
+  aggregateLiveStateRef.current = aggregateLiveState;
+
+  // End one peer's translation session (their record is cleared;
+  // the aggregate state is recomputed from the survivors).
+  const endLiveFor = useCallback((peerId: string) => {
+    const rec = peersRef.current.get(peerId);
+    if (rec?.live) {
+      rec.live.end("user");
+      rec.live = null;
+      rec.liveState = "ended";
+    }
+    if (peerId === primaryPeerIdRef.current && liveRef.current) {
+      liveRef.current.end("user");
+      liveRef.current = null;
+    }
+    aggregateLiveStateRef.current();
+  }, []);
+
   const endLive = useCallback(() => {
+    for (const rec of peersRef.current.values()) {
+      if (rec.live) {
+        rec.live.end("user");
+        rec.live = null;
+        rec.liveState = "ended";
+      }
+    }
     if (liveRef.current) {
       liveRef.current.end("user");
       liveRef.current = null;
@@ -1800,16 +2274,26 @@ export default function Home() {
     setLiveState("connecting");
   }, []);
 
-  const maybeStartTranslator = useCallback(() => {
+  // One translation session per remote peer: each incoming stream
+  // feeds its own Gemini Live session (receiver-side translation,
+  // as in 1:1), so a group call is N independent pipelines.
+  // `liveState` is the aggregate: speaking if ANY session speaks,
+  // else listening if any listens, else connecting if any is
+  // connecting. The primary peer's session is mirrored into
+  // liveRef / remoteStreamRef / peerLangRef, so every 1:1 code
+  // path reads it exactly as before.
+  const maybeStartTranslatorFor = useCallback((peerId: string) => {
     // Call only: a plain voice call — no Live session at all, no
     // text, no translation. Every call site funnels through here,
     // so the mode check belongs here, not at each site.
     if (voiceModeRef.current === "call") return;
-    if (liveRef.current) return;
-    const remote = remoteStreamRef.current;
-    const from = peerLangRef.current;
+    const rec = peersRef.current.get(peerId);
+    if (!rec || rec.live) return;
+    const remote = rec.stream;
+    const from = rec.lang;
     if (!remote || !from) return;
     const to = myLangRef.current;
+    const isPrimary = peerId === primaryPeerIdRef.current;
     const session = new CallLiveSession({
       fetchToken: async () => {
         const r = await fetchLiveToken();
@@ -1850,33 +2334,54 @@ export default function Home() {
           // floor once they have then been silent for a short gap.
           // (The transition is tracked here, not from rendered
           // state — the engine can drain between renders.)
-          const prev = prevLiveStateRef.current;
-          prevLiveStateRef.current = s;
+          const prev = rec.prevLiveState;
+          rec.prevLiveState = s;
+          rec.liveState = s;
           if (prev === "speaking" && s === "listening") {
-            if (voiceModeRef.current === "moderated" && floorRef.current === "theirs") {
-              turnDoneRef.current = true;
-              lastTurnCompletedAtRef.current = Date.now();
+            // Group: only the floor HOLDER's session draining is a
+            // completed turn (another peer's drain is not their
+            // turn). 1:1: floorHolderRef is never set (the group
+            // arbitrator owns it), and the only remote session IS
+            // the holder's — so the latch fires whenever I wait.
+            const holderMatches =
+              peersRef.current.size >= 2 ? floorHolderRef.current === peerId : true;
+            if (
+              voiceModeRef.current === "moderated" &&
+              floorRef.current === "theirs" &&
+              holderMatches
+            ) {
+              rec.turnDone = true;
+              rec.lastTurnCompletedAt = Date.now();
+              if (isPrimary) {
+                turnDoneRef.current = true;
+                lastTurnCompletedAtRef.current = Date.now();
+              }
             }
           }
           if (s === "speaking") {
             lastSpokeAtRef.current = Date.now();
             setSpokeAny(true);
           }
-          setLiveState(s);
+          if (isPrimary) prevLiveStateRef.current = s;
+          aggregateLiveStateRef.current();
         },
         onHeardText: (text) => {
-          const from = peerLangRef.current;
+          const fromLang = rec.lang;
           // Second net behind the engine's chunk guard: never show
           // text as the peer's words when it reads as another
           // language (the "debería" case — a Spanish word labelled
           // Telugu). The previous caption stays until real words land.
-          if (text.trim() && from && !textMatchesLangScript(text, from)) return;
+          if (text.trim() && fromLang && !textMatchesLangScript(text, fromLang)) return;
           if (text.trim()) {
             setHeardAny(true);
             // A turn is in flight — the Moderated watchdog must not
             // fire while the translation is still generating.
-            lastTurnActivityAtRef.current = Date.now();
+            rec.lastTurnActivityAt = Date.now();
+            if (isPrimary) lastTurnActivityAtRef.current = Date.now();
           }
+          // In a group the latest turn can come from any peer —
+          // the caption names whose words they are.
+          setHeardCaptionLang(fromLang);
           setHeardCaption(text);
         },
         onTranslatedText: (text) => {
@@ -1884,7 +2389,8 @@ export default function Home() {
             lastSpokeAtRef.current = Date.now();
             // A turn is in flight — the Moderated watchdog must not
             // fire while the translation is still generating.
-            lastTurnActivityAtRef.current = Date.now();
+            rec.lastTurnActivityAt = Date.now();
+            if (isPrimary) lastTurnActivityAtRef.current = Date.now();
             // "Translation spoke" must mean spoken: in text-only
             // mode the text arrives but nothing speaks.
             if (voiceModeRef.current !== "text") setSpokeAny(true);
@@ -1892,20 +2398,37 @@ export default function Home() {
           setTranslatedCaption(text);
         },
         onFailure: (kind) => {
-          setLiveFailed(kind);
-          setLiveState("ended");
+          rec.liveState = "ended";
+          // The failure card is primary-scoped (as in 1:1): a
+          // non-primary session failing just ends that pipeline —
+          // the other peers' translations keep going.
+          if (isPrimary) {
+            setLiveFailed(kind);
+            setLiveState("ended");
+          }
+          aggregateLiveStateRef.current();
         },
         onInterrupted: () => {
           snapRemoteVolumeFull();
         },
       },
     });
-    liveRef.current = session;
-    setLiveFailed(null);
+    rec.live = session;
+    rec.liveState = "connecting";
+    if (isPrimary) {
+      liveRef.current = session;
+      setLiveFailed(null);
+    }
+    aggregateLiveStateRef.current();
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
   }, []);
+
+  const maybeStartTranslator = useCallback(() => {
+    const pid = primaryPeerIdRef.current;
+    if (pid) maybeStartTranslatorFor(pid);
+  }, [maybeStartTranslatorFor]);
 
   const retryTranslation = useCallback(() => {
     if (liveRef.current) {
@@ -1922,22 +2445,585 @@ export default function Home() {
     maybeStartTranslator();
   }, [maybeStartTranslator]);
 
+  // ------------------------------------------------------------------
+  // Group calls (max 4, mesh). Forward refs for the media/data
+  // wiring callbacks, which are defined below this block but are
+  // needed by dialPeer (the roster drives outbound dials).
+  // ------------------------------------------------------------------
+  const wireMediaConnRef = useRef<(conn: MediaConnection, peerId?: string) => void>(() => {});
+  const wireDataConnRef = useRef<(conn: DataConnection, peerId?: string) => void>(() => {});
+  const dialPeerRef = useRef<(id: string, lang?: Lang | null) => void>(() => {});
+  const removePeerRef = useRef<(id: string, reason: "bye" | "flap" | "left") => void>(() => {});
+  const teardownRef = useRef<() => void>(() => {});
+  // sendMode / sendFloor are defined before the group helpers, so
+  // they reach the fan-out through these refs.
+  const sendToAllDataConnsRef = useRef<(msg: PeerMessage) => boolean>(() => false);
+  const broadcastFloorStateRef = useRef<(holder: string | null) => void>(() => {});
+
+  // Group = 2 or more remote peers (3+ people in the call).
+  const isGroupCall = useCallback(() => peersRef.current.size >= 2, []);
+
+  // Every hidden <audio> element carrying a remote stream: the
+  // always-mounted primary element plus one per additional peer.
+  const allRemoteAudioEls = useCallback(() => {
+    const els: HTMLAudioElement[] = [];
+    if (remoteAudioRef.current) els.push(remoteAudioRef.current);
+    for (const el of remoteAudioElsRef.current.values()) els.push(el);
+    return els;
+  }, []);
+
+  // Get-or-create a peer's record. The primary is NOT set here —
+  // wireMediaConn owns it (first wired media conn), so the
+  // primary is always a peer with a live media path.
+  const ensurePeerRecord = useCallback((id: string, lang?: Lang | null): PeerRecord => {
+    let rec = peersRef.current.get(id);
+    if (!rec) {
+      rec = {
+        id,
+        lang: lang ?? null,
+        mediaConn: null,
+        dataConn: null,
+        pc: null,
+        iceState: null,
+        stream: null,
+        isFake: false,
+        live: null,
+        liveState: "ended",
+        prevLiveState: "ended",
+        analyser: null,
+        analyserSource: null,
+        speaking: false,
+        lastSpeechAt: 0,
+        lastSoundAt: 0,
+        mediaFlowing: false,
+        heardAny: false,
+        turnDone: false,
+        rtpStalled: false,
+        prevBytes: 0,
+        rtpDelta: 0,
+        lastGrowthAt: 0,
+        dialing: false,
+        expectReplacement: false,
+        lastTurnActivityAt: 0,
+        lastTurnCompletedAt: 0,
+        byeReceived: false,
+        redialAttempts: 0,
+      };
+      peersRef.current.set(id, rec);
+    } else if (lang && !rec.lang) {
+      rec.lang = lang;
+    }
+    return rec;
+  }, []);
+
+  // Rebuild the "who is in this call" list from the roster +
+  // the peers actually connected. Order: me, host, then roster
+  // order. Called on join/leave/roster change and on the 1 s
+  // diagnostics tick (which refreshes the speaking dots).
+  const syncParticipants = useCallback(() => {
+    const myId = myPeerIdRef.current;
+    const hostId = hostIdRef.current;
+    const primaryId = primaryPeerIdRef.current;
+    const roster = rosterRef.current;
+    // Membership comes from the ROSTER only — the peer-record map
+    // is connection state, not membership. A record for someone
+    // turned away at the cap (or a stale record for someone who
+    // left) must not make them a "participant" (Dec 1: the 5th
+    // joiner's record inflated peerCount to 5 while the roster
+    // was still 4).
+    const ids = new Set<string>();
+    for (const p of roster) ids.add(p.id);
+    if (myId) ids.add(myId);
+    const rank = (id: string) => (id === myId ? 0 : id === hostId ? 1 : 2);
+    const rosterIdx = (id: string) => {
+      const i = roster.findIndex((p) => p.id === id);
+      return i === -1 ? 999 : i;
+    };
+    const list: ParticipantView[] = [...ids]
+      .sort((a, b) => rank(a) - rank(b) || rosterIdx(a) - rosterIdx(b))
+      .map((id) => {
+        const rec = peersRef.current.get(id);
+        const entry = roster.find((p) => p.id === id);
+        return {
+          id,
+          lang: entry?.lang ?? rec?.lang ?? (id === myId ? myLangRef.current : null),
+          speaking: rec?.speaking ?? false,
+          isHost: id === hostId,
+          isMe: id === myId,
+          isPrimary: id === primaryId,
+        };
+      });
+    setParticipants(list);
+  }, []);
+
+  // Promote a peer to primary: every single-peer mirror (media
+  // conn, pc, stream, lang, session, analyser) moves to them,
+  // and their audio moves onto the always-mounted element (never
+  // two elements on one stream — that would double the audio).
+  // Passing null clears the mirrors (no peers left).
+  const setPrimaryPeer = useCallback((id: string | null) => {
+    if (id === null) {
+      primaryPeerIdRef.current = null;
+      mediaConnRef.current = null;
+      mediaPcRef.current = null;
+      remoteStreamRef.current = null;
+      peerLangRef.current = null;
+      liveRef.current = null;
+      analyserRef.current = null;
+      analyserSourceRef.current = null;
+      return;
+    }
+    const rec = peersRef.current.get(id);
+    if (!rec) return;
+    primaryPeerIdRef.current = id;
+    mediaConnRef.current = rec.mediaConn;
+    mediaPcRef.current = rec.pc;
+    remoteStreamRef.current = rec.stream;
+    peerLangRef.current = rec.lang;
+    liveRef.current = rec.live;
+    analyserRef.current = rec.analyser;
+    analyserSourceRef.current = rec.analyserSource;
+    const el = remoteAudioElsRef.current.get(id);
+    if (el) el.srcObject = null;
+    const primaryEl = remoteAudioRef.current;
+    if (primaryEl && rec.stream) {
+      primaryEl.srcObject = rec.stream;
+      syncRemoteAudioDuck();
+      tryPlayRemoteAudio();
+    }
+    if (rec.lang) setPeerLang(rec.lang);
+    syncParticipants();
+  }, [syncParticipants]);
+
+  // The host's roster message (current version + current mode).
+  const currentRosterMessage = useCallback((): RosterMessage => {
+    const peers: RosterPeer[] =
+      rosterRef.current.length > 0
+        ? rosterRef.current
+        : [
+            {
+              id: hostIdRef.current ?? myPeerIdRef.current ?? "",
+              lang: myLangRef.current,
+            },
+          ];
+    return {
+      type: "roster",
+      v: rosterVersionRef.current,
+      peers,
+      mode: voiceModeRef.current,
+      modeAt: modeStampRef.current,
+    };
+  }, []);
+
+  // Send one message to every open data connection (primary +
+  // per-peer). Returns true if it reached at least one.
+  const sendToAllDataConns = useCallback((msg: PeerMessage) => {
+    const seen = new Set<DataConnection>();
+    const conns: DataConnection[] = [];
+    const push = (c: DataConnection | null) => {
+      if (c && !seen.has(c)) {
+        seen.add(c);
+        conns.push(c);
+      }
+    };
+    push(dataConnRef.current);
+    for (const rec of peersRef.current.values()) push(rec.dataConn);
+    let sent = false;
+    for (const c of conns) {
+      if (c.open) {
+        try {
+          c.send(msg);
+          sent = true;
+        } catch {
+          /* closed mid-send */
+        }
+      }
+    }
+    return sent;
+  }, []);
+
+  // Host only: push the roster to every peer — on the data
+  // channel when it is open, and on the media path (a short
+  // return call carrying it in metadata) when it is not. The
+  // data channel is the flakiest part of WebRTC, and a joiner
+  // that never learns the roster can never mesh.
+  const broadcastRoster = useCallback(() => {
+    if (roleRef.current !== "host") return;
+    const msg = currentRosterMessage();
+    sendToAllDataConns(msg);
+    const peer = peerRef.current;
+    const liveStream = localStreamRef.current;
+    if (!peer || !liveStream) return;
+    for (const rec of peersRef.current.values()) {
+      if (rec.dataConn?.open) continue;
+      try {
+        const back = peer.call(rec.id, liveStream, {
+          metadata: {
+            lang: myLangRef.current,
+            returnCall: true,
+            rosterPush: true,
+            roster: msg,
+          },
+        });
+        back.on("error", () => {});
+        setTimeout(() => {
+          try {
+            back.close();
+          } catch {
+            /* already closed */
+          }
+        }, 10000);
+      } catch {
+        /* peer unreachable — the data channel is the other path */
+      }
+    }
+  }, [currentRosterMessage, sendToAllDataConns]);
+
+  // Host only: roster membership changes (each bumps the
+  // version, so a late duplicate delivery can never rewind it).
+  const addToRoster = useCallback((id: string, lang?: Lang | null) => {
+    if (roleRef.current !== "host") return;
+    if (rosterRef.current.some((p) => p.id === id)) return;
+    // Safety net: never grow the roster past the cap, whatever path
+    // called this — the caller is responsible for telling the peer
+    // they were turned away (see rejectFull in handleIncomingCall).
+    if (rosterRef.current.length >= MAX_PARTICIPANTS) return;
+    rosterVersionRef.current += 1;
+    rosterRef.current = [...rosterRef.current, { id, lang: lang ?? null }];
+    broadcastRoster();
+    syncParticipants();
+  }, [broadcastRoster, syncParticipants]);
+
+  const removeFromRoster = useCallback((id: string) => {
+    if (roleRef.current !== "host") return;
+    if (!rosterRef.current.some((p) => p.id === id)) return;
+    rosterVersionRef.current += 1;
+    rosterRef.current = rosterRef.current.filter((p) => p.id !== id);
+    broadcastRoster();
+    syncParticipants();
+  }, [broadcastRoster, syncParticipants]);
+
+  // Open a media + data connection to a peer (mesh formation).
+  // The roster rides in the call metadata so the callee can
+  // mesh without waiting for a data channel. A no-op when a
+  // live media conn to them already exists.
+  const dialPeer = useCallback((id: string, lang?: Lang | null) => {
+    const peer = peerRef.current;
+    const liveStream = localStreamRef.current;
+    if (!peer || !liveStream) return;
+    if (id === myPeerIdRef.current) return;
+    const existing = peersRef.current.get(id);
+    // A conn object exists ⟺ a call to this peer is live or still
+    // establishing (the close handler nulls it when it dies). The
+    // old `.open` test re-dialed a conn that was merely not open
+    // yet — the joiner dialed the host twice on every 1:1 join
+    // (the roster arrived before its outbound call opened), wiring
+    // a second pc that reset mediaIce to "new" and swallowed the
+    // recovery flap (Dec 1, section 25).
+    if (existing?.mediaConn) return;
+    const rec = ensurePeerRecord(id, lang);
+    rec.dialing = true;
+    try {
+      const call = peer.call(id, liveStream, {
+        metadata: { lang: myLangRef.current, roster: currentRosterMessage() },
+      });
+      wireMediaConnRef.current(call, id);
+    } catch {
+      rec.dialing = false;
+      return;
+    }
+    try {
+      const conn = peer.connect(id, { reliable: true });
+      wireDataConnRef.current(conn, id);
+    } catch {
+      /* media-only is fine — the peer may dial back */
+    }
+    syncParticipants();
+  }, [ensurePeerRecord, currentRosterMessage, syncParticipants]);
+
+  // A peer's media conn flapped and they are still on the
+  // roster: re-dial after a short pause. They may re-dial us
+  // first — glare (both dialing at once) is settled by peer-id
+  // order in handleIncomingCall. Bounded: after 10 failed
+  // re-dials (~15 s) the peer is dropped — a departed peer must
+  // not be re-dialed forever. (A stream arriving resets the
+  // count, so a genuinely flapping peer is not dropped while
+  // they keep coming back.)
+  const scheduleRedial = useCallback((id: string) => {
+    if (redialTimersRef.current.has(id)) return;
+    const t = setTimeout(() => {
+      redialTimersRef.current.delete(id);
+      if (!rosterRef.current.some((p) => p.id === id)) return;
+      const rec = peersRef.current.get(id);
+      if (rec?.mediaConn) return; // a conn is live or establishing — do not duplicate it
+      if (rec && rec.redialAttempts >= 10) {
+        // Give up on this peer: drop them (the host also takes
+        // them off the roster). If they come back they rejoin
+        // as a new peer.
+        if (roleRef.current === "host") removeFromRoster(id);
+        removePeerRef.current(id, "left");
+        return;
+      }
+      if (rec) rec.redialAttempts += 1;
+      dialPeerRef.current(id);
+    }, 1500);
+    redialTimersRef.current.set(id, t);
+  }, [removeFromRoster]);
+
+  // Drop one peer completely: stop their translation pipeline,
+  // close both conns, stop their tracks, free their analyser
+  // and audio element, and (host) remove them from the roster.
+  // If they were the primary, the next peer is promoted.
+  // NOTE: this does NOT end the call — the caller decides
+  // (a bye / track-end from the last peer ends it; a re-dial
+  // give-up for a peer that never connected does not).
+  const removePeer = useCallback((id: string, _reason: "bye" | "flap" | "left") => {
+    const rec = peersRef.current.get(id);
+    if (!rec) return;
+    endLiveFor(id);
+    try {
+      rec.mediaConn?.close();
+    } catch {
+      /* already closed */
+    }
+    try {
+      rec.dataConn?.close();
+    } catch {
+      /* already closed */
+    }
+    try {
+      rec.stream?.getTracks().forEach((t) => t.stop());
+    } catch {
+      /* already stopped */
+    }
+    try {
+      rec.analyserSource?.disconnect();
+    } catch {
+      /* already disconnected */
+    }
+    const t = redialTimersRef.current.get(id);
+    if (t) {
+      clearTimeout(t);
+      redialTimersRef.current.delete(id);
+    }
+    const el = remoteAudioElsRef.current.get(id);
+    if (el) el.srcObject = null;
+    remoteAudioElsRef.current.delete(id);
+    const wasPrimary = primaryPeerIdRef.current === id;
+    peersRef.current.delete(id);
+    if (wasPrimary) {
+      const next = peersRef.current.keys().next().value as string | undefined;
+      if (next) setPrimaryPeer(next);
+      else setPrimaryPeer(null);
+    }
+    if (roleRef.current === "host") removeFromRoster(id);
+    aggregateLiveStateRef.current();
+    syncParticipants();
+  }, [endLiveFor, setPrimaryPeer, removeFromRoster, syncParticipants]);
+
+  // A peer rejoined with a NEW id (recallFrom = old id): the old
+  // record is stale — drop it and move the roster slot to the
+  // new id, keeping the language. The new peer wires as a
+  // participant below (handleIncomingCall step 4) — this only
+  // clears the stale slot so the cap does not count them twice.
+  // The old peer was NOT leaving, so this never ends the call.
+  const replacePeerId = useCallback((oldId: string, newId: string, lang?: Lang | null) => {
+    const oldRec = peersRef.current.get(oldId);
+    if (!oldRec) return;
+    try {
+      oldRec.mediaConn?.close();
+    } catch {
+      /* already closed */
+    }
+    try {
+      oldRec.dataConn?.close();
+    } catch {
+      /* already closed */
+    }
+    try {
+      oldRec.stream?.getTracks().forEach((t) => t.stop());
+    } catch {
+      /* already stopped */
+    }
+    if (oldRec.live) {
+      oldRec.live.end("user");
+      oldRec.live = null;
+      oldRec.liveState = "ended";
+    }
+    const t = redialTimersRef.current.get(oldId);
+    if (t) {
+      clearTimeout(t);
+      redialTimersRef.current.delete(oldId);
+    }
+    const wasPrimary = primaryPeerIdRef.current === oldId;
+    peersRef.current.delete(oldId);
+    if (roleRef.current === "host") {
+      const entry = rosterRef.current.find((p) => p.id === oldId);
+      if (entry) {
+        rosterVersionRef.current += 1;
+        rosterRef.current = rosterRef.current.map((p) =>
+          p.id === oldId ? { id: newId, lang: lang ?? p.lang } : p,
+        );
+        broadcastRoster();
+      }
+    }
+    if (wasPrimary) {
+      // The primary mirrors point at the stale conn — clear them;
+      // the incoming call wires below and re-establishes them.
+      primaryPeerIdRef.current = null;
+      mediaConnRef.current = null;
+      mediaPcRef.current = null;
+      remoteStreamRef.current = null;
+      peerLangRef.current = null;
+      liveRef.current = null;
+      analyserRef.current = null;
+      analyserSourceRef.current = null;
+    }
+    aggregateLiveStateRef.current();
+    syncParticipants();
+  }, [broadcastRoster, syncParticipants]);
+
+  // Joiner only: apply the host's roster (versioned — a stale
+  // delivery never rewinds it), dial any peer I am not already
+  // connected to, and drop anyone who left the roster.
+  const applyRoster = useCallback((msg: RosterMessage) => {
+    if (roleRef.current === "host") return; // the host owns the roster
+    if (msg.v <= lastRosterVersionRef.current) return; // stale
+    // Membership guard: a roster that does not list me is not
+    // mine — a rejected (full) joiner who receives one anyway
+    // must not dial into the mesh. A legitimate joiner is always
+    // in the roster the host sends them (addToRoster runs before
+    // the return call carrying it).
+    if (!msg.peers.some((p) => p.id === myPeerIdRef.current)) return;
+    lastRosterVersionRef.current = msg.v;
+    rosterVersionRef.current = msg.v;
+    rosterRef.current = msg.peers;
+    for (const p of msg.peers) {
+      if (p.id === myPeerIdRef.current) continue;
+      const rec = peersRef.current.get(p.id);
+      if (p.lang && rec && !rec.lang) {
+        rec.lang = p.lang;
+        if (p.id === primaryPeerIdRef.current) {
+          peerLangRef.current = p.lang;
+          setPeerLang(p.lang);
+        }
+        maybeStartTranslatorFor(p.id);
+      }
+      if (!rec || !rec.mediaConn) dialPeerRef.current(p.id, p.lang ?? null);
+    }
+    // The host's mode rides in the roster — a late joiner (or a
+    // peer whose data channel was down during a switch) converges
+    // on it. applyModeMessage dedupes stale switches.
+    if (msg.mode && msg.modeAt && msg.modeAt > modeStampRef.current) {
+      applyModeMessageRef.current({ type: "mode", mode: msg.mode, at: msg.modeAt });
+    }
+    for (const id of [...peersRef.current.keys()]) {
+      if (!msg.peers.some((p) => p.id === id)) removePeerRef.current(id, "left");
+    }
+    syncParticipants();
+  }, [maybeStartTranslatorFor, syncParticipants]);
+
+  // The host told us the room is full (data channel or a return
+  // call carrying {full:true}): show the honest message and go
+  // home — no recovery, no re-dial.
+  const handleFull = useCallback(() => {
+    if (fullRef.current) return;
+    fullRef.current = true;
+    setError("This call is full — it already has 4 people. Try again later.");
+    teardownRef.current();
+    setScreen("home");
+  }, []);
+
+  // --- Group Moderated mode: host arbitration -------------------
+  // Apply a floor-holder id locally: the holder is a peer id, my
+  // own id, or null (open). Every handover clears the waiter's
+  // take signal, so a stale "turn done" never fires a take for
+  // the next holder.
+  const applyFloorHolder = useCallback((holder: string | null) => {
+    floorHolderRef.current = holder;
+    if (holder === null) setFloorState("open");
+    else if (holder === myPeerIdRef.current) setFloorState("mine");
+    else setFloorState("theirs");
+    turnDoneRef.current = false;
+    // Per-peer turn latch: the new holder must complete a FRESH
+    // turn before a handover fires — a stale latch from their last
+    // hold would hand the floor away after any 1.5 s pause, even
+    // before they had spoken.
+    if (holder && holder !== myPeerIdRef.current) {
+      const rec = peersRef.current.get(holder);
+      if (rec) rec.turnDone = false;
+    }
+  }, []);
+
+  // Host only: set the floor and tell every peer.
+  const broadcastFloorState = useCallback((holder: string | null) => {
+    if (roleRef.current !== "host") return;
+    applyFloorHolder(holder);
+    // The new holder's silence clock starts at the grant — a
+    // holder who has not spoken yet must not lose the floor to
+    // the 12 s fallback on the next tick.
+    if (holder === myPeerIdRef.current) lastLocalSpeechAtRef.current = Date.now();
+    else if (holder) {
+      const rec = peersRef.current.get(holder);
+      if (rec) rec.lastSpeechAt = Date.now();
+    }
+    sendToAllDataConns({ type: "floor-state", holder });
+  }, [applyFloorHolder, sendToAllDataConns]);
+
+  broadcastFloorStateRef.current = broadcastFloorState;
+
+  // Non-host only: ask the host for the floor (the host
+  // arbitrates). Sent on the host's data channel; if that
+  // channel is down the take is lost, and the host's 12 s
+  // holder-silence fallback still hands the floor back.
+  const sendFloorTake = useCallback(() => {
+    if (roleRef.current === "host") return;
+    const hostId = hostIdRef.current;
+    if (!hostId) return;
+    const hostRec = peersRef.current.get(hostId);
+    const conn = hostRec?.dataConn ?? dataConnRef.current;
+    if (conn?.open) {
+      try {
+        conn.send({ type: "floor-take", from: myPeerIdRef.current ?? "" });
+      } catch {
+        /* host channel down */
+      }
+      lastFloorSentRef.current = "take";
+    }
+  }, []);
+
+  // Host only: a take request arrived — queue it (first-come,
+  // first-served); the arbiter tick grants it when the holder's
+  // turn completes or the 60 s safeguard fires.
+  const enqueueFloorTake = useCallback((from: string) => {
+    if (roleRef.current !== "host") return;
+    if (!from || from === floorHolderRef.current) return;
+    if (floorTakeQueueRef.current.includes(from)) return;
+    floorTakeQueueRef.current.push(from);
+  }, []);
+
+  dialPeerRef.current = dialPeer;
+  removePeerRef.current = removePeer;
+  sendToAllDataConnsRef.current = sendToAllDataConns;
+
   const onRemoteStream = useCallback(
-    (stream: MediaStream, isFake = false) => {
-      const existing = remoteStreamRef.current;
+    (stream: MediaStream, peerId: string, isFake = false) => {
+      const rec = peersRef.current.get(peerId) ?? ensurePeerRecord(peerId);
+      const isPrimary = peerId === primaryPeerIdRef.current;
+      const existing = rec.stream;
       if (existing) {
-        const existingIsFake =
-          (existing as unknown as { __bhashaFake?: boolean }).__bhashaFake === true;
+        const existingIsFake = rec.isFake;
         // A recovery re-call landed: its stream replaces the current
         // one even when the current one is real (round 5). The old
         // path is dead or dying — the new pc is the live path now.
-        const replacing = expectReplacementRef.current === true;
-        if (!existingIsFake && !replacing) return; // real stream already driving the call
+        const replacing = rec.expectReplacement || (isPrimary && expectReplacementRef.current === true);
+        if (!existingIsFake && !replacing) return; // real stream already driving this peer
         if (isFake) return; // fake fallback already in place
         // The real stream arrived after the fake fallback (or after a
         // recovery re-call): swap to it (the fake track never ends,
         // so hangup detection and the translator must move to the
         // real track).
+        rec.expectReplacement = false;
         expectReplacementRef.current = false;
         for (const t of existing.getTracks()) {
           try {
@@ -1946,38 +3032,55 @@ export default function Home() {
             /* ignore */
           }
         }
-        if (liveRef.current) {
-          liveRef.current.end("user");
-          liveRef.current = null;
+        if (rec.live) {
+          rec.live.end("user");
+          rec.live = null;
+          rec.liveState = "ended";
+          if (isPrimary) liveRef.current = null;
         }
       }
-      remoteStreamRef.current = stream;
-      setRemoteIsFake(isFake);
+      rec.stream = stream;
+      rec.isFake = isFake;
+      rec.dialing = false;
+      rec.redialAttempts = 0; // they are back — the flap is over
+      if (isPrimary) {
+        remoteStreamRef.current = stream;
+        setRemoteIsFake(isFake);
+      }
       everConnectedRef.current = true;
       // A stream arriving proves the room was reached — any earlier
       // "could not reach that room" text is stale and must not sit
       // under a live call (round 7).
       setError("");
-      // Arm the silence-fallback clock for this call.
-      connectedAtRef.current = Date.now();
-      lastSpokeAtRef.current = 0;
-      setRawFallback(false);
-      setAudioStuck(false);
-      everHeardSoundRef.current = false;
-      // A fresh stream restarts the RTP stall clock — the first
-      // poll has not run yet, so the pair is not stalled.
-      lastRemoteBytesGrowthAtRef.current = Date.now();
-      prevRemoteBytesRef.current = 0;
-      rtpDeltaRef.current = 0;
-      rtpStalledRef.current = false;
-      setHeardAny(false);
-      setSpokeAny(false);
-      // Raw-audio fallback: attach the remote stream to the hidden
+      // Arm the silence-fallback clock for this call (primary) and
+      // restart this peer's RTP stall clock.
+      if (isPrimary) {
+        connectedAtRef.current = Date.now();
+        lastSpokeAtRef.current = 0;
+        setRawFallback(false);
+        setAudioStuck(false);
+        everHeardSoundRef.current = false;
+        lastRemoteBytesGrowthAtRef.current = Date.now();
+        prevRemoteBytesRef.current = 0;
+        rtpDeltaRef.current = 0;
+        rtpStalledRef.current = false;
+        setHeardAny(false);
+        setSpokeAny(false);
+      }
+      rec.lastGrowthAt = Date.now();
+      rec.prevBytes = 0;
+      rec.rtpDelta = 0;
+      rec.rtpStalled = false;
+      rec.heardAny = false;
+      // Raw-audio fallback: attach the remote stream to a hidden
       // <audio> element so the call still carries voice when
-      // translation is down. (The only sound before this was the
-      // Gemini translation audio — if that failed, the user heard
-      // silence even though the call was up.)
-      const audioEl = remoteAudioRef.current;
+      // translation is down. The primary uses the always-mounted
+      // element; an additional peer uses their own element (rendered
+      // from the participants list — if it is not mounted yet, the
+      // element's ref callback attaches the stored stream on mount).
+      const audioEl = isPrimary
+        ? remoteAudioRef.current
+        : remoteAudioElsRef.current.get(peerId);
       if (audioEl) {
         audioEl.srcObject = stream;
         syncRemoteAudioDuck();
@@ -2003,8 +3106,12 @@ export default function Home() {
           sink.gain.value = 0;
           analyser.connect(sink);
           sink.connect(ctx.destination);
-          analyserSourceRef.current = src;
-          analyserRef.current = analyser;
+          rec.analyserSource = src;
+          rec.analyser = analyser;
+          if (isPrimary) {
+            analyserSourceRef.current = src;
+            analyserRef.current = analyser;
+          }
         } catch {
           /* level meter is diagnostics only */
         }
@@ -2018,35 +3125,117 @@ export default function Home() {
       // PeerJS closes the connection itself, which closes the pc and
       // ends the track as a side effect — that is the local close
       // cascade, not the other person hanging up, so it recovers
-      // instead of ending (round 5).
+      // instead of ending (round 5). In a group call a peer leaving
+      // only removes that peer — the call goes on without them.
       for (const track of stream.getAudioTracks()) {
         track.onended = () => {
           if (tearingDownRef.current) return;
-          if (remoteStreamRef.current !== stream) return; // superseded by a re-call swap
+          const recNow = peersRef.current.get(peerId);
+          if (!recNow || recNow.stream !== stream) return; // superseded or already removed
           if (screenRef.current === "calling" || screenRef.current === "waiting") {
-            const ice = mediaIceRef.current;
+            // The track ending means this media conn is dead — clear
+            // it, so a re-dial (scheduleRedial / dialPeer) is not
+            // blocked by the stale object (the close handler nulls
+            // it too; the track path must, or a leave read as a flap
+            // never re-dials and never gives up — Dec 1, group leave).
+            recNow.mediaConn = null;
+            const ice = isPrimary ? mediaIceRef.current : recNow.iceState;
             const iceBad = ice === "failed" || ice === "disconnected" || ice === "closed";
-            if (byeReceivedRef.current || !iceBad) {
-              endCall("The other person left the call.");
+            const bye = isPrimary ? byeReceivedRef.current : recNow.byeReceived;
+            if (bye || !iceBad) {
+              if (isGroupCall()) {
+                removePeer(peerId, "left");
+                // They were the last peer — the call is over.
+                if (peersRef.current.size === 0) {
+                  endCall("The other person left the call.");
+                }
+              } else endCall("The other person left the call.");
+            } else if (isGroupCall()) {
+              // My link to the host flapped (joiner) — global
+              // recovery re-calls the host. A peer-to-peer flap
+              // just re-dials that peer.
+              if (roleRef.current === "joiner" && peerId === hostIdRef.current) {
+                startRecoveryRef.current("track-ended");
+              } else {
+                scheduleRedial(peerId);
+              }
             } else {
               startRecoveryRef.current("track-ended");
             }
           }
         };
       }
-      setCallState("connected");
-      setScreen("calling");
-      startTimer();
+      // The first stream to arrive connects the call; a later
+      // peer's stream does not restart the timer.
+      if (callStateRef.current !== "connected") {
+        setCallState("connected");
+        setScreen("calling");
+        startTimer();
+      }
       // A stream arriving means the media path is live again — a
       // recovery re-call that delivered closes its episode (round 5).
-      endRecoveryEpisodeRef.current();
-      maybeStartTranslator();
+      // Recovery is primary-scoped: only the primary's stream
+      // closes it.
+      if (isPrimary) endRecoveryEpisodeRef.current();
+      maybeStartTranslatorFor(peerId);
     },
     // endCall is referenced in the track handler but intentionally left
     // out of the deps: it is defined below this callback (TDZ at
     // render time) and is stable — its own deps never change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [maybeStartTranslator, startTimer, syncRemoteAudioDuck, tryPlayRemoteAudio],
+    [maybeStartTranslatorFor, removePeer, scheduleRedial, isGroupCall, startTimer, syncRemoteAudioDuck, tryPlayRemoteAudio],
+  );
+
+  // Reply to a peer whose media call we just accepted with a
+  // short return call carrying our language + the roster (the
+  // callee reads both and closes it at once — no audio flows on
+  // it). This is the language handshake the other way + the mesh
+  // roster delivery.
+  const replyWithRoster = useCallback((id: string) => {
+    try {
+      const peer = peerRef.current;
+      const liveStream = localStreamRef.current;
+      if (peer && liveStream) {
+        const back = peer.call(id, liveStream, {
+          metadata: {
+            lang: myLangRef.current,
+            returnCall: true,
+            roster: currentRosterMessage(),
+          },
+        });
+        back.on("error", () => {
+          /* the caller closing it is the normal path */
+        });
+        setTimeout(() => {
+          try {
+            back.close();
+          } catch {
+            /* already closed */
+          }
+        }, 10000);
+      }
+    } catch {
+      /* return call is best-effort */
+    }
+  }, [currentRosterMessage]);
+
+  // After accepting a media call from a peer: if I am the host
+  // and they are not on the roster yet, admit them (addToRoster
+  // broadcasts it); then reply with the roster. The reply is sent
+  // on every accept — a re-call's duplicate is harmless (the
+  // callee reads it and closes it at once). This MUST run on step
+  // 2's accept paths as well as step 4: a first media call can
+  // land in step 2 (its data connection created the record
+  // first), and without the reply the caller never learns my
+  // language and never meshes.
+  const admitAndReply = useCallback(
+    (id: string) => {
+      if (roleRef.current === "host" && !rosterRef.current.some((p) => p.id === id)) {
+        addToRoster(id, peersRef.current.get(id)?.lang ?? null);
+      }
+      replyWithRoster(id);
+    },
+    [addToRoster, replyWithRoster],
   );
 
   /**
@@ -2060,44 +3249,78 @@ export default function Home() {
    * flakiest part of WebRTC — the media path is the reliable one, so
    * the handshake rides on media both ways.)
    */
+  /**
+   * Wire one media connection: per-peer pc/ICE/RTP trackers, the
+   * primary mirrors (first wired peer), the stream + fake hooks,
+   * and scoped close/error handling (joiner→host link = global
+   * recovery, any other peer = bounded re-dial).
+   */
   const wireMediaConn = useCallback(
-    (conn: MediaConnection) => {
-      mediaConnRef.current = conn;
-      // A new connection means a new pc and new stats — the media
-      // flow latch restarts at 0 bytes (round 7 follow-up).
-      mediaFlowingRef.current = false;
-      setMediaFlowing(false);
-      // Round 10: the RTP growth/stall trackers restart with the pc.
-      prevRemoteBytesRef.current = 0;
-      rtpDeltaRef.current = 0;
-      lastRemoteBytesGrowthAtRef.current = 0;
-      rtpStalledRef.current = false;
+    (conn: MediaConnection, peerId?: string) => {
+      const id = peerId ?? conn.peer;
+      const rec = ensurePeerRecord(id);
+      // The primary is the first peer whose media conn is wired.
+      if (primaryPeerIdRef.current === null) primaryPeerIdRef.current = id;
+      const isPrimary = primaryPeerIdRef.current === id;
+      if (isPrimary) {
+        mediaConnRef.current = conn;
+        // The primary's language is the call's language: mirror it
+        // the moment they become primary. The lang may have been
+        // learned before the media conn was wired (data connection
+        // created the record, media metadata carried the lang) — so
+        // this mirror, not the learn site, is what guarantees the
+        // 1:1 UI + translator see it.
+        if (rec.lang) {
+          peerLangRef.current = rec.lang;
+          setPeerLang(rec.lang);
+        }
+        // A new connection means a new pc and new stats — the media
+        // flow latch restarts at 0 bytes (round 7 follow-up).
+        mediaFlowingRef.current = false;
+        setMediaFlowing(false);
+        // Round 10: the RTP growth/stall trackers restart with the pc.
+        prevRemoteBytesRef.current = 0;
+        rtpDeltaRef.current = 0;
+        lastRemoteBytesGrowthAtRef.current = 0;
+        rtpStalledRef.current = false;
+      }
+      rec.mediaConn = conn;
+      rec.mediaFlowing = false;
+      rec.prevBytes = 0;
+      rec.rtpDelta = 0;
+      rec.lastGrowthAt = 0;
+      rec.rtpStalled = false;
       // Track the media ICE state for diagnostics (addEventListener —
       // never overwrite PeerJS's own oniceconnectionstatechange).
       const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
       if (pc) {
-        mediaPcRef.current = pc;
+        rec.pc = pc;
+        if (isPrimary) mediaPcRef.current = pc;
         // Round 8 — ICE candidate errors: record the last one
         // (reset per connection, like the media-flow latch). The
         // diagnostics line shows it when no relay was found, so the
         // next failed call reports WHY the relay did not answer
-        // instead of only that it did not.
-        iceCandidateErrorRef.current = null;
-        setIceCandidateError(null);
+        // instead of only that it did not. Primary-scoped: the
+        // diagnostics line reads the primary pair.
+        if (isPrimary) {
+          iceCandidateErrorRef.current = null;
+          setIceCandidateError(null);
+        }
         pc.addEventListener("icecandidateerror", (ev) => {
-          if (mediaPcRef.current !== pc) return;
+          if (rec.pc !== pc) return;
+          if (!isPrimary) return;
           const e = ev as unknown as {
             url?: unknown;
             errorCode?: unknown;
             errorText?: unknown;
           };
-          const rec: IceCandidateErrorInfo = {
+          const recErr: IceCandidateErrorInfo = {
             url: typeof e.url === "string" ? e.url : "",
             errorCode: typeof e.errorCode === "number" ? e.errorCode : null,
             errorText: typeof e.errorText === "string" ? e.errorText : "",
           };
-          iceCandidateErrorRef.current = rec;
-          setIceCandidateError(rec);
+          iceCandidateErrorRef.current = recErr;
+          setIceCandidateError(recErr);
         });
         // addEventListener — never overwrite PeerJS's own
         // oniceconnectionstatechange (it closes the connection on
@@ -2107,7 +3330,7 @@ export default function Home() {
         // superseded by a re-call (round 5) — the abandoned pc must
         // not drive the flap logic.
         const trackIce = () => {
-          if (mediaPcRef.current !== pc) return;
+          if (rec.pc !== pc) return;
           // Test-only: while the suite drives the ICE state
           // (iceDriven), the real pc must not overwrite it — the
           // pair completing mid-flap would otherwise heal the
@@ -2116,13 +3339,16 @@ export default function Home() {
             window as unknown as { __BHASHACALL_TEST__?: { iceDriven?: boolean } }
           ).__BHASHACALL_TEST__?.iceDriven;
           if (driven) return;
-          mediaIceRef.current = pc.iceConnectionState;
-          setMediaIce(pc.iceConnectionState);
+          rec.iceState = pc.iceConnectionState;
+          if (isPrimary) {
+            mediaIceRef.current = pc.iceConnectionState;
+            setMediaIce(pc.iceConnectionState);
+          }
         };
         pc.addEventListener("iceconnectionstatechange", trackIce);
         trackIce();
       }
-      conn.on("stream", (stream) => onRemoteStream(stream));
+      conn.on("stream", (stream) => onRemoteStream(stream, id));
       // TEST ONLY (no production effect unless the flag is set before
       // load): simulate the peer's audio arriving, so the translation
       // engine, captions, mute, timer and end-call can be verified in
@@ -2132,6 +3358,8 @@ export default function Home() {
       // fakePeerLang fills in the peer's language when the data
       // channel (which also needs ICE) cannot deliver the hello — the
       // call-metadata path is still exercised for real on the host.
+      // Primary only: additional peers get their language from the
+      // roster / call metadata, which the suite drives directly.
       const hook = (
         window as unknown as {
           __BHASHACALL_TEST__?: {
@@ -2144,7 +3372,7 @@ export default function Home() {
           };
         }
       ).__BHASHACALL_TEST__;
-      if (hook?.fakeRemote) {
+      if (isPrimary && hook?.fakeRemote) {
         setTimeout(() => {
           if (mediaConnRef.current !== conn) return;
           // The fake language is applied even when the real remote
@@ -2174,7 +3402,7 @@ export default function Home() {
               osc.start();
             }
             (dest.stream as unknown as { __bhashaFake?: boolean }).__bhashaFake = true;
-            onRemoteStream(dest.stream, true);
+            onRemoteStream(dest.stream, id, true);
           } catch {
             /* test hook only — ignore */
           }
@@ -2182,9 +3410,20 @@ export default function Home() {
       }
       conn.on("close", () => {
         if (tearingDownRef.current) return;
-        if (conn !== mediaConnRef.current) return; // superseded by a re-call
+        if (rec.mediaConn !== conn) return; // superseded by a re-call
+        rec.dialing = false;
         if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
         if (callStateRef.current !== "connected" && !everConnectedRef.current) return; // setup failure — the pre-connect ICE effect governs
+        // The conn is gone: clear it, so rec.mediaConn means "a
+        // live (open or still-establishing) conn exists" — dialPeer
+        // and applyRoster must not re-dial a conn that is merely
+        // not open yet, and a re-dial after this close must not be
+        // blocked by the stale object. (Group, Dec 1: without this
+        // the joiner re-dialed the host the instant the roster
+        // arrived, because its just-placed outbound call was not
+        // open yet — a duplicate pc that reset mediaIce to "new"
+        // and swallowed the recovery flap.)
+        rec.mediaConn = null;
         // A close is never, by itself, a hangup (round 5): it fires
         // when PeerJS closes the connection on an ICE failure, when
         // the server reports the peer gone (LEAVE — which is also
@@ -2192,19 +3431,45 @@ export default function Home() {
         // up. The hangup is delivered by the explicit bye and by the
         // remote track ending — both of which end the call at once —
         // so a close only ever starts recovery here. Ending on it
-        // would kill the call on every reload.
-        startRecoveryRef.current("media-close");
+        // would kill the call on every reload. In a group call a
+        // close is scoped to that peer: the host re-dials them (a
+        // clean leave already removed them from the roster, so the
+        // re-dial is a no-op for them), and a joiner whose link to
+        // the host flapped runs the global recovery.
+        if (isGroupCall()) {
+          if (roleRef.current === "joiner" && id === hostIdRef.current) {
+            startRecoveryRef.current("media-close");
+          } else {
+            scheduleRedial(id);
+          }
+        } else {
+          startRecoveryRef.current("media-close");
+        }
       });
       conn.on("error", () => {
         if (tearingDownRef.current) return;
-        if (conn !== mediaConnRef.current) return; // superseded by a re-call
+        if (rec.mediaConn !== conn) return; // superseded by a re-call
+        rec.dialing = false;
         if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
         // PeerJS emits an error (then closes the connection) when ICE
         // fails — that is the flap path, not a hangup. The close that
         // follows classifies it; start recovery here so the re-call
         // is already queued. Before the call ever connects an error
         // is a setup failure, as before.
-        if (callStateRef.current === "connected" || everConnectedRef.current) {
+        if (isGroupCall()) {
+          if (callStateRef.current === "connected" || everConnectedRef.current) {
+            if (roleRef.current === "joiner" && id === hostIdRef.current) {
+              startRecoveryRef.current("media-error");
+            } else {
+              scheduleRedial(id);
+            }
+          } else {
+            // Setup failure for this peer only — drop their conn;
+            // the roster re-dial (or the peer's own dial) can still
+            // bring them in. Never end the whole call for one peer.
+            rec.mediaConn = null;
+          }
+        } else if (callStateRef.current === "connected" || everConnectedRef.current) {
           startRecoveryRef.current("media-error");
         } else {
           endCall("The call dropped. Try again.");
@@ -2212,8 +3477,10 @@ export default function Home() {
       });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [maybeStartTranslator, onRemoteStream],
+    [maybeStartTranslator, onRemoteStream, ensurePeerRecord, scheduleRedial, isGroupCall],
   );
+
+  wireMediaConnRef.current = wireMediaConn;
 
   /**
    * One incoming-call handler for BOTH sides. The side that has no
@@ -2228,27 +3495,43 @@ export default function Home() {
    */
   const handleIncomingCall = useCallback(
     (incoming: MediaConnection, localStream: MediaStream) => {
-      const metaLang = (incoming.metadata as { lang?: unknown } | undefined)?.lang;
+      const meta = incoming.metadata as
+        | {
+            lang?: unknown;
+            returnCall?: unknown;
+            rosterPush?: unknown;
+            roster?: unknown;
+            recall?: unknown;
+            recallFrom?: unknown;
+            full?: unknown;
+            bye?: unknown;
+          }
+        | undefined;
+      const metaLang = meta?.lang;
       const validMetaLang =
         metaLang === "hi" || metaLang === "te" || metaLang === "en" ? metaLang : null;
-      if (!mediaConnRef.current) {
-        // Main call: answer it.
-        if (validMetaLang) {
-          setPeerLang(validMetaLang);
-          peerLangRef.current = validMetaLang;
-        }
-        // Round 11: answer with the CURRENT mic — a Bluetooth swap
-        // before connect (devicechange while waiting) replaces
-        // localStreamRef, and the stale parameter would answer with
-        // the dead track.
-        const liveStream = localStreamRef.current ?? localStream;
-        incoming.answer(liveStream);
-        wireMediaConn(incoming);
+      const fromId = incoming.peer;
+      // Round 11: answer with the CURRENT mic — a Bluetooth swap
+      // before connect (devicechange while waiting) replaces
+      // localStreamRef, and the stale parameter would answer with
+      // the dead track.
+      const liveStream = localStreamRef.current ?? localStream;
+
+      // Turn a peer away at the cap: remember them (so their data
+      // channel gets {type:"full"} too) and tell them on the media
+      // path (a return call carrying {full:true}) — the data
+      // channel carries it too when their data conn opens (see
+      // wireDataConn). The roster is the authoritative head count
+      // (the host + every joined peer) — the peer-record map can
+      // hold a stale record for someone who left, which must never
+      // make a room look full.
+      const rejectFull = () => {
+        fullRejectedRef.current.add(fromId);
         try {
           const peer = peerRef.current;
           if (peer) {
-            const back = peer.call(incoming.peer, liveStream, {
-              metadata: { lang: myLangRef.current },
+            const back = peer.call(fromId, liveStream, {
+              metadata: { lang: myLangRef.current, returnCall: true, full: true },
             });
             back.on("error", () => {
               /* the caller closing it is the normal path */
@@ -2264,86 +3547,253 @@ export default function Home() {
         } catch {
           /* return call is best-effort */
         }
+        try {
+          incoming.close();
+        } catch {
+          /* ignore */
+        }
+      };
+
+      // 0. Full: the host is telling us the room is full (a return
+      // call carrying {full:true} — the data channel carries it
+      // too, when it opens).
+      if (meta?.full === true) {
+        try {
+          incoming.close();
+        } catch {
+          /* ignore */
+        }
+        handleFull();
         return;
       }
-      // Already in a call: this is the other side's return call (or a
-      // third caller). Learn the language if still unknown, then close.
-      if (!peerLangRef.current && validMetaLang) {
-        setPeerLang(validMetaLang);
-        peerLangRef.current = validMetaLang;
-        maybeStartTranslator();
+
+      // 0b. Media-bye: a peer is leaving and says so on the media
+      // path (a short return call carrying {bye:true}). The data
+      // bye is the primary signal, but the data channel is the
+      // flakiest part of WebRTC — on a down channel the peers
+      // would never learn the leave (in the VM the channel never
+      // opens at all, so a leave was invisible). The media path
+      // is the reliable one (the roster already rides it), so the
+      // leave rides it too. From the host the call ends for
+      // everyone; from a peer they are dropped (unless they were
+      // the last one).
+      if (meta?.bye === true) {
+        try {
+          incoming.close();
+        } catch {
+          /* ignore */
+        }
+        const recBye = peersRef.current.get(fromId);
+        if (recBye) recBye.byeReceived = true;
+        if (fromId === hostIdRef.current) {
+          byeReceivedRef.current = true;
+          endCallRef.current("The other person left the call.");
+        } else if (rosterRef.current.length <= 2) {
+          endCallRef.current("The other person left the call.");
+        } else {
+          removePeerRef.current(fromId, "bye");
+        }
+        return;
       }
-      // Recovery re-call (round 5): a second media call from the
-      // SAME peer while the call is up is the other side re-placing
-      // the call after an ICE flap — accept it as a replacement
-      // instead of closing it. The return call (host -> joiner, for
-      // the language handshake) arrives BEFORE the call is connected
-      // and is not a re-call, so it still takes the close path below.
-      // A rejoin also flags recall:true in its metadata (round 5):
-      // it is the same peer even if its id had to change because the
-      // old registration had not expired yet. A third caller —
-      // neither the same peer nor a recall — is closed, as before.
-      const metaRecall = (incoming.metadata as { recall?: unknown } | undefined)?.recall === true;
-      if (
-        (incoming.peer === mediaConnRef.current.peer || metaRecall) &&
-        (callStateRef.current === "connected" ||
+
+      // 1. Return call / roster push: metadata only, never media.
+      // Read the language + roster, then close at once.
+      if (meta?.returnCall === true || meta?.rosterPush === true) {
+        const rec = peersRef.current.get(fromId);
+        if (rec && validMetaLang && !rec.lang) {
+          rec.lang = validMetaLang;
+          if (fromId === primaryPeerIdRef.current) {
+            peerLangRef.current = validMetaLang;
+            setPeerLang(validMetaLang);
+          }
+          maybeStartTranslatorFor(fromId);
+        }
+        if (meta.roster && isRosterMessage(meta.roster)) applyRoster(meta.roster);
+        try {
+          incoming.close();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+
+      // 2. Known peer: a re-call, a glare, or a stray duplicate.
+      // NOTE: the record may have been created by the DATA
+      // connection (which carries no language) — so the FIRST media
+      // call from a peer lands here, not in step 4. The language
+      // must be learned on EVERY branch below (re-call, glare,
+      // dead-connection replacement, duplicate close), not just the
+      // fall-through — otherwise the first call's metadata is lost
+      // and the translator never starts (the peer's lang stays
+      // null). Learn it here, once, at the top.
+      const rec = peersRef.current.get(fromId);
+      if (rec) {
+        if (validMetaLang && !rec.lang) {
+          rec.lang = validMetaLang;
+          if (fromId === primaryPeerIdRef.current) {
+            peerLangRef.current = validMetaLang;
+            setPeerLang(validMetaLang);
+          }
+          maybeStartTranslatorFor(fromId);
+          syncParticipants();
+        }
+        // Glare: we dialed them and they dialed us at the same
+        // time. The lexicographically smaller peer id keeps its
+        // outbound call; the other yields (closes its outbound,
+        // answers this one).
+        // Cap (group, Dec 1): a record created by their data conn
+        // does not make them a member — a peer NOT on the roster
+        // is still a new joiner, and at a full table they must be
+        // turned away, not admitted via the re-call path below
+        // (which never checked the cap). Without this, the 5th
+        // joiner's media call was answered + admitted because its
+        // data conn had already created a record.
+        if (
+          roleRef.current === "host" &&
+          !rosterRef.current.some((p) => p.id === fromId) &&
+          rosterRef.current.length >= MAX_PARTICIPANTS
+        ) {
+          rejectFull();
+          return;
+        }
+        if (rec.dialing && rec.mediaConn) {
+          if ((myPeerIdRef.current ?? "") < fromId) {
+            try {
+              incoming.close();
+            } catch {
+              /* ignore */
+            }
+            return;
+          }
+          try {
+            rec.mediaConn.close();
+          } catch {
+            /* already closed */
+          }
+          rec.mediaConn = null;
+          rec.expectReplacement = true;
+          incoming.answer(liveStream);
+          wireMediaConn(incoming, fromId);
+          admitAndReply(fromId);
+          syncParticipants();
+          return;
+        }
+        // Recovery re-call (round 5): a second media call from the
+        // SAME peer while the call is up is the other side re-placing
+        // the call after an ICE flap — accept it as a replacement
+        // instead of closing it. A rejoin also flags recall:true in
+        // its metadata (round 5).
+        const metaRecall = meta?.recall === true;
+        if (
+          metaRecall ||
+          callStateRef.current === "connected" ||
           everConnectedRef.current ||
-          reconnectingRef.current)
+          reconnectingRef.current
+        ) {
+          rec.expectReplacement = true;
+          if (fromId === primaryPeerIdRef.current) expectReplacementRef.current = true;
+          incoming.answer(liveStream);
+          wireMediaConn(incoming, fromId);
+          admitAndReply(fromId);
+          syncParticipants();
+          return;
+        }
+        // Round 7 follow-up (Nov 30, 4:37 p.m. test — both phones on
+        // mobile data, Wi-Fi off): the host showed "Call connected •
+        // Audio: direct" while hearing NOTHING, and the joiner was
+        // stuck "still connecting" — the host's pair was a dead first
+        // attempt (its joiner had gone) and the live retry was closed
+        // here as a "third caller". A retry must replace a connection
+        // that is carrying no media. Dead = no RTP bytes ever arrived
+        // on the current pc, or the remote track ended, or ICE is
+        // disconnected/failed/closed. Round 10: the latch alone is
+        // not enough — a first attempt can deliver a few bytes and
+        // then die, leaving the latch true on a dead pair — so no
+        // RTP growth for 10 s (rtpStalled) is dead too. Host-only: on
+        // the joiner side an incoming call with no media yet is the
+        // host's return call (language handshake), which must still
+        // be closed.
+        // (In the first ~2 s of a healthy call no bytes have been
+        // polled yet, so a second caller in that window also replaces
+        // the first — acceptable: the first attempt had carried no
+        // media yet, and a retry is far likelier than a third caller
+        // in a two-person call.)
+        const remoteTrack = rec.stream?.getAudioTracks()[0];
+        const currentDead =
+          rec.rtpStalled ||
+          !rec.mediaFlowing ||
+          remoteTrack?.readyState === "ended" ||
+          rec.iceState === "disconnected" ||
+          rec.iceState === "failed" ||
+          rec.iceState === "closed";
+        if (roleRef.current === "host" && currentDead) {
+          rec.expectReplacement = true;
+          if (fromId === primaryPeerIdRef.current) expectReplacementRef.current = true;
+          incoming.answer(liveStream);
+          wireMediaConn(incoming, fromId);
+          admitAndReply(fromId);
+          syncParticipants();
+          return;
+        }
+        // Not a re-call: the language was already learned at the
+        // top of step 2 (a record created by the data connection
+        // carries no language, so this is the first chance). Close
+        // the duplicate call.
+        try {
+          incoming.close();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+
+      // 3. Unknown peer: a rejoin with a new id (recallFrom = old
+      // id) replaces the stale roster entry instead of counting as
+      // a new person — otherwise a rejoin at a full table would
+      // wrongly hear "call is full".
+      if (
+        meta?.recall === true &&
+        typeof meta.recallFrom === "string" &&
+        peersRef.current.has(meta.recallFrom)
       ) {
-        expectReplacementRef.current = true;
-        incoming.answer(localStreamRef.current ?? localStream);
-        wireMediaConn(incoming);
+        replacePeerId(meta.recallFrom, fromId, validMetaLang);
+      } else if (rosterRef.current.length >= MAX_PARTICIPANTS) {
+        // Full: the roster is the authoritative head count — turn
+        // them away (see rejectFull above).
+        rejectFull();
         return;
       }
-      // Round 7 follow-up (Nov 30, 4:37 p.m. test — both phones on
-      // mobile data, Wi-Fi off): the host showed "Call connected •
-      // Audio: direct" while hearing NOTHING, and the joiner was
-      // stuck "still connecting" — the host's pair was a dead first
-      // attempt (its joiner had gone) and the live retry was closed
-      // here as a "third caller". A retry must replace a connection
-      // that is carrying no media. Dead = no RTP bytes ever arrived
-      // on the current pc, or the remote track ended, or ICE is
-      // disconnected/failed/closed. Round 10: the latch alone is
-      // not enough — a first attempt can deliver a few bytes and
-      // then die, leaving the latch true on a dead pair — so no
-      // RTP growth for 10 s (rtpStalled) is dead too. Host-only: on
-      // the joiner side an incoming call with no media yet is the
-      // host's return call (language handshake), which must still
-      // be closed.
-      // (In the first ~2 s of a healthy call no bytes have been
-      // polled yet, so a second caller in that window also replaces
-      // the first — acceptable: the first attempt had carried no
-      // media yet, and a retry is far likelier than a third caller
-      // in a two-person call.)
-      const remoteTrack = remoteStreamRef.current?.getAudioTracks()[0];
-      const currentDead =
-        rtpStalledRef.current ||
-        !mediaFlowingRef.current ||
-        remoteTrack?.readyState === "ended" ||
-        mediaIceRef.current === "disconnected" ||
-        mediaIceRef.current === "failed" ||
-        mediaIceRef.current === "closed";
-      if (roleRef.current === "host" && currentDead) {
-        expectReplacementRef.current = true;
-        incoming.answer(localStreamRef.current ?? localStream);
-        wireMediaConn(incoming);
-        return;
-      }
-      try {
-        incoming.close();
-      } catch {
-        /* ignore */
-      }
+
+      // 4. New participant: answer + wire. The host adds them to
+      // the roster (which broadcasts it), and a return call carries
+      // the roster so the joiner can mesh with the other peers.
+      ensurePeerRecord(fromId, validMetaLang);
+      incoming.answer(liveStream);
+      wireMediaConn(incoming, fromId);
+      admitAndReply(fromId);
+      syncParticipants();
     },
-    [maybeStartTranslator, wireMediaConn],
+    [maybeStartTranslatorFor, wireMediaConn, applyRoster, addToRoster, replacePeerId, currentRosterMessage, handleFull, ensurePeerRecord, syncParticipants, admitAndReply],
   );
 
   const wireDataConn = useCallback(
-    (conn: DataConnection, isHost: boolean) => {
-      dataConnRef.current = conn;
-      isHostRef.current = isHost;
+    (conn: DataConnection, peerId?: string) => {
+      const id = peerId ?? conn.peer;
+      const rec = ensurePeerRecord(id);
+      const amHost = roleRef.current === "host";
+      // The primary data conn is the link to the primary media
+      // peer — or the first data conn wired, when no media conn
+      // exists yet (the joiner wires its host data conn before
+      // its host media conn).
+      const isPrimary = primaryPeerIdRef.current === null || primaryPeerIdRef.current === id;
+      if (isPrimary) {
+        dataConnRef.current = conn;
+        isHostRef.current = amHost;
+      }
+      rec.dataConn = conn;
       const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
       const trackIce = () => {
+        if (!isPrimary) return; // diagnostics read the primary pair
         const dc = (conn as unknown as { dataChannel?: RTCDataChannel }).dataChannel;
         setDataDebug({
           ice: pc?.iceConnectionState ?? null,
@@ -2363,19 +3813,24 @@ export default function Home() {
         trackIce();
       }
       conn.on("open", () => {
+        dataOpenCountRef.current += 1;
         setDataReady(true);
         trackIce();
-        dataConnOpenCountRef.current += 1;
-        // A RE-open is a natural turn boundary: the floor opens on
-        // both sides (each side resets on its own re-open, so no
-        // message is needed to converge). A FIRST open is not: it
-        // can land seconds after connect — after a floor was taken
-        // and a turn is mid-translation — and resetting then would
-        // clobber the live floor and clear turnDone, killing a
-        // handover that was about to fire. (Round 8: the 33b take
-        // timed out exactly this way when the VM's ICE finally
-        // opened the channel mid-turn.)
-        if (dataConnOpenCountRef.current > 1) setFloorState("open");
+        if (isPrimary) {
+          dataConnOpenCountRef.current += 1;
+          // A RE-open is a natural turn boundary: the floor opens on
+          // both sides (each side resets on its own re-open, so no
+          // message is needed to converge). A FIRST open is not: it
+          // can land seconds after connect — after a floor was taken
+          // and a turn is mid-translation — and resetting then would
+          // clobber the live floor and clear turnDone, killing a
+          // handover that was about to fire. (Round 8: the 33b take
+          // timed out exactly this way when the VM's ICE finally
+          // opened the channel mid-turn.) Group mode: the host
+          // arbitrates the floor, so no local reset — the host
+          // re-sends the floor state below instead.
+          if (dataConnOpenCountRef.current > 1 && !isGroupCall()) setFloorState("open");
+        }
         // A mode switch made while the channel was down goes out
         // now — until then the other side stayed on its mode (the
         // fallback; modes can diverge while the channel is down).
@@ -2387,50 +3842,107 @@ export default function Home() {
           pendingModeRef.current = null;
           sendMode(m, modeStampRef.current);
         }
-        // The joiner announces its language first; the host answers
-        // with its own, so both sides learn the pair.
-        if (!isHost) {
-          try {
-            conn.send({ type: "hello", lang: myLangRef.current });
-          } catch {
-            /* conn closing */
+        // Both sides announce their language on open (symmetric —
+        // each side learns the other's, on every link of the mesh).
+        try {
+          conn.send({ type: "hello", lang: myLangRef.current });
+        } catch {
+          /* conn closing */
+        }
+        // The host re-syncs a peer whose channel just opened (or
+        // re-opened): the roster (which carries the room's mode)
+        // and, in group Moderated mode, the floor state. A peer
+        // turned away at the cap gets {type:"full"} instead of the
+        // roster — they are not a member, and the roster would
+        // make them dial into the mesh.
+        if (amHost) {
+          if (fullRejectedRef.current.has(id)) {
+            try {
+              conn.send({ type: "full" });
+            } catch {
+              /* conn closing */
+            }
+          } else {
+            try {
+              conn.send(currentRosterMessage());
+            } catch {
+              /* conn closing */
+            }
+            if (isGroupCall() && voiceModeRef.current === "moderated") {
+              try {
+                conn.send({ type: "floor-state", holder: floorHolderRef.current });
+              } catch {
+                /* conn closing */
+              }
+            }
           }
         }
       });
       conn.on("data", (data: unknown) => {
         if (isFloorMessage(data)) {
-          // Moderated mode: the other side's floor claim / handover.
-          applyFloorMessage(data.state);
+          // Moderated mode, 1:1 only: the other side's floor claim
+          // / handover. Group mode uses floor-state / floor-take
+          // (host arbitration) instead — a legacy floor message
+          // there is ignored.
+          if (!isGroupCall()) applyFloorMessage(data.state);
         } else if (isModeMessage(data)) {
           // Mode sync: a switch on the other phone applies here
           // too, with a "They switched to …" notice.
           applyModeMessageRef.current(data);
         } else if (isHelloMessage(data)) {
-          setPeerLang(data.lang);
-          peerLangRef.current = data.lang;
-          if (isHost) {
-            try {
-              conn.send({ type: "hello", lang: myLangRef.current });
-            } catch {
-              /* conn closing */
-            }
+          // Per-peer language (the hello carries the sender's).
+          rec.lang = data.lang;
+          if (id === primaryPeerIdRef.current) {
+            setPeerLang(data.lang);
+            peerLangRef.current = data.lang;
           }
-          maybeStartTranslator();
+          maybeStartTranslatorFor(id);
+          syncParticipants();
         } else if (isByeMessage(data)) {
-          // Graceful hangup from the far side — remember it, so an ICE
+          // Graceful hangup from this peer — remember it, so an ICE
           // disconnect afterwards is reported as a hangup, not a
-          // network failure.
-          byeReceivedRef.current = true;
-          endCall("The other person left the call.");
+          // network failure. The host ending the call ends it for
+          // everyone; a peer leaving only removes them (unless
+          // they were the last one).
+          rec.byeReceived = true;
+          if (id === hostIdRef.current) {
+            byeReceivedRef.current = true;
+            endCall("The other person left the call.");
+          } else if (rosterRef.current.length <= 2) {
+            // The roster is the authoritative head count (host +
+            // this peer = the last other person) — the peer-record
+            // map can hold a stale record, which must never keep a
+            // call alive after the last real peer left.
+            endCall("The other person left the call.");
+          } else {
+            removePeer(id, "bye");
+          }
+        } else if (isRosterMessage(data)) {
+          // The host's participant list (joiners only — the host
+          // owns the roster and never applies one).
+          if (!amHost) applyRoster(data);
+        } else if (isFullMessage(data)) {
+          // The host says the room is full.
+          handleFull();
+        } else if (isFloorTakeMessage(data)) {
+          // Group Moderated: a peer asks the host for the floor.
+          if (amHost) enqueueFloorTake(data.from);
+        } else if (isFloorStateMessage(data)) {
+          // Group Moderated: the host's floor state (non-hosts
+          // only — the host never takes a floor-state from a peer).
+          if (!amHost && isGroupCall()) applyFloorHolder(data.holder);
         }
       });
       conn.on("close", () => {
-        if (conn !== dataConnRef.current) return; // superseded by a rejoin
+        if (rec.dataConn !== conn) return; // superseded by a rejoin
+        rec.dataConn = null;
+        if (dataConnRef.current === conn) dataConnRef.current = null;
         // The data channel has its own peer connection and can flap
         // on its own — its close is not a hangup. Only an explicit
         // bye ends the call; the media path (and the recovery around
         // it) governs the call lifetime (round 5).
-        setDataReady(false);
+        dataOpenCountRef.current = Math.max(0, dataOpenCountRef.current - 1);
+        setDataReady(dataOpenCountRef.current > 0);
       });
       conn.on("error", () => {
         /* media path carries the call; data errors alone are not fatal */
@@ -2448,11 +3960,11 @@ export default function Home() {
       // so joinCall's own error handler (registered after
       // wireDataConn) is in place first, and guarded on !conn.open
       // so a channel that did open is never spammed. Production
-      // never sets this flag.
+      // never sets this flag. Primary only.
       const testHook = (
         window as unknown as { __BHASHACALL_TEST__?: { failDataConn?: boolean } }
       ).__BHASHACALL_TEST__;
-      if (testHook?.failDataConn) {
+      if (isPrimary && testHook?.failDataConn) {
         setTimeout(() => {
           try {
             if (!conn.open) conn.send({ type: "hello", lang: myLangRef.current });
@@ -2463,8 +3975,10 @@ export default function Home() {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [maybeStartTranslator],
+    [maybeStartTranslatorFor, applyRoster, enqueueFloorTake, applyFloorHolder, removePeer, handleFull, ensurePeerRecord, isGroupCall, currentRosterMessage, syncParticipants],
   );
+
+  wireDataConnRef.current = wireDataConn;
 
   const teardown = useCallback(() => {
     tearingDownRef.current = true;
@@ -2476,6 +3990,53 @@ export default function Home() {
     // about the ended call lingers in state.
     setElapsed(0);
     endLive();
+    // Group: close every peer's conns, stop their tracks, free
+    // their analysers and audio elements, and drop the roster.
+    // (Privacy rule: nothing about the call survives it — the
+    // roster and participants list are session-only, like the
+    // captions.)
+    for (const rec of peersRef.current.values()) {
+      try {
+        rec.mediaConn?.close();
+      } catch {
+        /* ignore */
+      }
+      try {
+        rec.dataConn?.close();
+      } catch {
+        /* ignore */
+      }
+      try {
+        rec.stream?.getTracks().forEach((t) => t.stop());
+      } catch {
+        /* ignore */
+      }
+      try {
+        rec.analyserSource?.disconnect();
+      } catch {
+        /* ignore */
+      }
+      const el = remoteAudioElsRef.current.get(rec.id);
+      if (el) el.srcObject = null;
+    }
+    peersRef.current.clear();
+    remoteAudioElsRef.current.clear();
+    for (const t of redialTimersRef.current.values()) clearTimeout(t);
+    redialTimersRef.current.clear();
+    primaryPeerIdRef.current = null;
+    myPeerIdRef.current = null;
+    hostIdRef.current = null;
+    rosterRef.current = [];
+    rosterVersionRef.current = 0;
+    lastRosterVersionRef.current = 0;
+    setParticipants([]);
+    dataOpenCountRef.current = 0;
+    floorHolderRef.current = null;
+    floorTakeQueueRef.current = [];
+    holderSpeechRunSinceRef.current = 0;
+    fullRef.current = false;
+    fullRejectedRef.current.clear();
+    setHeardCaptionLang(null);
     if (dataConnRef.current) {
       try {
         dataConnRef.current.close();
@@ -2631,19 +4192,58 @@ export default function Home() {
 
   const endCall = useCallback(
     (reason: string) => {
-      if (dataConnRef.current) {
-        try {
-          dataConnRef.current.send({ type: "bye" });
-        } catch {
-          /* already gone */
+      // Idempotent: the first end wins (teardown is scheduled once).
+      if (tearingDownRef.current) return;
+      tearingDownRef.current = true;
+      // Bye to every peer (the host ending the call ends it for
+      // everyone; a joiner leaving tells all peers to drop them).
+      sendToAllDataConns({ type: "bye" });
+      // Media-bye: a short return call to each peer carrying
+      // {bye:true} (see handleIncomingCall step 0b). The data bye
+      // is primary, but the data channel is the flakiest part of
+      // WebRTC — on a down channel the peers would never learn the
+      // leave (in the VM the channel never opens at all, so a leave
+      // was invisible and the host never dropped the peer). The
+      // media path is the reliable one (the roster already rides
+      // it), so the leave rides it too. Teardown waits a beat so
+      // the bye offers go out before the peer is destroyed
+      // (PeerJS sends the offer asynchronously).
+      const peer = peerRef.current;
+      const liveStream = localStreamRef.current;
+      if (peer && liveStream) {
+        for (const id of [...peersRef.current.keys()]) {
+          try {
+            const back = peer.call(id, liveStream, {
+              metadata: { lang: myLangRef.current, bye: true },
+            });
+            back.on("error", () => {
+              /* the callee closing it is the normal path */
+            });
+            setTimeout(() => {
+              try {
+                back.close();
+              } catch {
+                /* already closed */
+              }
+            }, 5000);
+          } catch {
+            /* peer unreachable — the data bye already went out */
+          }
         }
       }
       setEndReason(reason);
-      teardown();
-      setScreen("ended");
+      setTimeout(() => {
+        // A new call in the meantime resets tearingDownRef — never
+        // tear down a fresh call with a stale timeout.
+        if (!tearingDownRef.current) return;
+        teardown();
+        setScreen("ended");
+      }, 400);
     },
-    [teardown],
+    [teardown, sendToAllDataConns],
   );
+
+  teardownRef.current = teardown;
 
   // ICE-flap recovery (round 5). The old code ended the call 5 s
   // after ICE "disconnected" — but consent freshness expires after
@@ -2740,6 +4340,21 @@ export default function Home() {
     (reason: string) => {
       if (tearingDownRef.current) return;
       if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+      // Group mode, host side: a flap is scoped to one peer — the
+      // per-peer close/error handlers re-dial that peer, and a
+      // global recovery episode (which ends the whole call after
+      // its grace) must not fire for one peer's flap. Only
+      // re-register the socket, so re-dials can go out.
+      if (peersRef.current.size >= 2 && roleRef.current === "host") {
+        setError("");
+        try {
+          const peer = peerRef.current;
+          if (peer && !peer.destroyed && peer.disconnected) peer.reconnect();
+        } catch {
+          /* the re-dial attempts retry it */
+        }
+        return;
+      }
       // A recovery episode means the call is live and being retried
       // — a stale "room unreachable" banner under "Reconnecting…"
       // would be a contradiction (round 7).
@@ -3043,25 +4658,40 @@ export default function Home() {
         // The new grant re-routes capture on iOS (AirPods) — same
         // kick as the first grant.
         setMicSession(engageRecordAudioSession());
-        // Swap the track into the live connection first; only then
+        // Swap the track into every live connection first; only then
         // retire the old stream, so a failed swap is invisible.
-        const pc = mediaPcRef.current;
-        const sender = pc
-          ?.getSenders()
-          .find((s) => s.track === oldTrack || s.track?.kind === "audio");
-        if (sender) {
+        // (Group: each peer has its own pc — the new mic must reach
+        // all of them. A single peer failing does not fail the
+        // swap; only if every attempted swap fails is it a failure.)
+        const pcs: RTCPeerConnection[] = [];
+        if (mediaPcRef.current) pcs.push(mediaPcRef.current);
+        for (const rec of peersRef.current.values()) {
+          if (rec.pc && rec.pc !== mediaPcRef.current) pcs.push(rec.pc);
+        }
+        let attempted = 0;
+        let replaced = 0;
+        for (const pc of pcs) {
+          const sender = pc
+            .getSenders()
+            .find((s) => s.track === oldTrack || s.track?.kind === "audio");
+          if (!sender) continue;
+          attempted += 1;
           try {
             await sender.replaceTrack(newTrack);
+            replaced += 1;
           } catch {
-            for (const t of next.getTracks()) {
-              try {
-                t.stop();
-              } catch {
-                /* ignore */
-              }
-            }
-            return false;
+            /* this peer keeps the old track — the others still swap */
           }
+        }
+        if (attempted > 0 && replaced === 0) {
+          for (const t of next.getTracks()) {
+            try {
+              t.stop();
+            } catch {
+              /* ignore */
+            }
+          }
+          return false;
         }
         try {
           oldTrack.stop();
@@ -3159,6 +4789,14 @@ export default function Home() {
     setScreen("waiting");
     const peer = await createPeer(hostPeerId(code), peerConfigRef.current ?? undefined);
     peerRef.current = peer;
+    // Group: this tab is the host — its id is the room's host id,
+    // and the roster starts with just the host.
+    myPeerIdRef.current = hostPeerId(code);
+    hostIdRef.current = hostPeerId(code);
+    rosterRef.current = [{ id: hostPeerId(code), lang: myLangRef.current }];
+    rosterVersionRef.current = 0;
+    lastRosterVersionRef.current = 0;
+    syncParticipants();
     peer.on("open", () => {
       // A reconnect re-firing "open" mid-call must not knock the
       // call back to "connecting".
@@ -3166,7 +4804,7 @@ export default function Home() {
       setCallState("connecting");
     });
     peer.on("connection", (conn) => {
-      wireDataConn(conn, true);
+      wireDataConn(conn, conn.peer);
     });
     peer.on("call", (incoming) => handleIncomingCall(incoming, stream));
     peer.on("error", (err: unknown) => {
@@ -3214,7 +4852,7 @@ export default function Home() {
         setScreen("home");
       }
     });
-  }, [getMic, handleIncomingCall, teardown, unlockAudio, wireDataConn]);
+  }, [getMic, handleIncomingCall, teardown, unlockAudio, wireDataConn, syncParticipants]);
 
   const joinCall = useCallback(
     async (codeOverride?: string, peerIdOverride?: string, attempt = 0) => {
@@ -3240,9 +4878,27 @@ export default function Home() {
       // A rejoin re-registers with the SAME peer id (round 5) so the
       // host recognises the re-call as the same peer. If the old
       // registration has not expired yet, retry once with a fresh id.
-      const peer = await createPeer(peerIdOverride ?? makeJoinerId(), peerConfigRef.current ?? undefined);
+      const myId = peerIdOverride ?? makeJoinerId();
+      const peer = await createPeer(myId, peerConfigRef.current ?? undefined);
       peerRef.current = peer;
       const hostId = hostPeerId(code);
+      // Group: my id is the peer id I registered with; the host is
+      // the room's host id. The roster starts with host + me (the
+      // host's broadcast fills in the rest). Incoming data conns
+      // from other peers land here too — the mesh is peer-to-peer,
+      // not only through the host.
+      myPeerIdRef.current = myId;
+      hostIdRef.current = hostId;
+      rosterRef.current = [
+        { id: hostId, lang: inviteHostLang },
+        { id: myId, lang: myLangRef.current },
+      ];
+      rosterVersionRef.current = 0;
+      lastRosterVersionRef.current = 0;
+      syncParticipants();
+      peer.on("connection", (conn) => {
+        wireDataConn(conn, conn.peer);
+      });
       // Incoming calls: the host's return call, which carries the host's
       // language in its metadata. Without this the joiner would never
       // learn the host's language when the data channel cannot open.
@@ -3258,18 +4914,23 @@ export default function Home() {
           return;
         }
         const conn = peer.connect(hostId, { reliable: true });
-        wireDataConn(conn, false);
+        wireDataConn(conn, hostId);
         // Place the media call immediately, in parallel with the data
         // channel — the call must not wait for the data channel to open.
         // The language handshake rides on the call metadata both ways;
         // the translator starts once both the remote stream and the
         // peer's language are known. A rejoin flags recall:true so the
         // host accepts it as the same peer even if the id had to change
-        // (round 5).
+        // (round 5) — recallFrom carries the old id, so in a group
+        // call the host can replace the stale roster entry instead of
+        // counting the rejoiner as a 5th person.
         const call = peer.call(hostId, stream, {
-          metadata: { lang: myLangRef.current, ...(peerIdOverride ? { recall: true } : {}) },
+          metadata: {
+            lang: myLangRef.current,
+            ...(peerIdOverride ? { recall: true, recallFrom: peerIdOverride } : {}),
+          },
         });
-        wireMediaConn(call);
+        wireMediaConn(call, hostId);
         conn.on("error", () => {
           // A data-connection error is NOT a room failure (round 7):
           // the data channel has its own peer connection, and its
@@ -3332,7 +4993,7 @@ export default function Home() {
         setScreen("home");
       }
     });
-  }, [getMic, handleIncomingCall, joinCode, teardown, unlockAudio, wireDataConn, wireMediaConn]);
+  }, [getMic, handleIncomingCall, joinCode, teardown, unlockAudio, wireDataConn, wireMediaConn, syncParticipants, inviteHostLang]);
 
   const toggleMute = useCallback(() => {
     const stream = localStreamRef.current;
@@ -3377,12 +5038,18 @@ export default function Home() {
         setRawFallback(false);
       } else {
         // Voice-over on in Translated-only and Moderated, off in
-        // Text-only.
+        // Text-only — on every peer's session.
+        for (const rec of peersRef.current.values()) {
+          rec.live?.setSpeakTranslation(mode !== "text");
+        }
         liveRef.current?.setSpeakTranslation(mode !== "text");
         // Leaving Call only for a translation mode: (re)start the
-        // session. A no-op until the remote stream / peer language
-        // is in — the onRemoteStream / hello paths start it then.
-        if (prev === "call") maybeStartTranslator();
+        // sessions. A no-op until the remote stream / peer language
+        // is in — the onRemoteStream / hello paths start them then.
+        if (prev === "call") {
+          for (const id of peersRef.current.keys()) maybeStartTranslatorFor(id);
+          maybeStartTranslator();
+        }
       }
       if (mode === "translated" || mode === "moderated") {
         rawFallbackRef.current = false;
@@ -3410,7 +5077,7 @@ export default function Home() {
       modeStampRef.current = at;
       sendMode(mode, at);
     },
-    [syncRemoteAudioDuck, endLive, maybeStartTranslator, setFloorState, sendFloor, syncModeratedGates, sendMode],
+    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode],
   );
 
   /**
@@ -3657,6 +5324,24 @@ export default function Home() {
         aria-hidden="true"
         style={{ position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }}
       />
+      {/* Group calls: one hidden element per additional peer (the
+          primary plays through remote-audio above). The ref callback
+          attaches a stream that arrived before the element rendered
+          (participants state updates async after the stream). */}
+      {participants
+        .filter((p) => !p.isMe && !p.isPrimary)
+        .map((p) => (
+          <audio
+            key={p.id}
+            data-testid={`remote-audio-${p.id}`}
+            data-peer-id={p.id}
+            autoPlay
+            playsInline
+            aria-hidden="true"
+            style={{ position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }}
+            ref={remoteAudioElRef}
+          />
+        ))}
       <header className="d-flex align-items-center justify-content-between mb-3">
         <div>
           <h1 className="h4 mb-0 fw-bold">JusTalk</h1>
@@ -4072,6 +5757,7 @@ export default function Home() {
               {mediaDiag.rtpBytes.toLocaleString()} (+{mediaDiag.rtpDelta.toLocaleString()}
               {mediaDiag.rtpStalled ? " · stalled" : ""}) • Rx: {mediaDiag.rxTrack} • Play: {mediaDiag.play}
               {mediaDiag.playMuted ? " (muted)" : ""}
+              {participants.length > 1 ? ` • Peers: ${participants.length}/4` : ""}
             </span>
           </div>
 
@@ -4086,7 +5772,11 @@ export default function Home() {
               {audioConnected && mediaFlowing ? (
                 <>
                   <div className="fs-5 fw-semibold mb-1">
-                    {peerLang ? `They speak ${LANG_NAME[peerLang]}` : "Connected"}
+                    {participants.length > 2
+                      ? `${participants.length} people in this call`
+                      : peerLang
+                        ? `They speak ${LANG_NAME[peerLang]}`
+                        : "Connected"}
                     {"  →  "}
                     {`You hear ${LANG_NAME[myLang]}`}
                   </div>
@@ -4115,6 +5805,40 @@ export default function Home() {
             </div>
           </div>
 
+          {/* Group calls: who is in this call (host + guests, with
+            a speaking dot per peer). Shows once anyone else is in.
+            Peers have no names (no accounts) — they are Host /
+            Guest 1 / Guest 2, with their language. */}
+          {participants.length > 1 && (
+            <div className="card mb-3" data-testid="participants-list">
+              <div className="card-body py-2">
+                <div className="text-muted small mb-1">In this call ({participants.length}/4)</div>
+                {participants.map((p, i) => {
+                  const guests = participants.filter((q) => !q.isMe && !q.isHost);
+                  const label = p.isMe
+                    ? "You"
+                    : p.isHost
+                      ? "Host"
+                      : `Guest ${guests.findIndex((q) => q.id === p.id) + 1}`;
+                  return (
+                    <div
+                      key={p.id}
+                      className="d-flex justify-content-between align-items-center small"
+                      data-testid={`participant-row-${i}`}
+                    >
+                      <span>
+                        {label}
+                        {p.lang ? ` — ${LANG_NAME[p.lang]}` : ""}
+                        {p.isHost ? " (Host)" : ""}
+                      </span>
+                      <span>{p.isMe ? "" : p.speaking ? "● speaking" : "○"}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Call only has no translation UI at all — no Live
             session, no captions. The other three modes show the
             translation card. */}
@@ -4127,7 +5851,7 @@ export default function Home() {
                 </p>
                 {heardCaption && (
                   <p className="text-muted small mb-0" data-testid="heard-caption">
-                    They said ({peerLang ? LANG_NAME[peerLang] : ""}): {heardCaption}
+                    They said ({(heardCaptionLang ?? peerLang) ? LANG_NAME[(heardCaptionLang ?? peerLang) as Lang] : ""}): {heardCaption}
                   </p>
                 )}
               </div>
@@ -4213,7 +5937,13 @@ export default function Home() {
                 </>
               ) : floor === "theirs" ? (
                 <>
-                  <div className="fs-3 fw-bold">🎙️ They&apos;re talking — please wait for your turn</div>
+                  <div className="fs-3 fw-bold">
+                    🎙️{" "}
+                    {participants.length > 2 && floorHolderRef.current
+                      ? `${LANG_NAME[participants.find((p) => p.id === floorHolderRef.current)?.lang ?? "en"]} speaker is talking`
+                      : "They're talking"}{" "}
+                    — please wait for your turn
+                  </div>
                   <div className="fs-6 fw-semibold">
                     Your microphone is held until your turn. You&apos;ll speak once their translation has finished.
                   </div>

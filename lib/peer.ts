@@ -519,7 +519,56 @@ export type FloorMessage = { type: "floor"; state: "mine" | "yours" | "open" | "
 // on receipt (see applyModeMessage in app/page.tsx).
 export type VoiceMode = "call" | "text" | "translated" | "moderated";
 export type ModeMessage = { type: "mode"; mode: VoiceMode; at: number };
-export type PeerMessage = HelloMessage | ByeMessage | FloorMessage | ModeMessage;
+
+/** Max people in one call (host + joiners). Mesh: every client
+ * opens a media + data connection to every other participant.
+ * Fully free — the only cap is 4 people per call. */
+export const MAX_PARTICIPANTS = 4;
+
+/** Group calls — the roster. The HOST is the source of truth: it
+ * broadcasts the full participant list (itself + every joiner)
+ * whenever someone joins or leaves. `v` is a monotonically
+ * increasing version so a late duplicate delivery can never rewind
+ * a newer roster. The roster rides the data channel when it is
+ * open AND the media path (return-call / roster-push metadata)
+ * when it is not — the data channel is the flakiest part of
+ * WebRTC, and a joiner that never learns the roster can never
+ * mesh. */
+export type RosterPeer = { id: string; lang: Lang | null };
+// The host's current voice mode rides along (modeAt is its
+// switch timestamp) so a late joiner — or a peer whose data
+// channel was down during a switch — converges on the room's
+// mode without a separate message.
+export type RosterMessage = {
+  type: "roster";
+  v: number;
+  peers: RosterPeer[];
+  mode?: VoiceMode;
+  modeAt?: number;
+};
+/** The room is full (max 4). Sent by the host to a 5th joiner —
+ * on the data channel AND as metadata on a short return call, so
+ * it arrives even when the data channel never opens. */
+export type FullMessage = { type: "full" };
+/** Group Moderated mode — a waiting participant asks the HOST for
+ * the floor (its translation of the holder's turn completed). The
+ * host arbitrates and broadcasts the result. */
+export type FloorTakeMessage = { type: "floor-take"; from: string };
+/** Group Moderated mode — the host's broadcast of who holds the
+ * floor (a peer id, or null = open). Every participant applies
+ * it: holder === me → "mine", null → "open", anyone else →
+ * "theirs". */
+export type FloorStateMessage = { type: "floor-state"; holder: string | null };
+
+export type PeerMessage =
+  | HelloMessage
+  | ByeMessage
+  | FloorMessage
+  | ModeMessage
+  | RosterMessage
+  | FullMessage
+  | FloorTakeMessage
+  | FloorStateMessage;
 
 export function isFloorMessage(m: unknown): m is FloorMessage {
   if (!m || typeof m !== "object") return false;
@@ -551,6 +600,42 @@ export function isHelloMessage(m: unknown): m is HelloMessage {
 
 export function isByeMessage(m: unknown): m is ByeMessage {
   return !!m && typeof m === "object" && (m as { type?: unknown }).type === "bye";
+}
+
+export function isRosterMessage(m: unknown): m is RosterMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; v?: unknown; peers?: unknown };
+  return (
+    o.type === "roster" &&
+    typeof o.v === "number" &&
+    Array.isArray(o.peers) &&
+    o.peers.every(
+      (p) =>
+        !!p &&
+        typeof p === "object" &&
+        typeof (p as { id?: unknown }).id === "string" &&
+        ((p as { lang?: unknown }).lang === null ||
+          (p as { lang?: unknown }).lang === "hi" ||
+          (p as { lang?: unknown }).lang === "te" ||
+          (p as { lang?: unknown }).lang === "en"),
+    )
+  );
+}
+
+export function isFullMessage(m: unknown): m is FullMessage {
+  return !!m && typeof m === "object" && (m as { type?: unknown }).type === "full";
+}
+
+export function isFloorTakeMessage(m: unknown): m is FloorTakeMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; from?: unknown };
+  return o.type === "floor-take" && typeof o.from === "string";
+}
+
+export function isFloorStateMessage(m: unknown): m is FloorStateMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; holder?: unknown };
+  return o.type === "floor-state" && (o.holder === null || typeof o.holder === "string");
 }
 
 export type { DataConnection, MediaConnection };
