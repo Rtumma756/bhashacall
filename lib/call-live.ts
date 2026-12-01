@@ -85,6 +85,46 @@ export const INTERRUPT_RMS_THRESHOLD = 0.08;
 /** Loud remote speech must sustain this long before it interrupts
  * a spoken translation (a cough or a blip must not cut it off). */
 export const INTERRUPT_SUSTAIN_MS = 150;
+/** Cap on remote audio held while the input gate is closed (15 s
+ * at 16 kHz). A voice-over rarely runs longer; past the cap the
+ * OLDEST held audio is dropped — its turn would be stale by the
+ * time it played anyway. */
+export const INPUT_BUFFER_MAX_MS = 15000;
+/** A held piece below this RMS is almost certainly the voice-over
+ * echoing back through the peer's mic across the room (two phones
+ * on one table), not the peer speaking into their mic — it is
+ * dropped on flush so the model never re-translates its own
+ * voice. Real close-mic speech is well above this. */
+export const INPUT_BUFFER_FLUSH_RMS = 0.05;
+/** Held audio is flushed in ~100 ms pieces. */
+export const INPUT_BUFFER_FLUSH_CHUNK = 1600;
+/** Most voice-overs that ever queue while the peer talks: past
+ * this the OLDEST queued turn is dropped (its text is already on
+ * screen). */
+export const QUEUED_TURNS_MAX = 3;
+/** Moderated floor grace: when I take the floor, the outgoing
+ * turn's tail — audio still in flight, plus the holder's mic
+ * hold landing after the take message — still enters the
+ * pipeline for this long before the receiver-side gate closes.
+ * The waiting side's mic is held on their side anyway, so the
+ * grace only ever admits the tail, never a new turn. */
+export const REMOTE_INPUT_CLOSE_GRACE_MS = 600;
+/** One turn's voice-over, held for the next pause (its audio + the
+ * text it speaks — the text is already on screen). */
+export interface HeldTurn {
+  audio: string[];
+  text: string;
+}
+
+/** Everything a dying session holds that the next session must
+ * inherit, so an ICE-flap restart does not lose the peer's words:
+ * the queued voice-overs + the remote audio buffered while the
+ * input gate was closed. (Dec 1 missed-speech fix, drop point 7.) */
+export interface HeldState {
+  queue: HeldTurn[];
+  input: Int16Array[];
+}
+
 /** A resumption held back because the model was speaking reconnects
  * no later than this after it fell due (server session cap). */
 export const RESUMPTION_GRACE_MS = 60_000;
@@ -107,6 +147,10 @@ export interface CallLiveCallbacks {
   /** The translation, in my language (interim, then final). */
   onTranslatedText: (text: string, isFinal: boolean) => void;
   onFailure: (kind: CallLiveFailureKind) => void;
+  /** A turn's voice-over just started playing (its text). The page
+   * counts these across session restarts — a per-session counter
+   * resets when the session does, this one does not. */
+  onTurnPlayed?: (text: string) => void;
   /** The peer started talking over the spoken translation — the
    * voice stopped at once (the text is already on screen). The page
    * uses this to snap the raw voice back to full volume immediately
@@ -290,6 +334,16 @@ export interface CallLiveOptions {
   audioCtx?: AudioContext;
   /** Connect-timeout override (tests only) — defaults to LIVE_CONNECT_TIMEOUT_MS. */
   connectTimeoutMs?: number;
+  /**
+   * Held state from a previous session for the same peer (an
+   * ICE-flap restart): queued voice-overs + buffered remote audio
+   * the old session held. Seeded into this session once it is live
+   * (see start()) — the queued turns play at the next pause and
+   * the buffered input is sent at once, so the restart loses
+   * nothing the old session had already captured. (Dec 1
+   * missed-speech fix, drop point 7.)
+   */
+  seedHeldState?: HeldState;
 }
 
 export class CallLiveSession {
@@ -336,10 +390,39 @@ export class CallLiveSession {
    * the send gate, so the peer's speech is seen even while the gate
    * is closed for the server. */
   private lastRemoteSpeechAt = 0;
-  /** The audio of the latest completed turn, waiting for a pause in
-   * the remote speech. Queue cap: a newer turn replaces this — an
-   * older queued turn stays text-only and is never spoken. */
-  private queuedSpeech: string[] | null = null;
+  /** The audio of the latest completed turns, waiting for a pause
+   * in the remote speech. FIFO, cap QUEUED_TURNS_MAX: a newer turn
+   * no longer deletes the older one — in a flowing conversation
+   * that deleted voice-overs wholesale (Dec 1 missed-speech fix).
+   * Past the cap the OLDEST queued turn is dropped; its text is
+   * already on screen, so nothing is lost but its voice. */
+  private queuedSpeech: HeldTurn[] = [];
+  /** Empty/non-empty notification state for the queue (the pill
+   * reads the transition, not the count). */
+  private queuedNotified = false;
+  /** Texts of the turns actually spoken, most recent last (suite
+   * + diagnostics — proves the queue plays in order). Capped. */
+  private playedTexts: string[] = [];
+  /** Remote frames that arrived while the input gate was closed
+   * for playback (voice-over speaking / draining) or while no
+   * session was live (reconnecting). HELD, not dropped — the
+   * peer keeps talking while the translation plays (they cannot
+   * hear it), so dropping those frames deleted whole sentences
+   * from the translation (Dec 1 missed-speech fix, drop point
+   * 1). Flushed in order the moment the gate reopens. Never
+   * filled while the Moderated floor gate is closed — that audio
+   * is the waiting side's, and must not be translated. */
+  private inputBuffer: Int16Array[] = [];
+  private inputBufferSamples = 0;
+  /** Retry timer for a flush held back by a closed gate. */
+  private inputFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Frames sent to the session from the input buffer (suite +
+   * diagnostics). */
+  private inputFlushedFrames = 0;
+  /** Moderated floor grace: the instant the gate is told to close,
+   * the tail still enters the pipeline until this time (see
+   * REMOTE_INPUT_CLOSE_GRACE_MS). 0 = no grace pending. */
+  private remoteInputCloseAt = 0;
   /** Timer that watches for a pause while a translation is queued. */
   private pauseCheckTimer: ReturnType<typeof setInterval> | null = null;
   /** A queued translation is currently playing (state stays
@@ -406,11 +489,16 @@ export class CallLiveSession {
    * incoming audio is the waiting side's and must not enter the
    * translation pipeline), true otherwise. Frames dropped while
    * gated stay dropped — the waiting side's words are not
-   * translated, by design.
+   * translated, by design. Closing the gate keeps a short grace
+   * (REMOTE_INPUT_CLOSE_GRACE_MS): the outgoing turn's tail —
+   * audio still in flight when the floor flips — still enters
+   * the pipeline instead of being clipped at the handover (Dec 1
+   * missed-speech fix, drop point 4).
    */
   setRemoteInputAllowed(v: boolean) {
     if (this.remoteInputAllowed === v) return;
     this.remoteInputAllowed = v;
+    this.remoteInputCloseAt = v ? 0 : Date.now() + REMOTE_INPUT_CLOSE_GRACE_MS;
     this.debug();
   }
 
@@ -428,6 +516,34 @@ export class CallLiveSession {
     const allowed = this.inputSendAllowed();
     this.sendRemoteAudio(pcm);
     return allowed;
+  }
+
+  /**
+   * Hand this session's held state to its replacement (an ICE-flap
+   * restart): the queued voice-overs + the remote audio buffered
+   * while the input gate was closed. Drains both here, so the old
+   * session never plays or sends them again. The replacement
+   * session seeds them (see seedHeldState) — the restart loses
+   * nothing the old session had already captured. (Dec 1
+   * missed-speech fix, drop point 7.)
+   */
+  takeHeldState(): HeldState {
+    const queue = this.queuedSpeech;
+    this.queuedSpeech = [];
+    this.syncQueuedNotification();
+    if (this.pauseCheckTimer) {
+      clearInterval(this.pauseCheckTimer);
+      this.pauseCheckTimer = null;
+    }
+    const input = this.inputBuffer;
+    this.inputBuffer = [];
+    this.inputBufferSamples = 0;
+    if (this.inputFlushTimer) {
+      clearTimeout(this.inputFlushTimer);
+      this.inputFlushTimer = null;
+    }
+    this.debug();
+    return { queue, input };
   }
 
   /**
@@ -504,7 +620,22 @@ export class CallLiveSession {
         return Date.now() - self.lastRemoteSpeechAt;
       },
       get queuedSpeech() {
-        return self.queuedSpeech !== null;
+        return self.queuedSpeech.length > 0;
+      },
+      get queuedTurns() {
+        return self.queuedSpeech.length;
+      },
+      get queuedTexts() {
+        return self.queuedSpeech.map((t) => t.text);
+      },
+      get playedTexts() {
+        return [...self.playedTexts];
+      },
+      get inputBufferedMs() {
+        return Math.round((self.inputBufferSamples / LIVE_INPUT_RATE) * 1000);
+      },
+      get inputFlushedFrames() {
+        return self.inputFlushedFrames;
       },
       // Test-only: force the session into the failed state (the
       // suite's Bug 4/5 checks need a liveFailed banner to act on).
@@ -537,10 +668,11 @@ export class CallLiveSession {
    * model is speaking or its audio is still playing (echo guard),
    * and for a short tail after playback drains. Also closed by
    * the Moderated floor gate (remoteInputAllowed false — I hold
-   * the floor, so the incoming audio is the waiting side's). */
+   * the floor, so the incoming audio is the waiting side's) once
+   * its tail grace expires. */
   private inputSendAllowed(): boolean {
     if (this.ended) return false;
-    if (!this.remoteInputAllowed) return false;
+    if (!this.remoteInputAllowed && Date.now() >= this.remoteInputCloseAt) return false;
     if (this.state === "speaking" || this.playSources.size > 0) return false;
     return Date.now() >= this.gateUntil;
   }
@@ -548,12 +680,36 @@ export class CallLiveSession {
   /** One send site for remote audio (worklet + ScriptProcessor paths):
    * the speech signal is read off every chunk BEFORE the gate, so
    * the pause gate and the mid-translation interrupt see the peer's
-   * speech even while the gate is closed for the server; frames are
-   * then dropped while the gate is closed. */
+   * speech even while the gate is closed for the server. Frames
+   * arriving while the gate is closed for PLAYBACK — or while no
+   * session is live (reconnecting) — are BUFFERED and flushed in
+   * order once the gate reopens, not dropped: the peer keeps
+   * talking while the translation plays, and dropping those frames
+   * deleted whole sentences from the translation (Dec 1
+   * missed-speech fix, drop point 1). Only the Moderated floor
+   * gate (past its tail grace) still drops — that audio is the
+   * waiting side's, and must not be translated, by design. */
   private sendRemoteAudio(pcm: Int16Array) {
-    if (!this.session || !pcm.length) return;
+    if (!pcm.length) return;
     this.noteRemoteAudioActivity(pcm);
-    if (!this.inputSendAllowed()) return;
+    if (this.ended) return;
+    if (!this.remoteInputAllowed && Date.now() >= this.remoteInputCloseAt) return;
+    if (!this.session) {
+      this.bufferInput(pcm);
+      return;
+    }
+    if (!this.inputSendAllowed()) {
+      this.bufferInput(pcm);
+      return;
+    }
+    // Gate open: flush anything held first (ordering), then send live.
+    this.flushInputBuffer();
+    this.sendPcm(pcm);
+  }
+
+  /** Send one PCM chunk to the Live session (the session must be live). */
+  private sendPcm(pcm: Int16Array) {
+    if (!this.session || !pcm.length) return;
     try {
       this.session.sendRealtimeInput({
         audio: { data: pcmToBase64(pcm), mimeType: `audio/pcm;rate=${LIVE_INPUT_RATE}` },
@@ -561,6 +717,73 @@ export class CallLiveSession {
     } catch {
       /* session closing */
     }
+  }
+
+  /** Hold one remote chunk for a later flush. Capped (FIFO): past
+   * INPUT_BUFFER_MAX_MS the oldest held audio is dropped — its
+   * turn would be stale by the time it played anyway. */
+  private bufferInput(pcm: Int16Array) {
+    this.inputBuffer.push(pcm);
+    this.inputBufferSamples += pcm.length;
+    const maxSamples = (INPUT_BUFFER_MAX_MS / 1000) * LIVE_INPUT_RATE;
+    while (this.inputBufferSamples > maxSamples && this.inputBuffer.length > 0) {
+      const dropped = this.inputBuffer.shift();
+      this.inputBufferSamples -= dropped ? dropped.length : 0;
+    }
+    this.debug();
+  }
+
+  /** Send held remote audio to the session, in order, in ~100 ms
+   * pieces. Pieces that read as near-silence are dropped: they are
+   * the voice-over echoing back through the peer's mic, not speech
+   * (see INPUT_BUFFER_FLUSH_RMS). A no-op unless the gate is open
+   * — a flush attempted while a new voice-over started re-schedules
+   * itself for the next reopening instead of sending into a closed
+   * gate. */
+  private flushInputBuffer() {
+    if (this.inputFlushTimer) {
+      clearTimeout(this.inputFlushTimer);
+      this.inputFlushTimer = null;
+    }
+    if (this.ended || !this.session || this.inputBuffer.length === 0) return;
+    if (!this.inputSendAllowed()) {
+      this.scheduleInputFlush();
+      return;
+    }
+    const total = this.inputBufferSamples;
+    const merged = new Int16Array(total);
+    let off = 0;
+    for (const chunk of this.inputBuffer) {
+      merged.set(chunk, off);
+      off += chunk.length;
+    }
+    this.inputBuffer = [];
+    this.inputBufferSamples = 0;
+    for (let i = 0; i < merged.length; i += INPUT_BUFFER_FLUSH_CHUNK) {
+      const piece = merged.subarray(i, Math.min(i + INPUT_BUFFER_FLUSH_CHUNK, merged.length));
+      let sum = 0;
+      for (let n = 0; n < piece.length; n++) {
+        const s = piece[n] / 32768;
+        sum += s * s;
+      }
+      const rms = Math.sqrt(sum / piece.length);
+      if (rms < INPUT_BUFFER_FLUSH_RMS) continue;
+      this.inputFlushedFrames++;
+      this.sendPcm(piece);
+    }
+    this.debug();
+  }
+
+  /** Retry a held flush shortly after the gate reopens (the drain
+   * handler schedules this at the echo-tail expiry; the live send
+   * site flushes directly when the gate is already open). */
+  private scheduleInputFlush(ms: number = MIC_GATE_TAIL_MS) {
+    if (this.inputFlushTimer || this.ended) return;
+    this.inputFlushTimer = setTimeout(() => {
+      this.inputFlushTimer = null;
+      if (this.ended) return;
+      this.flushInputBuffer();
+    }, ms);
   }
 
   /** Read the remote-speech signal out of one capture chunk. */
@@ -731,7 +954,26 @@ export class CallLiveSession {
       (window as unknown as { __CALL_LIVE_SESSION__?: CallLiveSession }).__CALL_LIVE_SESSION__ = this;
     }
     this.startCapture();
+    this.applySeededHeldState();
     this.startTimers();
+  }
+
+  /** Seed held state from a previous session for the same peer (an
+   * ICE-flap restart): the buffered input is sent at once (the
+   * gate is open — this session is live and listening) and the
+   * queued turns re-queue and play at the next pause. Runs once,
+   * after connect + capture are up — never before, or a turn
+   * could play before the session can hear (see playAudio's
+   * audioCtx guard). */
+  private applySeededHeldState() {
+    const seed = this.opts.seedHeldState;
+    if (!seed) return;
+    this.opts.seedHeldState = undefined;
+    for (const chunk of seed.input) this.bufferInput(chunk);
+    this.flushInputBuffer();
+    for (const turn of seed.queue) this.enqueueSpeech(turn.audio, turn.text);
+    if (seed.queue.length > 0) this.armPauseCheck();
+    this.debug();
   }
 
   private async connectLive(token: string, resumptionHandle: string | null): Promise<void> {
@@ -753,10 +995,26 @@ export class CallLiveSession {
       outputAudioTranscription: this.opts.targetLanguageCode
         ? { languageCodes: [this.opts.targetLanguageCode] }
         : {},
+      // Server VAD tuning (Dec 1, 2026 — the missed-speech fix):
+      // the defaults can miss a one-word reply and can end a turn
+      // on a mid-sentence breather, clipping its tail. Start HIGH
+      // + a short prefix commits short speech; end LOW + a longer
+      // silence waits out breathers before the turn is committed.
+      realtimeInputConfig: {
+        automaticActivityDetection: {
+          startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
+          endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+          prefixPaddingMs: 100,
+          silenceDurationMs: 800,
+        },
+      },
     };
     const callbacks = {
       onopen: () => {
         this.setState("listening");
+        // A reconnect (or a held flush) may have left remote audio
+        // buffered — send it now that the session is live again.
+        this.flushInputBuffer();
       },
       onmessage: (msg: LiveServerMessage) => this.handleMessage(msg),
       onerror: (e: unknown) => {
@@ -865,24 +1123,18 @@ export class CallLiveSession {
       }
     }
     if (content?.interrupted) {
-      // The peer spoke over the translation — in the old behaviour
-      // this stopped playback at once and dropped any buffered
-      // audio for the abandoned turn. In Translated-only /
-      // Moderated the turn is uninterruptible: audio already
-      // playing runs to completion (the peer's resumed speech
-      // never cuts it); only when nothing is playing does an
-      // abandoned turn's buffered audio get dropped, so the state
-      // cannot stick on "speaking" with nothing to play.
-      if (this.uninterruptiblePlayback) {
-        if (this.playSources.size === 0) {
-          this.clearPendingAudio();
-          // (Bug 2: an abandoned turn's QUEUED audio is dropped
-          // here too — otherwise it plays at the next pause, out
-          // of order, after the interruption.)
-          this.clearQueuedSpeech();
-          if (this.state === "speaking") this.setState("listening");
-        }
-      } else {
+      // Uninterruptible (Translated / Moderated): the peer talking
+      // over the model's turn must NOT delete the turn. Its text
+      // is already on screen and its audio plays — in order,
+      // behind any turn already playing — once the turn
+      // completes. The old behaviour dropped the buffered + queued
+      // audio here, which silenced whole turns whenever the peer
+      // kept talking while the model generated (the normal case in
+      // Translated mode: the peer cannot hear the generation, so
+      // they never pause for it). The FIFO queue keeps turns in
+      // order, so nothing plays out of order (Dec 1 missed-speech
+      // fix, drop point 3 — supersedes the round-12 Bug 2 drop).
+      if (!this.uninterruptiblePlayback) {
         this.stopPlayback("interrupt");
         this.setState("listening");
         this.opts.callbacks.onInterrupted?.();
@@ -911,12 +1163,12 @@ export class CallLiveSession {
     // (Bug 1: a pause-queued turn counts too — without it the
     // session dropped to "listening" the moment turnComplete arrived
     // and the Moderated take fired ~1.3 s into a 6 s voice-over.)
-    if (this.pendingAudio.length > 0 || this.playSources.size > 0 || this.queuedSpeech) return;
+    if (this.pendingAudio.length > 0 || this.playSources.size > 0 || this.queuedSpeech.length > 0) return;
     this.turnCompleteSeen = false;
     this.setState("listening");
     // If the turn's speech is queued for a pause, hold the
     // resumption until it has played; the drain handler runs it.
-    if (!this.queuedSpeech) this.maybeResumeAfterTurn();
+    if (this.queuedSpeech.length === 0) this.maybeResumeAfterTurn();
   }
 
   /** A resumption held back while the model spoke happens once the
@@ -970,8 +1222,11 @@ export class CallLiveSession {
   }
 
   /** Speak a turn's audio now if BOTH sides are paused, else queue
-   * it for the next pause. Queue cap: a newer turn replaces
-   * whatever is queued — the older one stays text-only, never spoken. */
+   * it for the next pause. FIFO, cap QUEUED_TURNS_MAX: a newer turn
+   * no longer deletes the older one — in a flowing conversation
+   * that deleted voice-overs wholesale (Dec 1 missed-speech fix,
+   * drop point 2). The turn's text is captured with its audio so
+   * the suite can prove the queue plays in order. */
   private queueOrPlaySpeech(chunks: string[]) {
     if (chunks.length === 0) return;
     // Belt and braces: the mode can flip while audio is buffered —
@@ -979,19 +1234,45 @@ export class CallLiveSession {
     if (!this.speakTranslation) return;
     if (this.isPaused()) {
       this.playedTurnCount++;
+      this.notePlayedText(this.translatedTranscript);
       for (const data of chunks) this.playAudio(data);
       return;
     }
-    this.setQueuedSpeech(chunks);
+    this.enqueueSpeech(chunks, this.translatedTranscript);
     this.armPauseCheck();
   }
 
-  /** Watch for a pause while a translation is queued; speak it the
-   * moment one arrives. */
+  /** Queue one turn's audio + its text, in order. Past
+   * QUEUED_TURNS_MAX the OLDEST queued turn is dropped (its text
+   * is already on screen). */
+  private enqueueSpeech(chunks: string[], text: string) {
+    this.queuedSpeech.push({ audio: chunks, text });
+    while (this.queuedSpeech.length > QUEUED_TURNS_MAX) this.queuedSpeech.shift();
+    this.syncQueuedNotification();
+    this.debug();
+  }
+
+  /** Record a turn's text as spoken (suite + diagnostics) and tell
+   * the page, which counts played turns across session restarts.
+   * Capped. */
+  private notePlayedText(text: string) {
+    const t = (text ?? "").trim();
+    if (!t) return;
+    this.playedTexts.push(t);
+    while (this.playedTexts.length > 10) this.playedTexts.shift();
+    try {
+      this.opts.callbacks.onTurnPlayed?.(t);
+    } catch {
+      /* counter only — never break playback */
+    }
+  }
+
+  /** Watch for a pause while translations are queued; speak them
+   * the moment one arrives, in order. */
   private armPauseCheck() {
     if (this.pauseCheckTimer) return;
     this.pauseCheckTimer = setInterval(() => {
-      if (this.ended || !this.queuedSpeech) {
+      if (this.ended || this.queuedSpeech.length === 0) {
         if (this.pauseCheckTimer) {
           clearInterval(this.pauseCheckTimer);
           this.pauseCheckTimer = null;
@@ -1002,47 +1283,48 @@ export class CallLiveSession {
     }, PAUSE_CHECK_MS);
   }
 
-  /** Speak the queued turn now that a pause has arrived. */
+  /** Speak the head queued turn now that a pause has arrived. The
+   * rest of the queue stays queued and plays in order at later
+   * pauses (the drain handler re-arms the pause check). */
   private playQueuedSpeech() {
-    if (!this.queuedSpeech) return;
+    if (this.queuedSpeech.length === 0) return;
     // The mode flipped while this turn was queued — it stays
     // text-only; its text is already on screen.
     if (!this.speakTranslation) {
       this.clearQueuedSpeech();
       return;
     }
-    const chunks = this.queuedSpeech;
-    this.setQueuedSpeech(null);
+    const turn = this.queuedSpeech.shift()!;
+    this.syncQueuedNotification();
     if (this.pauseCheckTimer) {
       clearInterval(this.pauseCheckTimer);
       this.pauseCheckTimer = null;
     }
     this.queuedPlaybackActive = true;
     this.playedTurnCount++;
+    this.notePlayedText(turn.text);
     this.setState("speaking");
-    for (const data of chunks) this.playAudio(data);
+    for (const data of turn.audio) this.playAudio(data);
   }
 
-  /** Set the pause-queued turn (or clear it), notifying the page
-   * when the queued state changes — the pill reads it. */
-  private setQueuedSpeech(chunks: string[] | null) {
-    const wasQueued = this.queuedSpeech !== null;
-    this.queuedSpeech = chunks;
-    const isQueued = chunks !== null;
-    if (wasQueued !== isQueued) {
-      try {
-        this.opts.callbacks.onQueuedChange?.(isQueued);
-      } catch {
-        /* pill only — never break playback */
-      }
+  /** Notify the page when the queued state changes (empty <->
+   * non-empty) — the pill reads it. */
+  private syncQueuedNotification() {
+    const isQueued = this.queuedSpeech.length > 0;
+    if (isQueued === this.queuedNotified) return;
+    this.queuedNotified = isQueued;
+    try {
+      this.opts.callbacks.onQueuedChange?.(isQueued);
+    } catch {
+      /* pill only — never break playback */
     }
-    this.debug();
   }
 
-  /** Drop a queued translation (end / reconnect): its text is
-   * already on screen, so nothing is lost. */
+  /** Drop all queued translations (end / reconnect / mode flip):
+   * their text is already on screen, so nothing is lost. */
   private clearQueuedSpeech() {
-    this.setQueuedSpeech(null);
+    this.queuedSpeech = [];
+    this.syncQueuedNotification();
     if (this.pauseCheckTimer) {
       clearInterval(this.pauseCheckTimer);
       this.pauseCheckTimer = null;
@@ -1076,8 +1358,12 @@ export class CallLiveSession {
   }
 
   private async reconnectWithResumption() {
-    if (this.ended || this.reconnectAttempts >= 1) return;
-    this.reconnectAttempts++;
+    // The designed path (server cap / goAway): always allowed — it
+    // is not charged against the unexpected-drop retry below, or a
+    // single mid-call drop would leave the session to run out its
+    // server cap with no resumption left (Dec 1 missed-speech fix,
+    // drop point 6).
+    if (this.ended) return;
     await this.reconnect();
   }
 
@@ -1112,12 +1398,24 @@ export class CallLiveSession {
     } catch (e) {
       if (this.ended) return;
       this.fail(isRateLimitError(e) ? "rate-limited" : "unavailable");
+      return;
     }
+    // The new session gets its own 9-minute resumption window —
+    // without this a reconnected session ran out its server cap
+    // with no resumption left (Dec 1 missed-speech fix, drop
+    // point 6). Held input flushes on the connect's onopen.
+    this.startTimers();
   }
 
   private handleUnexpectedClose() {
     if (this.ended) return;
-    if (this.reconnectAttempts < 1 && this.resumptionHandle) {
+    // One automatic reconnect on an unexpected drop — even before
+    // the first resumption handle arrives. The old code only
+    // retried when a handle existed, so a drop early in the call
+    // killed translation outright with no retry (Dec 1
+    // missed-speech fix, drop point 6). The reconnect itself
+    // carries no handle then, which is a plain fresh session.
+    if (this.reconnectAttempts < 1) {
       this.reconnectAttempts++;
       void this.reconnect();
       return;
@@ -1312,12 +1610,25 @@ export class CallLiveSession {
         // after an interruption stop — the peer is speaking now.
         this.gateUntil =
           Date.now() + (this.lastPlaybackStopReason === "interrupt" ? 0 : MIC_GATE_TAIL_MS);
-        // Display-first: the turn's spoken translation has finished
-        // — only now does the session go back to listening (and any
-        // held resumption runs). Covers both the immediate-play path
-        // (turnCompleteSeen) and the pause-gated path
-        // (queuedPlaybackActive).
-        if ((this.turnCompleteSeen || this.queuedPlaybackActive) && this.pendingAudio.length === 0) {
+        // Held input: the peer talked while this turn played — flush
+        // what was buffered once the echo tail dies (Dec 1
+        // missed-speech fix, drop point 1).
+        if (this.inputBuffer.length > 0) this.scheduleInputFlush();
+        if (this.queuedSpeech.length > 0) {
+          // More queued turns: stay "speaking" — the Moderated floor
+          // passes only once every queued turn has been heard — and
+          // play the next one at the next pause.
+          this.queuedPlaybackActive = false;
+          this.armPauseCheck();
+        } else if (
+          (this.turnCompleteSeen || this.queuedPlaybackActive) &&
+          this.pendingAudio.length === 0
+        ) {
+          // Display-first: the turn's spoken translation has finished
+          // — only now does the session go back to listening (and any
+          // held resumption runs). Covers both the immediate-play path
+          // (turnCompleteSeen) and the pause-gated path
+          // (queuedPlaybackActive).
           this.turnCompleteSeen = false;
           this.queuedPlaybackActive = false;
           this.setState("listening");
@@ -1353,6 +1664,11 @@ export class CallLiveSession {
     this.playSources.clear();
     this.playSourceWindows.clear();
     if (this.audioCtx) this.playCursor = this.audioCtx.currentTime;
+    // Playback stopped — the gate is open again, so held input is
+    // flushed shortly (an interrupt means the peer is speaking
+    // now; a reconnect flushes on its onopen instead, when a
+    // session exists again).
+    if (this.inputBuffer.length > 0) this.scheduleInputFlush();
     this.debug();
   }
 
@@ -1390,6 +1706,12 @@ export class CallLiveSession {
       clearTimeout(this.resumptionDeadlineTimer);
       this.resumptionDeadlineTimer = null;
     }
+    if (this.inputFlushTimer) {
+      clearTimeout(this.inputFlushTimer);
+      this.inputFlushTimer = null;
+    }
+    this.inputBuffer = [];
+    this.inputBufferSamples = 0;
     this.resumptionPending = false;
     this.stopPlayback();
     this.clearQueuedSpeech();

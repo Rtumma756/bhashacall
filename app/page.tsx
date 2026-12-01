@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CallLiveSession, type CallLiveState } from "@/lib/call-live";
+import { CallLiveSession, type CallLiveState, type HeldState } from "@/lib/call-live";
 import {
   LANGS,
   LANG_NAME,
@@ -636,6 +636,18 @@ export default function Home() {
   // — the signal that lets my side TAKE the floor. Set in the
   // Live onState callback, cleared on every floor change.
   const turnDoneRef = useRef(false);
+  // Played-turn count that survives a Live session restart (an
+  // ICE-flap recall ends the old session and starts a fresh one —
+  // its per-session counter resets, this one does not). The suite
+  // reads it to prove queued turns still play after a restart.
+  // (Dec 1 missed-speech fix, drop point 7.)
+  const playedTurnsTotalRef = useRef(0);
+  const playedTurnTextsRef = useRef<string[]>([]);
+  // Held state a dying session hands to its replacement (an
+  // ICE-flap recall): queued voice-overs + buffered remote audio,
+  // keyed by the OLD peer id until the replacement call arrives
+  // with the new one. (Dec 1 missed-speech fix, drop point 7.)
+  const pendingHeldStateRef = useRef(new Map<string, HeldState>());
   // When the last turn completed on my engine — the watchdog must
   // not fire in the breath after a turn drains, or it would race
   // the take.
@@ -1171,6 +1183,13 @@ export default function Home() {
       localMicLive: localStreamRef.current?.getAudioTracks()[0]?.enabled ?? null,
       lastFloorSent: lastFloorSentRef.current,
       turnDone: turnDoneRef.current,
+      // Cumulative played-turn count + texts across Live session
+      // restarts (an ICE-flap recall ends the old session and its
+      // per-session counter resets — this one does not). The suite
+      // reads these to prove queued turns still play, in order,
+      // after a restart. (Dec 1 missed-speech fix, drop point 7.)
+      playedTurnsTotal: playedTurnsTotalRef.current,
+      playedTurnTexts: [...playedTurnTextsRef.current],
       // Mode sync (user, Nov 30): a switch on either phone applies
       // on both. The transient notice the other side sees, the last
       // mode actually sent, and whether a switch is still waiting
@@ -2407,6 +2426,12 @@ export default function Home() {
     if (!remote || !from) return;
     const to = myLangRef.current;
     const isPrimary = peerId === primaryPeerIdRef.current;
+    // Held state from the session this one replaces (an ICE-flap
+    // recall ended it mid-queue): consume it here, once — the new
+    // session seeds it, so the restart loses nothing the old
+    // session had already captured.
+    const seedHeldState = pendingHeldStateRef.current.get(peerId);
+    if (seedHeldState) pendingHeldStateRef.current.delete(peerId);
     const session = new CallLiveSession({
       fetchToken: async () => {
         const r = await fetchLiveToken();
@@ -2414,6 +2439,7 @@ export default function Home() {
         return { error: mapTokenError(r.error) };
       },
       systemInstruction: buildInstruction(from, to),
+      seedHeldState,
       // Mixed speech (Dec 1, 2026): the peer's words arrive in
       // several languages at once, so the session gets the full
       // candidate list, their chosen language first — not one
@@ -2530,6 +2556,15 @@ export default function Home() {
         },
         onInterrupted: () => {
           snapRemoteVolumeFull();
+        },
+        // A turn's voice-over just started playing — count it
+        // here, not on the session, so the count survives a
+        // session restart (an ICE-flap recall ends the old
+        // session and its per-session counter resets with it).
+        onTurnPlayed: (text) => {
+          playedTurnsTotalRef.current += 1;
+          playedTurnTextsRef.current.push(text);
+          while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
         },
         // Item 5 — the pill reads the primary session's queued
         // state ("Translation queued — speaks at the next pause").
@@ -2986,6 +3021,16 @@ export default function Home() {
       /* already stopped */
     }
     if (oldRec.live) {
+      // Hand the dying session's held state to its replacement
+      // (an ICE-flap recall): the queued voice-overs + buffered
+      // remote audio survive the restart instead of being lost
+      // with the session. Stashed under the OLD id — the recall
+      // branch moves it to the new id when the replacement call
+      // arrives. (Dec 1 missed-speech fix, drop point 7.)
+      const held = oldRec.live.takeHeldState();
+      if (held.queue.length > 0 || held.input.length > 0) {
+        pendingHeldStateRef.current.set(oldId, held);
+      }
       oldRec.live.end("user");
       oldRec.live = null;
       oldRec.liveState = "ended";
@@ -3896,6 +3941,15 @@ export default function Home() {
         typeof meta.recallFrom === "string" &&
         peersRef.current.has(meta.recallFrom)
       ) {
+        // The replacement inherits the old peer's held state (its
+        // queued voice-overs + buffered input) — move the stash
+        // from the old id to the new one before the record is
+        // replaced, so the new session seeds it.
+        const held = pendingHeldStateRef.current.get(meta.recallFrom);
+        if (held) {
+          pendingHeldStateRef.current.delete(meta.recallFrom);
+          pendingHeldStateRef.current.set(fromId, held);
+        }
         replacePeerId(meta.recallFrom, fromId, validMetaLang);
       } else if (rosterRef.current.length >= MAX_PARTICIPANTS) {
         // Full: the roster is the authoritative head count — turn
