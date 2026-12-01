@@ -312,6 +312,27 @@ export interface IcePairInfo {
    * "connected direct" pair carrying zero audio, so the call
    * screen must not claim "Call connected" on ICE state alone. */
   remoteBytesReceived: number;
+  /** Number of TURN server entries the live pc was built with
+   * (from pc.getConfiguration()). 0 means no relay was ever
+   * offered — e.g. the static-auth credential could not be
+   * computed — which is a different failure from "offered but no
+   * allocation". Round 8: the Nov 30 8:04 p.m. failure (both
+   * phones on mobile data, no relay found) could not tell these
+   * apart from the phone alone. */
+  turnOffered: number;
+}
+
+/** One ICE candidate error (RTCIceCandidateErrorEvent): the
+ * browser's per-server failure report — the only signal that
+ * distinguishes "TURN server unreachable" from "credential
+ * rejected" from "carrier blocks TURN". errorCode 701 = STUN/TURN
+ * host lookup failed; other codes are server/network-specific.
+ * Round 8: without this, every relay failure looked identical
+ * ("no relay found"). */
+export interface IceCandidateErrorInfo {
+  url: string;
+  errorCode: number | null;
+  errorText: string;
 }
 
 type PairStat = {
@@ -333,6 +354,7 @@ export async function getIcePairInfo(
     hasSrflx: false,
     hasRelay: false,
     remoteBytesReceived: 0,
+    turnOffered: 0,
   };
   if (!pc) return none;
   let report: RTCStatsReport;
@@ -340,6 +362,19 @@ export async function getIcePairInfo(
     report = await pc.getStats();
   } catch {
     return none;
+  }
+  // How many TURN entries the pc was actually built with — read
+  // live from its configuration, not from what getIceServers()
+  // returned (a config PeerJS dropped would show up here).
+  let turnOffered = 0;
+  try {
+    const servers = pc.getConfiguration().iceServers ?? [];
+    for (const s of servers) {
+      const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+      if (urls.some((u) => typeof u === "string" && u.startsWith("turn"))) turnOffered++;
+    }
+  } catch {
+    /* getConfiguration never throws in practice; unknown on failure */
   }
   let relayAvailable = false;
   let hasHost = false;
@@ -382,7 +417,7 @@ export async function getIcePairInfo(
   });
   const pair = pairHolder.current;
   if (!pair)
-    return { kind: null, protocol: null, relayAvailable, hasHost, hasSrflx, hasRelay, remoteBytesReceived };
+    return { kind: null, protocol: null, relayAvailable, hasHost, hasSrflx, hasRelay, remoteBytesReceived, turnOffered };
   const localType = pair.localCandidateId ? candTypes.get(pair.localCandidateId) : undefined;
   const remoteType = pair.remoteCandidateId ? candTypes.get(pair.remoteCandidateId) : undefined;
   const kind =
@@ -391,7 +426,7 @@ export async function getIcePairInfo(
       : localType === "srflx" || remoteType === "srflx"
         ? "srflx"
         : "direct";
-  return { kind, protocol: pair.protocol ?? null, relayAvailable, hasHost, hasSrflx, hasRelay, remoteBytesReceived };
+  return { kind, protocol: pair.protocol ?? null, relayAvailable, hasHost, hasSrflx, hasRelay, remoteBytesReceived, turnOffered };
 }
 
 /**

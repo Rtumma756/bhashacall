@@ -24,6 +24,7 @@ import {
   textMatchesLangScript,
   type DataConnection,
   type FloorMessage,
+  type IceCandidateErrorInfo,
   type IcePairInfo,
   type Lang,
   type MediaConnection,
@@ -41,17 +42,49 @@ const FREE_NOTE =
   "Free — calls run on Gemini's free tier. Fair use applies; if the free tier is busy, translation pauses and you can retry.";
 
 /**
- * Plain-words advice when the audio path cannot be built (round 7).
- * The old "Try again, ideally on Wi-Fi" was wrong: on the user's
- * network Wi-Fi is the one blocking the relay and mobile data is
- * the path that works — so a failure with NO relay ever gathered
- * advises switching networks (mobile data named), and only a
- * failure where a relay WAS available keeps the neutral retry.
+ * The network this device is on, best-effort. The Network
+ * Information API (navigator.connection.type) exists on
+ * Chromium/Android only — iOS Safari does not expose it, so the
+ * answer there is "unknown". Test hook
+ * __BHASHACALL_TEST__.networkType overrides it for the suite.
+ */
+function getNetworkType(): "cellular" | "wifi" | "unknown" {
+  if (typeof window !== "undefined") {
+    const override = (
+      window as unknown as { __BHASHACALL_TEST__?: { networkType?: string } }
+    ).__BHASHACALL_TEST__?.networkType;
+    if (override === "cellular" || override === "wifi") return override;
+    const t = (navigator as unknown as { connection?: { type?: string } })
+      .connection?.type;
+    if (t === "cellular") return "cellular";
+    if (t === "wifi") return "wifi";
+  }
+  return "unknown";
+}
+
+/**
+ * Plain-words advice when the audio path cannot be built (round 7,
+ * fixed round 8). The old text always said "mobile data often
+ * works when Wi-Fi blocks the call" whenever no relay was
+ * gathered — wrong on its face for a user already on mobile data
+ * (Nov 30 8:04 p.m.: both phones on 5G, still no relay, and the
+ * banner told them to switch to the network they were already
+ * on). The advice now names the network this device is actually
+ * on when it is known, and never tells a mobile-data user to
+ * switch to mobile data. When the network is unknown (iOS Safari
+ * exposes no network type) the advice stays neutral and names
+ * both options. A failure where a relay WAS available keeps the
+ * neutral retry.
  */
 function audioBlockedAdvice(noRelay: boolean): string {
-  return noRelay
-    ? "the network blocked the call and no relay answered. Try switching networks — mobile data often works when Wi-Fi blocks the call."
-    : "the network blocked the call. Try again, or switch networks (Wi-Fi / mobile data).";
+  if (!noRelay)
+    return "the network blocked the call. Try again, or switch networks (Wi-Fi / mobile data).";
+  const net = getNetworkType();
+  if (net === "cellular")
+    return "the network blocked the call and no relay answered. You're on mobile data — try switching to Wi-Fi, or end the call and start a fresh one.";
+  if (net === "wifi")
+    return "the network blocked the call and no relay answered. You're on Wi-Fi — try switching to mobile data, or end the call and start a fresh one.";
+  return "the network blocked the call and no relay answered. Try switching networks (Wi-Fi ↔ mobile data), or end the call and start a fresh one.";
 }
 
 /** ICE-flap recovery (round 5): a mobile network wobble — or the
@@ -592,6 +625,17 @@ export default function Home() {
   // (round 7) picks the advice from whether a relay was ever
   // gathered, and React state lags a render behind the effect.
   const icePairRef = useRef<IcePairInfo | null>(null);
+  // Last ICE candidate error seen on the current media pc
+  // (round 8): the browser fires icecandidateerror per failed
+  // server — the only signal that distinguishes "TURN server
+  // unreachable" from "credential rejected" from "carrier blocks
+  // TURN". Without it every relay failure looked identical ("no
+  // relay found"). Reset per connection like the media-flow latch;
+  // exposed on the state hook so the diagnostics line and the
+  // suite can read it.
+  const iceCandidateErrorRef = useRef<IceCandidateErrorInfo | null>(null);
+  const [iceCandidateError, setIceCandidateError] =
+    useState<IceCandidateErrorInfo | null>(null);
   // Data-connection errors seen this page (round 7): the suite
   // asserts the error really fired while the call screen survived
   // it — the count is the positive signal, not the absence of a
@@ -872,6 +916,17 @@ export default function Home() {
       heardAny,
       spokeAny,
       icePair,
+      // Round 8 — last ICE candidate error on the live pc (see the
+      // listener in wireMediaConn): why the relay did not answer.
+      iceCandidateError,
+      // Test-only: inject a fake ICE candidate error (the VM's ICE
+      // never gathers a relay, so a real event cannot be produced
+      // here — the two-phone test must confirm the real errors).
+      // Goes through the same recording path as the wire listener.
+      injectIceCandidateError: (rec: IceCandidateErrorInfo) => {
+        iceCandidateErrorRef.current = rec;
+        setIceCandidateError(rec);
+      },
       audioCtxState: sharedAudioCtxRef.current?.state ?? null,
       audioConnected,
       audioStuck,
@@ -1662,6 +1717,28 @@ export default function Home() {
       const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
       if (pc) {
         mediaPcRef.current = pc;
+        // Round 8 — ICE candidate errors: record the last one
+        // (reset per connection, like the media-flow latch). The
+        // diagnostics line shows it when no relay was found, so the
+        // next failed call reports WHY the relay did not answer
+        // instead of only that it did not.
+        iceCandidateErrorRef.current = null;
+        setIceCandidateError(null);
+        pc.addEventListener("icecandidateerror", (ev) => {
+          if (mediaPcRef.current !== pc) return;
+          const e = ev as unknown as {
+            url?: unknown;
+            errorCode?: unknown;
+            errorText?: unknown;
+          };
+          const rec: IceCandidateErrorInfo = {
+            url: typeof e.url === "string" ? e.url : "",
+            errorCode: typeof e.errorCode === "number" ? e.errorCode : null,
+            errorText: typeof e.errorText === "string" ? e.errorText : "",
+          };
+          iceCandidateErrorRef.current = rec;
+          setIceCandidateError(rec);
+        });
         // addEventListener — never overwrite PeerJS's own
         // oniceconnectionstatechange (it closes the connection on
         // ICE "failed"). The ref is the synchronous copy the
@@ -2085,6 +2162,8 @@ export default function Home() {
     }
     analyserRef.current = null;
     mediaPcRef.current = null;
+    iceCandidateErrorRef.current = null;
+    setIceCandidateError(null);
     connectedAtRef.current = 0;
     lastSpokeAtRef.current = 0;
     setRawFallback(false);
@@ -2949,6 +3028,22 @@ export default function Home() {
     icePair?.hasHost ? "host" : null,
     icePair?.hasSrflx ? "srflx" : null,
   ].filter(Boolean);
+  // Round 8 — why no relay: "no relay offered" means the pc was
+  // built without any TURN entry at all (credential computation
+  // failed); a TURN error means the server answered with a
+  // failure. Either detail turns the next failed call into a
+  // diagnosable one instead of a bare "no relay found".
+  const relayFailureDetail =
+    icePair && !icePair.relayAvailable
+      ? [
+          icePair.turnOffered === 0 ? "no relay offered" : null,
+          iceCandidateError
+            ? `TURN error ${iceCandidateError.errorCode ?? "?"}${iceCandidateError.errorText ? `: ${iceCandidateError.errorText}` : ""}`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "";
   const audioLabel =
     icePair?.kind === "relay"
       ? "Audio: via relay"
@@ -2958,7 +3053,7 @@ export default function Home() {
           ? "Audio: direct"
           : icePair && !icePair.relayAvailable
             ? gatheredTypes.length > 0
-              ? `Audio: still connecting… (no relay found; candidates: ${gatheredTypes.join(" + ")})`
+              ? `Audio: still connecting… (no relay found; candidates: ${gatheredTypes.join(" + ")}${relayFailureDetail ? `; ${relayFailureDetail}` : ""})`
               : "Audio: still connecting… (no relay found; no candidates gathered)"
             : "Audio: still connecting…";
   const translationLabel =
