@@ -429,6 +429,11 @@ export default function Home() {
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
+  // In-call invite feedback (Dec 1): which confirmation the
+  // Add-someone tap produced — native-sheet shared, or link
+  // copied as the fallback. Memory-only, gone when the call ends.
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const [inviteShared, setInviteShared] = useState(false);
   const [showInstall, setShowInstall] = useState(true);
   const [endReason, setEndReason] = useState("");
   const [dataReady, setDataReady] = useState(false);
@@ -5327,6 +5332,41 @@ export default function Home() {
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank");
   }, [roomCode, shareLink]);
 
+  /** In-call invite (user, Dec 1): add someone to the LIVE call.
+   * Shares the same JOINER link shareLink() builds — never the
+   * address-bar URL with ?host=1 — via the native share sheet
+   * first (round 6 pattern: no stray tab), clipboard-copy
+   * fallback when Web Share is unavailable. The room code is
+   * shown on screen too, so the inviter can just read it out.
+   * Any participant can invite; the 4-person cap is enforced
+   * on the button, not here. A cancelled sheet (AbortError) is
+   * not an error — the user just stays on the call. */
+  const inviteInCall = useCallback(async () => {
+    const link = shareLink();
+    const text = `Join my JusTalk call — we talk, each of us hears it in our own language. Room code ${roomCode.toUpperCase()}: ${link}`;
+    const nav = window.navigator as Navigator & {
+      share?: (data: ShareData) => Promise<void>;
+    };
+    if (typeof nav.share === "function") {
+      try {
+        await nav.share({ text, url: link });
+        setInviteShared(true);
+        setTimeout(() => setInviteShared(false), 3000);
+        return;
+      } catch (e) {
+        if (e instanceof Error && e.name === "AbortError") return;
+        // Any other share failure falls through to copy.
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(link);
+      setInviteCopied(true);
+      setTimeout(() => setInviteCopied(false), 3000);
+    } catch {
+      setError(`Copy didn't work — tell them the room code: ${roomCode.toUpperCase()}`);
+    }
+  }, [roomCode, shareLink]);
+
   /** Join from the step-2 code box (round 6): if this device was the
    * HOST of the room typed in — e.g. the tab went blank after
    * sharing and the user reopened the site and typed the code —
@@ -6021,6 +6061,47 @@ export default function Home() {
               </div>
             </div>
           )}
+
+          {/* In-call invite (user, Dec 1): add someone to the LIVE
+            call instead of sending links beforehand and waiting.
+            Any participant can invite — not host-only. The room
+            code is on screen so it can be read out loud; the
+            button shares the joiner link (never ?host=1). At 4/4
+            the call is full and the button is disabled. The
+            pre-call share on the waiting screen is untouched. */}
+          <div className="card mb-3" data-testid="in-call-invite">
+            <div className="card-body py-2 text-center">
+              <div className="small text-muted mb-2">
+                Room code{" "}
+                <strong data-testid="in-call-room-code">{roomCode.toUpperCase()}</strong> — tell them
+                the code, or share the link
+              </div>
+              <button
+                type="button"
+                data-testid="add-someone-btn"
+                className="btn btn-outline-success w-100"
+                onClick={inviteInCall}
+                disabled={participants.length >= 4}
+              >
+                ➕ Add someone
+              </button>
+              {participants.length >= 4 && (
+                <div className="text-muted small mt-1" data-testid="call-full-note">
+                  Call is full (4/4)
+                </div>
+              )}
+              {inviteShared && (
+                <div className="text-success small mt-1" data-testid="invite-shared-note">
+                  ✓ Link shared — they join with the link or the room code
+                </div>
+              )}
+              {inviteCopied && (
+                <div className="text-success small mt-1" data-testid="invite-copied-note">
+                  ✓ Link copied — send it to them, or read out room code {roomCode.toUpperCase()}
+                </div>
+              )}
+            </div>
+          </div>
 
           {/* Call only has no translation UI at all — no Live
             session, no captions. The other three modes show the
