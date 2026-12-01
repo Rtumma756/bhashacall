@@ -453,6 +453,13 @@ export default function Home() {
     // __BHASHACALL__ so a test can tell a dead meter from a quiet
     // room.
     localRms: number;
+    // Short label of the active input ("AirPods", "iPhone
+    // Microphone") — round 11: shows WHICH mic is actually in
+    // use, so a Bluetooth route problem is visible, not guessed.
+    // The label is a hint, not proof (WebKit has shown a device
+    // name while the audio was the built-in mic — laz.dev); the
+    // level is the truth.
+    micLabel: string;
   };
   const [mediaDiag, setMediaDiag] = useState<MediaDiag>({
     mic: "—",
@@ -463,6 +470,7 @@ export default function Home() {
     play: "none",
     playMuted: false,
     localRms: 0,
+    micLabel: "",
   });
   // Capture vs playback, for diagnostics: did any heard text arrive
   // (capture alive) and did the model ever speak (playback has data)?
@@ -703,6 +711,29 @@ export default function Home() {
   const lastAudioKickAtRef = useRef(0);
   const audioKickCountRef = useRef(0);
   const [audioKicks, setAudioKicks] = useState(0);
+  // Round 11 — Bluetooth (AirPods) mic: iOS pins web capture to
+  // the built-in mic by default (WebKit 211192, REOPENED); the one
+  // web-side lever is navigator.audioSession 'play-and-record'
+  // after the grant. A route change mid-call (AirPods connect /
+  // disconnect) can also leave the live track silent while it
+  // still reads "live" — the mic is re-acquired and swapped in
+  // with replaceTrack, so the call never drops.
+  const micSwapInFlightRef = useRef(false);
+  const micSwapCountRef = useRef(0);
+  const lastMicSwapAtRef = useRef(0);
+  const micSilentSinceRef = useRef(0);
+  const silentSwapCountRef = useRef(0);
+  const [micSwaps, setMicSwaps] = useState(0);
+  // What navigator.audioSession is set to ('auto' = untouched
+  // default; 'play-and-record' = the round-11 kick ran;
+  // 'unsupported' = no such API — every non-WebKit browser).
+  const [micSession, setMicSession] = useState<"auto" | "play-and-record" | "unsupported">("auto");
+  // Mirror for the diagnostics tick + devicechange listener, which
+  // are defined before reacquireMic (same pattern as
+  // startRecoveryRef / applyModeMessageRef).
+  const reacquireMicRef = useRef<(reason: "devicechange" | "silent") => Promise<boolean>>(
+    async () => false,
+  );
   // ICE-flap recovery (round 5): the call is wobbling and we are
   // trying to bring it back — the screen stays up, the timer keeps
   // running, and the call only ends if the grace runs out.
@@ -940,6 +971,16 @@ export default function Home() {
       mediaDiag,
       rtpStalled: rtpStalledRef.current,
       audioKicks,
+      // Round 11 — Bluetooth mic: how many mic swaps happened,
+      // what navigator.audioSession is set to, and the live local
+      // + sender track ids (a swap that landed changes both).
+      micSwaps,
+      micSession,
+      micTrackId: localStreamRef.current?.getAudioTracks()[0]?.id ?? null,
+      senderTrackId:
+        mediaPcRef.current
+          ?.getSenders()
+          .find((s) => s.track?.kind === "audio")?.track?.id ?? null,
       // Translation mode for this phone (Call only / Text only /
       // Translated only / Moderated). Default "call".
       voiceMode,
@@ -1268,6 +1309,51 @@ export default function Home() {
     }
   }, []);
 
+  /**
+   * iOS Bluetooth mic routing (round 11): WebKit pins web
+   * getUserMedia capture to the built-in mic by default, even with
+   * AirPods connected (WebKit 211192, REOPENED; measured
+   * on-device by laz.dev on Safari 26.6.1 — every request variant,
+   * including asking for the device by id, still recorded the
+   * built-in mic). The one web-side lever is WebKit's
+   * navigator.audioSession: setting type='play-and-record' AFTER
+   * the capture grant kicks iOS into re-routing input to the
+   * connected external mic (setting it before the grant works only
+   * ~half the time — kody-video PR #85). Feature-detected and
+   * iOS-gated: a no-op where the API does not exist (every
+   * non-WebKit browser). Returns the type actually in force, for
+   * the diagnostics line. Shipped Safari 16.4+. Defined here —
+   * before teardown — because teardown releases the session.
+   */
+  const engageRecordAudioSession = useCallback((): "play-and-record" | "unsupported" | "auto" => {
+    try {
+      const nav = navigator as unknown as { audioSession?: { type?: string } };
+      const session = nav.audioSession;
+      if (!session) return "unsupported";
+      if (session.type !== "play-and-record") session.type = "play-and-record";
+      return "play-and-record";
+    } catch {
+      return "unsupported";
+    }
+  }, []);
+
+  /**
+   * The play-and-record session is sticky after capture ends and
+   * degrades playback output — restore hi-fi routing when the mic
+   * is released (kody-video pattern: 'playback' then 'auto').
+   */
+  const releaseRecordAudioSession = useCallback(() => {
+    try {
+      const nav = navigator as unknown as { audioSession?: { type?: string } };
+      const session = nav.audioSession;
+      if (!session) return;
+      session.type = "playback";
+      session.type = "auto";
+    } catch {
+      /* non-WebKit — no-op */
+    }
+  }, []);
+
   // Retry the audio unlock from any tap on the call screen — the
   // user's tap IS a gesture, so it can lift an iOS audio lock that
   // the Create/Join tap failed to lift.
@@ -1342,6 +1428,9 @@ export default function Home() {
             : Date.now() - lastLocalSoundAtRef.current < 3000
               ? "live"
               : "silent";
+      // Round 11: which input is actually in use. Labels are only
+      // populated after a mic grant — this tick runs with one.
+      const micLabel = (localTrack?.label ?? "").replace(/^Default\s*-\s*/i, "").slice(0, 24);
       const remoteTrack = remoteStreamRef.current?.getAudioTracks()[0];
       const rxTrack: MediaDiag["rxTrack"] = !remoteTrack
         ? "none"
@@ -1372,6 +1461,7 @@ export default function Home() {
         play,
         playMuted: el ? el.muted : false,
         localRms: Math.round(localRms * 1000) / 1000,
+        micLabel,
       });
       // Self-heal 1 — a paused element with a stream attached is
       // never intentional (nothing in the app pauses it; iOS
@@ -1399,6 +1489,52 @@ export default function Home() {
         audioKickCountRef.current < 3
       ) {
         kickRemoteAudio();
+      }
+      // Round 11 — silent-mic watchdog: a mic that reads silent
+      // while the peer is audibly talking back is a dead capture,
+      // not a quiet user — the user is mid-conversation and
+      // nothing is leaving this phone. Re-acquire (standard
+      // constraints first, relaxed on the second swap of the same
+      // episode); at most 2 swaps per episode, then the
+      // diagnostics line keeps saying silent and the user retries
+      // by hand. Gated on the peer being heard recently so a quiet
+      // listener never churns the mic — and the mic must read
+      // "silent", never "off" (muted/held reads "off" by design).
+      // Test hook micSilentMs shortens the window;
+      // forceMicWatchdog drops the peer-heard gate (the VM never
+      // hears the peer — no RTP flows here).
+      if (mic === "live") {
+        micSilentSinceRef.current = 0;
+        silentSwapCountRef.current = 0;
+      } else if (mic === "silent" && callStateRef.current === "connected") {
+        if (!micSilentSinceRef.current) micSilentSinceRef.current = Date.now();
+        const silentMs =
+          (window as unknown as { __BHASHACALL_TEST__?: { micSilentMs?: number } })
+            .__BHASHACALL_TEST__?.micSilentMs ?? 10000;
+        const peerHeardRecently =
+          everHeardSoundRef.current ||
+          Date.now() - lastSoundAtRef.current < 15000 ||
+          (window as unknown as { __BHASHACALL_TEST__?: { forceMicWatchdog?: boolean } })
+            .__BHASHACALL_TEST__?.forceMicWatchdog === true;
+        // Round 11 — the first 30 s of a call: the user is saying
+        // hello, so a silent mic then is a dead capture, not a
+        // quiet listener — fire without waiting for the peer to
+        // speak first. This is the AirPods-connected-before-the-
+        // call case: the mic is silent from the start, and the
+        // peer may not have spoken yet either. A swap of a silent
+        // track is inaudible (replaceTrack, no renegotiation), so
+        // a quiet listener loses nothing; the 2-swap cap still
+        // bounds it.
+        const inEarlyCall =
+          connectedAtRef.current > 0 && Date.now() - connectedAtRef.current < 30000;
+        if (
+          (peerHeardRecently || inEarlyCall) &&
+          Date.now() - micSilentSinceRef.current > silentMs &&
+          Date.now() - lastMicSwapAtRef.current > 10000 &&
+          silentSwapCountRef.current < 2
+        ) {
+          void reacquireMicRef.current("silent");
+        }
       }
       // Test-only: this VM's ICE never completes (0 RTP bytes), so
       // the meter can never fire here; the suite simulates "sound was
@@ -2101,12 +2237,17 @@ export default function Home() {
           setPeerLang(validMetaLang);
           peerLangRef.current = validMetaLang;
         }
-        incoming.answer(localStream);
+        // Round 11: answer with the CURRENT mic — a Bluetooth swap
+        // before connect (devicechange while waiting) replaces
+        // localStreamRef, and the stale parameter would answer with
+        // the dead track.
+        const liveStream = localStreamRef.current ?? localStream;
+        incoming.answer(liveStream);
         wireMediaConn(incoming);
         try {
           const peer = peerRef.current;
           if (peer) {
-            const back = peer.call(incoming.peer, localStream, {
+            const back = peer.call(incoming.peer, liveStream, {
               metadata: { lang: myLangRef.current },
             });
             back.on("error", () => {
@@ -2150,7 +2291,7 @@ export default function Home() {
           reconnectingRef.current)
       ) {
         expectReplacementRef.current = true;
-        incoming.answer(localStream);
+        incoming.answer(localStreamRef.current ?? localStream);
         wireMediaConn(incoming);
         return;
       }
@@ -2184,7 +2325,7 @@ export default function Home() {
         mediaIceRef.current === "closed";
       if (roleRef.current === "host" && currentDead) {
         expectReplacementRef.current = true;
-        incoming.answer(localStream);
+        incoming.answer(localStreamRef.current ?? localStream);
         wireMediaConn(incoming);
         return;
       }
@@ -2370,6 +2511,17 @@ export default function Home() {
       }
       localStreamRef.current = null;
     }
+    // Round 11: release the sticky play-and-record session so
+    // playback after the call is not degraded, and reset the
+    // mic-swap trackers with the call.
+    releaseRecordAudioSession();
+    micSwapInFlightRef.current = false;
+    micSwapCountRef.current = 0;
+    lastMicSwapAtRef.current = 0;
+    micSilentSinceRef.current = 0;
+    silentSwapCountRef.current = 0;
+    setMicSwaps(0);
+    setMicSession("auto");
     remoteStreamRef.current = null;
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = null;
@@ -2426,6 +2578,7 @@ export default function Home() {
       play: "none",
       playMuted: false,
       localRms: 0,
+      micLabel: "",
     });
     if (sharedAudioCtxRef.current) {
       const ctx = sharedAudioCtxRef.current;
@@ -2474,7 +2627,7 @@ export default function Home() {
     localAnalyserRef.current = null;
     lastLocalSpeechAtRef.current = 0;
     lastRemoteSpeechAtRef.current = 0;
-  }, [endLive, stopTimer]);
+  }, [endLive, releaseRecordAudioSession, stopTimer]);
 
   const endCall = useCallback(
     (reason: string) => {
@@ -2793,21 +2946,180 @@ export default function Home() {
   }, []);
 
   const getMic = useCallback(async (): Promise<MediaStream | null> => {
+    // Round 11 — initial acquisition with a Bluetooth mic already
+    // connected (the reported bug: AirPods on before the call, mic
+    // silent from the start). Two things, both cheap:
+    // (a) kick the audio session BEFORE the grant too — MDN's own
+    // example sets play-and-record before getUserMedia, and the
+    // post-grant kick below stays (kody-video: before works ~half
+    // the time, after is the reliable one; both together is the
+    // best-effort maximum). Note on enumeration: on iOS
+    // enumerateDevices exposes a single opaque "default" input,
+    // so there is no AirPods deviceId to select — the default
+    // input follows the OS audio session, which is what the kick
+    // influences (WebKit 211192).
+    // (b) constraint fallback — Safari iOS handles
+    // echoCancellation/noiseSuppression inconsistently with an
+    // HFP (Bluetooth hands-free) mic; if the processed grant
+    // fails, retry plain {audio:true} before giving up.
+    engageRecordAudioSession();
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true },
       });
-      localStreamRef.current = stream;
-      return stream;
-    } catch (e) {
-      const name = e instanceof Error ? e.name : "";
-      setError(
-        name === "NotAllowedError" || name === "SecurityError"
-          ? "Microphone blocked — allow the mic for this site in your browser settings, then try again."
-          : "Could not open the microphone on this device.",
-      );
-      return null;
+    } catch {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (e) {
+        const name = e instanceof Error ? e.name : "";
+        setError(
+          name === "NotAllowedError" || name === "SecurityError"
+            ? "Microphone blocked — allow the mic for this site in your browser settings, then try again."
+            : "Could not open the microphone on this device.",
+        );
+        return null;
+      }
     }
+    localStreamRef.current = stream;
+    // Post-grant kick — the documented re-route nudge.
+    setMicSession(engageRecordAudioSession());
+    return stream;
+  }, [engageRecordAudioSession]);
+
+  /**
+   * Mic re-acquisition (round 11): swap the live mic track without
+   * dropping the call. The new track is pushed into the live
+   * PeerConnection with replaceTrack (no renegotiation, no re-call);
+   * if the call is not placed yet, the swapped stream is what the
+   * next answer/call uses (handleIncomingCall prefers the ref).
+   * The old track is stopped only after the swap lands, so a failed
+   * swap leaves the working mic untouched. A "silent" swap uses
+   * relaxed constraints on the second attempt of the same episode —
+   * Safari iOS handles echoCancellation/noiseSuppression
+   * inconsistently with an HFP (Bluetooth hands-free) mic, and
+   * plain {audio:true} is the most compatible grant.
+   */
+  const reacquireMic = useCallback(
+    async (reason: "devicechange" | "silent"): Promise<boolean> => {
+      if (tearingDownRef.current || micSwapInFlightRef.current) return false;
+      const oldStream = localStreamRef.current;
+      const oldTrack = oldStream?.getAudioTracks()[0];
+      if (!oldStream || !oldTrack) return false;
+      micSwapInFlightRef.current = true;
+      try {
+        const relaxed = reason === "silent" && silentSwapCountRef.current >= 1;
+        // Round 11: route the new grant to the current input —
+        // same before-grant kick as getMic (see there).
+        engageRecordAudioSession();
+        let next: MediaStream | null = null;
+        try {
+          next = await navigator.mediaDevices.getUserMedia(
+            relaxed
+              ? { audio: true }
+              : { audio: { echoCancellation: true, noiseSuppression: true } },
+          );
+        } catch {
+          if (!relaxed) {
+            try {
+              next = await navigator.mediaDevices.getUserMedia({ audio: true });
+            } catch {
+              next = null;
+            }
+          }
+        }
+        if (!next) return false;
+        const newTrack = next.getAudioTracks()[0];
+        if (!newTrack) {
+          for (const t of next.getTracks()) {
+            try {
+              t.stop();
+            } catch {
+              /* ignore */
+            }
+          }
+          return false;
+        }
+        // The new grant re-routes capture on iOS (AirPods) — same
+        // kick as the first grant.
+        setMicSession(engageRecordAudioSession());
+        // Swap the track into the live connection first; only then
+        // retire the old stream, so a failed swap is invisible.
+        const pc = mediaPcRef.current;
+        const sender = pc
+          ?.getSenders()
+          .find((s) => s.track === oldTrack || s.track?.kind === "audio");
+        if (sender) {
+          try {
+            await sender.replaceTrack(newTrack);
+          } catch {
+            for (const t of next.getTracks()) {
+              try {
+                t.stop();
+              } catch {
+                /* ignore */
+              }
+            }
+            return false;
+          }
+        }
+        try {
+          oldTrack.stop();
+        } catch {
+          /* ignore */
+        }
+        localStreamRef.current = next;
+        // The local level meter reads from the old stream — rebuild
+        // it from the new one on the next tick.
+        if (localAnalyserSourceRef.current) {
+          try {
+            localAnalyserSourceRef.current.disconnect();
+          } catch {
+            /* ignore */
+          }
+          localAnalyserSourceRef.current = null;
+        }
+        localAnalyserRef.current = null;
+        lastLocalSoundAtRef.current = 0;
+        // The new track inherits the mute / Moderated-hold gates.
+        syncModeratedGates();
+        if (reason === "silent") silentSwapCountRef.current += 1;
+        lastMicSwapAtRef.current = Date.now();
+        micSilentSinceRef.current = 0;
+        micSwapCountRef.current += 1;
+        setMicSwaps(micSwapCountRef.current);
+        return true;
+      } finally {
+        micSwapInFlightRef.current = false;
+      }
+    },
+    [engageRecordAudioSession, syncModeratedGates],
+  );
+  reacquireMicRef.current = reacquireMic;
+
+  // Round 11 — Bluetooth route change (AirPods connect/disconnect
+  // mid-call): iOS fires devicechange; re-acquire the mic so the
+  // new route is actually captured. Debounced — a route change
+  // fires several notifications in a row (WebKit's own device
+  // manager debounces the same way). No mic yet (home screen) =
+  // no-op; the next getMic picks the new default.
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.addEventListener) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onDeviceChange = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        if (!localStreamRef.current) return;
+        if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+        void reacquireMicRef.current("devicechange");
+      }, 800);
+    };
+    navigator.mediaDevices.addEventListener("devicechange", onDeviceChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener("devicechange", onDeviceChange);
+      if (timer) clearTimeout(timer);
+    };
   }, []);
 
   const createCall = useCallback(async (codeOverride?: string, attempt = 0) => {
@@ -3755,7 +4067,9 @@ export default function Home() {
             {audioLocked ? "locked — tap the screen" : "unlocked"}
             <br />
             <span data-testid="call-diag-media">
-              Mic: {mediaDiag.mic} • RTP {mediaDiag.rtpBytes.toLocaleString()} (+{mediaDiag.rtpDelta.toLocaleString()}
+              Mic: {mediaDiag.mic}
+              {mediaDiag.micLabel ? ` (${mediaDiag.micLabel})` : ""} • RTP{" "}
+              {mediaDiag.rtpBytes.toLocaleString()} (+{mediaDiag.rtpDelta.toLocaleString()}
               {mediaDiag.rtpStalled ? " · stalled" : ""}) • Rx: {mediaDiag.rxTrack} • Play: {mediaDiag.play}
               {mediaDiag.playMuted ? " (muted)" : ""}
             </span>
