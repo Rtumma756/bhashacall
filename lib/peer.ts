@@ -468,16 +468,40 @@ export type HelloMessage = { type: "hello"; lang: Lang };
 export type ByeMessage = { type: "bye" };
 // Moderated mode: the floor. "mine" = the sender holds the floor,
 // "yours" = the floor is handed to the receiver, "open" = nobody
-// holds it. Sent over the data channel; both sides converge on the
-// same floor state.
-export type FloorMessage = { type: "floor"; state: "mine" | "yours" | "open" };
-export type PeerMessage = HelloMessage | ByeMessage | FloorMessage;
+// holds it, "take" = the sender is TAKING the floor because the
+// previous turn completed on their side (its translation text is
+// final and its voice-over has drained) or because the holder
+// talked past the max-turn safeguard — a take always wins over a
+// held floor, unlike a speculative "mine" claim, which the host
+// keeps on a genuine simultaneous take. Sent over the data
+// channel; both sides converge on the same floor state.
+export type FloorMessage = { type: "floor"; state: "mine" | "yours" | "open" | "take" };
+// Four call modes, shared across the call (user, Nov 30 — a switch
+// on either phone applies on both). The mode rides the data channel
+// like the floor; `at` is the sender's wall-clock ms of the tap,
+// so a late or stale message can never rewind a newer switch, and
+// a near-simultaneous switch is settled by the host-wins tie-break
+// on receipt (see applyModeMessage in app/page.tsx).
+export type VoiceMode = "call" | "text" | "translated" | "moderated";
+export type ModeMessage = { type: "mode"; mode: VoiceMode; at: number };
+export type PeerMessage = HelloMessage | ByeMessage | FloorMessage | ModeMessage;
 
 export function isFloorMessage(m: unknown): m is FloorMessage {
   if (!m || typeof m !== "object") return false;
   const o = m as { type?: unknown; state?: unknown };
   return (
-    o.type === "floor" && (o.state === "mine" || o.state === "yours" || o.state === "open")
+    o.type === "floor" &&
+    (o.state === "mine" || o.state === "yours" || o.state === "open" || o.state === "take")
+  );
+}
+
+export function isModeMessage(m: unknown): m is ModeMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; mode?: unknown; at?: unknown };
+  return (
+    o.type === "mode" &&
+    (o.mode === "call" || o.mode === "text" || o.mode === "translated" || o.mode === "moderated") &&
+    typeof o.at === "number"
   );
 }
 

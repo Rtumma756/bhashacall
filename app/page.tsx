@@ -17,15 +17,19 @@ import {
   isByeMessage,
   isFloorMessage,
   isHelloMessage,
+  isModeMessage,
   isValidRoomCode,
   makeJoinerId,
   makeRoomCode,
   textMatchesLangScript,
   type DataConnection,
+  type FloorMessage,
   type IcePairInfo,
   type Lang,
   type MediaConnection,
+  type ModeMessage,
   type PeerConfig,
+  type VoiceMode,
 } from "@/lib/peer";
 import type { Peer } from "peerjs";
 
@@ -202,6 +206,33 @@ function formatElapsed(totalSeconds: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+/** Moderated mode — the real mic handover (user, Nov 30). The
+ * floor passes only when the listener's translation of the
+ * speaker's turn is COMPLETE (its text is final and its
+ * voice-over has drained) and the speaker has then been silent
+ * for a short gap; silence alone, with a turn still in flight,
+ * never hands over. The holder-side and watchdog fallbacks below
+ * only repair a lost handover, never cut a live turn short. */
+const MODERATED_TAKE_SILENCE_MS = 1500;
+const MODERATED_HOLDER_SILENCE_MS = 12000;
+const MODERATED_WATCHDOG_MS = 4000;
+/** Long-monologue safeguard: one side talking continuously for
+ * this long hands the floor over anyway — the listener takes it
+ * (a "take" message, which always wins), even mid-sentence. The
+ * speaker's sentence is cut at the turn boundary: its text stays
+ * on screen, its voice-over finishes, and their mic is then
+ * held until their next turn. Test hook
+ * __BHASHACALL_TEST__.moderatedMaxTurnMs overrides it. */
+const MODERATED_MAX_TURN_MS = 60000;
+/** Plain-words mode labels, shared by the picker and the
+ * "They switched to …" notice. */
+const MODE_LABEL: Record<VoiceMode, string> = {
+  call: "Call only",
+  text: "Text only",
+  translated: "Translated only",
+  moderated: "Moderated",
+};
+
 /** The live call, persisted so a tab reload restores it (round 5):
  * the room code alone is not enough — the role and both languages
  * decide which screen comes back. Round 6: the session lives in
@@ -330,6 +361,9 @@ export default function Home() {
   const [translatedCaption, setTranslatedCaption] = useState("");
   const [heardCaption, setHeardCaption] = useState("");
   const [muted, setMuted] = useState(false);
+  // Synchronous copy of the mute state — the mic gate composes
+  // mute + floor-hold, and the gate runs outside render.
+  const mutedRef = useRef(false);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
@@ -375,22 +409,21 @@ export default function Home() {
   // off); "translated" = text + spoken voice-over, raw voice muted
   // entirely (the clean mode for talking over each other — one voice
   // only); "moderated" = turn-taking with the app as moderator,
-  // paired with translated-only audio. Per phone: each side picks
-  // their own. The choice persists across calls in the tab.
-  // The mode gates the Live session (call mode never starts one),
-  // the spoken playback of translated turns (engine) and the raw
-  // playback element (page); the text pipeline and the remote
-  // stream feeding the engine are unchanged in the translation
-  // modes.
-  type VoiceMode = "call" | "text" | "translated" | "moderated";
+  // paired with translated-only audio. SHARED, not per-phone
+  // (user, Nov 30): a switch on either phone applies on both,
+  // synced over the data channel (see sendMode /
+  // applyModeMessage) — and the other side sees a "They switched
+  // to …" notice. The choice persists across calls in the tab.
   const [voiceMode, setVoiceModeState] = useState<VoiceMode>("call");
   const voiceModeRef = useRef<VoiceMode>("call");
   // Moderated mode — the floor. "open": nobody is speaking, either
   // side can take it by speaking. "mine": my turn to speak.
-  // "theirs": their turn — I wait. Synced over the data channel;
-  // the holder releases on a natural pause (2 s silence) and the
-  // floor passes to the other side. The ref is the synchronous copy
-  // the floor tick and the data handler read.
+  // "theirs": their turn — I wait, my mic HELD. Synced over the
+  // data channel; the holder's turn ends only when the listener's
+  // translation of it is complete (text final + voice-over
+  // drained), and then the listener TAKES the floor — silence
+  // alone never hands it over while a turn is in flight. The ref
+  // is the synchronous copy the floor tick and the data handler read.
   type FloorState = "open" | "mine" | "theirs";
   const [floor, setFloor] = useState<FloorState>("open");
   const floorRef = useRef<FloorState>("open");
@@ -406,17 +439,78 @@ export default function Home() {
   // exists as analyserRef for the sound meter).
   const localAnalyserRef = useRef<AnalyserNode | null>(null);
   const localAnalyserSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  // Whether the remote side has spoken at least once since the
+  // current floor began — the watchdog (lost-take repair) must
+  // not fire before the new holder has even started: after a
+  // legitimate take the old holder would otherwise free the floor
+  // 4 s later, while the new holder is still thinking, and
+  // re-take it by speaking — the floor ping-pongs. Reset on every
+  // floor change.
+  const remoteSpokeSinceFloorRef = useRef(false);
+  // The listener's translation of the current turn completed (its
+  // text is final and its voice-over drained) while I was waiting
+  // — the signal that lets my side TAKE the floor. Set in the
+  // Live onState callback, cleared on every floor change.
+  const turnDoneRef = useRef(false);
+  // When the last turn completed on my engine — the watchdog must
+  // not fire in the breath after a turn drains, or it would race
+  // the take.
+  const lastTurnCompletedAtRef = useRef(0);
+  // When translation text last arrived on my engine (heard or
+  // translated) — the watchdog must not fire while a turn is still
+  // generating, even if the remote side has been silent 4 s.
+  const lastTurnActivityAtRef = useRef(0);
+  // When the remote side's current run of continuous speech began
+  // (0 = not speaking) — the max-turn safeguard reads it.
+  const remoteSpeechRunSinceRef = useRef(0);
+  // The last floor state this side decided (and tried to send —
+  // the suite reads it to prove a "take" was decided).
+  const lastFloorSentRef = useRef<FloorMessage["state"] | null>(null);
+  // Mode sync (user, Nov 30): the last mode actually sent, a mode
+  // switch that could not be sent yet (the data channel was not
+  // open — it goes out when the channel opens), and the wall-clock
+  // ms of my latest mode change (local tap or accepted remote
+  // switch) for the stale-message + host-tie-break rules.
+  const lastModeSentRef = useRef<VoiceMode | null>(null);
+  const pendingModeRef = useRef<VoiceMode | null>(null);
+  const modeStampRef = useRef(0);
+  // The transient "They switched to …" notice (the other side's
+  // mode switch), cleared after 5 s.
+  const [modeNotice, setModeNotice] = useState<string | null>(null);
+  const modeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Floor helpers (Moderated mode). setFloorState keeps the ref and
-  // the rendered state in step. sendFloor is best-effort over the
-  // data channel — a lost message is repaired by the other side's
-  // own meter (speculative take) and by the watchdog. applyFloorMessage
-  // translates the sender's claim into my side of the floor.
+  // the rendered state in step, and clears the turn-done signal —
+  // a turn that completed under the old floor must not hand over
+  // the new one. sendFloor is best-effort over the data channel —
+  // a lost message is repaired by the other side's own meter
+  // (speculative take), by the take, and by the watchdog.
+  // applyFloorMessage translates the sender's claim into my side
+  // of the floor.
   const setFloorState = useCallback((f: FloorState) => {
     floorRef.current = f;
+    turnDoneRef.current = false;
+    // A new hold starts unspoken: the watchdog must not fire
+    // until the holder has spoken at least once under it.
+    remoteSpokeSinceFloorRef.current = false;
+    // A new hold also starts with a fresh holder-silence clock:
+    // the 12 s fallback ("I stopped long ago, no take arrived")
+    // reads lastLocalSpeechAt, which is ancient for a side that
+    // just TOOK the floor without having spoken yet — without
+    // this stamp the fallback fires on the very next tick after
+    // the take, handing the floor straight back via "yours"
+    // before anyone can observe the take. (Round 8: the 31d/33b
+    // take waitFors timed out exactly this way — the take fired,
+    // the fallback undid it within 200 ms, and the 500 ms-polling
+    // waitFor never saw the window.)
+    if (f === "mine") lastLocalSpeechAtRef.current = Date.now();
     setFloor(f);
   }, []);
-  const sendFloor = useCallback((state: "mine" | "yours" | "open") => {
+  const sendFloor = useCallback((state: FloorMessage["state"]) => {
+    // Record the decision even when the channel is down — the
+    // suite reads this to prove the floor tick DECIDED to take
+    // the floor (the wire itself is untestable in the VM).
+    lastFloorSentRef.current = state;
     const conn = dataConnRef.current;
     if (!conn?.open) return;
     try {
@@ -426,19 +520,40 @@ export default function Home() {
     }
   }, []);
   const applyFloorMessage = useCallback(
-    (state: "mine" | "yours" | "open") => {
+    (state: FloorMessage["state"]) => {
       if (state === "mine") {
-        // They took the floor — unless I hold it too and I am the
-        // host (tie-break: host keeps it, joiner yields). Their
-        // claim itself is evidence they just spoke: stamp the
-        // remote clock so the watchdog gives them a fresh 4 s
-        // window instead of freeing the floor on the next tick.
-        if (floorRef.current === "mine" && isHostRef.current) return;
+        // They took the floor — unless I hold it too, I am the
+        // host, and I spoke in the last 2 s (a genuine
+        // simultaneous take: host keeps it, joiner yields). If I
+        // have been silent longer than that, my hold is stale —
+        // their take is the lost-handover repair, not a collision
+        // — so the claim wins. Their claim itself is evidence they
+        // just spoke: stamp the remote clock so the watchdog gives
+        // them a fresh 4 s window instead of freeing the floor on
+        // the next tick. (0541b4c watchdog fix — do not regress.)
+        if (
+          floorRef.current === "mine" &&
+          isHostRef.current &&
+          Date.now() - lastLocalSpeechAtRef.current < 2000
+        )
+          return;
+        lastRemoteSpeechAtRef.current = Date.now();
+        setFloorState("theirs");
+      } else if (state === "take") {
+        // They are TAKING the floor because the previous turn
+        // completed on their side (its translation text is final
+        // and its voice-over drained) or the max-turn safeguard
+        // fired. A take always wins over a held floor — the
+        // holder's turn is done, and the holder yields even while
+        // still speaking (the safeguard's whole point). Stamp the
+        // remote clock so the watchdog gives the new holder a
+        // fresh 4 s window to start speaking.
+        if (floorRef.current === "theirs") return; // already waiting
         lastRemoteSpeechAtRef.current = Date.now();
         setFloorState("theirs");
       } else if (state === "yours") {
         // They handed the floor to me. Stamp the local-speech
-        // clock so the floor tick gives me a fresh 2 s window to
+        // clock so the floor tick gives me a fresh window to
         // start speaking instead of releasing it on the next tick.
         lastLocalSpeechAtRef.current = Date.now();
         setFloorState("mine");
@@ -448,6 +563,29 @@ export default function Home() {
     },
     [setFloorState],
   );
+  // Mode sync (user, Nov 30): a switch on either phone applies on
+  // both. sendMode is best-effort over the data channel; when the
+  // channel is not open the switch is remembered as pending and
+  // goes out when the channel opens (see wireDataConn) — until
+  // then the other side simply stays on its mode, and the modes
+  // can diverge. The receiver is applyModeMessage (defined after
+  // setVoiceMode, reached here through its ref so the data
+  // handler, defined earlier, can call it).
+  const sendMode = useCallback((mode: VoiceMode, at: number) => {
+    const conn = dataConnRef.current;
+    if (conn?.open) {
+      try {
+        conn.send({ type: "mode", mode, at });
+        lastModeSentRef.current = mode;
+        pendingModeRef.current = null;
+        return;
+      } catch {
+        /* conn closing — fall through to pending */
+      }
+    }
+    pendingModeRef.current = mode;
+  }, []);
+  const applyModeMessageRef = useRef<(m: ModeMessage) => void>(() => {});
   // How the media is actually flowing (direct / STUN / TURN relay).
   const [icePair, setIcePair] = useState<IcePairInfo | null>(null);
   // Synchronous copy of the latest pair info: the ICE-failure effect
@@ -495,6 +633,15 @@ export default function Home() {
   const mediaConnRef = useRef<MediaConnection | null>(null);
   const mediaPcRef = useRef<RTCPeerConnection | null>(null);
   const dataConnRef = useRef<DataConnection | null>(null);
+  // How many times a data connection has opened in this call.
+  // The floor resets on a RE-open only (count > 1): a first open
+  // that lands late — the VM's ICE negotiates the channel seconds
+  // after connect, long after a floor was taken — must not clobber
+  // a live floor and its turn-done signal mid-turn. In production
+  // the channel opens within ~1 s of connect, while the floor is
+  // still open, so skipping the reset on first open is a no-op
+  // there; a re-open after a drop is a genuine turn boundary.
+  const dataConnOpenCountRef = useRef(0);
   const liveRef = useRef<CallLiveSession | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // Silence-fallback clock: when the call connected, and when the
@@ -521,6 +668,9 @@ export default function Home() {
   const peerLangRef = useRef<Lang | null>(null);
   const callStateRef = useRef<CallState>("idle");
   const liveStateRef = useRef<CallLiveState>("connecting");
+  // The previous Live state, tracked in the onState callback
+  // itself (rendered state can lag a drain by a render).
+  const prevLiveStateRef = useRef<CallLiveState>("connecting");
   const liveFailedRef = useRef<LiveFailureKind | null>(null);
   // Round 5 mirrors (read inside event handlers, where React state
   // may lag a render behind the real ICE/socket state).
@@ -555,6 +705,7 @@ export default function Home() {
   callStateRef.current = callState;
   liveStateRef.current = liveState;
   liveFailedRef.current = liveFailed;
+  mutedRef.current = muted;
   rawFallbackRef.current = rawFallback;
 
   // Deep link: ?room=XXXXXX prefills the join code.
@@ -656,6 +807,10 @@ export default function Home() {
       myLang,
       inviteHostLang,
       dataReady,
+      // How many times a data connection has opened in this call
+      // (test-only: the floor resets on a re-open only, never on a
+      // late first open — see wireDataConn).
+      dataOpens: dataConnOpenCountRef.current,
       dataDebug,
       remoteIsFake,
       mediaIce,
@@ -681,6 +836,28 @@ export default function Home() {
       // The floor in Moderated mode: "open" (nobody speaking),
       // "mine" (my turn), "theirs" (their turn — please wait).
       floor,
+      // Moderated mic handover: while I wait (floor "theirs") my
+      // mic is HELD (track disabled at the source); the last floor
+      // state actually sent (a "take" proves the handover fired);
+      // turnDone proves the listener's translation completed.
+      micHeld: voiceMode === "moderated" && floor === "theirs",
+      localMicLive: localStreamRef.current?.getAudioTracks()[0]?.enabled ?? null,
+      lastFloorSent: lastFloorSentRef.current,
+      turnDone: turnDoneRef.current,
+      // Mode sync (user, Nov 30): a switch on either phone applies
+      // on both. The transient notice the other side sees, the last
+      // mode actually sent, and whether a switch is still waiting
+      // for the data channel to open (the fallback — see sendMode).
+      modeNotice,
+      lastModeSent: lastModeSentRef.current,
+      modePending: pendingModeRef.current !== null,
+      // Test-only: simulate receiving a mode message from the other
+      // side (the data channel never opens in the VM, so the wire
+      // itself is untestable here — the two-phone test must confirm
+      // real sync). Goes through the same receive handler as the
+      // wire, including the stale-message and host-tie-break rules.
+      injectMode: (mode: VoiceMode) =>
+        applyModeMessageRef.current({ type: "mode", mode, at: Date.now() }),
       // Test-only: simulate receiving a floor message from the other
       // side (the data channel never opens in the VM, so the wire
       // itself is untestable here — the two-phone test must confirm
@@ -1004,19 +1181,33 @@ export default function Home() {
     return () => clearInterval(id);
   }, [screen, callState]);
 
-  // Moderated mode — the floor tick. Every 200 ms while the call is
-  // connected and the mode is Moderated, the app moderates by voice
-  // activity: whoever starts speaking holds the floor; the other
-  // side waits; a natural pause hands the floor over. No tap-to-talk
-  // and no manual pass — the pause does it. The turn ends on 2 s of
-  // silence (longer than the 900 ms translation pause gate, so a
-  // sentence is never cut mid-thought); a 4 s remote-silence
-  // watchdog frees a floor whose release message was lost. The
-  // floor is strict alternation: the holder hands it to the other
-  // side, never back to "open" mid-conversation. No speech is ever
-  // blocked technically — the floor is social moderation: the UI
-  // asks the waiting side to wait, and translation still flows both
-  // ways. Only one voice ever plays (translated-only audio).
+  // Moderated mode — the floor tick, and the REAL mic handover
+  // (user, Nov 30). Every 200 ms while the call is connected and
+  // the mode is Moderated:
+  // - floor "open": whoever starts speaking takes it (host wins a
+  //   genuine simultaneous take); the voice-over playing never
+  //   takes the floor over the speaker.
+  // - floor "mine" (I hold it): I keep it while I speak. Silence
+  //   alone does NOT hand it over — the handover comes from the
+  //   listener, whose translation must finish first (see the
+  //   "theirs" arm). Only the 12 s holder-silence fallback hands
+  //   it over from my side: I stopped speaking long ago and no
+  //   take arrived, so either their engine produced nothing or
+  //   the take was lost — a deadlock breaker, not a turn rule.
+  // - floor "theirs" (I wait): my mic is HELD (see
+  //   syncModeratedGates) and their audio is gated out of my
+  //   translation pipeline. The floor passes to me ONLY when (a)
+  //   the translation of their turn completed on my phone — its
+  //   text is final and its voice-over drained (turnDone) — AND
+  //   they have then been silent for a short gap, at which point
+  //   I TAKE it (sendFloor("take"), which always wins); or (b)
+  //   the max-turn safeguard: they have talked continuously for
+  //   60 s, so I take it even mid-sentence. The 4 s watchdog only
+  //   repairs a lost take: it frees the floor to "open" when they
+  //   have been silent 4 s with no turn playing, queued, or just
+  //   completed — never while a translation is still in flight,
+  //   so the take (checked first, in the same tick) always
+  //   pre-empts it.
   useEffect(() => {
     if (screen !== "calling" || callState !== "connected" || voiceMode !== "moderated") return;
     const rmsOf = (an: AnalyserNode | null): number => {
@@ -1032,7 +1223,10 @@ export default function Home() {
       // analyserRef for the sound meter. Deliberately NOT connected
       // to the destination — the local mic must never play back to
       // the speaker; the analyser still pulls levels from the live
-      // source.
+      // source. NOTE: while my mic is held (floor "theirs") the
+      // track is disabled, so this meter reads silence — by
+      // design: I cannot take the floor by speaking while I wait;
+      // the handover comes from the completed translation.
       if (!localAnalyserRef.current && localStreamRef.current && sharedAudioCtxRef.current) {
         try {
           const ctx = sharedAudioCtxRef.current;
@@ -1049,16 +1243,32 @@ export default function Home() {
       // Test-only overrides: the VM's fake mic tone reads as
       // permanent speech and the fake remote oscillator likewise,
       // so deterministic floor tests drive the meters directly.
-      const override = (
+      // moderatedMaxTurnMs shortens the 60 s safeguard the same way.
+      const testHook = (
         window as unknown as {
-          __BHASHACALL_TEST__?: { floorSpeech?: { local?: boolean | null; remote?: boolean | null } };
+          __BHASHACALL_TEST__?: {
+            floorSpeech?: { local?: boolean | null; remote?: boolean | null };
+            moderatedMaxTurnMs?: number;
+          };
         }
-      ).__BHASHACALL_TEST__?.floorSpeech;
+      ).__BHASHACALL_TEST__;
+      const override = testHook?.floorSpeech;
+      const maxTurnMs =
+        typeof testHook?.moderatedMaxTurnMs === "number" && testHook.moderatedMaxTurnMs > 0
+          ? testHook.moderatedMaxTurnMs
+          : MODERATED_MAX_TURN_MS;
       const now = Date.now();
       const localSpeech = override?.local ?? rmsOf(localAnalyserRef.current) > 0.02;
       const remoteSpeech = override?.remote ?? rmsOf(analyserRef.current) > 0.02;
       if (localSpeech) lastLocalSpeechAtRef.current = now;
-      if (remoteSpeech) lastRemoteSpeechAtRef.current = now;
+      if (remoteSpeech) {
+        lastRemoteSpeechAtRef.current = now;
+        remoteSpokeSinceFloorRef.current = true;
+        if (!remoteSpeechRunSinceRef.current) remoteSpeechRunSinceRef.current = now;
+      } else if (now - lastRemoteSpeechAtRef.current >= MODERATED_TAKE_SILENCE_MS) {
+        // A real gap in their speech ends the continuous run.
+        remoteSpeechRunSinceRef.current = 0;
+      }
       // While the translated voice-over is speaking, the other side
       // is mid-turn — don't take the floor over it.
       const iSpeak = localSpeech && liveStateRef.current !== "speaking";
@@ -1082,31 +1292,94 @@ export default function Home() {
           setFloorState("theirs");
         }
       } else if (floorNow === "mine") {
-        // I hold it; a natural pause hands it to the other side.
-        // Stamp the remote clock on the handover: the watchdog
-        // below must give the new holder a fresh 4 s window to
-        // start speaking. Without the stamp it measures from the
-        // last observed remote speech — which can be arbitrarily
-        // old (or never) — and frees the floor on the next tick,
-        // so the handover only lasts ~200 ms and a 500 ms poll
-        // usually misses it entirely.
-        if (now - lastLocalSpeechAtRef.current >= 2000) {
+        // I hold it. Silence alone does not hand it over — the
+        // listener takes it once my turn's translation is
+        // complete. Only the long-silence fallback hands over
+        // from my side (I stopped long ago, no take arrived).
+        if (now - lastLocalSpeechAtRef.current >= MODERATED_HOLDER_SILENCE_MS) {
           setFloorState("theirs");
           sendFloor("yours");
           lastRemoteSpeechAtRef.current = now;
         }
       } else {
-        // They hold it; if they have been silent long past the
-        // release point, their release message was lost — free it.
-        if (now - lastRemoteSpeechAtRef.current >= 4000) {
-          setFloorState("open");
-          sendFloor("open");
+        // They hold it; I wait, mic held. The handover is mine
+        // to take — checked before the watchdog, in the same tick,
+        // so a completed turn always pre-empts the repair.
+        const remoteSilentMs = now - lastRemoteSpeechAtRef.current;
+        const turnComplete =
+          turnDoneRef.current && remoteSilentMs >= MODERATED_TAKE_SILENCE_MS;
+        const maxTurn =
+          remoteSpeechRunSinceRef.current > 0 &&
+          now - remoteSpeechRunSinceRef.current >= maxTurnMs;
+        if (turnComplete || maxTurn) {
+          // Their turn is fully translated and heard (or they
+          // talked past the safeguard) — my turn now.
+          remoteSpeechRunSinceRef.current = 0;
+          setFloorState("mine");
+          sendFloor("take");
+        } else if (
+          remoteSpokeSinceFloorRef.current &&
+          remoteSilentMs >= MODERATED_WATCHDOG_MS &&
+          liveStateRef.current !== "speaking" &&
+          now - lastTurnCompletedAtRef.current >= 1000 &&
+          now - lastTurnActivityAtRef.current >= MODERATED_WATCHDOG_MS
+        ) {
+          // Lost-take repair only: they have been silent 4 s, no
+          // turn is playing or just completed, AND no translation
+          // text has arrived in 4 s either — so no turn is still
+          // generating. (Without the activity guard the watchdog
+          // could fire mid-translation on a long turn, whose
+          // generation + voice-over outlasts 4 s of remote
+          // silence.) The holder-must-have-spoken guard above is
+          // what stops the post-handover ping-pong: after a
+          // legitimate take the new holder has not spoken yet, so
+          // the old holder (now waiting) must not free the floor
+          // 4 s later and re-take it by speaking — the floor
+          // stays theirs until they speak, and if they never do,
+          // their own 12 s holder-silence fallback hands it
+          // back. (0541b4c watchdog fix — the stamp on every
+          // transition into "theirs" is what keeps this from
+          // firing on a fresh handover on the next tick.)
+          const queued =
+            (window as unknown as { __CALL_LIVE_DEBUG__?: { queuedSpeech?: boolean } })
+              .__CALL_LIVE_DEBUG__?.queuedSpeech === true;
+          if (!queued) {
+            setFloorState("open");
+            sendFloor("open");
+          }
         }
       }
     }, 200);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screen, callState, voiceMode]);
+
+  // The mic gate, kept in step with the floor and the mode (an
+  // effect below re-runs it on every floor / mode / mute change):
+  // - sender side: while I wait in Moderated (floor "theirs") my
+  //   local mic track is HELD — disabled at the source, so my
+  //   audio never leaves this phone while the other side holds
+  //   the floor. It composes with the user's own mute: the track
+  //   is live only when neither is holding it.
+  // - receiver side: while I hold the floor (floor "mine") my
+  //   translation engine ignores incoming remote frames — the
+  //   waiting side's audio never enters the pipeline (defence in
+  //   depth for a raced floor message or a failed sender gate).
+  // - voice-over: Translated-only and Moderated turns are
+  //   uninterruptible — they play to completion (the bursts fix).
+  const syncModeratedGates = useCallback(() => {
+    const mode = voiceModeRef.current;
+    const f = floorRef.current;
+    const held = mode === "moderated" && f === "theirs";
+    const track = localStreamRef.current?.getAudioTracks()[0];
+    if (track) track.enabled = !mutedRef.current && !held;
+    liveRef.current?.setRemoteInputAllowed(!(mode === "moderated" && f === "mine"));
+    liveRef.current?.setUninterruptiblePlayback(mode === "translated" || mode === "moderated");
+  }, []);
+
+  useEffect(() => {
+    syncModeratedGates();
+  }, [floor, voiceMode, muted, syncModeratedGates]);
 
   // The moment the translation speaks again, the raw fallback ends —
   // the user goes back to hearing the translation only.
@@ -1152,6 +1425,14 @@ export default function Home() {
       // Mid-call switches go through setVoiceMode, which calls the
       // session's setter directly.
       speakTranslation: voiceModeRef.current !== "text",
+      // Complete turns only (the bursts fix): in Translated-only
+      // and Moderated a spoken turn plays to completion, never
+      // cut off mid-sentence.
+      uninterruptiblePlayback:
+        voiceModeRef.current === "translated" || voiceModeRef.current === "moderated",
+      // Moderated floor gate: while I hold the floor, the incoming
+      // audio is the waiting side's and never enters the pipeline.
+      remoteInputAllowed: !(voiceModeRef.current === "moderated" && floorRef.current === "mine"),
       // The gesture-created AudioContext — the session reuses it for
       // capture and playback (see unlockAudio). Never let the session
       // create a second context later: on iOS it would stay suspended
@@ -1159,6 +1440,20 @@ export default function Home() {
       audioCtx: sharedAudioCtxRef.current ?? undefined,
       callbacks: {
         onState: (s) => {
+          // Moderated handover signal: a turn's voice-over just
+          // drained while I was waiting — the speaker's turn is
+          // fully translated and heard, so my side may TAKE the
+          // floor once they have then been silent for a short gap.
+          // (The transition is tracked here, not from rendered
+          // state — the engine can drain between renders.)
+          const prev = prevLiveStateRef.current;
+          prevLiveStateRef.current = s;
+          if (prev === "speaking" && s === "listening") {
+            if (voiceModeRef.current === "moderated" && floorRef.current === "theirs") {
+              turnDoneRef.current = true;
+              lastTurnCompletedAtRef.current = Date.now();
+            }
+          }
           if (s === "speaking") {
             lastSpokeAtRef.current = Date.now();
             setSpokeAny(true);
@@ -1172,12 +1467,20 @@ export default function Home() {
           // language (the "debería" case — a Spanish word labelled
           // Telugu). The previous caption stays until real words land.
           if (text.trim() && from && !textMatchesLangScript(text, from)) return;
-          if (text.trim()) setHeardAny(true);
+          if (text.trim()) {
+            setHeardAny(true);
+            // A turn is in flight — the Moderated watchdog must not
+            // fire while the translation is still generating.
+            lastTurnActivityAtRef.current = Date.now();
+          }
           setHeardCaption(text);
         },
         onTranslatedText: (text) => {
           if (text.trim()) {
             lastSpokeAtRef.current = Date.now();
+            // A turn is in flight — the Moderated watchdog must not
+            // fire while the translation is still generating.
+            lastTurnActivityAtRef.current = Date.now();
             // "Translation spoke" must mean spoken: in text-only
             // mode the text arrives but nothing speaks.
             if (voiceModeRef.current !== "text") setSpokeAny(true);
@@ -1615,10 +1918,28 @@ export default function Home() {
       conn.on("open", () => {
         setDataReady(true);
         trackIce();
-        // A (re)connection is a natural turn boundary: the floor
-        // opens on both sides (each side resets on its own open, so
-        // no message is needed to converge).
-        setFloorState("open");
+        dataConnOpenCountRef.current += 1;
+        // A RE-open is a natural turn boundary: the floor opens on
+        // both sides (each side resets on its own re-open, so no
+        // message is needed to converge). A FIRST open is not: it
+        // can land seconds after connect — after a floor was taken
+        // and a turn is mid-translation — and resetting then would
+        // clobber the live floor and clear turnDone, killing a
+        // handover that was about to fire. (Round 8: the 33b take
+        // timed out exactly this way when the VM's ICE finally
+        // opened the channel mid-turn.)
+        if (dataConnOpenCountRef.current > 1) setFloorState("open");
+        // A mode switch made while the channel was down goes out
+        // now — until then the other side stayed on its mode (the
+        // fallback; modes can diverge while the channel is down).
+        // Nothing is sent on a first open with no pending switch:
+        // both sides broadcasting their mode on open would swap
+        // them instead of converging them.
+        if (pendingModeRef.current) {
+          const m = pendingModeRef.current;
+          pendingModeRef.current = null;
+          sendMode(m, modeStampRef.current);
+        }
         // The joiner announces its language first; the host answers
         // with its own, so both sides learn the pair.
         if (!isHost) {
@@ -1633,6 +1954,10 @@ export default function Home() {
         if (isFloorMessage(data)) {
           // Moderated mode: the other side's floor claim / handover.
           applyFloorMessage(data.state);
+        } else if (isModeMessage(data)) {
+          // Mode sync: a switch on the other phone applies here
+          // too, with a "They switched to …" notice.
+          applyModeMessageRef.current(data);
         } else if (isHelloMessage(data)) {
           setPeerLang(data.lang);
           peerLangRef.current = data.lang;
@@ -1712,6 +2037,7 @@ export default function Home() {
       }
       dataConnRef.current = null;
     }
+    dataConnOpenCountRef.current = 0;
     if (mediaConnRef.current) {
       try {
         mediaConnRef.current.close();
@@ -1793,6 +2119,22 @@ export default function Home() {
     // Moderated mode: the floor dies with the call.
     floorRef.current = "open";
     setFloor("open");
+    turnDoneRef.current = false;
+    lastTurnCompletedAtRef.current = 0;
+    lastTurnActivityAtRef.current = 0;
+    remoteSpeechRunSinceRef.current = 0;
+    remoteSpokeSinceFloorRef.current = false;
+    lastFloorSentRef.current = null;
+    // Mode sync: a switch notice must not outlive the call, and a
+    // pending switch for a dead channel dies with it.
+    if (modeNoticeTimerRef.current) {
+      clearTimeout(modeNoticeTimerRef.current);
+      modeNoticeTimerRef.current = null;
+    }
+    setModeNotice(null);
+    pendingModeRef.current = null;
+    lastModeSentRef.current = null;
+    modeStampRef.current = 0;
     if (localAnalyserSourceRef.current) {
       try {
         localAnalyserSourceRef.current.disconnect();
@@ -2362,25 +2704,26 @@ export default function Home() {
 
   /**
    * Four call modes (user, Nov 30, confirmed; default Call only):
-   * switch this phone between Call only (a plain voice call — the
-   * Live session stops, no text, no translation), Text only (raw
+   * switch between Call only (a plain voice call — the Live
+   * session stops, no text, no translation), Text only (raw
    * voice + text, no voice-over — the fallback when the spoken
    * translation sounds off), Translated only (text + voice-over,
    * raw voice muted entirely — the clean mode when both sides talk
-   * at once) and Moderated (turn-taking, translated-only audio).
-   * Per phone: the other side's choice is untouched. The engine
-   * stops any spoken turn at once when voice goes off and never
-   * ducks the raw voice while nothing speaks; turning voice back
-   * on only affects later turns. Translated-only / Moderated mute
-   * only the raw playback element — the remote stream itself is
-   * never touched and still feeds the translation engine — and
-   * clear the "hearing them directly" fallback, which has no raw
-   * audio to fall back to. Switching into or out of Call only
-   * stops / (re)starts the Live session; switching into or out
-   * of Moderated resets the floor to open on both sides.
+   * at once) and Moderated (turn-taking with a real mic handover,
+   * translated-only audio).
+   * SHARED, not per-phone (user, Nov 30): a switch made here is
+   * broadcast over the data channel and applies on the other
+   * phone too (opts.broadcast false only when applying a switch
+   * that arrived from the other side — otherwise the two phones
+   * would echo it back and forth). Switching into or out of Call
+   * only stops / (re)starts the Live session here; the same
+   * switch, applied on the other side, does the same there.
+   * The engine's spoken-translation and floor gates follow the
+   * mode at once; the raw-audio duck follows the translation
+   * state. Call only never ducks — nothing speaks.
    */
   const setVoiceMode = useCallback(
-    (mode: VoiceMode) => {
+    (mode: VoiceMode, opts?: { broadcast?: boolean }) => {
       const prev = voiceModeRef.current;
       voiceModeRef.current = mode;
       setVoiceModeState(mode);
@@ -2416,9 +2759,63 @@ export default function Home() {
       // with the translation state. Call only never ducks — nothing
       // speaks.
       syncRemoteAudioDuck();
+      // The mic hold, the engine input gate and the
+      // uninterruptible voice-over all follow the mode + floor.
+      syncModeratedGates();
+      // Share the switch — unless this call IS the other side's
+      // switch arriving. A switch with no data channel open is
+      // remembered as pending and sent when the channel opens.
+      if (opts?.broadcast === false) return;
+      const at = Date.now();
+      modeStampRef.current = at;
+      sendMode(mode, at);
     },
-    [syncRemoteAudioDuck, endLive, maybeStartTranslator, setFloorState, sendFloor],
+    [syncRemoteAudioDuck, endLive, maybeStartTranslator, setFloorState, sendFloor, syncModeratedGates, sendMode],
   );
+
+  /**
+   * A mode switch arriving over the data channel (or via the
+   * injectMode test hook — same handler). Rules, in order:
+   * 1. Stale: a switch older than my latest change by >1.5 s is a
+   *    late delivery — it must not rewind a newer switch.
+   * 2. Already there: same mode — nothing to do, and no notice
+   *    (a duplicate delivery must not re-show it).
+   * 3. Near-simultaneous switches (within 1.5 s): the HOST's
+   *    choice wins. The host keeps its mode and re-broadcasts it
+   *    so the joiner converges; the joiner always applies.
+   * 4. Otherwise apply the switch locally (which stops/starts
+   *    the Live session as the mode requires) and show the
+   *    transient "They switched to …" notice for 5 s.
+   */
+  const applyModeMessage = useCallback(
+    (msg: ModeMessage) => {
+      const dt = msg.at - modeStampRef.current;
+      if (dt < -1500) return; // stale — my mode is newer
+      if (msg.mode === voiceModeRef.current) return; // already there
+      if (
+        Math.abs(dt) <= 1500 &&
+        roleRef.current === "host" &&
+        voiceModeRef.current !== msg.mode
+      ) {
+        // Near-simultaneous switch, and I am the host: my choice
+        // wins — re-assert it so the other side converges.
+        const at = Date.now();
+        modeStampRef.current = at;
+        sendMode(voiceModeRef.current, at);
+        return;
+      }
+      modeStampRef.current = Math.max(modeStampRef.current, msg.at);
+      setVoiceMode(msg.mode, { broadcast: false });
+      setModeNotice(`They switched to ${MODE_LABEL[msg.mode]}`);
+      if (modeNoticeTimerRef.current) clearTimeout(modeNoticeTimerRef.current);
+      modeNoticeTimerRef.current = setTimeout(() => {
+        modeNoticeTimerRef.current = null;
+        setModeNotice(null);
+      }, 5000);
+    },
+    [setVoiceMode, sendMode],
+  );
+  applyModeMessageRef.current = applyModeMessage;
 
   /** The share link carries the host's language (?hostLang=te) so the
    * joiner is asked one question on open. The room code is unchanged. */
@@ -3076,9 +3473,12 @@ export default function Home() {
           {/* Four call modes (user, Nov 30): Call only (default — a
             plain voice call), Text only (the fallback when the
             spoken translation sounds off), Translated only (one
-            clean translated voice, raw muted) and Moderated (the
-            app hands the floor back and forth). Per phone: each
-            side picks their own, one tap, mid-call. */}
+            clean translated voice, raw muted) and Moderated (a
+            real mic handover: one person speaks at a time, the
+            waiting side's mic is held, the turn passes only after
+            the full translation has played). SHARED, not per-phone:
+            a switch on either phone applies on both, over the data
+            channel, with a "They switched to …" notice. */}
           <div className="mb-3" data-testid="voice-mode-toggle">
             <div className="d-grid gap-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
               <button
@@ -3125,24 +3525,65 @@ export default function Home() {
                   ? "You hear their voice and read the translation. Use this if the spoken translation sounds off."
                   : voiceMode === "translated"
                     ? "You hear just the translated voice — the raw voice is muted. Cleanest when you talk over each other."
-                    : "The app moderates: one person speaks at a time, the floor passes on a pause, and you hear only the translated voice."}
+                    : "One person speaks at a time — your mic is held while you wait, and your turn comes only after their full translation has played. You hear only the translated voice."}
             </p>
           </div>
 
-          {/* Moderated mode — the floor indicator. Green: my turn.
-            Amber: their turn, I wait. Grey: nobody is speaking. */}
+          {/* Moderated mode — the floor, BIG. The waiting side must
+            not be able to miss it: when the other person holds the
+            floor, the whole card says so in large type, with the
+            mic-held fact underneath. Green: my turn. Amber, large:
+            their turn — I wait, my mic is held. Grey: nobody is
+            speaking. */}
           {voiceMode === "moderated" && (
             <div
-              className={`alert ${floor === "mine" ? "alert-success" : floor === "theirs" ? "alert-warning" : "alert-secondary"}`}
+              className={`alert text-center ${floor === "mine" ? "alert-success" : floor === "theirs" ? "alert-warning" : "alert-secondary"}`}
               role="status"
               data-testid="floor-indicator"
               data-floor={floor}
             >
-              {floor === "mine"
-                ? "Your turn — speak now. They'll hear the translation."
-                : floor === "theirs"
-                  ? "Their turn — the other person is speaking. Please wait."
-                  : "No one is speaking — speak to take your turn."}
+              {floor === "mine" ? (
+                <>
+                  <div className="fs-3 fw-bold">Your turn — speak now</div>
+                  <div className="fs-6">They&apos;ll hear the translation when your turn is done.</div>
+                </>
+              ) : floor === "theirs" ? (
+                <>
+                  <div className="fs-3 fw-bold">🎙️ They&apos;re talking — please wait for your turn</div>
+                  <div className="fs-6 fw-semibold">
+                    Your microphone is held until your turn. You&apos;ll speak once their translation has finished.
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="fs-4 fw-bold">No one is speaking</div>
+                  <div className="fs-6">Speak to take your turn.</div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Mode sync: the other side switched the mode — a
+            transient notice, gone after 5 s. */}
+          {modeNotice && (
+            <div
+              className="alert alert-info d-flex justify-content-between align-items-center"
+              role="status"
+              data-testid="mode-switch-notice"
+            >
+              <span className="fw-semibold">{modeNotice}</span>
+              <button
+                type="button"
+                className="btn-close"
+                aria-label="Dismiss"
+                onClick={() => {
+                  if (modeNoticeTimerRef.current) {
+                    clearTimeout(modeNoticeTimerRef.current);
+                    modeNoticeTimerRef.current = null;
+                  }
+                  setModeNotice(null);
+                }}
+              />
             </div>
           )}
 

@@ -62,6 +62,12 @@ export const MIC_GATE_TAIL_MS = 250;
  * first, then speak) — if turnComplete never arrives, flush after
  * this long rather than holding the speech forever. */
 export const PENDING_AUDIO_FLUSH_MS = 8000;
+/** A turn whose text never finalises is held at most this long in
+ * total (the 8 s flush re-arms while the text is incomplete) — a
+ * stale-turn escape hatch so audio is never held forever if the
+ * server never marks the text final. In the normal case the turn
+ * speaks as soon as its text is final AND turnComplete arrives. */
+export const PENDING_AUDIO_MAX_HOLD_MS = 24000;
 /** A silence gap this long in the remote audio counts as a natural
  * pause — only then does a queued translation start speaking. */
 export const PAUSE_GATE_MS = 900;
@@ -225,6 +231,27 @@ export interface CallLiveOptions {
   /** Proactive-resumption override (tests only) — defaults to LIVE_MAX_SESSION_MS. */
   maxSessionMs?: number;
   /**
+   * Translated-only / Moderated mode (user, Nov 30 — the bursts
+   * fix): a spoken turn is NEVER cut off mid-sentence. While true,
+   * the voice-over plays to completion — the peer resuming speech
+   * neither stops it (local RMS interrupt) nor abandons its
+   * buffered audio (server `interrupted`), and the peer's speech
+   * during playback is held by the input gate and translated as
+   * the next turn. False keeps the old interrupt behaviour.
+   * Changeable mid-call via setUninterruptiblePlayback().
+   */
+  uninterruptiblePlayback?: boolean;
+  /**
+   * Moderated mode — the receiver-side half of the mic handover
+   * (user, Nov 30): when false, remote frames never enter the
+   * Live session at all — the waiting side's audio is gated out
+   * of the translation pipeline at the source (the sender-side
+   * mic track is held too; this is the defence in depth for a
+   * raced floor message or a failed sender gate). Defaults to
+   * true. Changeable mid-call via setRemoteInputAllowed().
+   */
+  remoteInputAllowed?: boolean;
+  /**
    * Two translation modes (user, Nov 30): when false, the
    * translation is text-only — the Live session still produces the
    * text, but no translated audio is ever queued or played, the
@@ -303,6 +330,21 @@ export class CallLiveSession {
    * audio is never queued or played — the text is the translation.
    * Defaults to true (today's text + voice). */
   private speakTranslation = true;
+  /** Translated-only / Moderated: a spoken turn plays to
+   * completion, never cut off mid-sentence (the bursts fix). */
+  private uninterruptiblePlayback = false;
+  /** Moderated floor gate: when false, remote frames never enter
+   * the Live session (I hold the floor — the incoming audio is
+   * the waiting side's, and must not be translated). */
+  private remoteInputAllowed = true;
+  /** The current turn's translated text has been marked final
+   * (outputTranscription finished) — a turn is voiced only once
+   * this AND turnComplete have both been seen. Reset per turn. */
+  private turnTextFinal = false;
+  /** When the current turn's first audio chunk was buffered — the
+   * 8 s safety flush re-arms while the text is incomplete, but
+   * only up to PENDING_AUDIO_MAX_HOLD_MS from here. */
+  private pendingAudioSince = 0;
   /** First time of the current loud-speech burst (interrupt sustain). */
   private remoteSpeechBurstSince = 0;
   /** Test-only override for the remote-speech signal (null = real
@@ -319,6 +361,48 @@ export class CallLiveSession {
   constructor(opts: CallLiveOptions) {
     this.opts = opts;
     this.speakTranslation = opts.speakTranslation ?? true;
+    this.uninterruptiblePlayback = opts.uninterruptiblePlayback ?? false;
+    this.remoteInputAllowed = opts.remoteInputAllowed ?? true;
+  }
+
+  /**
+   * Switch the bursts fix on/off mid-call. Turning it on never
+   * cuts a turn already playing; turning it off restores the old
+   * interrupt behaviour for later turns.
+   */
+  setUninterruptiblePlayback(v: boolean) {
+    if (this.uninterruptiblePlayback === v) return;
+    this.uninterruptiblePlayback = v;
+    this.debug();
+  }
+
+  /**
+   * Moderated floor gate: false while I hold the floor (the
+   * incoming audio is the waiting side's and must not enter the
+   * translation pipeline), true otherwise. Frames dropped while
+   * gated stay dropped — the waiting side's words are not
+   * translated, by design.
+   */
+  setRemoteInputAllowed(v: boolean) {
+    if (this.remoteInputAllowed === v) return;
+    this.remoteInputAllowed = v;
+    this.debug();
+  }
+
+  /**
+   * Test-only: feed one capture chunk through the real send site
+   * and report whether it entered the pipeline (was sent to the
+   * session). The VM's fake remote stream posts no frames, so
+   * this is the only deterministic way to prove the Moderated
+   * input gate holds: false while the gate is closed, true once
+   * it reopens. The speech signal is still read off the chunk
+   * either way (meters see speech even while gated).
+   */
+  testSendRemoteAudio(pcm: Int16Array): boolean {
+    if (!this.session || !pcm.length) return false;
+    const allowed = this.inputSendAllowed();
+    this.sendRemoteAudio(pcm);
+    return allowed;
   }
 
   /**
@@ -363,6 +447,11 @@ export class CallLiveSession {
       playLeadS: PLAYBACK_LEAD_S,
       playedTurns: this.playedTurnCount,
       speakTranslation: this.speakTranslation,
+      uninterruptible: this.uninterruptiblePlayback,
+      turnTextFinal: this.turnTextFinal,
+      // The Moderated floor gate (false = remote frames are gated
+      // out of the pipeline because I hold the floor).
+      inputGated: !this.remoteInputAllowed,
       // Live values (getters, so the suite reads them fresh):
       get remotePaused() {
         return self.isRemotePaused();
@@ -399,9 +488,12 @@ export class CallLiveSession {
 
   /** May remote audio flow to the server right now? Closed while the
    * model is speaking or its audio is still playing (echo guard),
-   * and for a short tail after playback drains. */
+   * and for a short tail after playback drains. Also closed by
+   * the Moderated floor gate (remoteInputAllowed false — I hold
+   * the floor, so the incoming audio is the waiting side's). */
   private inputSendAllowed(): boolean {
     if (this.ended) return false;
+    if (!this.remoteInputAllowed) return false;
     if (this.state === "speaking" || this.playSources.size > 0) return false;
     return Date.now() >= this.gateUntil;
   }
@@ -438,12 +530,17 @@ export class CallLiveSession {
   }
 
   /** Track a burst of loud remote speech; a sustained burst cuts a
-   * spoken translation off at once. */
+   * spoken translation off at once — unless the turn is
+   * uninterruptible (Translated-only / Moderated: the voice-over
+   * plays to completion, and the peer resuming speech never cuts
+   * it — that cut, firing ~150 ms into every resumed sentence,
+   * is what chopped the translation into bursts of gibberish). */
   private noteRemoteSpeechBurst(loud: boolean) {
     if (!loud) {
       this.remoteSpeechBurstSince = 0;
       return;
     }
+    if (this.uninterruptiblePlayback) return;
     if (this.playSources.size === 0) return;
     if (!this.remoteSpeechBurstSince) this.remoteSpeechBurstSince = Date.now();
     if (Date.now() - this.remoteSpeechBurstSince >= INTERRUPT_SUSTAIN_MS) {
@@ -650,6 +747,18 @@ export class CallLiveSession {
     if (content?.outputTranscription?.text) {
       const text = content.outputTranscription.text;
       this.translatedTranscript = (this.translatedTranscript + " " + text).trim();
+      // Complete turns only (the bursts fix): this turn's text is
+      // final when the server marks its last chunk finished. The
+      // 8 s safety flush (no turnComplete yet) is gated on this —
+      // a turn whose text is still streaming is held, never
+      // voiced. turnComplete itself is the completion signal for
+      // the turn (the model finished generating it, so its full
+      // text is on screen) and releases the audio regardless of
+      // the flag — the flag may lag or be absent on the final
+      // chunk, and holding on it would strand a finished turn.
+      if (content.outputTranscription.finished) {
+        this.turnTextFinal = true;
+      }
       // Text-only mode: the text still flows, but the state never
       // goes "speaking" for it — nothing is spoken, so the raw
       // voice must never duck.
@@ -668,21 +777,38 @@ export class CallLiveSession {
         // its text is final and on screen (turnComplete) instead of
         // playing it the instant it arrives. The spoken turn is the
         // displayed turn — never an earlier or different version.
+        if (this.pendingAudio.length === 0) this.pendingAudioSince = Date.now();
         this.pendingAudio.push(inline.data);
         this.armFlushTimer();
         this.debug();
       }
     }
     if (content?.interrupted) {
-      // The peer spoke over the translation — stop playback at once
-      // and drop any buffered audio for the abandoned turn.
-      this.stopPlayback("interrupt");
-      this.setState("listening");
-      this.opts.callbacks.onInterrupted?.();
+      // The peer spoke over the translation — in the old behaviour
+      // this stopped playback at once and dropped any buffered
+      // audio for the abandoned turn. In Translated-only /
+      // Moderated the turn is uninterruptible: audio already
+      // playing runs to completion (the peer's resumed speech
+      // never cuts it); only when nothing is playing does an
+      // abandoned turn's buffered audio get dropped, so the state
+      // cannot stick on "speaking" with nothing to play.
+      if (this.uninterruptiblePlayback) {
+        if (this.playSources.size === 0) {
+          this.clearPendingAudio();
+          if (this.state === "speaking") this.setState("listening");
+        }
+      } else {
+        this.stopPlayback("interrupt");
+        this.setState("listening");
+        this.opts.callbacks.onInterrupted?.();
+      }
     }
     if (content?.turnComplete) {
       this.turnCompleteSeen = true;
-      this.flushPendingAudio();
+      // turnComplete is the completion signal: the model finished
+      // this turn, so its full text is on screen and its buffered
+      // audio may play — a turn is voiced only once complete.
+      this.flushPendingAudio(true);
       this.finishTurn();
     }
   }
@@ -690,6 +816,9 @@ export class CallLiveSession {
   private finishTurn() {
     this.heardTranscript = "";
     this.translatedTranscript = "";
+    // The next turn starts un-finalised: its text must be marked
+    // final before any of its audio is voiced.
+    this.turnTextFinal = false;
     // Display first: if the turn's audio is still queued or playing,
     // stay "speaking" until it drains — and hold any pending
     // resumption until then too, so the reconnect cannot drop speech
@@ -718,15 +847,37 @@ export class CallLiveSession {
    * displayed — the spoken turn is the displayed turn, in order.
    * Pause-gated: the voice never starts while the remote person is
    * mid-sentence; it waits for a natural pause, and only the latest
-   * queued turn ever speaks. */
-  private flushPendingAudio() {
+   * queued turn ever speaks.
+   *
+   * Complete turns only (the bursts fix): a turn is voiced only
+   * once it is complete. turnComplete is the completion signal
+   * (fromTurnComplete) — the model's turn is done, its full text
+   * is on screen, so its audio plays. The safety flush (no
+   * turnComplete — fromTurnComplete false) is stricter: it voices
+   * only when the turn's text is marked final, because without
+   * turnComplete the turn may still be streaming — a partial or
+   * garbled chunk is held, never voiced. While the text is
+   * incomplete the flush re-arms, up to PENDING_AUDIO_MAX_HOLD_MS
+   * from the first buffered chunk; past that, a stale turn flushes
+   * rather than being held forever. */
+  private flushPendingAudio(fromTurnComplete = false) {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
     if (this.pendingAudio.length === 0) return;
+    if (!fromTurnComplete && !this.turnTextFinal) {
+      if (Date.now() - this.pendingAudioSince < PENDING_AUDIO_MAX_HOLD_MS) {
+        this.armFlushTimer(4000);
+        this.debug();
+        return;
+      }
+      // Stale escape hatch: the text never finalised in 24 s —
+      // speak what is buffered rather than holding it forever.
+    }
     const chunks = this.pendingAudio;
     this.pendingAudio = [];
+    this.pendingAudioSince = 0;
     this.queueOrPlaySpeech(chunks);
   }
 
@@ -796,14 +947,16 @@ export class CallLiveSession {
 
   /** Safety: a turn whose turnComplete never arrives must not hold
    * its audio forever — flush what is buffered so the user hears the
-   * translation for the text already shown. */
-  private armFlushTimer() {
+   * translation for the text already shown. The flush itself is
+   * text-final-gated (see flushPendingAudio): while the text is
+   * still streaming it re-arms instead of voicing a partial turn. */
+  private armFlushTimer(ms: number = PENDING_AUDIO_FLUSH_MS) {
     if (this.flushTimer || this.pendingAudio.length === 0) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       if (this.ended) return;
       this.flushPendingAudio();
-    }, PENDING_AUDIO_FLUSH_MS);
+    }, ms);
   }
 
   /** Drop buffered audio (interrupt / end / reconnect): the turn is
@@ -814,6 +967,7 @@ export class CallLiveSession {
       this.flushTimer = null;
     }
     this.pendingAudio = [];
+    this.pendingAudioSince = 0;
     this.turnCompleteSeen = false;
   }
 
