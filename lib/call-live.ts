@@ -40,6 +40,7 @@ import {
   type Session,
 } from "@google/genai";
 import { textMatchesSupportedScripts } from "./peer";
+import type { DiagEngineEventKind } from "./call-diag";
 
 export const LIVE_MODEL = "gemini-3.8-live";
 /** Remote audio in: 16 kHz 16-bit PCM mono. Model out: 24 kHz PCM mono. */
@@ -344,6 +345,15 @@ export interface CallLiveOptions {
    * missed-speech fix, drop point 7.)
    */
   seedHeldState?: HeldState;
+  /**
+   * Silent call diagnostics (Dec 1): pipeline events the page
+   * cannot see — a voice-over dropped from the FIFO queue, remote
+   * audio dropped from the gated input buffer, a stale turn flushed
+   * by the 24 s escape hatch, a session reconnect, a live failure.
+   * Best-effort only: the page records them into the invisible
+   * per-call log (lib/call-diag.ts). Never throws into the engine.
+   */
+  onDiagEvent?: (kind: DiagEngineEventKind, detail?: string) => void;
 }
 
 export class CallLiveSession {
@@ -471,6 +481,15 @@ export class CallLiveSession {
     this.speakTranslation = opts.speakTranslation ?? true;
     this.uninterruptiblePlayback = opts.uninterruptiblePlayback ?? false;
     this.remoteInputAllowed = opts.remoteInputAllowed ?? true;
+  }
+
+  /** Silent diagnostics: one engine event, never throwing. */
+  private diagEvent(kind: DiagEngineEventKind, detail?: string) {
+    try {
+      this.opts.onDiagEvent?.(kind, detail);
+    } catch {
+      /* diagnostics only — never break the engine */
+    }
   }
 
   /**
@@ -729,6 +748,9 @@ export class CallLiveSession {
     while (this.inputBufferSamples > maxSamples && this.inputBuffer.length > 0) {
       const dropped = this.inputBuffer.shift();
       this.inputBufferSamples -= dropped ? dropped.length : 0;
+      // Silent diagnostics: remote audio dropped from the gated
+      // input buffer — the peer's words in it never reach the model.
+      if (dropped) this.diagEvent("buffer-drop", `${dropped.length} samples`);
     }
     this.debug();
   }
@@ -1214,6 +1236,7 @@ export class CallLiveSession {
       }
       // Stale escape hatch: the text never finalised in 24 s —
       // speak what is buffered rather than holding it forever.
+      this.diagEvent("stale-flush", `${Date.now() - this.pendingAudioSince}ms held`);
     }
     const chunks = this.pendingAudio;
     this.pendingAudio = [];
@@ -1247,7 +1270,12 @@ export class CallLiveSession {
    * is already on screen). */
   private enqueueSpeech(chunks: string[], text: string) {
     this.queuedSpeech.push({ audio: chunks, text });
-    while (this.queuedSpeech.length > QUEUED_TURNS_MAX) this.queuedSpeech.shift();
+    while (this.queuedSpeech.length > QUEUED_TURNS_MAX) {
+      const dropped = this.queuedSpeech.shift();
+      // Silent diagnostics: a voice-over dropped from the queue —
+      // its text is already on screen, but its voice is lost.
+      if (dropped) this.diagEvent("queue-drop", dropped.text);
+    }
     this.syncQueuedNotification();
     this.debug();
   }
@@ -1364,11 +1392,12 @@ export class CallLiveSession {
     // server cap with no resumption left (Dec 1 missed-speech fix,
     // drop point 6).
     if (this.ended) return;
-    await this.reconnect();
+    await this.reconnect("resumption");
   }
 
-  private async reconnect() {
+  private async reconnect(reason: "unexpected-close" | "resumption") {
     if (this.ended) return;
+    this.diagEvent("reconnect", reason);
     this.resumptionPending = false;
     if (this.resumptionDeadlineTimer) {
       clearTimeout(this.resumptionDeadlineTimer);
@@ -1417,7 +1446,7 @@ export class CallLiveSession {
     // carries no handle then, which is a plain fresh session.
     if (this.reconnectAttempts < 1) {
       this.reconnectAttempts++;
-      void this.reconnect();
+      void this.reconnect("unexpected-close");
       return;
     }
     this.fail("unavailable");
@@ -1686,6 +1715,7 @@ export class CallLiveSession {
 
   private fail(kind: CallLiveFailureKind) {
     if (this.ended) return;
+    this.diagEvent("live-failed", kind);
     this.end("failed");
     this.opts.callbacks.onFailure(kind);
   }

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CallLiveSession, type CallLiveState, type HeldState } from "@/lib/call-live";
+import { CallDiag } from "@/lib/call-diag";
 import {
   LANGS,
   LANG_NAME,
@@ -675,6 +676,13 @@ export default function Home() {
   // (Dec 1 missed-speech fix, drop point 7.)
   const playedTurnsTotalRef = useRef(0);
   const playedTurnTextsRef = useRef<string[]>([]);
+  // Silent call diagnostics (Dec 1): invisible per-call capture
+  // for Muse triage — nothing in the UI (see lib/call-diag.ts).
+  // Started when the call screen opens, finalised in endCall.
+  const diagRef = useRef<CallDiag | null>(null);
+  // When the current turn's translated text went final — the
+  // voice-over delay is measured from here to the voice starting.
+  const diagTranslatedFinalAtRef = useRef(0);
   // Held state a dying session hands to its replacement (an
   // ICE-flap recall): queued voice-overs + buffered remote audio,
   // keyed by the OLD peer id until the replacement call arrives
@@ -823,6 +831,9 @@ export default function Home() {
       if (callStateRef.current !== "connected") return;
       lastSpeakingSentRef.current = speaking;
       lastSpeakingSentAtRef.current = Date.now();
+      // Silent diagnostics: my own speaking transitions (change
+      // only — the ~2 s heartbeat re-send is not a new turn).
+      if (changed) diagRef.current?.noteSpeaking("me", speaking);
       sendToAllDataConnsRef.current({ type: "speaking", speaking, at: Date.now() });
     }, 150);
   }, []);
@@ -1179,6 +1190,32 @@ export default function Home() {
     }
   }, [screen, roomCode, myLang, peerLang]);
 
+  // Silent call diagnostics (Dec 1): invisible capture for Muse
+  // triage — nothing in the UI. Starts when the call screen opens
+  // (host + joiner + rejoin alike); the peer language, which can
+  // arrive after the media connects, is updated as it lands.
+  // Finalised in endCall; a tab killed mid-call finalises on
+  // pagehide instead (sendBeacon).
+  useEffect(() => {
+    if (screen === "calling" && !diagRef.current) {
+      const d = new CallDiag();
+      d.start({ room: roomCode, mode: voiceModeRef.current, myLang, peerLang });
+      diagRef.current = d;
+    }
+    if (screen === "calling") diagRef.current?.noteMeta({ peerLang });
+  }, [screen, roomCode, myLang, peerLang]);
+  useEffect(() => {
+    if (screen === "calling") diagRef.current?.noteMode(voiceMode);
+  }, [screen, voiceMode]);
+  useEffect(() => {
+    const onPageHide = () => {
+      const d = diagRef.current;
+      if (d?.active) d.finalize("pagehide", true);
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, []);
+
   // Test hook (no production effect): expose live state for Playwright.
   useEffect(() => {
     (window as unknown as { __BHASHACALL__?: unknown }).__BHASHACALL__ = {
@@ -1251,6 +1288,11 @@ export default function Home() {
       // after a restart. (Dec 1 missed-speech fix, drop point 7.)
       playedTurnsTotal: playedTurnsTotalRef.current,
       playedTurnTexts: [...playedTurnTextsRef.current],
+      // Silent diagnostics (Dec 1): the current call's log + the
+      // stored last-50 logs. Test-only read path — nothing in the
+      // UI. The suite reads these to prove the capture works.
+      diag: () => diagRef.current?.snapshot() ?? null,
+      diagLogs: () => CallDiag.readStoredLogs(),
       // Mode sync (user, Nov 30): a switch on either phone applies
       // on both. The transient notice the other side sees, the last
       // mode actually sent, and whether a switch is still waiting
@@ -2555,6 +2597,9 @@ export default function Home() {
       // create a second context later: on iOS it would stay suspended
       // and the call would be silent while the pill says live.
       audioCtx: sharedAudioCtxRef.current ?? undefined,
+      // Silent diagnostics: pipeline events the page cannot see
+      // (queue/buffer drops, stale flush, reconnect, live failure).
+      onDiagEvent: (kind, detail) => diagRef.current?.noteEngineEvent(kind, detail),
       callbacks: {
         onState: (s) => {
           // Moderated handover signal: a turn's voice-over just
@@ -2594,7 +2639,7 @@ export default function Home() {
           if (isPrimary) prevLiveStateRef.current = s;
           aggregateLiveStateRef.current();
         },
-        onHeardText: (text) => {
+        onHeardText: (text, isFinal) => {
           const fromLang = rec.lang;
           // Second net behind the engine's chunk guard: never show
           // text as the peer's words when it reads as no language
@@ -2603,6 +2648,9 @@ export default function Home() {
           // supported script). The previous caption stays until
           // real words land.
           if (text.trim() && fromLang && !textMatchesSupportedScripts(text)) return;
+          // Silent diagnostics: final heard turns only (interim
+          // updates are cumulative repeats of the same turn).
+          diagRef.current?.noteHeard(text, isFinal === true);
           if (text.trim()) {
             setHeardAny(true);
             // A turn is in flight — the Moderated watchdog must not
@@ -2615,7 +2663,7 @@ export default function Home() {
           setHeardCaptionLang(fromLang);
           setHeardCaption(text);
         },
-        onTranslatedText: (text) => {
+        onTranslatedText: (text, isFinal) => {
           if (text.trim()) {
             lastSpokeAtRef.current = Date.now();
             // A turn is in flight — the Moderated watchdog must not
@@ -2626,6 +2674,10 @@ export default function Home() {
             // mode the text arrives but nothing speaks.
             if (voiceModeRef.current !== "text") setSpokeAny(true);
           }
+          // Silent diagnostics: the translated-final timestamp is
+          // the start of the voice-over delay measurement.
+          if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
+          diagRef.current?.noteTranslated(text, isFinal === true);
           setTranslatedCaption(text);
         },
         onFailure: (kind) => {
@@ -2640,6 +2692,8 @@ export default function Home() {
           aggregateLiveStateRef.current();
         },
         onInterrupted: () => {
+          // Silent diagnostics: the peer talked over a spoken turn.
+          diagRef.current?.noteInterrupt();
           snapRemoteVolumeFull();
         },
         // A turn's voice-over just started playing — count it
@@ -2650,10 +2704,21 @@ export default function Home() {
           playedTurnsTotalRef.current += 1;
           playedTurnTextsRef.current.push(text);
           while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
+          // Silent diagnostics: voice-over delay = translated-final
+          // to speaking. (A queued turn's delay includes its wait
+          // for the next pause — that IS the delay the user feels.)
+          diagRef.current?.noteTurnPlayed(
+            text,
+            diagTranslatedFinalAtRef.current > 0
+              ? Date.now() - diagTranslatedFinalAtRef.current
+              : undefined,
+          );
         },
         // Item 5 — the pill reads the primary session's queued
         // state ("Translation queued — speaks at the next pause").
         onQueuedChange: (queued) => {
+          // Silent diagnostics: a voice-over held for the next pause.
+          diagRef.current?.noteQueued(queued);
           if (isPrimary) setTranslationQueued(queued);
         },
       },
@@ -2856,6 +2921,8 @@ export default function Home() {
     if (!rec) return;
     rec.peerSpeaking = speaking;
     rec.peerSpeakingAt = Date.now();
+    // Silent diagnostics: the peer's speaking transitions.
+    diagRef.current?.noteSpeaking(from, speaking);
     syncParticipants();
   }, [syncParticipants]);
   applySpeakingMessageRef.current = applySpeakingMessage;
@@ -4525,6 +4592,13 @@ export default function Home() {
       // Idempotent: the first end wins (teardown is scheduled once).
       if (tearingDownRef.current) return;
       tearingDownRef.current = true;
+      // Silent diagnostics: finalise the per-call log FIRST (pair
+      // off untranslated heard turns as missed, persist the last-50
+      // store, POST the full log to /api/diag) — teardown clears
+      // the refs the log's meta came from, and the finalize is
+      // fire-and-forget so it can never delay the hangup.
+      diagRef.current?.finalize(reason);
+      diagRef.current = null;
       // Bye to every peer (the host ending the call ends it for
       // everyone; a joiner leaving tells all peers to drop them).
       sendToAllDataConns({ type: "bye" });
