@@ -362,6 +362,16 @@ export class CallLiveSession {
   private audioCtx: AudioContext | null = null;
   private inputStream: MediaStream | null = null;
   private captureNode: AudioWorkletNode | ScriptProcessorNode | null = null;
+  /** The MediaStreamSource feeding captureNode — kept so retargetInput
+   * can disconnect the dead stream's source and attach the
+   * replacement stream to the SAME capture node (no worklet reload,
+   * no new session). */
+  private captureSource: MediaStreamAudioSourceNode | null = null;
+  /** How many times this session's capture input was retargeted to
+   * a replacement stream (ICE-flap initiator fix, Dec 1) — exposed
+   * on the debug hook so the suite can prove a flap retargeted the
+   * live session instead of restarting it (a fresh session reads 0). */
+  private retargetCount = 0;
   private playSources = new Set<AudioBufferSourceNode>();
   /** Sounding window per scheduled source (Bug 6: the debug hook's
    * playingCount counts only sources whose window covers "now" —
@@ -655,6 +665,15 @@ export class CallLiveSession {
       },
       get inputFlushedFrames() {
         return self.inputFlushedFrames;
+      },
+      // ICE-flap initiator retarget (Dec 1): how many times this
+      // session's capture input moved to a replacement stream, and
+      // which stream it is capturing from now. A restarted session
+      // reads retargetCount 0 — the suite uses the count to prove a
+      // flap retargeted the live session instead of replacing it.
+      retargetCount: this.retargetCount,
+      get inputStreamId() {
+        return self.inputStream?.id ?? null;
       },
       // Test-only: force the session into the failed state (the
       // suite's Bug 4/5 checks need a liveFailed banner to act on).
@@ -1575,8 +1594,57 @@ export class CallLiveSession {
       silent.gain.value = 0;
       node.connect(silent);
       silent.connect(ctx.destination);
+      this.captureSource = source;
       this.captureNode = node;
     }
+  }
+
+  /**
+   * ICE-flap initiator retarget (Dec 1): swap the capture input to
+   * a replacement remote stream WITHOUT ending the session. The old
+   * stream is dead (its track ended when the connection flapped)
+   * but the session was still capturing from it — the replacement
+   * stream never fed the translator because the page dropped it
+   * (see onRemoteStream in app/page.tsx). Retargeting in place
+   * keeps the Live connection, the queued voice-overs and the gated
+   * input buffer: the restart loses nothing the session had already
+   * captured — the same held state the receiver-side restart
+   * carries via takeHeldState / seedHeldState, except here it never
+   * leaves the session. Returns false when there is nothing to
+   * retarget: the session is ended, the stream is already the
+   * input, or the new stream could not be attached (the caller
+   * falls back to end + restart).
+   */
+  retargetInput(newStream: MediaStream): boolean {
+    if (this.ended) return false;
+    if (newStream === this.inputStream) return false;
+    if (this.captureSource) {
+      try {
+        this.captureSource.disconnect();
+      } catch {
+        /* already disconnected */
+      }
+      this.captureSource = null;
+    }
+    this.inputStream = newStream;
+    if (!this.captureNode || !this.audioCtx) {
+      // Capture has not started yet (still connecting) — startCapture
+      // reads this.inputStream when it runs, so the new stream is
+      // picked up there.
+      this.retargetCount += 1;
+      this.debug();
+      return true;
+    }
+    try {
+      const source = this.audioCtx.createMediaStreamSource(newStream);
+      source.connect(this.captureNode);
+      this.captureSource = source;
+    } catch {
+      return false;
+    }
+    this.retargetCount += 1;
+    this.debug();
+    return true;
   }
 
   private playAudio(base64: string) {
@@ -1753,6 +1821,14 @@ export class CallLiveSession {
         /* ignore */
       }
       this.captureNode = null;
+    }
+    if (this.captureSource) {
+      try {
+        this.captureSource.disconnect();
+      } catch {
+        /* ignore */
+      }
+      this.captureSource = null;
     }
     // NOTE: the input stream belongs to the WebRTC call — the call
     // teardown stops its tracks. Never stop them here.

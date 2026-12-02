@@ -3398,7 +3398,28 @@ export default function Home() {
         // one even when the current one is real (round 5). The old
         // path is dead or dying — the new pc is the live path now.
         const replacing = rec.expectReplacement || (isPrimary && expectReplacementRef.current === true);
-        if (!existingIsFake && !replacing) return; // real stream already driving this peer
+        if (!existingIsFake && !replacing) {
+          // ICE-flap initiator deafness (Dec 1): MY side re-dialed
+          // after a flap (group scheduleRedial / dialPeer never set
+          // expectReplacement — only the recall RECEIVER's side
+          // sets it, in handleIncomingCall), so the replacement
+          // stream was dropped here and the live session kept
+          // capturing from the dead stream. The old stream is dead
+          // when its audio track ended — PeerJS closing the pc on
+          // an ICE failure ends the track as a side effect, and the
+          // re-dial only goes out after that. (rec.mediaFlowing /
+          // rec.rtpStalled / rec.iceState cannot be read here:
+          // wireMediaConn already reset them for the NEW
+          // connection, so they describe the new path, not the
+          // old stream — the old stream's own track is the only
+          // signal left.) A healthy old stream still wins: a
+          // duplicate stream must not steal the peer.
+          const oldTrack = existing.getAudioTracks()[0];
+          const existingDead = !oldTrack || oldTrack.readyState === "ended";
+          if (!existingDead) return; // real stream already driving this peer
+          // Dead old stream + new stream = the re-dial's
+          // replacement: fall through as a replacement below.
+        }
         if (isFake) return; // fake fallback already in place
         // The real stream arrived after the fake fallback (or after a
         // recovery re-call): swap to it (the fake track never ends,
@@ -3414,10 +3435,22 @@ export default function Home() {
           }
         }
         if (rec.live) {
-          rec.live.end("user");
-          rec.live = null;
-          rec.liveState = "ended";
-          if (isPrimary) liveRef.current = null;
+          // Retarget the live session to the replacement stream IN
+          // PLACE instead of ending it: the session keeps its Live
+          // connection, its queued voice-overs and its gated input
+          // buffer (the same held state the receiver-side restart
+          // carries via takeHeldState / seedHeldState — here it
+          // never leaves the session). Ending it here (the old
+          // path) dropped the held state on every replacement. If
+          // the retarget cannot attach (session ended
+          // concurrently), fall back to the old end + restart —
+          // maybeStartTranslatorFor below starts it fresh.
+          if (!rec.live.retargetInput(stream)) {
+            rec.live.end("user");
+            rec.live = null;
+            rec.liveState = "ended";
+            if (isPrimary) liveRef.current = null;
+          }
         }
       }
       rec.stream = stream;
@@ -3566,6 +3599,80 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [maybeStartTranslatorFor, removePeer, scheduleRedial, isGroupCall, startTimer, syncRemoteAudioDuck, tryPlayRemoteAudio],
   );
+
+  // TEST ONLY (no production effect unless the suite calls it):
+  // simulate the replacement stream of an initiator re-dial after
+  // an ICE flap. The suite cannot produce a real second stream in
+  // this VM (ICE never completes here), so the hooks drive the real
+  // onRemoteStream path with a fresh oscillator-backed MediaStream:
+  // - simulateReplacementStream(): a plain replacement arrival
+  //   (the old stream may be the fake fallback or a live real one).
+  // - simulateFlapRedial(): the full flap sequence — the old
+  //   stream's track ends first (what PeerJS closing the pc does
+  //   on an ICE failure), then the replacement stream arrives. The
+  //   old track's onended handler is a no-op by then: the stream
+  //   was superseded (rec.stream !== old stream), so no recovery
+  //   fires for it.
+  // Both return { oldStreamId, newStreamId } (null when there is no
+  // primary peer or no stream yet) so the suite can prove the live
+  // session retargeted to the new stream instead of restarting.
+  useEffect(() => {
+    const hook = (
+      window as unknown as {
+        __BHASHACALL_TEST__?: {
+          simulateReplacementStream?: () => { oldStreamId: string; newStreamId: string } | null;
+          simulateFlapRedial?: () => { oldStreamId: string; newStreamId: string } | null;
+        };
+      }
+    ).__BHASHACALL_TEST__;
+    if (!hook) return;
+    const makeStream = (): MediaStream | null => {
+      try {
+        const AC =
+          window.AudioContext ??
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        const ctx = sharedAudioCtxRef.current ?? (AC ? new AC() : null);
+        if (!ctx) return null;
+        const dest = ctx.createMediaStreamDestination();
+        const osc = ctx.createOscillator();
+        osc.frequency.value = 440;
+        osc.connect(dest);
+        osc.start();
+        return dest.stream;
+      } catch {
+        return null;
+      }
+    };
+    hook.simulateReplacementStream = () => {
+      const id = primaryPeerIdRef.current;
+      if (!id) return null;
+      const rec = peersRef.current.get(id);
+      if (!rec || !rec.stream) return null;
+      const stream = makeStream();
+      if (!stream) return null;
+      const oldStreamId = rec.stream.id;
+      onRemoteStream(stream, id, false);
+      return { oldStreamId, newStreamId: stream.id };
+    };
+    hook.simulateFlapRedial = () => {
+      const id = primaryPeerIdRef.current;
+      if (!id) return null;
+      const rec = peersRef.current.get(id);
+      if (!rec || !rec.stream) return null;
+      for (const t of rec.stream.getAudioTracks()) {
+        try {
+          t.stop();
+        } catch {
+          /* already stopped */
+        }
+      }
+      const stream = makeStream();
+      if (!stream) return null;
+      const oldStreamId = rec.stream.id;
+      onRemoteStream(stream, id, false);
+      return { oldStreamId, newStreamId: stream.id };
+    };
+  }, [onRemoteStream]);
 
   // Reply to a peer whose media call we just accepted with a
   // short return call carrying our language + the roster (the
