@@ -15,6 +15,7 @@ import {
   getResolvedIceServers,
   hostPeerId,
   isByeMessage,
+  isClarifyMessage,
   isFloorMessage,
   isFloorStateMessage,
   isFloorTakeMessage,
@@ -30,6 +31,7 @@ import {
   asrLanguageCodes,
   textMatchesSupportedScripts,
   type DataConnection,
+  type ClarifyMessage,
   type FloorMessage,
   type FloorStateMessage,
   type FloorTakeMessage,
@@ -791,6 +793,23 @@ export default function Home() {
   // mode switch), cleared after 5 s.
   const [modeNotice, setModeNotice] = useState<string | null>(null);
   const modeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Conversation repair (Dec 2): the transient "asked you to
+  // repeat that" notice — a peer asked THIS phone's user to
+  // clarify a turn. Small and non-interrupting, gone after 6 s.
+  // It never mutes audio, never auto-replays anything, and never
+  // touches the mic. The last clarify request this phone sent is
+  // STATE, not a ref — a ref would not re-render, so the test
+  // hook (and any reader) would keep seeing the stale value
+  // after the tap. The wire itself is untestable in the VM,
+  // same pattern as lastSpeakingSent.
+  const [clarifyNotice, setClarifyNotice] = useState<string | null>(null);
+  const clarifyNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [lastClarifySent, setLastClarifySent] = useState<{ to: string; turnId?: string; at: number } | null>(null);
+  // Per-turn "Original" toggles (Dec 2): the heard line is shown
+  // by default, exactly as before — this set holds the turns
+  // whose original the user hid, to focus on the translation.
+  // Tapping "Show original" brings it back.
+  const [originalHidden, setOriginalHidden] = useState<Set<string>>(new Set());
 
   // Floor helpers (Moderated mode). setFloorState keeps the ref and
   // the rendered state in step, and clears the turn-done signal —
@@ -941,6 +960,11 @@ export default function Home() {
   // handler, defined before applySpeakingMessage, can call it,
   // and so the test hook always reads the live function.
   const applySpeakingMessageRef = useRef<(from: string, speaking: boolean, at?: number) => void>(() => {});
+  // Conversation repair (Dec 2): the receiver for a peer's
+  // clarify request. A ref (like applyModeMessageRef) so the data
+  // handler, defined before applyClarifyMessage, can call it,
+  // and so the test hook always reads the live function.
+  const applyClarifyMessageRef = useRef<(from: string, turnId?: string) => void>(() => {});
   // How the media is actually flowing (direct / STUN / TURN relay).
   const [icePair, setIcePair] = useState<IcePairInfo | null>(null);
   // Synchronous copy of the latest pair info: the ICE-failure effect
@@ -1293,6 +1317,9 @@ export default function Home() {
       screen,
       callState,
       liveState,
+      // Conversation repair (Dec 2): a voice-over is waiting
+      // for the next pause — Repeat stays disabled while true.
+      translationQueued,
       liveFailed,
       roomCode,
       peerLang,
@@ -1378,6 +1405,15 @@ export default function Home() {
       // mode actually sent, and whether a switch is still waiting
       // for the data channel to open (the fallback — see sendMode).
       modeNotice,
+      // Conversation repair (Dec 2): the clarify notice on this
+      // phone, the last clarify request this phone sent, and the
+      // turns whose original is hidden. injectClarify simulates
+      // receiving a peer's request through the same handler as
+      // the wire (the data channel never opens in the VM).
+      clarifyNotice,
+      lastClarifySent,
+      originalHidden: [...originalHidden],
+      injectClarify: (from: string) => applyClarifyMessageRef.current(from),
       lastModeSent: lastModeSentRef.current,
       modePending: pendingModeRef.current !== null,
       // Test-only: simulate receiving a mode message from the other
@@ -2721,13 +2757,12 @@ export default function Home() {
     [],
   );
 
-  // Speaker label for one transcript turn — the same Host / Guest 1
-  // / Guest 2 names as the participants card. Shared by the
-  // translation card and the feed, so the two never disagree.
-  const turnLabel = useCallback(
-    (t: TranscriptTurn): string => {
-      const p = participants.find((q) => q.id === t.peerId);
-      if (!p) return t.fromLang ? LANG_NAME[t.fromLang] : "Peer";
+  // Speaker label for one participant id — the same Host /
+  // Guest 1 / Guest 2 names as the participants card.
+  const peerLabel = useCallback(
+    (peerId: string): string => {
+      const p = participants.find((q) => q.id === peerId);
+      if (!p) return "Peer";
       if (p.isMe) return "You";
       if (p.isHost) return "Host";
       const guests = participants.filter((q) => !q.isMe && !q.isHost);
@@ -2735,6 +2770,90 @@ export default function Home() {
     },
     [participants],
   );
+
+  // Speaker label for one transcript turn — the same Host / Guest 1
+  // / Guest 2 names as the participants card. Shared by the
+  // translation card and the feed, so the two never disagree.
+  const turnLabel = useCallback(
+    (t: TranscriptTurn): string => {
+      const p = participants.find((q) => q.id === t.peerId);
+      if (!p) return t.fromLang ? LANG_NAME[t.fromLang] : "Peer";
+      return peerLabel(t.peerId);
+    },
+    [participants, peerLabel],
+  );
+
+  // Conversation repair (Dec 2, portfolio review §A): three
+  // small controls per finished turn — Repeat, Original, Ask to
+  // clarify. No new screen, no new mode, no history. They live
+  // on each feed row and on the live caption's latest turn.
+  // A Live voice-over playing or waiting (any session — the
+  // aggregate liveState covers group calls) disables Repeat, so
+  // a repeat can never talk over or cut off a newer turn.
+  const voiceOverBusy = liveState === "speaking" || translationQueued;
+
+  const repeatTurn = useCallback(
+    (turn: TranscriptTurn) => {
+      // Repeat is a LOCAL re-speak of the translated text via
+      // speechSynthesis — it never enters the Live FIFO queue
+      // (cap 3), so it cannot overflow it. A Live voice-over
+      // starting cancels any repeat in progress (see
+      // onTurnPlayed), so the two never overlap.
+      if (liveState === "speaking" || translationQueued) return;
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+      const text = turn.translated.trim();
+      if (!text) return;
+      try {
+        const synth = window.speechSynthesis;
+        synth.cancel(); // a second tap restarts, never stacks
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = LANG_BCP47[myLang];
+        synth.speak(u);
+      } catch {
+        /* repeat is a nicety, never a blocker */
+      }
+      diagRef.current?.noteRepair("repeat", shortPeerId(turn.peerId));
+    },
+    [liveState, translationQueued, myLang],
+  );
+
+  const toggleOriginal = useCallback(
+    (turn: TranscriptTurn) => {
+      // The heard line is already visible on every row and on
+      // the caption — this toggle lets the recipient hide it to
+      // focus on the translation, or bring it back to compare
+      // word-for-word when the translation is unclear.
+      const wasHidden = originalHidden.has(turn.id);
+      setOriginalHidden((prev) => {
+        const next = new Set(prev);
+        if (next.has(turn.id)) next.delete(turn.id);
+        else next.add(turn.id);
+        return next;
+      });
+      if (wasHidden) diagRef.current?.noteRepair("show-original", shortPeerId(turn.peerId));
+    },
+    [originalHidden],
+  );
+
+  const askClarify = useCallback((turn: TranscriptTurn) => {
+    // To THAT peer only — in a group call the other peers never
+    // see it. Best-effort: if their data channel is down the
+    // request cannot be delivered, but the attempt is still
+    // recorded (the wire itself is untestable in the VM).
+    const rec = peersRef.current.get(turn.peerId);
+    const msg: ClarifyMessage = {
+      type: "clarify",
+      from: myPeerIdRef.current ?? "",
+      turnId: turn.id,
+    };
+    try {
+      if (rec?.dataConn?.open) rec.dataConn.send(msg);
+    } catch {
+      /* closed mid-send */
+    }
+    setLastClarifySent({ to: turn.peerId, turnId: turn.id, at: Date.now() });
+    diagRef.current?.noteRepair("ask-clarify", shortPeerId(turn.peerId));
+  }, []);
 
   // How long a finished line stays in the feed (user, Dec 1: about
   // 5 minutes, then erased). A turn still being spoken stays —
@@ -2776,6 +2895,52 @@ export default function Home() {
     }
   }, [feedTurns]);
 
+  // The repair controls for one finished turn (Dec 2) — shared
+  // by the feed rows and the live caption's latest turn, so the
+  // two can never drift apart. Repeat only where a voice-over
+  // exists (Translated only / Moderated); Original and Ask to
+  // clarify in every mode with translation, Text only included.
+  const renderRepairButtons = (turn: TranscriptTurn, prefix: string) => {
+    if (!turn.final) return null;
+    return (
+      <div className="d-flex gap-1 mt-1 flex-wrap">
+        {(voiceMode === "translated" || voiceMode === "moderated") && turn.translated && (
+          <button
+            type="button"
+            className="btn btn-sm btn-outline-secondary py-0 px-1"
+            data-testid={`${prefix}-repeat-btn`}
+            data-turn-id={turn.id}
+            disabled={voiceOverBusy}
+            onClick={() => repeatTurn(turn)}
+          >
+            ↻ Repeat
+          </button>
+        )}
+        {turn.heard && (
+          <button
+            type="button"
+            className="btn btn-sm btn-outline-secondary py-0 px-1"
+            data-testid={`${prefix}-original-btn`}
+            data-turn-id={turn.id}
+            aria-pressed={!originalHidden.has(turn.id)}
+            onClick={() => toggleOriginal(turn)}
+          >
+            {originalHidden.has(turn.id) ? "Show original" : "Original"}
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn btn-sm btn-outline-secondary py-0 px-1"
+          data-testid={`${prefix}-clarify-btn`}
+          data-turn-id={turn.id}
+          onClick={() => askClarify(turn)}
+        >
+          Ask to clarify
+        </button>
+      </div>
+    );
+  };
+
   // The feed list itself — one rendering, used by both the desktop
   // side panel and the phone slide-over, so the two can never drift
   // apart. Newest at the bottom; an open (still streaming) turn
@@ -2813,13 +2978,14 @@ export default function Home() {
               {turnLabel(t)}
               {!t.final ? " …" : ""}
             </div>
-            {t.heard && (
-              <div className="text-muted small">
+            {t.heard && !originalHidden.has(t.id) && (
+              <div className="text-muted small" data-testid="feed-turn-heard">
                 {t.fromLang ? `${LANG_NAME[t.fromLang]}: ` : ""}
                 {t.heard}
               </div>
             )}
             <div data-testid="feed-turn-text">{t.translated || "…"}</div>
+            {renderRepairButtons(t, "feed")}
           </div>
         ))}
       </div>
@@ -3089,6 +3255,14 @@ export default function Home() {
         // session restart (an ICE-flap recall ends the old
         // session and its per-session counter resets with it).
         onTurnPlayed: (text) => {
+          // Conversation repair (Dec 2): a Live voice-over
+          // always wins over a local repeat — cancel any repeat
+          // in progress so the two never talk over each other.
+          try {
+            window.speechSynthesis?.cancel();
+          } catch {
+            /* ignore */
+          }
           playedTurnsTotalRef.current += 1;
           playedTurnTextsRef.current.push(text);
           while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
@@ -4838,6 +5012,10 @@ export default function Home() {
           // (see applySpeakingMessage — the signal expires, so a
           // lost "false" can never stick the badge on).
           applySpeakingMessageRef.current(id, data.speaking, data.at);
+        } else if (isClarifyMessage(data)) {
+          // Conversation repair (Dec 2): a peer asked me to repeat
+          // that — a small notice only, never an interruption.
+          applyClarifyMessageRef.current(data.from, data.turnId);
         }
       });
       conn.on("close", () => {
@@ -4889,6 +5067,13 @@ export default function Home() {
 
   const teardown = useCallback(() => {
     tearingDownRef.current = true;
+    // Conversation repair (Dec 2): a repeat must not outlive
+    // the call.
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      /* ignore */
+    }
     endRecoveryEpisodeRef.current();
     clearSession();
     stopTimer();
@@ -6097,6 +6282,25 @@ export default function Home() {
   );
   applyModeMessageRef.current = applyModeMessage;
 
+  /** Conversation repair (Dec 2): a peer asked ME to repeat a
+   * turn. A small notice only — it never interrupts or mutes
+   * audio, never auto-replays anything, and never touches the
+   * mic. The requester is named (Host / Guest N) so a group
+   * call's speaker knows who asked. Gone after 6 s. */
+  const applyClarifyMessage = useCallback(
+    (from: string, _turnId?: string) => {
+      setClarifyNotice(`${peerLabel(from)} asked you to repeat that`);
+      if (clarifyNoticeTimerRef.current) clearTimeout(clarifyNoticeTimerRef.current);
+      clarifyNoticeTimerRef.current = setTimeout(() => {
+        clarifyNoticeTimerRef.current = null;
+        setClarifyNotice(null);
+      }, 6000);
+      diagRef.current?.noteRepair("clarify-received", shortPeerId(from));
+    },
+    [peerLabel],
+  );
+  applyClarifyMessageRef.current = applyClarifyMessage;
+
   /** The share link carries the host's language (?hostLang=te) so the
    * joiner is asked one question on open. The room code is unchanged. */
   const shareLink = useCallback(() => {
@@ -6969,8 +7173,8 @@ export default function Home() {
                     const label = turnLabel(t);
                     return (
                       <div key={t.id} data-testid="translation-turn" className={isLatest ? "" : "opacity-75"}>
-                        {t.heard && (
-                          <p className="text-muted small mb-0" data-testid={isLatest ? "heard-caption" : undefined}>
+                        {t.heard && !originalHidden.has(t.id) && (
+                          <p className="text-muted small mb-0" data-testid={isLatest ? "heard-caption" : "translation-turn-heard"}>
                             {label} said ({t.fromLang ? LANG_NAME[t.fromLang] : ""}): {t.heard}
                           </p>
                         )}
@@ -6981,6 +7185,7 @@ export default function Home() {
                         >
                           {t.translated || "…"}
                         </p>
+                        {isLatest && renderRepairButtons(t, "caption")}
                       </div>
                     );
                   })
@@ -7107,6 +7312,32 @@ export default function Home() {
                     modeNoticeTimerRef.current = null;
                   }
                   setModeNotice(null);
+                }}
+              />
+            </div>
+          )}
+
+          {/* Conversation repair (Dec 2): a peer asked me to
+            repeat a turn — a small notice only, gone after 6 s.
+            It interrupts nothing: no mute, no replay, no mic
+            change. */}
+          {clarifyNotice && (
+            <div
+              className="alert alert-info d-flex justify-content-between align-items-center"
+              role="status"
+              data-testid="clarify-notice"
+            >
+              <span className="fw-semibold">{clarifyNotice}</span>
+              <button
+                type="button"
+                className="btn-close"
+                aria-label="Dismiss"
+                onClick={() => {
+                  if (clarifyNoticeTimerRef.current) {
+                    clearTimeout(clarifyNoticeTimerRef.current);
+                    clarifyNoticeTimerRef.current = null;
+                  }
+                  setClarifyNotice(null);
                 }}
               />
             </div>

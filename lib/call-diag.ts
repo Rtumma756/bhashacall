@@ -69,7 +69,11 @@ export type DiagEventKind =
   | "live-retry"
   | "mode"
   | "translation-lag"
-  | "turn-missed";
+  | "turn-missed"
+  | "repair-repeat"
+  | "repair-show-original"
+  | "repair-ask-clarify"
+  | "repair-clarify-received";
 
 export interface DiagEvent {
   /** ms since call start. */
@@ -128,6 +132,14 @@ export interface DiagSummary {
   speakingLatenciesMs: number[];
   /** Per-peer Live session retries after a failed start. */
   retries: number;
+  /** Conversation repair (Dec 2): how often each repair control
+   * was used — the evidence for whether repair gets used at all. */
+  repairs: {
+    repeat: number;
+    showOriginal: number;
+    askClarify: number;
+    clarifyReceived: number;
+  };
   /** Per-peer accounting: heard/translated turns, sessions
    * started, failures. A peer with started 0 or heard > 0 and
    * translated 0 is the "translation never happened" signature. */
@@ -194,6 +206,7 @@ function emptySummary(): DiagSummary {
     voiceOverDelaysMs: [],
     speakingLatenciesMs: [],
     retries: 0,
+    repairs: { repeat: 0, showOriginal: 0, askClarify: 0, clarifyReceived: 0 },
     peerStats: {},
     truncatedLines: 0,
     truncatedEvents: 0,
@@ -463,6 +476,42 @@ export class CallDiag {
       } else {
         this.addEvent("voice-over-cleared");
       }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** Conversation repair (Dec 2): one repair control used — a
+   * repeat, an original revealed, a clarify asked, or a clarify
+   * request received. Counted per action so the next real call's
+   * log shows whether repair gets used at all. */
+  noteRepair(
+    action: "repeat" | "show-original" | "ask-clarify" | "clarify-received",
+    peer?: string,
+  ): void {
+    if (!this.log) return;
+    try {
+      const key =
+        action === "repeat"
+          ? "repeat"
+          : action === "show-original"
+            ? "showOriginal"
+            : action === "ask-clarify"
+              ? "askClarify"
+              : "clarifyReceived";
+      this.log.summary.repairs[key]++;
+      this.addEvent(
+        action === "repeat"
+          ? "repair-repeat"
+          : action === "show-original"
+            ? "repair-show-original"
+            : action === "ask-clarify"
+              ? "repair-ask-clarify"
+              : "repair-clarify-received",
+        undefined,
+        peer,
+      );
+      this.persist();
     } catch {
       /* ignore */
     }

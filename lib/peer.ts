@@ -613,6 +613,13 @@ export type FloorTakeMessage = { type: "floor-take"; from: string };
  * "theirs". */
 export type FloorStateMessage = { type: "floor-state"; holder: string | null };
 
+/** Conversation repair (Dec 2): "ask the speaker to clarify" —
+ * a gentle nudge to ONE peer (sent on that peer's data conn
+ * only, never broadcast). The receiver shows a small notice;
+ * nothing is interrupted, muted, or auto-replayed. `turnId`
+ * names the turn that was unclear, for the diagnostics. */
+export type ClarifyMessage = { type: "clarify"; from: string; turnId?: string };
+
 export type PeerMessage =
   | HelloMessage
   | ByeMessage
@@ -622,7 +629,8 @@ export type PeerMessage =
   | RosterMessage
   | FullMessage
   | FloorTakeMessage
-  | FloorStateMessage;
+  | FloorStateMessage
+  | ClarifyMessage;
 
 export function isFloorMessage(m: unknown): m is FloorMessage {
   if (!m || typeof m !== "object") return false;
@@ -697,6 +705,16 @@ export function isFloorStateMessage(m: unknown): m is FloorStateMessage {
   if (!m || typeof m !== "object") return false;
   const o = m as { type?: unknown; holder?: unknown };
   return o.type === "floor-state" && (o.holder === null || typeof o.holder === "string");
+}
+
+export function isClarifyMessage(m: unknown): m is ClarifyMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; from?: unknown; turnId?: unknown };
+  return (
+    o.type === "clarify" &&
+    typeof o.from === "string" &&
+    (o.turnId === undefined || typeof o.turnId === "string")
+  );
 }
 
 export type { DataConnection, MediaConnection };
