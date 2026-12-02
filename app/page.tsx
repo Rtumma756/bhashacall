@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { CallLiveSession, GROUP_MAX_QUEUE_WAIT_MS, type CallLiveState, type HeldState } from "@/lib/call-live";
 import { CallDiag } from "@/lib/call-diag";
 import {
@@ -476,6 +476,15 @@ export default function Home() {
   // translatedCaption / heardCaption for the 1:1 paths + suite.
   const [transcriptTurns, setTranscriptTurns] = useState<TranscriptTurn[]>([]);
   const transcriptTurnsRef = useRef<TranscriptTurn[]>([]);
+  // Rolling translation feed (user, Dec 1): a sidebar of what was
+  // said earlier — the per-peer rolling transcript as a feed,
+  // newest at the bottom, each line labelled with who said it.
+  // Memory-only: it derives from transcriptTurns (no second
+  // store), keeps only the last ~5 minutes, and dies with the
+  // call. feedOpen is the phone slide-over; on wide screens the
+  // panel is always visible. feedNow is the trim tick's clock.
+  const [feedOpen, setFeedOpen] = useState(false);
+  const [feedNow, setFeedNow] = useState(() => Date.now());
   const [muted, setMuted] = useState(false);
   // Synchronous copy of the mute state — the mic gate composes
   // mute + floor-hold, and the gate runs outside render.
@@ -1303,6 +1312,11 @@ export default function Home() {
       // per peer — the suite reads these to prove a peer's turn
       // is never overwritten by another peer's.
       transcriptTurns,
+      // Rolling translation feed (user, Dec 1): the feed's visible
+      // turns (last ~5 minutes) and whether the phone slide-over
+      // is open. The suite reads these to prove the trim + wipe.
+      feedTurns,
+      feedOpen,
       muted,
       elapsed,
       error,
@@ -2706,6 +2720,111 @@ export default function Home() {
     },
     [],
   );
+
+  // Speaker label for one transcript turn — the same Host / Guest 1
+  // / Guest 2 names as the participants card. Shared by the
+  // translation card and the feed, so the two never disagree.
+  const turnLabel = useCallback(
+    (t: TranscriptTurn): string => {
+      const p = participants.find((q) => q.id === t.peerId);
+      if (!p) return t.fromLang ? LANG_NAME[t.fromLang] : "Peer";
+      if (p.isMe) return "You";
+      if (p.isHost) return "Host";
+      const guests = participants.filter((q) => !q.isMe && !q.isHost);
+      return `Guest ${guests.findIndex((q) => q.id === p.id) + 1}`;
+    },
+    [participants],
+  );
+
+  // How long a finished line stays in the feed (user, Dec 1: about
+  // 5 minutes, then erased). A turn still being spoken stays —
+  // its speaker hasn't finished yet. Call only has no translation,
+  // so the feed is empty there. The transcript itself is never
+  // trimmed — only this feed view is time-filtered, so the
+  // translation card keeps its turns.
+  const FEED_RETENTION_MS = 5 * 60 * 1000;
+  const feedTurns = useMemo(() => {
+    if (voiceMode === "call") return [];
+    const retention =
+      (window as unknown as { __BHASHACALL_TEST__?: { feedRetentionMs?: number } })
+        .__BHASHACALL_TEST__?.feedRetentionMs ?? FEED_RETENTION_MS;
+    return transcriptTurns.filter((t) => !t.final || feedNow - t.at < retention);
+  }, [transcriptTurns, feedNow, voiceMode]);
+
+  // The feed trims itself: a 30 s tick re-renders so a line that
+  // crossed the 5-minute mark vanishes even while nobody speaks.
+  useEffect(() => {
+    if (screen !== "calling") return;
+    const tickMs =
+      (window as unknown as { __BHASHACALL_TEST__?: { feedTickMs?: number } })
+        .__BHASHACALL_TEST__?.feedTickMs ?? 30000;
+    const id = window.setInterval(() => setFeedNow(Date.now()), tickMs);
+    return () => window.clearInterval(id);
+  }, [screen]);
+
+  const feedDesktopScrollRef = useRef<HTMLDivElement | null>(null);
+  const feedDrawerScrollRef = useRef<HTMLDivElement | null>(null);
+  // Rolling titles: when a new line lands, the feed follows it to
+  // the bottom — but only if the reader is already near the
+  // bottom, so scrolling up to re-read an earlier line is never
+  // yanked away.
+  useEffect(() => {
+    for (const el of [feedDesktopScrollRef.current, feedDrawerScrollRef.current]) {
+      if (!el) continue;
+      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+      if (nearBottom) el.scrollTop = el.scrollHeight;
+    }
+  }, [feedTurns]);
+
+  // The feed list itself — one rendering, used by both the desktop
+  // side panel and the phone slide-over, so the two can never drift
+  // apart. Newest at the bottom; an open (still streaming) turn
+  // grows in place, exactly like the translation card — one row,
+  // never a new row per chunk.
+  const renderFeedList = (
+    scrollRef: RefObject<HTMLDivElement | null>,
+    listStyle?: CSSProperties,
+  ) => {
+    if (voiceMode === "call") {
+      return (
+        <p className="text-muted small mb-0" data-testid="feed-empty">
+          No translations in Call only mode — switch to Text only, Translated only or Moderated to
+          see them here.
+        </p>
+      );
+    }
+    if (feedTurns.length === 0) {
+      return (
+        <p className="text-muted small mb-0" data-testid="feed-empty">
+          Nothing yet — translations appear here as people speak.
+        </p>
+      );
+    }
+    return (
+      <div
+        ref={scrollRef}
+        data-testid="feed-list"
+        className="translation-feed-list"
+        style={listStyle}
+      >
+        {feedTurns.map((t) => (
+          <div key={t.id} className="mb-2" data-testid="feed-turn" data-turn-id={t.id}>
+            <div className="small fw-semibold" data-testid="feed-turn-label">
+              {turnLabel(t)}
+              {!t.final ? " …" : ""}
+            </div>
+            {t.heard && (
+              <div className="text-muted small">
+                {t.fromLang ? `${LANG_NAME[t.fromLang]}: ` : ""}
+                {t.heard}
+              </div>
+            )}
+            <div data-testid="feed-turn-text">{t.translated || "…"}</div>
+          </div>
+        ))}
+      </div>
+    );
+  };
 
   // End one peer's translation session (their record is cleared;
   // the aggregate state is recomputed from the survivors).
@@ -4950,6 +5069,9 @@ export default function Home() {
     // call too — stale turns from the last call must never greet
     // the next one.
     setTranscriptTurns([]);
+    // Rolling feed (user, Dec 1): the feed dies with the call —
+    // the slide-over closes too, so nothing lingers after.
+    setFeedOpen(false);
     // Moderated mode: the floor dies with the call.
     floorRef.current = "open";
     setFloor("open");
@@ -6216,7 +6338,7 @@ export default function Home() {
   }
 
   return (
-    <main className="container py-3" style={{ maxWidth: 560 }}>
+    <main className="container py-3" style={{ maxWidth: screen === "calling" ? 980 : 560 }}>
       {/* Raw-audio fallback (hidden): the remote stream is attached
           here, so the call carries voice from the moment it connects.
           It plays continuously — while the translation speaks it
@@ -6642,11 +6764,24 @@ export default function Home() {
       )}
 
       {screen === "calling" && (
-        <div onClick={retryAudioOnTap}>
+        <div className="d-lg-flex gap-3 align-items-start">
+          <div onClick={retryAudioOnTap} className="flex-grow-1" style={{ minWidth: 0 }}>
           <div className="d-flex align-items-center justify-content-between mb-2">
             <span className={`badge fs-6 ${livePill.cls}`} data-testid="live-pill">
               {livePill.label}
             </span>
+            {/* Rolling feed (user, Dec 1): on a phone the feed is a
+              slide-over opened here. On a wide screen the side
+              panel is always visible, so this button hides there. */}
+            <button
+              type="button"
+              data-testid="feed-open-btn"
+              className="btn btn-sm btn-outline-secondary d-lg-none"
+              onClick={() => setFeedOpen(true)}
+              aria-label="Open translation feed"
+            >
+              📜 Feed
+            </button>
             <span className="fw-bold fs-5" data-testid="timer">
               {formatElapsed(elapsed)}
             </span>
@@ -6831,17 +6966,7 @@ export default function Home() {
                 ) : (
                   transcriptTurns.map((t, i) => {
                     const isLatest = i === transcriptTurns.length - 1;
-                    const p = participants.find((q) => q.id === t.peerId);
-                    const guests = participants.filter((q) => !q.isMe && !q.isHost);
-                    const label = p?.isMe
-                      ? "You"
-                      : p?.isHost
-                        ? "Host"
-                        : p
-                          ? `Guest ${guests.findIndex((q) => q.id === p.id) + 1}`
-                          : t.fromLang
-                            ? LANG_NAME[t.fromLang]
-                            : "Peer";
+                    const label = turnLabel(t);
                     return (
                       <div key={t.id} data-testid="translation-turn" className={isLatest ? "" : "opacity-75"}>
                         {t.heard && (
@@ -7067,6 +7192,71 @@ export default function Home() {
           <p className="text-muted small text-center mt-2">
             Earphones give the clearest translation — speakerphone can echo it back.
           </p>
+          </div>
+          {/* Rolling feed — desktop side panel (user, Dec 1):
+            always visible on wide screens, beside the call. The
+            same turns as the phone slide-over below, never a
+            second store. Sticky, so it stays put while the call
+            column scrolls. */}
+          <aside
+            className="d-none d-lg-block flex-shrink-0"
+            style={{ width: 320, position: "sticky", top: 12 }}
+            data-testid="translation-feed-panel"
+            aria-label="Translation feed"
+          >
+            <div className="card">
+              <div className="card-body">
+                <div className="d-flex justify-content-between align-items-baseline">
+                  <h2 className="h6 fw-bold mb-0">Feed</h2>
+                  <span className="text-muted small">Last 5 minutes</span>
+                </div>
+                <p className="text-muted small mb-2">
+                  What was said earlier — clears when the call ends.
+                </p>
+                {renderFeedList(feedDesktopScrollRef)}
+              </div>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Rolling feed — phone slide-over (user, Dec 1): opened with
+        the Feed button, closed here or by tapping the backdrop.
+        d-lg-none, so it never appears on a wide screen even if
+        it was left open. */}
+      {screen === "calling" && feedOpen && (
+        <div className="d-lg-none">
+          <div
+            className="translation-feed-backdrop"
+            data-testid="feed-backdrop"
+            onClick={() => setFeedOpen(false)}
+            aria-hidden="true"
+          />
+          <aside
+            className="translation-feed-drawer"
+            data-testid="translation-feed-drawer"
+            role="dialog"
+            aria-label="Translation feed"
+          >
+            <div className="d-flex justify-content-between align-items-center p-3 pb-2">
+              <div>
+                <h2 className="h6 fw-bold mb-0">Feed</h2>
+                <div className="text-muted small">Last 5 minutes — clears when the call ends.</div>
+              </div>
+              <button
+                type="button"
+                data-testid="feed-close-btn"
+                className="btn btn-sm btn-outline-secondary"
+                onClick={() => setFeedOpen(false)}
+                aria-label="Close translation feed"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="px-3 pb-3 d-flex flex-column flex-grow-1" style={{ minHeight: 0 }}>
+              {renderFeedList(feedDrawerScrollRef, { maxHeight: "none", flex: "1 1 auto", minHeight: 0 })}
+            </div>
+          </aside>
         </div>
       )}
 
