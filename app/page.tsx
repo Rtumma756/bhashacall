@@ -3140,6 +3140,13 @@ export default function Home() {
     const remote = rec.stream;
     const from = rec.lang;
     if (!remote || !from) return;
+    // ROUND 2 (Dec 2, call mu6tvh): the live-started diagnostic
+    // fired once per peer per call and never reset, so sessions
+    // #2+ reaching listening were invisible in the log — the
+    // outage read as "one session ever started" when sessions
+    // kept starting and dying. A new engine is a new session:
+    // its first listening logs again.
+    rec.liveStartedLogged = false;
     const to = myLangRef.current;
     const isPrimary = peerId === primaryPeerIdRef.current;
     // Held state from the session this one replaces (an ICE-flap

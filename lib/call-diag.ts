@@ -69,6 +69,17 @@ export type DiagEventKind =
   | "live-retry"
   | "stall-detected"
   | "text-modality-fallback"
+  // Dec 2 round 2: the server refused a session as expired
+  // (1008 "BidiGenerateContent session not found or expired") —
+  // the detail says whether a resumption handle was presented
+  // ("resume") or the connect was already fresh ("fresh"), so
+  // triage can tell a dead handle from an upstream refusal.
+  | "session-expired"
+  // Dec 2 round 2: the Live socket's own close code/reason
+  // (1011 server internal vs 1006 network vs 1000 clean) — the
+  // close code was never captured, so the outage log could not
+  // say WHY sessions died.
+  | "live-close"
   | "mode"
   | "translation-lag"
   | "turn-missed"
@@ -121,6 +132,11 @@ export interface DiagSummary {
   resumptions: number;
   /** Resumption reconnect attempts retried inside the engine. */
   resumptionRetries: number;
+  /** Times the server refused a session as expired (1008
+   * "BidiGenerateContent session not found or expired") — a dead
+   * resumption handle, or a fresh connect the server would not
+   * create (see the session-expired events for which). */
+  sessionExpired: number;
   /** Times the "translation is quiet right now" note fired. */
   quietNotes: number;
   /** Live failures, e.g. "no-key", "rate-limited", "unavailable". */
@@ -190,7 +206,18 @@ export type DiagEngineEventKind =
   // speaking, and the stall watchdog's proactive reconnect.
   | "stall-detected"
   // Dec 2: a TEXT connect was refused and fell back to AUDIO.
-  | "text-modality-fallback";
+  | "text-modality-fallback"
+  // Dec 2 round 2: the server refused a session as expired
+  // (1008 "BidiGenerateContent session not found or expired").
+  // The detail says whether a resumption handle was presented
+  // ("resume") or the connect was already fresh ("fresh"), so
+  // triage can tell a dead handle from an upstream refusal.
+  | "session-expired"
+  // Dec 2 round 2: the Live socket's own close code/reason
+  // (1011 server internal vs 1006 network vs 1000 clean). The
+  // close code was never captured, so the outage log could not
+  // say WHY sessions died.
+  | "live-close";
 
 function emptySummary(): DiagSummary {
   return {
@@ -207,6 +234,7 @@ function emptySummary(): DiagSummary {
     reconnects: 0,
     resumptions: 0,
     resumptionRetries: 0,
+    sessionExpired: 0,
     quietNotes: 0,
     failures: [],
     speakingEvents: 0,
@@ -555,6 +583,7 @@ export class CallDiag {
       if (kind === "reconnect") s.reconnects++;
       if (kind === "resumption-ok") s.resumptions++;
       if (kind === "resumption-retry") s.resumptionRetries++;
+      if (kind === "session-expired") s.sessionExpired++;
       if (kind === "quiet-note") s.quietNotes++;
       if (kind === "live-failed" && detail) {
         s.failures.push(detail);

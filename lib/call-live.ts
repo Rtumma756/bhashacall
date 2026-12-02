@@ -230,7 +230,10 @@ export interface LiveTransport {
       onopen: () => void;
       onmessage: (msg: LiveServerMessage) => void;
       onerror: (e: unknown) => void;
-      onclose: () => void;
+      // The close event carries the socket's code/reason (1011
+      // server internal vs 1006 network vs 1000 clean) — the
+      // diagnostics need it (Dec 2 round 2).
+      onclose: (e?: unknown) => void;
     };
   }) => Promise<LiveSessionLike>;
 }
@@ -348,6 +351,21 @@ function isRateLimitError(e: unknown): boolean {
 function isModalityError(e: unknown): boolean {
   const msg = e instanceof Error ? e.message : String(e ?? "");
   return /modality|responseModalities|INVALID_ARGUMENT/i.test(msg);
+}
+
+/** Dec 2 round 2 (call mu6tvh): the server refused a session as
+ * expired — "Live connection closed before setup completed
+ * (code 1008): BidiGenerateContent session not found or
+ * expired". Google's own forum documents this exact shape on
+ * gemini-3.8-live: the server closes a session with 1011, and a
+ * resume attempt seconds later is refused with 1008 — the
+ * session is gone and cannot be resumed. A 1008 is therefore a
+ * dead-handle signal, not a modality problem: retrying with the
+ * same handle (or falling back to AUDIO with it) can never
+ * succeed. */
+function isSessionExpiredError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e ?? "");
+  return /1008|session not found|session expired/i.test(msg);
 }
 
 export interface CallLiveOptions {
@@ -1326,8 +1344,20 @@ export class CallLiveSession {
         }
         this.handleUnexpectedClose();
       },
-      onclose: () => {
+      onclose: (e: unknown) => {
         if (this.ended) return;
+        // ROUND 2 (Dec 2, call mu6tvh): record the socket's own
+        // close code/reason so triage can tell a server 1011
+        // (Live internal error — the session is gone, a resume
+        // will 1008) from a network 1006 from a clean 1000. The
+        // close code was never captured, so the outage log could
+        // not say WHY sessions died — only that they did.
+        const code = (e as { code?: unknown } | null)?.code;
+        const reason = (e as { reason?: unknown } | null)?.reason;
+        this.diagEvent(
+          "live-close",
+          `code=${typeof code === "number" ? code : "?"}${typeof reason === "string" && reason ? ` reason=${reason.slice(0, 80)}` : ""}`,
+        );
         this.handleUnexpectedClose();
       },
     };
@@ -1389,26 +1419,75 @@ export class CallLiveSession {
     try {
       try {
         await this.connectLive(token, resumptionHandle);
+        return;
       } catch (e) {
         if (this.ended) throw e;
+        let err: unknown = e;
+        // ROUND 2 (Dec 2, call mu6tvh): a session the server
+        // already discarded (1011 close, then 1008 "session not
+        // found or expired") can NEVER be resumed — the handle is
+        // dead, and every connect that presents it fails the same
+        // way. The old code retried the dead handle through the
+        // reconnect loop, the modality fallback AND the page
+        // retries, so a call sat on "Starting translation…" while
+        // every recovery attempt died at setup. A 1008 therefore
+        // drops the handle and retries the SAME modality FRESH
+        // (new token — a failed setup may have consumed the
+        // single-use one), once. Only if the fresh connect also
+        // fails does the modality fallback run — and it too
+        // connects fresh, never with the dead handle. A 1008 on
+        // a connect that never presented a handle is a different
+        // beast (the server would not create the session at all):
+        // it is logged distinctly as "fresh" and rethrown for
+        // the backoff path, so triage can tell the two apart.
+        if (isSessionExpiredError(err)) {
+          this.diagEvent(
+            "session-expired",
+            `${resumptionHandle !== null ? "resume" : "fresh"}: ${String(err instanceof Error ? err.message : err).slice(0, 120)}`,
+          );
+          if (resumptionHandle !== null) {
+            this.resumptionHandle = null;
+            const fresh = await this.opts.fetchToken(this.preferredModality);
+            if (this.ended) return;
+            if (!fresh.token) throw new Error(fresh.error ?? "token_unavailable");
+            try {
+              await this.connectLive(fresh.token, null);
+              return;
+            } catch (e2) {
+              if (this.ended) throw e2;
+              err = e2;
+              if (isSessionExpiredError(err)) {
+                this.diagEvent(
+                  "session-expired",
+                  `fresh: ${String(err instanceof Error ? err.message : err).slice(0, 120)}`,
+                );
+              }
+            }
+          }
+        }
         if (
           this.preferredModality === Modality.TEXT &&
           !this.modalityFallbackDone &&
-          !isRateLimitError(e)
+          !isRateLimitError(err)
         ) {
           this.modalityFallbackDone = true;
           this.preferredModality = Modality.AUDIO;
           this.diagEvent(
             "text-modality-fallback",
-            `${isModalityError(e) ? "modality-refused" : "setup-rejected"}: ${String(e instanceof Error ? e.message : e).slice(0, 120)}`,
+            `${isModalityError(err) ? "modality-refused" : "setup-rejected"}: ${String(err instanceof Error ? err.message : err).slice(0, 120)}`,
           );
           const fresh = await this.opts.fetchToken(this.preferredModality);
           if (this.ended) return;
           if (!fresh.token) throw new Error(fresh.error ?? "token_unavailable");
-          await this.connectLive(fresh.token, resumptionHandle);
+          // Fresh session, not a resume: the fallback must never
+          // inherit a handle that may already be dead (round 2 —
+          // the old code passed resumptionHandle here, so a
+          // fallback after a discarded session died at setup
+          // with the same 1008).
+          await this.connectLive(fresh.token, null);
           return;
         }
-        throw e;
+        throw err;
       }
     } finally {
       this.connectInFlight = false;
