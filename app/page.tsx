@@ -51,7 +51,7 @@ import type { Peer } from "peerjs";
 
 type Screen = "home" | "waiting" | "calling" | "ended";
 type CallState = "idle" | "connecting" | "connected";
-type LiveFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported";
+type LiveFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported" | "session-unavailable";
 
 /** Speaking indicator (Dec 1): a peer-signaled "speaking"
  * expires this long after the last refresh without one — a lost
@@ -225,14 +225,17 @@ function buildInstruction(fromLang: Lang, toLang: Lang, textOnly = false): strin
     `The person you hear speaks mainly ${LANG_NAME[fromLang]}, but they often mix in words from other languages — especially English and Hindi. Expect mixed speech. ` +
     `Translate EVERYTHING you hear — every word, whatever language it was spoken in — into ${LANG_NAME[toLang]}. ` +
     // Text only (Dec 2, 2026): the receiver reads the
-    // translation — nothing is spoken, so the answer is TEXT.
-    // Answer in text as soon as you have words, a few at a
-    // time: stream the translation in short pieces as the person
-    // speaks (do not wait for the sentence to finish), and close
-    // each turn promptly when they pause. Short, fast pieces —
-    // never a long wait for a polished whole sentence.
+    // translation — nothing is played out loud on their phone —
+    // but the model still SPEAKS it: audio is the only response
+    // modality gemini-3.8-live supports, and the transcript of
+    // that speech is what the receiver reads (a TEXT setup is
+    // refused by the server, code 1007 — Dec 2 round 3). So:
+    // speak the translation, in short pieces as the person
+    // speaks (do not wait for the sentence to finish), and
+    // close each turn promptly when they pause. Short, fast
+    // pieces — never a long wait for a polished whole sentence.
     (textOnly
-      ? `Answer in TEXT, not speech — the receiver reads your words, so say nothing out loud. ` +
+      ? `Speak the translation out loud — the receiver reads the transcript of your words, so keep each piece short. ` +
         `Send the translation as soon as you have words, in short pieces as the person speaks — do not wait for the sentence to finish. ` +
         `Close each turn promptly when they pause. `
       : `Speak ONLY the translation, in ${LANG_NAME[toLang]}. `) +
@@ -3265,7 +3268,12 @@ export default function Home() {
           }
           if (s === "speaking") {
             lastSpokeAtRef.current = Date.now();
-            setSpokeAny(true);
+            // No setSpokeAny here (Dec 2 round 3): "speaking"
+            // is a state, not a turn — the engine enters it on
+            // interim output too, which flipped "Translation
+            // spoke: yes" with zero translated turns (room
+            // 73Y6SM). Only a FINAL translated turn flips it
+            // (see onTranslatedText).
           }
           if (isPrimary) prevLiveStateRef.current = s;
           aggregateLiveStateRef.current();
@@ -3284,7 +3292,11 @@ export default function Home() {
           // attributed to this peer, so a group call's log can
           // pair each heard turn with its own translation.
           diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId));
-          if (text.trim()) {
+          // Dec 2 round 3: "Heard them" flips ONLY on a FINAL
+          // heard turn. Interim text (a fragment like "mo")
+          // flipped it to "yes" with zero translated turns
+          // (room 73Y6SM) — the indicator lied.
+          if (text.trim() && isFinal === true) {
             setHeardAny(true);
             // A turn is in flight — the Moderated watchdog must not
             // fire while the translation is still generating.
@@ -3299,15 +3311,23 @@ export default function Home() {
           updateTranscriptTurn(peerId, fromLang, { heard: text, heardFinal: isFinal === true });
         },
         onTranslatedText: (text, isFinal) => {
+          // Dec 2 round 3: "Translation spoke" flips ONLY on a
+          // FINAL translated turn, in every mode. Interim text
+          // (a fragment, or the model's "<no speech detected>"
+          // on a noise blip) flipped it to "yes" with zero
+          // translated turns (room 73Y6SM) — the indicator
+          // lied. In Text only the translation is displayed,
+          // not spoken, but a final translated turn is still
+          // the proof translation is flowing.
+          if (text.trim() && isFinal === true) {
+            setSpokeAny(true);
+          }
           if (text.trim()) {
             lastSpokeAtRef.current = Date.now();
             // A turn is in flight — the Moderated watchdog must not
             // fire while the translation is still generating.
             rec.lastTurnActivityAt = Date.now();
             if (isPrimary) lastTurnActivityAtRef.current = Date.now();
-            // "Translation spoke" must mean spoken: in text-only
-            // mode the text arrives but nothing speaks.
-            if (voiceModeRef.current !== "text") setSpokeAny(true);
           }
           // Silent diagnostics: the translated-final timestamp is
           // the start of the voice-over delay measurement.

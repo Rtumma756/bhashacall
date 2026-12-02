@@ -186,7 +186,8 @@ export type CallLiveFailureKind =
   | "no-key"
   | "rate-limited"
   | "unavailable"
-  | "unsupported";
+  | "unsupported"
+  | "session-unavailable";
 
 export interface CallLiveCallbacks {
   onState: (state: CallLiveState) => void;
@@ -339,18 +340,6 @@ function base64ToPcm(b64: string): Int16Array {
 function isRateLimitError(e: unknown): boolean {
   const msg = e instanceof Error ? e.message : String(e ?? "");
   return /429|RESOURCE_EXHAUSTED|quota|exceeded/i.test(msg);
-}
-
-/** Did the Live connect refuse the requested response modality?
- * Diagnostic label only (Dec 2 outage): the TEXT fallback no
- * longer gates on this — the SDK wraps a server setup rejection
- * in a generic close error that never names the modality, so
- * message-matching can never catch a server-side TEXT refusal.
- * Kept so the fallback's diag event can say whether the error
- * looked like a modality refusal or a plain setup rejection. */
-function isModalityError(e: unknown): boolean {
-  const msg = e instanceof Error ? e.message : String(e ?? "");
-  return /modality|responseModalities|INVALID_ARGUMENT/i.test(msg);
 }
 
 /** Dec 2 round 2 (call mu6tvh): the server refused a session as
@@ -522,28 +511,37 @@ export class CallLiveSession {
    * onclose fires BEFORE the SDK's connect() promise rejects, so
    * without this a setup rejection would start a competing
    * reconnect loop while connectSession is still awaiting — the
-   * fallback and the reconnect race each other. While true, a
+   * fresh retry and the reconnect race each other. While true, a
    * close event is part of the connect's own failure and the
-   * connect's catch handles it (fallback or rethrow). Set for
-   * the whole connectSession, including the fallback's second
+   * connect's catch handles it (fresh retry or rethrow). Set for
+   * the whole connectSession, including the fresh retry's second
    * connect. */
   private connectInFlight = false;
-  /** Response modality for THIS session: TEXT when the session
-   * was started in Text only mode — the text is the translation,
-   * so the model answers in text and the words stream at text
-   * speed instead of audio-generation speed (Dec 2: in Text
-   * only the AUDIO modality made the model generate speech
-   * nobody ever hears, and the transcription only arrived as
-   * fast as that audio was generated). AUDIO otherwise. Set
-   * once at construction from speakTranslation; a mid-call flip
-   * keeps the running session's modality (see
-   * setSpeakTranslation) — the next session started in Text
-   * only gets TEXT. */
-  private preferredModality: Modality = Modality.AUDIO;
-  /** The TEXT connect was refused (model or token) — fell back
-   * to AUDIO once. Never retried: the fallback IS the old
-   * behaviour. */
-  private modalityFallbackDone = false;
+  /** Response modality — ALWAYS AUDIO (Dec 2 round 3):
+   * gemini-3.8-live supports ONLY the AUDIO response modality.
+   * A TEXT setup is refused by the server at setup with close
+   * code 1007 ("The requested combination of response
+   * modalities (TEXT) is not supported by the model") — 80
+   * times in a single call (room 73Y6SM, Dec 2), and TEXT never
+   * translated a single turn in production: the morning call
+   * that worked ran the pre-38795d0 AUDIO-only code, and TEXT
+   * was introduced by 38795d0 (a25d241 then also added
+   * outputAudioTranscription to the TEXT setup). Text only
+   * therefore runs the known-good AUDIO session and suppresses
+   * the voice-over client-side (speakTranslation=false) — the
+   * translation text comes from outputAudioTranscription, the
+   * same side channel every audio mode already uses. There is
+   * no TEXT fallback: sending a setup the server refuses 80
+   * times a call is not a recovery strategy. */
+  private readonly RESPONSE_MODALITY = Modality.AUDIO;
+  /** Fresh-setup failures in a row on THIS instance (a connect
+   * with no resumption handle refused as expired — the server
+   * will not create sessions at all right now). Reset when a
+   * session reaches listening. At 2, the session fails visibly
+   * as "session-unavailable" instead of looping the reconnect
+   * + page retries for the whole call (Dec 2: 78 resume-1008s
+   * in one call, zero turns). */
+  private freshSetupFailures = 0;
   /** Stall watchdog (Dec 2): when the server last produced any
    * output (input/output transcription, turnComplete, setup) —
    * 0 means nothing yet from this session. */
@@ -675,9 +673,11 @@ export class CallLiveSession {
     this.remoteInputAllowed = opts.remoteInputAllowed ?? true;
     this.queuedTurnsMax = opts.queuedTurnsMax ?? QUEUED_TURNS_MAX;
     this.maxQueueWaitMs = opts.maxQueueWaitMs ?? null;
-    // Text only answers in TEXT: the model generates words, not
-    // speech nobody hears (see preferredModality).
-    this.preferredModality = this.speakTranslation ? Modality.AUDIO : Modality.TEXT;
+    // The session always answers in AUDIO (see
+    // RESPONSE_MODALITY): Text only suppresses the voice-over
+    // via speakTranslation=false and reads the text from
+    // outputAudioTranscription. A mid-call mode flip keeps the
+    // running session's modality (see setSpeakTranslation).
   }
 
   /** Group calls queue more turns before dropping the oldest
@@ -711,8 +711,7 @@ export class CallLiveSession {
       hasResumptionHandle: this.resumptionHandle !== null,
       resumptionPending: this.resumptionPending,
       resumptionJitterMs: this.opts.resumptionJitterMs ?? 0,
-      responseModality: this.preferredModality,
-      modalityFallbackDone: this.modalityFallbackDone,
+      responseModality: this.RESPONSE_MODALITY,
       reconnectJitterMs: this.opts.reconnectJitterMs ?? 0,
       gated: !this.inputSendAllowed(),
       inputBufferSamples: this.inputBufferSamples,
@@ -856,8 +855,7 @@ export class CallLiveSession {
       playLeadS: PLAYBACK_LEAD_S,
       playedTurns: this.playedTurnCount,
       speakTranslation: this.speakTranslation,
-      responseModality: this.preferredModality,
-      modalityFallbackDone: this.modalityFallbackDone,
+      responseModality: this.RESPONSE_MODALITY,
       uninterruptible: this.uninterruptiblePlayback,
       turnTextFinal: this.turnTextFinal,
       // The Moderated floor gate (false = remote frames are gated
@@ -1221,7 +1219,7 @@ export class CallLiveSession {
         /* resume on next gesture; diagnostics show the lock */
       }
     }
-    const tokenResult = await this.opts.fetchToken(this.preferredModality);
+    const tokenResult = await this.opts.fetchToken(Modality.AUDIO);
     if (this.ended) return;
     if (!tokenResult.token) {
       this.fail(
@@ -1272,10 +1270,13 @@ export class CallLiveSession {
   private async connectLive(token: string, resumptionHandle: string | null): Promise<void> {
     this.armConnectTimeout();
     const config: Record<string, unknown> = {
-      // Text only answers in TEXT (see preferredModality): the
-      // model generates words, not speech nobody hears — the
-      // translation streams at text speed.
-      responseModalities: [this.preferredModality],
+      // AUDIO is the only response modality gemini-3.8-live
+      // supports (see RESPONSE_MODALITY): the model always
+      // generates speech, and the translation text arrives as
+      // its output transcription. In Text only the phone never
+      // plays that speech (speakTranslation=false) — the text
+      // IS the translation there.
+      responseModalities: [this.RESPONSE_MODALITY],
       systemInstruction: this.opts.systemInstruction,
       sessionResumption: resumptionHandle ? { handle: resumptionHandle } : {},
       // Mixed speech (Dec 1, 2026): the peer's words arrive in
@@ -1288,24 +1289,18 @@ export class CallLiveSession {
         this.opts.sourceLanguageCodes && this.opts.sourceLanguageCodes.length > 0
           ? { languageCodes: [...this.opts.sourceLanguageCodes] }
           : {},
-      // The model's audio output is transcribed in the spoken
-      // modes. In TEXT mode no audio is generated, so the field
-      // is omitted there: requesting transcription of audio
-      // that never exists is a contradictory setup, and it is a
-      // live suspect for the Dec 2 outage (the field was added
-      // to TEXT setups in a25d241, the deploy after which TEXT
-      // sessions started dying at setup). A TEXT→AUDIO fallback
-      // connect reuses this config shape with AUDIO, so the
-      // field is present exactly when audio exists. The target
-      // language in TEXT mode is carried by the system
-      // instruction ("Translate EVERYTHING ... into X").
-      ...(this.preferredModality === Modality.AUDIO
-        ? {
-            outputAudioTranscription: this.opts.targetLanguageCode
-              ? { languageCodes: [this.opts.targetLanguageCode] }
-              : {},
-          }
-        : {}),
+      // The model's spoken translation is transcribed here, in
+      // the target language — this is the text every mode
+      // displays, including Text only (where the audio itself
+      // is never played). Present in every setup: audio is
+      // always generated, so there is always audio to
+      // transcribe. (The Dec 2 outage's first suspect was this
+      // field sitting in a TEXT setup — audio that never
+      // exists — but the server's real refusal was the TEXT
+      // modality itself, code 1007.)
+      outputAudioTranscription: this.opts.targetLanguageCode
+        ? { languageCodes: [this.opts.targetLanguageCode] }
+        : {},
       // Server VAD tuning (Dec 1, 2026 — the missed-speech fix):
       // the defaults can miss a one-word reply and can end a turn
       // on a mid-sentence breather, clipping its tail. Start HIGH
@@ -1356,7 +1351,7 @@ export class CallLiveSession {
         const reason = (e as { reason?: unknown } | null)?.reason;
         this.diagEvent(
           "live-close",
-          `code=${typeof code === "number" ? code : "?"}${typeof reason === "string" && reason ? ` reason=${reason.slice(0, 80)}` : ""}`,
+          `code=${typeof code === "number" ? code : "?"}${typeof reason === "string" && reason ? ` reason=${reason.slice(0, 300)}` : ""}`,
         );
         this.handleUnexpectedClose();
       },
@@ -1397,23 +1392,26 @@ export class CallLiveSession {
     this.flushInputBuffer();
   }
 
-  /** Connect with the session's preferred modality; if a TEXT
-   * connect fails, fall back once to AUDIO with a fresh token —
-   * the fallback IS the old behaviour, so a session that cannot
-   * do TEXT keeps working exactly as before. The token is
-   * single-use, so the fallback mints a new one instead of
-   * reusing the spent attempt.
+  /** Connect an AUDIO session (the only modality
+   * gemini-3.8-live supports — see RESPONSE_MODALITY). The
+   * token is single-use, so a retry mints a new one instead
+   * of reusing the spent attempt.
    *
-   * The fallback fires on ANY TEXT failure except a rate limit
-   * (Dec 2 outage): the old code only fell back when the error
-   * message named the modality, but the SDK wraps a server
-   * setup rejection in a generic "Live connection closed before
-   * setup completed (code 1006)" error that never names it — so
-   * a server-side TEXT refusal never matched, and TEXT sessions
-   * retried TEXT forever while translation stayed dead. A TEXT
-   * connect that fails is by definition a TEXT problem (the
-   * AUDIO path is proven), so it falls back; a rate limit is
-   * not modality-specific, so it rethrows for the backoff path. */
+   * A 1008 ("session not found or expired") on a connect that
+   * presented a resumption handle means the server already
+   * discarded that session — the handle is dead and can never
+   * succeed again, so it is dropped and the same AUDIO setup
+   * is retried FRESH (new token, no handle), once. A 1008 on
+   * a connect that never presented a handle is a different
+   * beast (the server would not create the session at all):
+   * it is logged distinctly as "fresh". Two fresh 1008s in a
+   * row on one instance fail visibly as "session-unavailable"
+   * instead of looping the reconnect + page retries for the
+   * whole call — retrying a setup the server refuses to
+   * create cannot help, and the old code looped exactly this
+   * way (Dec 2, room 73Y6SM: 78 resume-1008s in one call,
+   * zero turns). A rate limit is not setup-specific, so it
+   * rethrows for the backoff path. */
   private async connectSession(token: string, resumptionHandle: string | null): Promise<void> {
     this.connectInFlight = true;
     try {
@@ -1427,27 +1425,30 @@ export class CallLiveSession {
         // already discarded (1011 close, then 1008 "session not
         // found or expired") can NEVER be resumed — the handle is
         // dead, and every connect that presents it fails the same
-        // way. The old code retried the dead handle through the
-        // reconnect loop, the modality fallback AND the page
-        // retries, so a call sat on "Starting translation…" while
-        // every recovery attempt died at setup. A 1008 therefore
-        // drops the handle and retries the SAME modality FRESH
-        // (new token — a failed setup may have consumed the
-        // single-use one), once. Only if the fresh connect also
-        // fails does the modality fallback run — and it too
-        // connects fresh, never with the dead handle. A 1008 on
-        // a connect that never presented a handle is a different
-        // beast (the server would not create the session at all):
-        // it is logged distinctly as "fresh" and rethrown for
-        // the backoff path, so triage can tell the two apart.
+        // way. A 1008 therefore drops the handle and retries the
+        // same AUDIO setup FRESH (new token — a failed setup may
+        // have consumed the single-use one), once. Only if the
+        // fresh connect also fails does the error propagate to
+        // the reconnect loop's backoff.
+        //
+        // ROUND 3 (Dec 2, call 73Y6SM): the loop that produced
+        // 78 resume-1008s was a TEXT-1007 / resume-1008
+        // ping-pong — the fresh retry after a dropped handle
+        // sent TEXT again, the server refused it with 1007,
+        // and the modality fallback fired once per instance
+        // while the page kept creating new instances. TEXT is
+        // gone now, so a fresh retry is AUDIO; a fresh retry
+        // that itself 1008s is counted (see freshSetupFailures)
+        // and the second consecutive one fails visibly.
+        let freshExpired = false;
         if (isSessionExpiredError(err)) {
           this.diagEvent(
             "session-expired",
-            `${resumptionHandle !== null ? "resume" : "fresh"}: ${String(err instanceof Error ? err.message : err).slice(0, 120)}`,
+            `${resumptionHandle !== null ? "resume" : "fresh"}: ${String(err instanceof Error ? err.message : err).slice(0, 300)}`,
           );
           if (resumptionHandle !== null) {
             this.resumptionHandle = null;
-            const fresh = await this.opts.fetchToken(this.preferredModality);
+            const fresh = await this.opts.fetchToken(Modality.AUDIO);
             if (this.ended) return;
             if (!fresh.token) throw new Error(fresh.error ?? "token_unavailable");
             try {
@@ -1459,33 +1460,24 @@ export class CallLiveSession {
               if (isSessionExpiredError(err)) {
                 this.diagEvent(
                   "session-expired",
-                  `fresh: ${String(err instanceof Error ? err.message : err).slice(0, 120)}`,
+                  `fresh: ${String(err instanceof Error ? err.message : err).slice(0, 300)}`,
                 );
+                freshExpired = true;
               }
             }
+          } else {
+            freshExpired = true;
           }
         }
-        if (
-          this.preferredModality === Modality.TEXT &&
-          !this.modalityFallbackDone &&
-          !isRateLimitError(err)
-        ) {
-          this.modalityFallbackDone = true;
-          this.preferredModality = Modality.AUDIO;
-          this.diagEvent(
-            "text-modality-fallback",
-            `${isModalityError(err) ? "modality-refused" : "setup-rejected"}: ${String(err instanceof Error ? err.message : err).slice(0, 120)}`,
-          );
-          const fresh = await this.opts.fetchToken(this.preferredModality);
-          if (this.ended) return;
-          if (!fresh.token) throw new Error(fresh.error ?? "token_unavailable");
-          // Fresh session, not a resume: the fallback must never
-          // inherit a handle that may already be dead (round 2 —
-          // the old code passed resumptionHandle here, so a
-          // fallback after a discarded session died at setup
-          // with the same 1008).
-          await this.connectLive(fresh.token, null);
-          return;
+        if (freshExpired) {
+          this.freshSetupFailures += 1;
+          if (this.freshSetupFailures >= 2) {
+            // The server will not create sessions right now —
+            // say so visibly (failure card, manual retry) instead
+            // of burning the reconnect + page retry budgets on
+            // setups that cannot succeed.
+            this.fail("session-unavailable");
+          }
         }
         throw err;
       }
@@ -1507,7 +1499,10 @@ export class CallLiveSession {
       // dies must never count as started (Dec 2 outage: the
       // premature flip reset the page's retry budget on every
       // failed cycle). The stall grace re-arms here, and the
-      // connect watchdog clears with the state change.
+      // connect watchdog clears with the state change. A live
+      // session also clears the fresh-setup-failure count — the
+      // server is creating sessions again.
+      this.freshSetupFailures = 0;
       this.sessionConnectedAt = Date.now();
       this.setState("listening");
     }
@@ -1567,14 +1562,14 @@ export class CallLiveSession {
     for (const part of parts) {
       const textPart = (part as { text?: string }).text;
       if (typeof textPart === "string" && textPart) {
-        // Text-only mode: the model answers in TEXT (no audio) —
-        // its words stream here, part by part, as they are
-        // generated. The deltas are raw token text, so they are
-        // concatenated directly (no added space — the documented
-        // Live API pattern). In audio modes there are no text
-        // parts; if one ever arrived it is ignored (the audio
-        // transcription is the text there). turnComplete below
-        // closes the turn (final = true).
+        // Defensive path only: AUDIO sessions send no text
+        // parts (the text comes from outputTranscription
+        // above). If one ever arrives in a session whose audio
+        // is never played, show it rather than drop it — the
+        // deltas are raw token text, so they are concatenated
+        // directly (no added space — the documented Live API
+        // pattern). turnComplete below closes the turn
+        // (final = true).
         if (!this.speakTranslation) {
           this.translatedTranscript += textPart;
           this.opts.callbacks.onTranslatedText(this.translatedTranscript, false);
@@ -1617,17 +1612,18 @@ export class CallLiveSession {
     }
     if (content?.turnComplete) {
       this.turnCompleteSeen = true;
-      // Text-only mode: the turn's text arrived as modelTurn
-      // text parts with no finished flag — turnComplete IS the
-      // final signal, so close the turn on the caption now
-      // (otherwise the last turn would sit as an unfinished
-      // "…" forever). But ONLY if the turn is not already
-      // final: a stubbed or real turn can also carry an
-      // output transcription marked finished, which closed
-      // the turn already — closing it again would open a
-      // SECOND turn with the same text and no heard line, and
-      // the caption would show the empty-heard copy. Audio
-      // mode never double-closes (this branch is text-only).
+      // Sessions whose audio is never played (Text only):
+      // the turn's text arrived as output transcription with
+      // no finished flag — turnComplete IS the final signal,
+      // so close the turn on the caption now (otherwise the
+      // last turn would sit as an unfinished "…" forever). But
+      // ONLY if the turn is not already final: a stubbed or
+      // real turn can also carry an output transcription
+      // marked finished, which closed the turn already —
+      // closing it again would open a SECOND turn with the
+      // same text and no heard line, and the caption would
+      // show the empty-heard copy. Spoken sessions never
+      // double-close (this branch is text-reading only).
       if (!this.speakTranslation && this.translatedTranscript.trim() && !this.turnTextFinal) {
         this.turnTextFinal = true;
         this.opts.callbacks.onTranslatedText(this.translatedTranscript, true);
@@ -1878,9 +1874,9 @@ export class CallLiveSession {
   private async reconnect(reason: "unexpected-close" | "resumption") {
     if (this.ended) return;
     // A connect is outstanding (Dec 2 outage): its own catch
-    // handles the failure (fallback or rethrow) — a reconnect
-    // started beside it would race the fallback for the same
-    // drop and could fail a session the fallback just revived.
+    // handles the failure (fresh retry or rethrow) — a reconnect
+    // started beside it would race the retry for the same
+    // drop and could fail a session the retry just revived.
     if (this.connectInFlight) return;
     // One loop at a time (Dec 2): a socket drop fires BOTH
     // onerror and onclose, and the stall watchdog / resumption
@@ -1956,7 +1952,7 @@ export class CallLiveSession {
         await new Promise((r) => setTimeout(r, delayMs));
         if (this.ended) return;
       }
-      const tokenResult = await this.opts.fetchToken(this.preferredModality);
+      const tokenResult = await this.opts.fetchToken(Modality.AUDIO);
       if (this.ended) return;
       if (!tokenResult.token) {
         // No API key in the project is permanent, not transient:
@@ -2001,8 +1997,8 @@ export class CallLiveSession {
     // A connect is outstanding (Dec 2 outage): the socket's
     // onclose fires BEFORE the SDK's connect() promise rejects,
     // so this close is part of the connect's own failure — the
-    // connect's catch handles it (TEXT fallback or rethrow).
-    // Starting a reconnect here would race the fallback.
+    // connect's catch handles it (fresh retry or rethrow).
+    // Starting a reconnect here would race it.
     if (this.connectInFlight) return;
     // A reconnect already in flight covers this drop too (see
     // reconnect()) — a second close event for the same drop must
