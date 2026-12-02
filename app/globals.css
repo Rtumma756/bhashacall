@@ -302,7 +302,9 @@ body {
 /* ---- Speaking indicator (Dec 1): a pulsing green ring on the
    speaker's tile in the participants card, obvious at a glance
    on a phone. The ring is an expanding box-shadow (no layout
-   shift); the "Speaking…" badge next to it carries the words. */
+   shift); the "Speaking…" badge next to it carries the words.
+   Group fix: 0.7 s per pulse — the old 1.2 s read as a slow
+   blink next to live speech. */
 @keyframes speakingPulse {
   0% {
     box-shadow: 0 0 0 0 rgba(25, 135, 84, 0.55);
@@ -322,7 +324,7 @@ body {
   height: 12px;
   border-radius: 50%;
   background: #198754;
-  animation: speakingPulse 1.2s ease-out infinite;
+  animation: speakingPulse 0.7s ease-out infinite;
 }
 
 .speaking-dot-idle {

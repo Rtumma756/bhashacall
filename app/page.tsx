@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CallLiveSession, type CallLiveState, type HeldState } from "@/lib/call-live";
+import { CallLiveSession, GROUP_MAX_QUEUE_WAIT_MS, type CallLiveState, type HeldState } from "@/lib/call-live";
 import { CallDiag } from "@/lib/call-diag";
 import {
   LANGS,
@@ -232,6 +232,39 @@ function buildInstruction(fromLang: Lang, toLang: Lang): string {
   );
 }
 
+/** Short peer id for diagnostics + transcript keys (PeerJS ids
+ * are long; the first 8 chars identify a peer within a call). */
+function shortPeerId(id: string): string {
+  return id.slice(0, 8);
+}
+
+/** Per-peer Live retry (Dec 1 group fix): backoff after a failed
+ * session start (rate-limited / unavailable only — a missing key
+ * never retries). */
+const LIVE_RETRY_MAX = 3;
+const LIVE_RETRY_DELAYS_MS = [5000, 15000, 30000];
+/** Per-peer jitter, 0–3 s, stable per peer id: three sessions
+ * failing together used to retry at the same instant and 429
+ * again as one — the jitter spreads the retries so they do not
+ * collide a second time. */
+function liveRetryJitterMs(peerId: string): number {
+  let h = 0;
+  for (let i = 0; i < peerId.length; i++) h = (h * 31 + peerId.charCodeAt(i)) % 3000;
+  return h;
+}
+function liveRetryDelayMs(attempt: number, peerId?: string): number {
+  // Test-only: shorten the backoff so the suite can prove the
+  // retry fires without waiting 5 s.
+  if (typeof window !== "undefined") {
+    const override = (
+      window as unknown as { __BHASHACALL_TEST__?: { liveRetryDelayMs?: number } }
+    ).__BHASHACALL_TEST__?.liveRetryDelayMs;
+    if (typeof override === "number" && override >= 0) return override;
+  }
+  const base = LIVE_RETRY_DELAYS_MS[Math.min(Math.max(attempt - 1, 0), LIVE_RETRY_DELAYS_MS.length - 1)];
+  return base + (peerId ? liveRetryJitterMs(peerId) : 0);
+}
+
 async function fetchLiveToken(): Promise<{ token?: string; error?: string }> {
   // Test-only: force a token error (e.g. "not_configured") so the
   // suite can drive the no-key banner without unsetting the key.
@@ -431,6 +464,18 @@ export default function Home() {
   const [liveFailed, setLiveFailed] = useState<LiveFailureKind | null>(null);
   const [translatedCaption, setTranslatedCaption] = useState("");
   const [heardCaption, setHeardCaption] = useState("");
+  // Per-peer rolling transcript (Dec 1 group fix): one entry per
+  // turn, per peer. The old single caption line let any peer's
+  // turn overwrite another's mid-sentence — in a group call a
+  // translation vanished before it was fully read, and in Text
+  // only (where the text IS the translation) that was the whole
+  // translation lost. Interim chunks update the peer's open turn
+  // in place (smooth stream, no flicker); a final turn stays on
+  // screen while later turns append below it. Capped at 4 turns
+  // (no clutter on a phone); the latest turn is mirrored into
+  // translatedCaption / heardCaption for the 1:1 paths + suite.
+  const [transcriptTurns, setTranscriptTurns] = useState<TranscriptTurn[]>([]);
+  const transcriptTurnsRef = useRef<TranscriptTurn[]>([]);
   const [muted, setMuted] = useState(false);
   // Synchronous copy of the mute state — the mic gate composes
   // mute + floor-hold, and the gate runs outside render.
@@ -571,6 +616,14 @@ export default function Home() {
     /** Failed re-dial attempts for this peer (bounded — a peer
      * that never comes back is dropped, not re-dialed forever). */
     redialAttempts: number;
+    /** Live-session start retries for this peer (Dec 1 group
+     * fix): a failed session (rate-limited / unavailable) is
+     * retried on a backoff instead of leaving that peer
+     * untranslated for the whole call. No-key is never retried. */
+    liveRetries: number;
+    liveRetryTimer: ReturnType<typeof setTimeout> | null;
+    /** The live-started diagnostic for this peer was logged. */
+    liveStartedLogged: boolean;
   };
   /** What the roster card renders: one row per participant. */
   type ParticipantView = {
@@ -583,6 +636,22 @@ export default function Home() {
     isMe: boolean;
     isPrimary: boolean;
   };
+  /** One turn in the rolling transcript: a peer's words + their
+   * translation, updated in place while interim, kept once final.
+   * `final` flips only when the engine marks the turn final — a
+   * later chunk for the same peer starts a NEW entry, never
+   * rewrites a finished one. */
+  type TranscriptTurn = {
+    id: string;
+    peerId: string;
+    fromLang: Lang | null;
+    heard: string;
+    translated: string;
+    final: boolean;
+    at: number;
+  };
+  /** How many turns the transcript card keeps (oldest drops). */
+  const TRANSCRIPT_TURNS_MAX = 4;
   const [mediaDiag, setMediaDiag] = useState<MediaDiag>({
     mic: "—",
     rtpBytes: 0,
@@ -648,7 +717,6 @@ export default function Home() {
   const localSpeakingRef = useRef(false);
   const lastSpeakingSentRef = useRef<boolean | null>(null);
   const lastSpeakingSentAtRef = useRef(0);
-  const speakingSendTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Whether the remote side has spoken at least once since the
   // current floor began — the watchdog (lost-take repair) must
   // not fire before the new holder has even started: after a
@@ -810,32 +878,31 @@ export default function Home() {
     },
     [setFloorState],
   );
-  // Speaking indicator (Dec 1): tell the peer(s) whether I am
-  // speaking, on change with a 150 ms trailing debounce (a
-  // mic-level flicker must not spam the channel) plus a heartbeat
-  // re-send every ~2 s while speaking, so the receiver's 4 s
-  // expiry never clears a long turn mid-speech. Recorded even
-  // when no channel is open (like sendFloor) — the suite reads
+  // Speaking indicator (Dec 1 group fix): tell the peer(s)
+  // whether I am speaking — IMMEDIATELY on change. The old
+  // 150 ms trailing debounce sat on top of the 1 s meter tick,
+  // so the badge lagged a full second behind the voice; the 3 s
+  // peak-hold on the speaking state itself already stops mic
+  // flicker from spamming the channel. A heartbeat re-send every
+  // ~1.5 s while speaking keeps the receiver's 4 s expiry from
+  // clearing a long turn mid-speech. Recorded even when no
+  // channel is open (like sendFloor) — the suite reads
   // lastSpeakingSent to prove the tick DECIDED to signal (the
   // wire itself is untestable in the VM: the data channel never
-  // opens there). Called from the 1 s diagnostics tick, which is
-  // the only clock that already reads my mic level.
+  // opens there). Called from the 150 ms speaking tick, which
+  // is the clock that reads my mic level.
   const maybeSendSpeaking = useCallback((speaking: boolean) => {
     const now = Date.now();
     const changed = lastSpeakingSentRef.current !== speaking;
     const heartbeatDue = speaking && now - lastSpeakingSentAtRef.current > 1500;
     if (!changed && !heartbeatDue) return;
-    if (speakingSendTimerRef.current) clearTimeout(speakingSendTimerRef.current);
-    speakingSendTimerRef.current = setTimeout(() => {
-      speakingSendTimerRef.current = null;
-      if (callStateRef.current !== "connected") return;
-      lastSpeakingSentRef.current = speaking;
-      lastSpeakingSentAtRef.current = Date.now();
-      // Silent diagnostics: my own speaking transitions (change
-      // only — the ~2 s heartbeat re-send is not a new turn).
-      if (changed) diagRef.current?.noteSpeaking("me", speaking);
-      sendToAllDataConnsRef.current({ type: "speaking", speaking, at: Date.now() });
-    }, 150);
+    if (callStateRef.current !== "connected") return;
+    lastSpeakingSentRef.current = speaking;
+    lastSpeakingSentAtRef.current = now;
+    // Silent diagnostics: my own speaking transitions (change
+    // only — the ~1.5 s heartbeat re-send is not a new turn).
+    if (changed) diagRef.current?.noteSpeaking("me", speaking);
+    sendToAllDataConnsRef.current({ type: "speaking", speaking, at: now });
   }, []);
   // Mode sync (user, Nov 30): a switch on either phone applies on
   // both. sendMode is best-effort over the data channel; when the
@@ -864,7 +931,7 @@ export default function Home() {
   // speaking signal. A ref (like applyModeMessageRef) so the data
   // handler, defined before applySpeakingMessage, can call it,
   // and so the test hook always reads the live function.
-  const applySpeakingMessageRef = useRef<(from: string, speaking: boolean) => void>(() => {});
+  const applySpeakingMessageRef = useRef<(from: string, speaking: boolean, at?: number) => void>(() => {});
   // How the media is actually flowing (direct / STUN / TURN relay).
   const [icePair, setIcePair] = useState<IcePairInfo | null>(null);
   // Synchronous copy of the latest pair info: the ICE-failure effect
@@ -1017,11 +1084,6 @@ export default function Home() {
   const floorHolderRef = useRef<string | null>(null);
   const floorTakeQueueRef = useRef<string[]>([]);
   const holderSpeechRunSinceRef = useRef(0);
-  // The heard-caption line names the peer whose turn is on screen
-  // ("They said (Hindi): …") — in a group the latest turn can come
-  // from any peer, so the label rides with the turn, not the
-  // primary's language.
-  const [heardCaptionLang, setHeardCaptionLang] = useState<Lang | null>(null);
   // How many times a data connection has opened in this call.
   // The floor resets on a RE-open only (count > 1): a first open
   // that lands late — the VM's ICE negotiates the channel seconds
@@ -1237,6 +1299,10 @@ export default function Home() {
       mediaIce,
       translatedCaption,
       heardCaption,
+      // Rolling transcript (Dec 1 group fix): the last turns,
+      // per peer — the suite reads these to prove a peer's turn
+      // is never overwritten by another peer's.
+      transcriptTurns,
       muted,
       elapsed,
       error,
@@ -1323,7 +1389,7 @@ export default function Home() {
       localSpeaking,
       lastSpeakingSent: lastSpeakingSentRef.current,
       injectSpeaking: (from: string, speaking: boolean) =>
-        applySpeakingMessageRef.current(from, speaking),
+        applySpeakingMessageRef.current(from, speaking, Date.now()),
       // Group calls (max 4, mesh): who is in the call, my id, the
       // host's id, the floor holder + take queue (Moderated), the
       // roster version, and per-peer media state (flow / stall /
@@ -1345,6 +1411,22 @@ export default function Home() {
         speaking: r.speaking,
         peerSpeaking: r.peerSpeaking,
         liveState: r.liveState,
+        // Group fix (Dec 1): the suite reads these to prove a
+        // failed peer session retried (liveStarted flips true)
+        // and the group queue holds more turns (queuedTurns) at
+        // the group cap (queuedTurnsMax 5, maxQueueWaitMs 5000).
+        liveStarted: r.liveStartedLogged,
+        liveRetries: r.liveRetries,
+        queuedTurns: r.live?.snapshot().queuedTurns ?? 0,
+        queuedTexts: r.live?.snapshot().queuedTexts ?? [],
+        queuedTurnsMax: r.live?.snapshot().queuedTurnsMax ?? 3,
+        maxQueueWaitMs: r.live?.snapshot().maxQueueWaitMs ?? null,
+        // Group 15-minute fix (Dec 1): the staggered resumption
+        // offset for this peer's session (0 / 20 s / 40 s by peer
+        // order) — the suite reads these to prove the timers do
+        // not fire together.
+        resumptionJitterMs: r.live?.snapshot().resumptionJitterMs ?? null,
+        hasResumptionHandle: r.live?.snapshot().hasResumptionHandle ?? false,
       })),
       // Test-only: simulate receiving a roster from the host (the
       // data channel never opens in the VM). Goes through the same
@@ -1774,27 +1856,66 @@ export default function Home() {
    * window.__BHASHACALL_TEST__.silenceMs to shorten the threshold;
    * production default is 10 s.)
    */
+  // Speaking tick (Dec 1 group fix): the speaking indicator runs
+  // on its OWN 150 ms clock, not the 1 s diagnostics tick — the
+  // old 1 Hz sampling was the "slow blink": speech starting
+  // just after a tick showed up a full second later, plus the
+  // 150 ms send debounce on top. At 150 ms the badge follows
+  // the voice within a beat. The 3 s peak-hold still smooths
+  // the off-transition (no flicker), and syncParticipants is
+  // called only when a speaking boolean actually changed, so
+  // the faster clock does not re-render the page 6×/s. The 1 s
+  // tick below keeps the diagnostics / self-heals / kicks — it
+  // no longer owns any speaking state.
+  const lastSpeakingMapRef = useRef<Map<string, boolean>>(new Map());
   useEffect(() => {
     if (screen !== "calling" || callState !== "connected") return;
     lastSoundAtRef.current = 0;
     lastLocalSoundAtRef.current = 0;
+    lastSpeakingMapRef.current = new Map();
     const id = setInterval(() => {
-      const ctx = sharedAudioCtxRef.current;
-      if (ctx) setAudioLocked(ctx.state !== "running");
+      const now = Date.now();
+      let changed = false;
+      const next = new Map<string, boolean>();
+      // My own mic level (0.003 threshold, 3 s peak-hold — the
+      // same reading as the mic "live" token). The test hook
+      // localRmsOverride drives it deterministically in the suite.
+      ensureLocalAnalyser();
+      let localRms = 0;
+      if (localAnalyserRef.current) {
+        const arr = new Float32Array(localAnalyserRef.current.fftSize);
+        localAnalyserRef.current.getFloatTimeDomainData(arr);
+        let sum = 0;
+        for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
+        localRms = Math.sqrt(sum / arr.length);
+      }
+      const rmsOverride = (
+        window as unknown as { __BHASHACALL_TEST__?: { localRmsOverride?: number } }
+      ).__BHASHACALL_TEST__?.localRmsOverride;
+      if (typeof rmsOverride === "number") localRms = rmsOverride;
+      if (localRms > 0.003) lastLocalSoundAtRef.current = now;
+      const speakingNow = now - lastLocalSoundAtRef.current < 3000;
+      next.set("me", speakingNow);
+      if (speakingNow !== localSpeakingRef.current) {
+        localSpeakingRef.current = speakingNow;
+        setLocalSpeaking(speakingNow);
+      }
+      maybeSendSpeaking(speakingNow);
+      // The primary remote meter (the silence-fallback note reads
+      // it) + the same meter per peer (their speaking dot + the
+      // "heard them" latch). The test hook groupFloorSpeech can
+      // drive a peer's speaking state in the suite.
       if (analyserRef.current) {
         const arr = new Float32Array(analyserRef.current.fftSize);
         analyserRef.current.getFloatTimeDomainData(arr);
         let sum = 0;
         for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
         if (Math.sqrt(sum / arr.length) > 0.01) {
-          lastSoundAtRef.current = Date.now();
+          lastSoundAtRef.current = now;
           everHeardSoundRef.current = true;
         }
-        setRemoteSound(Date.now() - lastSoundAtRef.current < 3000);
+        setRemoteSound(now - lastSoundAtRef.current < 3000);
       }
-      // Group: the same meter per peer (their speaking dot + the
-      // "heard them" latch). The test hook groupFloorSpeech can
-      // drive a peer's speaking state in the suite.
       const groupSpeech = (
         window as unknown as {
           __BHASHACALL_TEST__?: {
@@ -1815,12 +1936,40 @@ export default function Home() {
           loud = groupSpeech.peers[rec.id] === true;
         }
         if (loud) {
-          rec.lastSoundAt = Date.now();
+          rec.lastSoundAt = now;
           rec.heardAny = true;
         }
         // 3 s peak-hold, like the primary meter.
-        rec.speaking = Date.now() - rec.lastSoundAt < 3000;
+        rec.speaking = now - rec.lastSoundAt < 3000;
+        next.set(rec.id, rec.speaking);
       }
+      const prev = lastSpeakingMapRef.current;
+      if (next.size !== prev.size) changed = true;
+      else {
+        for (const [k, v] of next) {
+          if (prev.get(k) !== v) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      lastSpeakingMapRef.current = next;
+      if (changed) syncParticipants();
+    }, 150);
+    return () => clearInterval(id);
+    // syncParticipants is intentionally not in the deps: it is a
+    // []-deps stable callback defined below this effect (the 1 s
+    // tick reads it the same way), and listing it here would be a
+    // TDZ use-before-declaration at render time.
+  }, [screen, callState, ensureLocalAnalyser, maybeSendSpeaking]);
+
+  useEffect(() => {
+    if (screen !== "calling" || callState !== "connected") return;
+    lastSoundAtRef.current = 0;
+    lastLocalSoundAtRef.current = 0;
+    const id = setInterval(() => {
+      const ctx = sharedAudioCtxRef.current;
+      if (ctx) setAudioLocked(ctx.state !== "running");
       // Round 10 — media-path diagnostics (one short line) + the
       // two self-heals. Local mic: live (level present) / silent
       // (track live+enabled but no level) / off (no live enabled
@@ -1853,21 +2002,9 @@ export default function Home() {
       // remote meter reads the peer's stream, which is not
       // suppressed the same way). Speech is 0.05+ and digital
       // silence is ~0.000, so 0.003 separates "capturing" from
-      // "capturing nothing" on both.
-      if (localRms > 0.003) lastLocalSoundAtRef.current = Date.now();
-      // Speaking indicator (Dec 1): my own speaking state, same
-      // 0.003 threshold + 3 s peak-hold as the mic "live" token
-      // below. Drives my own tile (via syncParticipants at the
-      // end of this tick) and the debounced data-channel signal
-      // to the peer(s). The mic-gate, the 900 ms pause gate and
-      // the missed-speech fix read their own meters — this only
-      // ADDS a display state + a best-effort signal.
-      const speakingNow = Date.now() - lastLocalSoundAtRef.current < 3000;
-      if (speakingNow !== localSpeakingRef.current) {
-        localSpeakingRef.current = speakingNow;
-        setLocalSpeaking(speakingNow);
-      }
-      maybeSendSpeaking(speakingNow);
+      // "capturing nothing" on both. (The speaking state itself
+      // is owned by the 150 ms speaking tick above — this tick
+      // only reads the level for the diagnostics line.)
       const mic: MediaDiag["mic"] =
         !localTrack || localTrack.readyState !== "live" || !localTrack.enabled
           ? "off"
@@ -2085,11 +2222,24 @@ export default function Home() {
           (window as unknown as { __BHASHACALL_TEST__?: { silenceMs?: number } })
             .__BHASHACALL_TEST__?.silenceMs ?? 10000;
         const since = Date.now() - Math.max(lastSpokeAtRef.current, connectedAtRef.current);
-        if (since > silenceMs) setRawFallback(true);
+        if (since > silenceMs) {
+          setRawFallback(true);
+          // Silent diagnostics: the "translation is quiet" note is
+          // the user-visible face of a stalled pipeline — log when
+          // it fires (once per episode: this block only runs while
+          // the note is off) so the next call's log says whether
+          // translation stalled and for how long, instead of the
+          // user only reporting "no speech".
+          diagRef.current?.noteEngineEvent(
+            "quiet-note",
+            `${Math.round(since / 1000)}s without translation audio`,
+            shortPeerId(primaryPeerIdRef.current ?? ""),
+          );
+        }
       }
     }, 1000);
     return () => clearInterval(id);
-  }, [screen, callState, ensureLocalAnalyser, tryPlayRemoteAudio, kickRemoteAudio, maybeSendSpeaking]);
+  }, [screen, callState, ensureLocalAnalyser, tryPlayRemoteAudio, kickRemoteAudio]);
 
   // Moderated mode — the floor tick, and the REAL mic handover
   // (user, Nov 30). Every 200 ms while the call is connected and
@@ -2501,10 +2651,70 @@ export default function Home() {
   }, []);
   aggregateLiveStateRef.current = aggregateLiveState;
 
+  // Rolling transcript (Dec 1 group fix): update one peer's open
+  // turn in place (interim chunks grow it smoothly — the text
+  // stream never flickers or shrinks), or start a new entry when
+  // the peer's previous turn is final. A turn from another peer
+  // appends its own entry — it never overwrites this one. The
+  // list is capped (oldest drops) and mirrored into the
+  // single-caption states for the 1:1 paths + suite.
+  //
+  // ONLY the translated side closes a turn (translatedFinal).
+  // The heard side always precedes its translation in the same
+  // message, and the heard-final flag arrives first — closing
+  // on it split every turn in two (a heard-only turn, then a
+  // translated-only turn with no heard text), which blanked the
+  // heard caption and broke the per-peer history. A heard-final
+  // with no translation yet just means "still translating".
+  const updateTranscriptTurn = useCallback(
+    (peerId: string, fromLang: Lang | null, patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean }) => {
+      const turns = [...transcriptTurnsRef.current];
+      let idx = -1;
+      for (let i = turns.length - 1; i >= 0; i--) {
+        if (turns[i].peerId === peerId) {
+          idx = i;
+          break;
+        }
+      }
+      const open = idx >= 0 && !turns[idx].final ? turns[idx] : null;
+      if (open) {
+        if (patch.heard !== undefined) open.heard = patch.heard;
+        if (patch.translated !== undefined) open.translated = patch.translated;
+        if (patch.translatedFinal === true) open.final = true;
+      } else {
+        turns.push({
+          id: `${peerId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          peerId,
+          fromLang,
+          heard: patch.heard ?? "",
+          translated: patch.translated ?? "",
+          final: patch.translatedFinal === true,
+          at: Date.now(),
+        });
+        while (turns.length > TRANSCRIPT_TURNS_MAX) turns.shift();
+      }
+      transcriptTurnsRef.current = turns;
+      setTranscriptTurns(turns);
+      // Mirror only the field this patch touched — a heard chunk
+      // arriving before any translated chunk must not blank the
+      // last translation on the legacy caption.
+      const latest = turns[turns.length - 1];
+      if (latest) {
+        if (patch.translated !== undefined) setTranslatedCaption(latest.translated);
+        if (patch.heard !== undefined) setHeardCaption(latest.heard);
+      }
+    },
+    [],
+  );
+
   // End one peer's translation session (their record is cleared;
   // the aggregate state is recomputed from the survivors).
   const endLiveFor = useCallback((peerId: string) => {
     const rec = peersRef.current.get(peerId);
+    if (rec?.liveRetryTimer) {
+      clearTimeout(rec.liveRetryTimer);
+      rec.liveRetryTimer = null;
+    }
     if (rec?.live) {
       rec.live.end("user");
       rec.live = null;
@@ -2592,14 +2802,32 @@ export default function Home() {
       // Moderated floor gate: while I hold the floor, the incoming
       // audio is the waiting side's and never enters the pipeline.
       remoteInputAllowed: !(voiceModeRef.current === "moderated" && floorRef.current === "mine"),
+      // Group lag fix (Dec 1): more queued turns before the
+      // oldest drops (three peers' turns interleave), and a
+      // max wait for a pause in group Translated calls — a
+      // queued voice-over plays after 5 s even without a pause.
+      // 1:1 keeps the old cap of 3 and waits for a pause.
+      queuedTurnsMax: isGroupCall() ? 5 : 3,
+      maxQueueWaitMs:
+        voiceModeRef.current === "translated" && isGroupCall() ? GROUP_MAX_QUEUE_WAIT_MS : null,
+      // Group 15-minute fix (Dec 1): stagger the proactive
+      // resumption timers — 0 / 20 s / 40 s by peer order — so
+      // three sessions' 9-minute timers do not fire together and
+      // 429 the token endpoint at once. 1:1 (one peer) gets 0.
+      resumptionJitterMs: isGroupCall()
+        ? [...peersRef.current.keys()].indexOf(peerId) * 20000
+        : 0,
       // The gesture-created AudioContext — the session reuses it for
       // capture and playback (see unlockAudio). Never let the session
       // create a second context later: on iOS it would stay suspended
       // and the call would be silent while the pill says live.
       audioCtx: sharedAudioCtxRef.current ?? undefined,
       // Silent diagnostics: pipeline events the page cannot see
-      // (queue/buffer drops, stale flush, reconnect, live failure).
-      onDiagEvent: (kind, detail) => diagRef.current?.noteEngineEvent(kind, detail),
+      // (queue/buffer drops, stale flush, reconnect, live failure)
+      // — attributed to this peer, so a group call's log can say
+      // WHICH peer's pipeline dropped something.
+      onDiagEvent: (kind, detail) =>
+        diagRef.current?.noteEngineEvent(kind, detail, shortPeerId(peerId)),
       callbacks: {
         onState: (s) => {
           // Moderated handover signal: a turn's voice-over just
@@ -2611,6 +2839,17 @@ export default function Home() {
           const prev = rec.prevLiveState;
           rec.prevLiveState = s;
           rec.liveState = s;
+          // Group fix (Dec 1): the session is ALIVE — log it per
+          // peer (a peer with no live-started event is the
+          // "translation never happened" signature) and clear the
+          // retry counter, so a later failure retries fresh.
+          if (s === "listening") {
+            rec.liveRetries = 0;
+            if (!rec.liveStartedLogged) {
+              rec.liveStartedLogged = true;
+              diagRef.current?.noteSessionStart(shortPeerId(peerId), from, to);
+            }
+          }
           if (prev === "speaking" && s === "listening") {
             // Group: only the floor HOLDER's session draining is a
             // completed turn (another peer's drain is not their
@@ -2649,8 +2888,10 @@ export default function Home() {
           // real words land.
           if (text.trim() && fromLang && !textMatchesSupportedScripts(text)) return;
           // Silent diagnostics: final heard turns only (interim
-          // updates are cumulative repeats of the same turn).
-          diagRef.current?.noteHeard(text, isFinal === true);
+          // updates are cumulative repeats of the same turn) —
+          // attributed to this peer, so a group call's log can
+          // pair each heard turn with its own translation.
+          diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId));
           if (text.trim()) {
             setHeardAny(true);
             // A turn is in flight — the Moderated watchdog must not
@@ -2658,10 +2899,12 @@ export default function Home() {
             rec.lastTurnActivityAt = Date.now();
             if (isPrimary) lastTurnActivityAtRef.current = Date.now();
           }
-          // In a group the latest turn can come from any peer —
-          // the caption names whose words they are.
-          setHeardCaptionLang(fromLang);
-          setHeardCaption(text);
+          // Rolling transcript (Dec 1 group fix): this peer's
+          // turn grows in place — another peer's turn appends
+          // its own entry instead of overwriting this one, so a
+          // translation is never wiped mid-sentence. The latest
+          // turn is mirrored into the legacy caption states.
+          updateTranscriptTurn(peerId, fromLang, { heard: text, heardFinal: isFinal === true });
         },
         onTranslatedText: (text, isFinal) => {
           if (text.trim()) {
@@ -2677,17 +2920,43 @@ export default function Home() {
           // Silent diagnostics: the translated-final timestamp is
           // the start of the voice-over delay measurement.
           if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
-          diagRef.current?.noteTranslated(text, isFinal === true);
-          setTranslatedCaption(text);
+          diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
+          updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
         },
         onFailure: (kind) => {
+          // The ended session must be cleared from the record —
+          // maybeStartTranslatorFor refuses to start while
+          // rec.live is set (the round-12 Bug-5 retry-button
+          // trap), and the retry below re-enters it.
+          rec.live = null;
           rec.liveState = "ended";
+          if (isPrimary) liveRef.current = null;
           // The failure card is primary-scoped (as in 1:1): a
           // non-primary session failing just ends that pipeline —
           // the other peers' translations keep going.
           if (isPrimary) {
             setLiveFailed(kind);
             setLiveState("ended");
+          }
+          // Group fix (Dec 1): a failed session used to stay dead
+          // for the whole call — one rate-limited token fetch at
+          // call start silenced that peer's translation with no
+          // retry and (non-primary) no banner at all. Retry
+          // rate-limited / unavailable failures on a backoff
+          // (max 3 attempts); no-key never retries (the key is
+          // missing, so a retry cannot help).
+          if (
+            (kind === "rate-limited" || kind === "unavailable") &&
+            rec.liveRetries < LIVE_RETRY_MAX
+          ) {
+            rec.liveRetries++;
+            const delay = liveRetryDelayMs(rec.liveRetries, peerId);
+            diagRef.current?.noteSessionRetry(shortPeerId(peerId), rec.liveRetries, kind);
+            if (rec.liveRetryTimer) clearTimeout(rec.liveRetryTimer);
+            rec.liveRetryTimer = setTimeout(() => {
+              rec.liveRetryTimer = null;
+              maybeStartTranslatorFor(peerId);
+            }, delay);
           }
           aggregateLiveStateRef.current();
         },
@@ -2733,7 +3002,7 @@ export default function Home() {
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, [localSpeechActive]);
+  }, [localSpeechActive, updateTranscriptTurn]);
 
   const maybeStartTranslator = useCallback(() => {
     const pid = primaryPeerIdRef.current;
@@ -2749,6 +3018,14 @@ export default function Home() {
     const pid = primaryPeerIdRef.current;
     if (pid) {
       const rec = peersRef.current.get(pid);
+      if (rec?.liveRetryTimer) {
+        clearTimeout(rec.liveRetryTimer);
+        rec.liveRetryTimer = null;
+      }
+      // A manual retry re-arms the auto-retry budget — the new
+      // session gets its own 3 attempts instead of inheriting
+      // the exhausted one from the failed session.
+      if (rec) rec.liveRetries = 0;
       if (rec?.live) {
         rec.live.end("user");
         rec.live = null;
@@ -2835,6 +3112,9 @@ export default function Home() {
         lastTurnCompletedAt: 0,
         byeReceived: false,
         redialAttempts: 0,
+        liveRetries: 0,
+        liveRetryTimer: null,
+        liveStartedLogged: false,
       };
       peersRef.current.set(id, rec);
     } else if (lang && !rec.lang) {
@@ -2916,13 +3196,18 @@ export default function Home() {
   // primary source, and the signal expires 4 s after the last
   // refresh, so a lost "false" can never stick the badge on.
   // Unknown peer id (a stale message after they left) is ignored.
-  const applySpeakingMessage = useCallback((from: string, speaking: boolean) => {
+  const applySpeakingMessage = useCallback((from: string, speaking: boolean, at?: number) => {
     const rec = peersRef.current.get(from);
     if (!rec) return;
     rec.peerSpeaking = speaking;
     rec.peerSpeakingAt = Date.now();
-    // Silent diagnostics: the peer's speaking transitions.
-    diagRef.current?.noteSpeaking(from, speaking);
+    // Silent diagnostics: the peer's speaking transitions, with
+    // the receiver-measured signal latency (sender's `at` to
+    // arrival) — the indicator-lag evidence for the next real
+    // call. A missing `at` (old clients, test hook) logs no
+    // latency rather than a bogus one.
+    const latencyMs = typeof at === "number" && at > 0 ? Date.now() - at : undefined;
+    diagRef.current?.noteSpeaking(from, speaking, latencyMs);
     syncParticipants();
   }, [syncParticipants]);
   applySpeakingMessageRef.current = applySpeakingMessage;
@@ -4433,7 +4718,7 @@ export default function Home() {
           // level, OR'd with the local RMS meter on their stream
           // (see applySpeakingMessage — the signal expires, so a
           // lost "false" can never stick the badge on).
-          applySpeakingMessageRef.current(id, data.speaking);
+          applySpeakingMessageRef.current(id, data.speaking, data.at);
         }
       });
       conn.on("close", () => {
@@ -4539,7 +4824,6 @@ export default function Home() {
     holderSpeechRunSinceRef.current = 0;
     fullRef.current = false;
     fullRejectedRef.current.clear();
-    setHeardCaptionLang(null);
     if (dataConnRef.current) {
       try {
         dataConnRef.current.close();
@@ -4662,6 +4946,10 @@ export default function Home() {
     setMuted(false);
     setTranslatedCaption("");
     setHeardCaption("");
+    // Group fix (Dec 1): the rolling transcript dies with the
+    // call too — stale turns from the last call must never greet
+    // the next one.
+    setTranscriptTurns([]);
     // Moderated mode: the floor dies with the call.
     floorRef.current = "open";
     setFloor("open");
@@ -5571,6 +5859,7 @@ export default function Home() {
         endLive();
         setTranslatedCaption("");
         setHeardCaption("");
+        setTranscriptTurns([]);
         rawFallbackRef.current = false;
         setRawFallback(false);
       } else {
@@ -5580,12 +5869,37 @@ export default function Home() {
           rec.live?.setSpeakTranslation(mode !== "text");
         }
         liveRef.current?.setSpeakTranslation(mode !== "text");
+        // Group lag fix (Dec 1): a queued voice-over waits at
+        // most 5 s for a pause in group Translated calls (a full
+        // pause is rare with three peers talking), and the queue
+        // holds 5 turns before dropping the oldest. 1:1 and the
+        // other modes keep the old wait-for-a-pause + cap of 3.
+        const group = isGroupCall();
+        for (const rec of peersRef.current.values()) {
+          rec.live?.setQueuedTurnsMax(group ? 5 : 3);
+          rec.live?.setMaxQueueWaitMs(
+            mode === "translated" && group ? GROUP_MAX_QUEUE_WAIT_MS : null,
+          );
+        }
         // Leaving Call only for a translation mode: (re)start the
         // sessions. A no-op until the remote stream / peer language
         // is in — the onRemoteStream / hello paths start them then.
+        // Group "free tier busy" fix (Dec 1): start the peers'
+        // sessions 800 ms apart instead of all at once — three
+        // simultaneous token fetches 429'd the free tier at call
+        // start and showed the busy card. 1:1 starts immediately.
         if (prev === "call") {
-          for (const id of peersRef.current.keys()) maybeStartTranslatorFor(id);
-          maybeStartTranslator();
+          const ids = [...peersRef.current.keys()];
+          ids.forEach((id, i) => {
+            if (i === 0) maybeStartTranslatorFor(id);
+            else setTimeout(() => maybeStartTranslatorFor(id), i * 800);
+          });
+          // The primary rides its staggered slot above when
+          // connected; the wrapper only matters if it is not in
+          // the loop (otherwise it would start the primary at
+          // once and defeat the stagger). A second start for an
+          // already-live peer is a no-op in any case.
+          if (!ids.includes(primaryPeerIdRef.current ?? "")) maybeStartTranslator();
         }
       }
       if (mode === "translated" || mode === "moderated") {
@@ -6510,13 +6824,41 @@ export default function Home() {
             <div className="card mb-3" style={{ minHeight: 180 }}>
               <div className="card-body">
                 <div className="text-muted small mb-1">Translation — in {LANG_NAME[myLang]}</div>
-                <p className="fs-4 mb-2" data-testid="translated-caption" style={{ minHeight: 60 }}>
-                  {translatedCaption || (audioConnected && mediaFlowing ? "Listening…" : "Waiting for audio…")}
-                </p>
-                {heardCaption && (
-                  <p className="text-muted small mb-0" data-testid="heard-caption">
-                    They said ({(heardCaptionLang ?? peerLang) ? LANG_NAME[(heardCaptionLang ?? peerLang) as Lang] : ""}): {heardCaption}
+                {transcriptTurns.length === 0 ? (
+                  <p className="fs-4 mb-2" data-testid="translated-caption" style={{ minHeight: 60 }}>
+                    {translatedCaption || (audioConnected && mediaFlowing ? "Listening…" : "Waiting for audio…")}
                   </p>
+                ) : (
+                  transcriptTurns.map((t, i) => {
+                    const isLatest = i === transcriptTurns.length - 1;
+                    const p = participants.find((q) => q.id === t.peerId);
+                    const guests = participants.filter((q) => !q.isMe && !q.isHost);
+                    const label = p?.isMe
+                      ? "You"
+                      : p?.isHost
+                        ? "Host"
+                        : p
+                          ? `Guest ${guests.findIndex((q) => q.id === p.id) + 1}`
+                          : t.fromLang
+                            ? LANG_NAME[t.fromLang]
+                            : "Peer";
+                    return (
+                      <div key={t.id} data-testid="translation-turn" className={isLatest ? "" : "opacity-75"}>
+                        {t.heard && (
+                          <p className="text-muted small mb-0" data-testid={isLatest ? "heard-caption" : undefined}>
+                            {label} said ({t.fromLang ? LANG_NAME[t.fromLang] : ""}): {t.heard}
+                          </p>
+                        )}
+                        <p
+                          className="fs-4 mb-2"
+                          style={isLatest ? { minHeight: 60 } : undefined}
+                          data-testid={isLatest ? "translated-caption" : undefined}
+                        >
+                          {t.translated || "…"}
+                        </p>
+                      </div>
+                    );
+                  })
                 )}
               </div>
             </div>

@@ -46,6 +46,10 @@ export interface DiagLine {
   at: number;
   kind: "heard" | "translated";
   text: string;
+  /** Which peer's turn (short id) — group calls mix turns from
+   * several peers; without this a missed translation cannot be
+   * blamed on a peer. Undefined in 1:1 (single peer). */
+  peer?: string;
 }
 
 export type DiagEventKind =
@@ -57,7 +61,12 @@ export type DiagEventKind =
   | "buffer-drop"
   | "stale-flush"
   | "reconnect"
+  | "resumption-retry"
+  | "resumption-ok"
+  | "quiet-note"
   | "live-failed"
+  | "live-started"
+  | "live-retry"
   | "mode"
   | "translation-lag"
   | "turn-missed";
@@ -67,6 +76,19 @@ export interface DiagEvent {
   at: number;
   kind: DiagEventKind;
   detail?: string;
+  /** Which peer this event belongs to (short id), when it has one. */
+  peer?: string;
+}
+
+/** Per-peer translation accounting (group calls): a peer whose
+ * session never started, or whose heard turns never translate,
+ * is visible here instead of hiding in the global counts. */
+export interface DiagPeerStats {
+  heard: number;
+  translated: number;
+  /** Live sessions started for this peer. */
+  started: number;
+  failures: string[];
 }
 
 export interface DiagSummary {
@@ -79,9 +101,9 @@ export interface DiagSummary {
   translationLags: number;
   /** Voice-over turns dropped from the FIFO queue (cap 3). */
   queueDrops: number;
-  /** Remote-audio chunks dropped from the gated input buffer (cap 15 s). */
+  /** Remote-audio chunks dropped from the gated input buffer (cap 30 s). */
   bufferDrops: number;
-  /** Turns flushed by the 24 s stale-turn escape hatch. */
+  /** Turns flushed by the 12 s stale-turn escape hatch. */
   staleFlushes: number;
   /** Times the peer talked over a spoken translation. */
   interrupts: number;
@@ -89,12 +111,27 @@ export interface DiagSummary {
   voiceOverHolds: number;
   /** Live session reconnects (unexpected drop / resumption). */
   reconnects: number;
+  /** Proactive resumptions that reconnected (9-minute timer / goAway). */
+  resumptions: number;
+  /** Resumption reconnect attempts retried inside the engine. */
+  resumptionRetries: number;
+  /** Times the "translation is quiet right now" note fired. */
+  quietNotes: number;
   /** Live failures, e.g. "no-key", "rate-limited", "unavailable". */
   failures: string[];
   /** Speaking transitions (local + per peer), count only. */
   speakingEvents: number;
   /** Voice-over delay, translated-final -> speaking, in ms. */
   voiceOverDelaysMs: number[];
+  /** Receiver-measured speaking-signal latency (sender's `at` to
+   * arrival), in ms — the indicator-lag evidence. */
+  speakingLatenciesMs: number[];
+  /** Per-peer Live session retries after a failed start. */
+  retries: number;
+  /** Per-peer accounting: heard/translated turns, sessions
+   * started, failures. A peer with started 0 or heard > 0 and
+   * translated 0 is the "translation never happened" signature. */
+  peerStats: Record<string, DiagPeerStats>;
   /** Lines/events dropped by the per-call caps (0 = complete log). */
   truncatedLines: number;
   truncatedEvents: number;
@@ -131,6 +168,9 @@ export type DiagEngineEventKind =
   | "buffer-drop"
   | "stale-flush"
   | "reconnect"
+  | "resumption-retry"
+  | "resumption-ok"
+  | "quiet-note"
   | "live-failed";
 
 function emptySummary(): DiagSummary {
@@ -146,9 +186,15 @@ function emptySummary(): DiagSummary {
     interrupts: 0,
     voiceOverHolds: 0,
     reconnects: 0,
+    resumptions: 0,
+    resumptionRetries: 0,
+    quietNotes: 0,
     failures: [],
     speakingEvents: 0,
     voiceOverDelaysMs: [],
+    speakingLatenciesMs: [],
+    retries: 0,
+    peerStats: {},
     truncatedLines: 0,
     truncatedEvents: 0,
   };
@@ -166,8 +212,10 @@ function safeJsonParse(raw: string | null): unknown {
 export class CallDiag {
   private log: DiagCallLog | null = null;
   private startedAtWall = 0;
-  /** Heard-final turns still awaiting their translation (pairing). */
-  private pendingHeard: { text: string; at: number }[] = [];
+  /** Heard-final turns still awaiting their translation (pairing),
+   * per peer — a translated turn pairs with the oldest pending
+   * heard turn from the SAME peer, never another peer's. */
+  private pendingHeard: { text: string; at: number; peer?: string }[] = [];
   /** Last speaking state per source ("me" / peer id) — transitions only. */
   private lastSpeaking = new Map<string, boolean>();
   private finalized = false;
@@ -223,20 +271,20 @@ export class CallDiag {
     return this.log ? Date.now() - this.startedAtWall : 0;
   }
 
-  private addEvent(kind: DiagEventKind, detail?: string): void {
+  private addEvent(kind: DiagEventKind, detail?: string, peer?: string): void {
     if (!this.log) return;
     try {
       if (this.log.events.length >= DIAG_MAX_EVENTS) {
         this.log.summary.truncatedEvents++;
         return;
       }
-      this.log.events.push({ at: this.at(), kind, detail });
+      this.log.events.push({ at: this.at(), kind, detail, peer });
     } catch {
       /* capture only — never break the call */
     }
   }
 
-  private addLine(kind: "heard" | "translated", text: string): void {
+  private addLine(kind: "heard" | "translated", text: string, peer?: string): void {
     if (!this.log) return;
     try {
       const clean = (text ?? "").trim().slice(0, DIAG_MAX_LINE_CHARS);
@@ -245,10 +293,18 @@ export class CallDiag {
         this.log.summary.truncatedLines++;
         return;
       }
-      this.log.lines.push({ at: this.at(), kind, text: clean });
+      this.log.lines.push({ at: this.at(), kind, text: clean, peer });
     } catch {
       /* capture only — never break the call */
     }
+  }
+
+  /** Per-peer stats bucket (created on first use). */
+  private peerStats(peer?: string): DiagPeerStats | null {
+    if (!this.log || !peer) return null;
+    const stats = this.log.summary.peerStats;
+    if (!stats[peer]) stats[peer] = { heard: 0, translated: 0, started: 0, failures: [] };
+    return stats[peer];
   }
 
   /** Update meta that arrives after the call starts (peer language). */
@@ -275,38 +331,51 @@ export class CallDiag {
   }
 
   /** One Live callback turn. Only FINAL text is stored — interim
-   * updates are cumulative repeats of the same turn, not new words. */
-  noteHeard(text: string, isFinal: boolean): void {
+   * updates are cumulative repeats of the same turn, not new words.
+   * Per-peer: a heard turn pairs with a translated turn from the
+   * SAME peer only. */
+  noteHeard(text: string, isFinal: boolean, peer?: string): void {
     if (!this.log || !isFinal) return;
     try {
       const clean = (text ?? "").trim();
       if (!clean) return;
-      if (this.pendingHeard.length > 0) {
-        // An earlier heard turn is still untranslated when this
-        // one lands — flag it live (the translation is lagging
-        // behind the conversation); the missed verdict comes at
-        // finalize, when pairing is complete.
+      const stats = this.peerStats(peer);
+      if (stats) stats.heard++;
+      const samePeerPending = this.pendingHeard.some((p) => p.peer === peer);
+      if (samePeerPending) {
+        // An earlier heard turn from THIS peer is still
+        // untranslated when this one lands — flag it live (the
+        // translation is lagging behind the conversation); the
+        // missed verdict comes at finalize, when pairing is
+        // complete.
         this.log.summary.translationLags++;
-        this.addEvent("translation-lag", this.pendingHeard[0].text.slice(0, 120));
+        const first = this.pendingHeard.find((p) => p.peer === peer);
+        this.addEvent("translation-lag", first?.text.slice(0, 120), peer);
       }
       this.log.summary.turnsHeard++;
-      this.pendingHeard.push({ text: clean, at: this.at() });
-      this.addLine("heard", clean);
+      this.pendingHeard.push({ text: clean, at: this.at(), peer });
+      this.addLine("heard", clean, peer);
       this.persist();
     } catch {
       /* ignore */
     }
   }
 
-  noteTranslated(text: string, isFinal: boolean): void {
+  noteTranslated(text: string, isFinal: boolean, peer?: string): void {
     if (!this.log || !isFinal) return;
     try {
       const clean = (text ?? "").trim();
       if (!clean) return;
+      const stats = this.peerStats(peer);
+      if (stats) stats.translated++;
       this.log.summary.turnsTranslated++;
-      // Pair with the oldest heard turn still waiting.
-      this.pendingHeard.shift();
-      this.addLine("translated", clean);
+      // Pair with the oldest heard turn still waiting FROM THE
+      // SAME PEER — never another peer's turn (group calls mix
+      // turns; the old global pairing blamed the wrong peer).
+      const idx = this.pendingHeard.findIndex((p) => p.peer === peer);
+      if (idx >= 0) this.pendingHeard.splice(idx, 1);
+      else this.pendingHeard.shift();
+      this.addLine("translated", clean, peer);
       this.persist();
       // Realtime triage: a completed turn goes to the endpoint now,
       // so Muse sees each turn as it happens, not only at call end.
@@ -315,12 +384,43 @@ export class CallDiag {
         callId: this.log.callId,
         seq: ++this.seq,
         at: this.startedAtWall + this.at(),
-        heard: this.log.lines.filter((l) => l.kind === "heard").slice(-1)[0]?.text ?? null,
+        peer: peer ?? null,
+        heard: this.log.lines.filter((l) => l.kind === "heard" && l.peer === peer).slice(-1)[0]?.text
+          ?? this.log.lines.filter((l) => l.kind === "heard").slice(-1)[0]?.text ?? null,
         translated: clean,
         turnsHeard: this.log.summary.turnsHeard,
         turnsTranslated: this.log.summary.turnsTranslated,
         turnsPlayed: this.log.summary.turnsPlayed,
       });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** A peer's Live session reached listening — the pipeline for
+   * that peer is alive. A peer with no live-started event is the
+   * "translation never happened" signature. */
+  noteSessionStart(peer: string, from: string, to: string): void {
+    if (!this.log) return;
+    try {
+      const stats = this.peerStats(peer);
+      if (stats) stats.started++;
+      this.addEvent("live-started", `${from}->${to}`, peer);
+      this.persist();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** A failed per-peer session is being retried (page-level retry —
+   * the engine's fail() is terminal). */
+  noteSessionRetry(peer: string, attempt: number, kind: string): void {
+    if (!this.log) return;
+    try {
+      this.log.summary.retries++;
+      this.addEvent("live-retry", `attempt ${attempt} after ${kind}`, peer);
+      this.postEvent("live-retry", `attempt ${attempt} after ${kind}`, peer);
+      this.persist();
     } catch {
       /* ignore */
     }
@@ -368,22 +468,28 @@ export class CallDiag {
     }
   }
 
-  /** Speaking transitions only (the page already debounces). */
-  noteSpeaking(from: string, speaking: boolean): void {
+  /** Speaking transitions only (the page already debounces).
+   * latencyMs is the receiver-measured signal latency (sender's
+   * `at` to arrival) — the indicator-lag evidence. */
+  noteSpeaking(from: string, speaking: boolean, latencyMs?: number): void {
     if (!this.log) return;
     try {
       if (this.lastSpeaking.get(from) === speaking) return;
       this.lastSpeaking.set(from, speaking);
       this.log.summary.speakingEvents++;
-      this.addEvent("speaking", `${from}:${speaking ? "start" : "stop"}`);
+      if (typeof latencyMs === "number" && latencyMs >= 0 && latencyMs < 60_000) {
+        this.log.summary.speakingLatenciesMs.push(Math.round(latencyMs));
+      }
+      this.addEvent("speaking", `${from}:${speaking ? "start" : "stop"}${typeof latencyMs === "number" ? ` ${Math.round(latencyMs)}ms` : ""}`, from === "me" ? undefined : from);
     } catch {
       /* ignore */
     }
   }
 
   /** Pipeline events from the Live engine (queue/buffer drops,
-   * stale flush, reconnect, live failure). */
-  noteEngineEvent(kind: DiagEngineEventKind, detail?: string): void {
+   * stale flush, reconnect, live failure). peer attributes the
+   * event to the session it came from. */
+  noteEngineEvent(kind: DiagEngineEventKind, detail?: string, peer?: string): void {
     if (!this.log) return;
     try {
       const s = this.log.summary;
@@ -391,9 +497,16 @@ export class CallDiag {
       if (kind === "buffer-drop") s.bufferDrops++;
       if (kind === "stale-flush") s.staleFlushes++;
       if (kind === "reconnect") s.reconnects++;
-      if (kind === "live-failed" && detail) s.failures.push(detail);
-      this.addEvent(kind, detail);
-      this.postEvent(kind, detail);
+      if (kind === "resumption-ok") s.resumptions++;
+      if (kind === "resumption-retry") s.resumptionRetries++;
+      if (kind === "quiet-note") s.quietNotes++;
+      if (kind === "live-failed" && detail) {
+        s.failures.push(detail);
+        const stats = this.peerStats(peer);
+        if (stats) stats.failures.push(detail);
+      }
+      this.addEvent(kind, detail, peer);
+      this.postEvent(kind, detail, peer);
       this.persist();
     } catch {
       /* ignore */
@@ -427,7 +540,7 @@ export class CallDiag {
       // Heard turns still waiting for a translation are missed.
       for (const p of this.pendingHeard) {
         log.summary.turnsMissed++;
-        this.addEvent("turn-missed", p.text.slice(0, 120));
+        this.addEvent("turn-missed", p.text.slice(0, 120), p.peer);
       }
       this.pendingHeard = [];
       this.persist();
@@ -492,7 +605,7 @@ export class CallDiag {
     }
   }
 
-  private postEvent(kind: string, detail?: string): void {
+  private postEvent(kind: string, detail?: string, peer?: string): void {
     if (!this.log) return;
     try {
       this.post({
@@ -502,6 +615,7 @@ export class CallDiag {
         at: Date.now(),
         event: kind,
         detail: detail ?? null,
+        peer: peer ?? null,
       });
     } catch {
       /* ignore */

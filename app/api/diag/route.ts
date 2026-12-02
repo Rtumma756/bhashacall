@@ -115,6 +115,7 @@ export async function POST(req: Request): Promise<NextResponse> {
           kind: "turn",
           seq: asNum(data.seq),
           at: asNum(data.at),
+          peer: asStr(data.peer, 40),
           heard: asStr(data.heard),
           translated: asStr(data.translated),
           turnsHeard: asNum(data.turnsHeard),
@@ -134,6 +135,7 @@ export async function POST(req: Request): Promise<NextResponse> {
           at: asNum(data.at),
           event: asStr(data.event, 40),
           detail: asStr(data.detail, 200),
+          peer: asStr(data.peer, 40),
         }),
       );
       return NextResponse.json({ ok: true });
@@ -174,6 +176,11 @@ export async function POST(req: Request): Promise<NextResponse> {
             voiceOverDelaysMs: Array.isArray(summary.voiceOverDelaysMs)
               ? (summary.voiceOverDelaysMs as unknown[]).filter((n) => typeof n === "number").slice(0, 100)
               : [],
+            speakingLatenciesMs: Array.isArray(summary.speakingLatenciesMs)
+              ? (summary.speakingLatenciesMs as unknown[]).filter((n) => typeof n === "number").slice(0, 100)
+              : [],
+            retries: asNum(summary.retries),
+            peerStats: isPlainObject(summary.peerStats) ? summary.peerStats : {},
           },
         }),
       );
@@ -185,6 +192,7 @@ export async function POST(req: Request): Promise<NextResponse> {
           JSON.stringify({
             at: asNum(line.at),
             kind: asStr(line.kind, 12),
+            peer: asStr(line.peer, 40),
             text: asStr(line.text),
           }),
         );
@@ -199,6 +207,7 @@ export async function POST(req: Request): Promise<NextResponse> {
             kind: "event",
             event: asStr(ev.kind, 40),
             detail: asStr(ev.detail, 200),
+            peer: asStr(ev.peer, 40),
           }),
         );
       }

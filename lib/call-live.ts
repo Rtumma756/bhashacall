@@ -67,8 +67,20 @@ export const PENDING_AUDIO_FLUSH_MS = 8000;
  * total (the 8 s flush re-arms while the text is incomplete) — a
  * stale-turn escape hatch so audio is never held forever if the
  * server never marks the text final. In the normal case the turn
- * speaks as soon as its text is final AND turnComplete arrives. */
-export const PENDING_AUDIO_MAX_HOLD_MS = 24000;
+ * speaks as soon as its text is final AND turnComplete arrives.
+ * 12 s (was 24 s): a stuck turn's voice was arriving a full
+ * conversation later in group calls — the text is already on
+ * screen by then, so holding its voice longer only adds lag. */
+export const PENDING_AUDIO_MAX_HOLD_MS = 12000;
+/** A queued voice-over waits at most this long for a pause before
+ * it plays anyway (Translated-only group calls, Dec 1): in a
+ * 4-person call a 900 ms all-quiet pause is rare, so turns sat
+ * queued for many seconds and then read as lag. The raw voice is
+ * muted in Translated mode, so playing over the peer's next
+ * sentence costs nothing the listener hears — the peer's ongoing
+ * speech is buffered by the input gate and translated next. Null
+ * (default, 1:1) keeps the old wait-for-a-pause behaviour. */
+export const GROUP_MAX_QUEUE_WAIT_MS = 5000;
 /** A silence gap this long in the remote audio counts as a natural
  * pause — only then does a queued translation start speaking. */
 export const PAUSE_GATE_MS = 900;
@@ -86,17 +98,24 @@ export const INTERRUPT_RMS_THRESHOLD = 0.08;
 /** Loud remote speech must sustain this long before it interrupts
  * a spoken translation (a cough or a blip must not cut it off). */
 export const INTERRUPT_SUSTAIN_MS = 150;
-/** Cap on remote audio held while the input gate is closed (15 s
- * at 16 kHz). A voice-over rarely runs longer; past the cap the
+/** Cap on remote audio held while the input gate is closed (30 s
+ * at 16 kHz — was 15 s). The gate is closed only while a
+ * voice-over actually plays (see inputSendAllowed), so the buffer
+ * normally holds a couple of seconds; the cap is a safety net for
+ * back-to-back voice-overs in a group call. Past the cap the
  * OLDEST held audio is dropped — its turn would be stale by the
- * time it played anyway. */
-export const INPUT_BUFFER_MAX_MS = 15000;
+ * time it played anyway. Raised Dec 1: a long speech whose turns
+ * queue back-to-back overflowed 15 s and lost its middle. */
+export const INPUT_BUFFER_MAX_MS = 30000;
 /** A held piece below this RMS is almost certainly the voice-over
  * echoing back through the peer's mic across the room (two phones
  * on one table), not the peer speaking into their mic — it is
  * dropped on flush so the model never re-translates its own
- * voice. Real close-mic speech is well above this. */
-export const INPUT_BUFFER_FLUSH_RMS = 0.05;
+ * voice. 0.02 (was 0.05): real close-mic speech is well above
+ * this, but a quiet speaker's words read 0.02–0.05 and were
+ * dropped as "echo" — a soft-spoken peer's sentences vanished
+ * from the translation. True silence is still dropped. */
+export const INPUT_BUFFER_FLUSH_RMS = 0.02;
 /** Held audio is flushed in ~100 ms pieces. */
 export const INPUT_BUFFER_FLUSH_CHUNK = 1600;
 /** Most voice-overs that ever queue while the peer talks: past
@@ -129,6 +148,13 @@ export interface HeldState {
 /** A resumption held back because the model was speaking reconnects
  * no later than this after it fell due (server session cap). */
 export const RESUMPTION_GRACE_MS = 60_000;
+/** A failed proactive-resumption reconnect retries this many times
+ * (backoff below) before the session fails: in a group call the
+ * 9-minute timers of three sessions fire together, so the first
+ * token fetch can 429 — retrying inside the engine keeps the
+ * session alive instead of ending it and spending the page's
+ * retry budget on the same collision. */
+export const RESUMPTION_RETRY_DELAYS_MS = [5000, 15000];
 /** Token fetch + Live connect must reach "listening" within this —
  * otherwise the session fails loudly instead of hanging on
  * "Starting translation…" forever with no sound. */
@@ -192,8 +218,20 @@ interface TestHook {
   connect?: LiveTransport["connect"];
   /** Proactive-resumption override (tests only) — defaults to LIVE_MAX_SESSION_MS. */
   maxSessionMs?: number;
+  /**
+   * Stagger for the proactive-resumption timer, in ms (group
+   * calls, Dec 1): the page gives each peer's session a different
+   * offset (0 / 20 s / 40 s by peer order) so three sessions'
+   * 9-minute timers do not fire together and 429 the token
+   * endpoint at once — the collision that showed "free tier busy"
+   * and, when the resumption failed, let the session run into
+   * the server's 15-minute cap and die. Added to maxSessionMs;
+   * 0 keeps the 1:1 timing. */
+  resumptionJitterMs?: number;
   /** Connect-timeout override (tests only) — defaults to LIVE_CONNECT_TIMEOUT_MS. */
   connectTimeoutMs?: number;
+  /** Resumption-retry backoff override (tests only) — defaults to RESUMPTION_RETRY_DELAYS_MS. */
+  resumptionRetryDelayMs?: number;
 }
 
 function getTestHook(): TestHook | null {
@@ -293,6 +331,16 @@ export interface CallLiveOptions {
   /** Proactive-resumption override (tests only) — defaults to LIVE_MAX_SESSION_MS. */
   maxSessionMs?: number;
   /**
+   * Stagger for the proactive-resumption timer, in ms (group
+   * calls, Dec 1): the page gives each peer's session a different
+   * offset (0 / 20 s / 40 s by peer order) so three sessions'
+   * 9-minute timers do not fire together and 429 the token
+   * endpoint at once — the collision that showed "free tier busy"
+   * and, when the resumption failed, let the session run into
+   * the server's 15-minute cap and die. Added to maxSessionMs;
+   * 0 keeps the 1:1 timing. */
+  resumptionJitterMs?: number;
+  /**
    * Translated-only / Moderated mode (user, Nov 30 — the bursts
    * fix): a spoken turn is NEVER cut off mid-sentence. While true,
    * the voice-over plays to completion — the peer resuming speech
@@ -345,11 +393,22 @@ export interface CallLiveOptions {
    * missed-speech fix, drop point 7.)
    */
   seedHeldState?: HeldState;
+  /** Most voice-overs that ever queue while the peer talks: past
+   * this the OLDEST queued turn is dropped (its text is already
+   * on screen). Per-session override (below): group calls queue
+   * more — three peers' turns interleave and a cap of 3 dropped
+   * voices wholesale. */
+  queuedTurnsMax?: number;
+  /** A queued voice-over waits at most this long for a pause
+   * before it plays anyway (see GROUP_MAX_QUEUE_WAIT_MS). Null =
+   * wait for a pause forever (1:1 default). Changeable mid-call
+   * via setMaxQueueWaitMs(). */
+  maxQueueWaitMs?: number | null;
   /**
    * Silent call diagnostics (Dec 1): pipeline events the page
    * cannot see — a voice-over dropped from the FIFO queue, remote
    * audio dropped from the gated input buffer, a stale turn flushed
-   * by the 24 s escape hatch, a session reconnect, a live failure.
+   * by the 12 s escape hatch, a session reconnect, a live failure.
    * Best-effort only: the page records them into the invisible
    * per-call log (lib/call-diag.ts). Never throws into the engine.
    */
@@ -448,6 +507,16 @@ export class CallLiveSession {
   /** A queued translation is currently playing (state stays
    * "speaking" until it drains). */
   private queuedPlaybackActive = false;
+  /** Cap on queued voice-overs for THIS session (default
+   * QUEUED_TURNS_MAX; group calls pass more — see options). */
+  private queuedTurnsMax = QUEUED_TURNS_MAX;
+  /** A queued voice-over waits at most this long for a pause
+   * before it plays anyway (GROUP_MAX_QUEUE_WAIT_MS in group
+   * Translated calls; null = wait forever, 1:1 default). */
+  private maxQueueWaitMs: number | null = null;
+  /** When the head of the queue was enqueued (0 = queue empty) —
+   * the max-wait clock reads this. */
+  private queueSince = 0;
   /** Count of turn audio sets actually spoken (suite + diagnostics). */
   private playedTurnCount = 0;
   /** Text-only mode (two translation modes): when false, translated
@@ -491,6 +560,44 @@ export class CallLiveSession {
     this.speakTranslation = opts.speakTranslation ?? true;
     this.uninterruptiblePlayback = opts.uninterruptiblePlayback ?? false;
     this.remoteInputAllowed = opts.remoteInputAllowed ?? true;
+    this.queuedTurnsMax = opts.queuedTurnsMax ?? QUEUED_TURNS_MAX;
+    this.maxQueueWaitMs = opts.maxQueueWaitMs ?? null;
+  }
+
+  /** Group calls queue more turns before dropping the oldest
+   * (their turns interleave). Changeable mid-call — the page
+   * re-applies it on mode switches and peer joins/leaves. */
+  setQueuedTurnsMax(n: number) {
+    this.queuedTurnsMax = Math.max(1, Math.floor(n) || QUEUED_TURNS_MAX);
+    this.debug();
+  }
+
+  /** A queued voice-over's max wait for a pause (null = wait
+   * forever). Changeable mid-call — the page sets it for group
+   * Translated calls and clears it elsewhere. */
+  setMaxQueueWaitMs(ms: number | null) {
+    this.maxQueueWaitMs = ms;
+    this.debug();
+  }
+
+  /** Test + diagnostics snapshot: queue depth, wait, caps, state.
+   * The page exposes it per peer so the suite can prove the group
+   * queue holds more turns and the max-wait fires. */
+  snapshot() {
+    return {
+      state: this.state,
+      queuedTurns: this.queuedSpeech.length,
+      queuedTexts: this.queuedSpeech.map((t) => t.text),
+      playedTurns: this.playedTurnCount,
+      queuedTurnsMax: this.queuedTurnsMax,
+      maxQueueWaitMs: this.maxQueueWaitMs,
+      queueWaitMs: this.queueSince > 0 ? Date.now() - this.queueSince : 0,
+      hasResumptionHandle: this.resumptionHandle !== null,
+      resumptionPending: this.resumptionPending,
+      resumptionJitterMs: this.opts.resumptionJitterMs ?? 0,
+      gated: !this.inputSendAllowed(),
+      inputBufferSamples: this.inputBufferSamples,
+    };
   }
 
   /** Silent diagnostics: one engine event, never throwing. */
@@ -654,6 +761,15 @@ export class CallLiveSession {
       get queuedTurns() {
         return self.queuedSpeech.length;
       },
+      get queuedTurnsMax() {
+        return self.queuedTurnsMax;
+      },
+      get maxQueueWaitMs() {
+        return self.maxQueueWaitMs;
+      },
+      get queueWaitMs() {
+        return self.queueSince > 0 ? Date.now() - self.queueSince : 0;
+      },
       get queuedTexts() {
         return self.queuedSpeech.map((t) => t.text);
       },
@@ -702,16 +818,28 @@ export class CallLiveSession {
     }
   }
 
-  /** May remote audio flow to the server right now? Closed while the
-   * model is speaking or its audio is still playing (echo guard),
-   * and for a short tail after playback drains. Also closed by
-   * the Moderated floor gate (remoteInputAllowed false — I hold
+  /** May remote audio flow to the server right now? Closed ONLY
+   * while a voice-over is actually playing (echo guard), and for
+   * a short tail after playback drains. Also closed by the
+   * Moderated floor gate (remoteInputAllowed false — I hold
    * the floor, so the incoming audio is the waiting side's) once
-   * its tail grace expires. */
+   * its tail grace expires.
+   *
+   * Dec 1 long-speech fix: the old check also closed the gate
+   * while `state === "speaking"` — but the state goes "speaking"
+   * the moment the model STARTS generating a turn, before any
+   * audio plays, and stays there while turns queue for a pause.
+   * In a group call the peer's ongoing speech buffered for the
+   * whole generation + queue drain; past 15 s the buffer dropped
+   * the oldest audio and the middle of a long speech never
+   * reached the model. The echo the gate prevents is the
+   * voice-over playing through the receiver's speaker — when
+   * nothing is playing there is no echo to prevent, so the
+   * peer's speech flows live even while the model generates. */
   private inputSendAllowed(): boolean {
     if (this.ended) return false;
     if (!this.remoteInputAllowed && Date.now() >= this.remoteInputCloseAt) return false;
-    if (this.state === "speaking" || this.playSources.size > 0) return false;
+    if (this.playSources.size > 0) return false;
     return Date.now() >= this.gateUntil;
   }
 
@@ -1253,7 +1381,7 @@ export class CallLiveSession {
         this.debug();
         return;
       }
-      // Stale escape hatch: the text never finalised in 24 s —
+      // Stale escape hatch: the text never finalised in 12 s —
       // speak what is buffered rather than holding it forever.
       this.diagEvent("stale-flush", `${Date.now() - this.pendingAudioSince}ms held`);
     }
@@ -1284,12 +1412,14 @@ export class CallLiveSession {
     this.armPauseCheck();
   }
 
-  /** Queue one turn's audio + its text, in order. Past
-   * QUEUED_TURNS_MAX the OLDEST queued turn is dropped (its text
-   * is already on screen). */
+  /** Queue one turn's audio + its text, in order. Past the
+   * session's cap the OLDEST queued turn is dropped (its text is
+   * already on screen). The max-wait clock starts when the queue
+   * goes from empty to non-empty. */
   private enqueueSpeech(chunks: string[], text: string) {
+    if (this.queuedSpeech.length === 0) this.queueSince = Date.now();
     this.queuedSpeech.push({ audio: chunks, text });
-    while (this.queuedSpeech.length > QUEUED_TURNS_MAX) {
+    while (this.queuedSpeech.length > this.queuedTurnsMax) {
       const dropped = this.queuedSpeech.shift();
       // Silent diagnostics: a voice-over dropped from the queue —
       // its text is already on screen, but its voice is lost.
@@ -1315,18 +1445,28 @@ export class CallLiveSession {
   }
 
   /** Watch for a pause while translations are queued; speak them
-   * the moment one arrives, in order. */
+   * the moment one arrives, in order. Group Translated calls
+   * also cap the wait (maxQueueWaitMs): a turn that has waited
+   * that long plays at the next check even without a pause —
+   * in a 4-person call a full pause is rare, and an unplayed
+   * turn reads as lag. The raw voice is muted in Translated
+   * mode, so nothing the listener hears collides. */
   private armPauseCheck() {
     if (this.pauseCheckTimer) return;
     this.pauseCheckTimer = setInterval(() => {
       if (this.ended || this.queuedSpeech.length === 0) {
+        this.queueSince = 0;
         if (this.pauseCheckTimer) {
           clearInterval(this.pauseCheckTimer);
           this.pauseCheckTimer = null;
         }
         return;
       }
-      if (this.isPaused()) this.playQueuedSpeech();
+      const waitedLong =
+        this.maxQueueWaitMs !== null &&
+        this.queueSince > 0 &&
+        Date.now() - this.queueSince >= this.maxQueueWaitMs;
+      if (this.isPaused() || waitedLong) this.playQueuedSpeech();
     }, PAUSE_CHECK_MS);
   }
 
@@ -1429,30 +1569,57 @@ export class CallLiveSession {
     this.closeSessionOnly();
     this.stopPlayback();
     this.clearQueuedSpeech();
-    const tokenResult = await this.opts.fetchToken();
-    if (this.ended) return;
-    if (!tokenResult.token) {
-      this.fail(
-        tokenResult.error === "rate-limited"
-          ? "rate-limited"
-          : tokenResult.error === "no-key"
-            ? "no-key"
-            : "unavailable",
-      );
-      return;
-    }
-    try {
-      await this.connectLive(tokenResult.token, this.resumptionHandle);
-    } catch (e) {
+    // A proactive resumption is the designed path, not a failure:
+    // if its token fetch or connect fails, retry the reconnect
+    // itself with backoff before failing the session. In a group
+    // call the three sessions' 9-minute timers fire together, so
+    // the first token fetch can 429 — ending here used to spend
+    // the page's retry budget on the same collision and, once
+    // exhausted, leave the session to run into the server's
+    // 15-minute cap and die (the call "dropped after 15 minutes").
+    // An unexpected-close keeps its single attempt (the page
+    // retries those). Between attempts the failed attempt's
+    // connect watchdog is cleared — it would otherwise fire
+    // mid-retry and fail the session; each connectLive re-arms it.
+    const attempts = reason === "resumption" ? RESUMPTION_RETRY_DELAYS_MS.length + 1 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0) {
+        this.clearConnectTimeout();
+        this.diagEvent("resumption-retry", `attempt ${attempt + 1}/${attempts}`);
+        const hookDelay = getTestHook()?.resumptionRetryDelayMs;
+        const delayMs = hookDelay ?? RESUMPTION_RETRY_DELAYS_MS[attempt - 1] ?? 15000;
+        await new Promise((r) => setTimeout(r, delayMs));
+        if (this.ended) return;
+      }
+      const tokenResult = await this.opts.fetchToken();
       if (this.ended) return;
-      this.fail(isRateLimitError(e) ? "rate-limited" : "unavailable");
+      if (!tokenResult.token) {
+        if (attempt + 1 < attempts) continue;
+        this.fail(
+          tokenResult.error === "rate-limited"
+            ? "rate-limited"
+            : tokenResult.error === "no-key"
+              ? "no-key"
+              : "unavailable",
+        );
+        return;
+      }
+      try {
+        await this.connectLive(tokenResult.token, this.resumptionHandle);
+      } catch (e) {
+        if (this.ended) return;
+        if (attempt + 1 < attempts) continue;
+        this.fail(isRateLimitError(e) ? "rate-limited" : "unavailable");
+        return;
+      }
+      // The new session gets its own 9-minute resumption window —
+      // without this a reconnected session ran out its server cap
+      // with no resumption left (Dec 1 missed-speech fix, drop
+      // point 6). Held input flushes on the connect's onopen.
+      if (reason === "resumption") this.diagEvent("resumption-ok", `attempt ${attempt + 1}/${attempts}`);
+      this.startTimers();
       return;
     }
-    // The new session gets its own 9-minute resumption window —
-    // without this a reconnected session ran out its server cap
-    // with no resumption left (Dec 1 missed-speech fix, drop
-    // point 6). Held input flushes on the connect's onopen.
-    this.startTimers();
   }
 
   private handleUnexpectedClose() {
@@ -1474,7 +1641,9 @@ export class CallLiveSession {
   private startTimers() {
     const hook = getTestHook();
     if (this.maxSessionTimer) clearTimeout(this.maxSessionTimer);
-    const maxSessionMs = this.opts.maxSessionMs ?? hook?.maxSessionMs ?? LIVE_MAX_SESSION_MS;
+    const maxSessionMs =
+      (this.opts.maxSessionMs ?? hook?.maxSessionMs ?? LIVE_MAX_SESSION_MS) +
+      (this.opts.resumptionJitterMs ?? hook?.resumptionJitterMs ?? 0);
     this.maxSessionTimer = setTimeout(() => {
       if (this.ended) return;
       // Never cut a reply to reconnect: if the model is speaking,
