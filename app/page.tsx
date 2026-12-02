@@ -213,7 +213,7 @@ function LangCards({
   );
 }
 
-function buildInstruction(fromLang: Lang, toLang: Lang): string {
+function buildInstruction(fromLang: Lang, toLang: Lang, textOnly = false): string {
   return (
     `You are a live call translator on a phone call. ` +
     // Mixed speech (Dec 1, 2026): the person speaks MAINLY their
@@ -224,7 +224,18 @@ function buildInstruction(fromLang: Lang, toLang: Lang): string {
     // language, and nothing is invented.
     `The person you hear speaks mainly ${LANG_NAME[fromLang]}, but they often mix in words from other languages — especially English and Hindi. Expect mixed speech. ` +
     `Translate EVERYTHING you hear — every word, whatever language it was spoken in — into ${LANG_NAME[toLang]}. ` +
-    `Speak ONLY the translation, in ${LANG_NAME[toLang]}. ` +
+    // Text only (Dec 2, 2026): the receiver reads the
+    // translation — nothing is spoken, so the answer is TEXT.
+    // Answer in text as soon as you have words, a few at a
+    // time: stream the translation in short pieces as the person
+    // speaks (do not wait for the sentence to finish), and close
+    // each turn promptly when they pause. Short, fast pieces —
+    // never a long wait for a polished whole sentence.
+    (textOnly
+      ? `Answer in TEXT, not speech — the receiver reads your words, so say nothing out loud. ` +
+        `Send the translation as soon as you have words, in short pieces as the person speaks — do not wait for the sentence to finish. ` +
+        `Close each turn promptly when they pause. `
+      : `Speak ONLY the translation, in ${LANG_NAME[toLang]}. `) +
     `Never add explanations, greetings, or commentary. ` +
     `Never speak in ${LANG_NAME[fromLang]}. ` +
     `Transcribe what they said exactly as you heard it, each word in the script of the language it was spoken in — Hindi words in Devanagari, Telugu words in Telugu script, English words in Latin script, Gujarati words in Gujarati script. ` +
@@ -267,7 +278,7 @@ function liveRetryDelayMs(attempt: number, peerId?: string): number {
   return base + (peerId ? liveRetryJitterMs(peerId) : 0);
 }
 
-async function fetchLiveToken(): Promise<{ token?: string; error?: string }> {
+async function fetchLiveToken(modality?: "TEXT" | "AUDIO"): Promise<{ token?: string; error?: string }> {
   // Test-only: force a token error (e.g. "not_configured") so the
   // suite can drive the no-key banner without unsetting the key.
   if (typeof window !== "undefined") {
@@ -277,7 +288,14 @@ async function fetchLiveToken(): Promise<{ token?: string; error?: string }> {
     if (typeof forced === "string" && forced) return { error: forced };
   }
   try {
-    const res = await fetch("/api/live-token", { method: "POST" });
+    // The modality rides in the body (Dec 2): Text only mints a
+    // TEXT token so the model answers in text; every other mode
+    // mints AUDIO. No body -> the route defaults to AUDIO.
+    const res = await fetch("/api/live-token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ modality: modality ?? "AUDIO" }),
+    });
     const data: unknown = await res.json().catch(() => ({}));
     if (!res.ok) {
       const err =
@@ -2883,6 +2901,17 @@ export default function Home() {
 
   const feedDesktopScrollRef = useRef<HTMLDivElement | null>(null);
   const feedDrawerScrollRef = useRef<HTMLDivElement | null>(null);
+  // Inline history strip (Dec 2): the live caption card keeps
+  // its turns in a bounded scrollable strip instead of growing
+  // without limit — on a phone the old turns used to scroll off
+  // the top and the newest one sat below the fold, so by the
+  // time the next person spoke the old translation looked gone.
+  // The strip shows the last few turns; older ones scroll up,
+  // newest at the bottom. The drawer / side panel keep the full
+  // 5-minute feed; this strip is the same transcriptTurns, just
+  // a bounded view of it (never trimmed, wiped at call end
+  // with the rest of the transcript).
+  const captionScrollRef = useRef<HTMLDivElement | null>(null);
   // Rolling titles: when a new line lands, the feed follows it to
   // the bottom — but only if the reader is already near the
   // bottom, so scrolling up to re-read an earlier line is never
@@ -2894,6 +2923,13 @@ export default function Home() {
       if (nearBottom) el.scrollTop = el.scrollHeight;
     }
   }, [feedTurns]);
+  // Same rule for the inline history strip.
+  useEffect(() => {
+    const el = captionScrollRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    if (nearBottom) el.scrollTop = el.scrollHeight;
+  }, [transcriptTurns]);
 
   // The repair controls for one finished turn (Dec 2) — shared
   // by the feed rows and the live caption's latest turn, so the
@@ -3055,12 +3091,12 @@ export default function Home() {
     const seedHeldState = pendingHeldStateRef.current.get(peerId);
     if (seedHeldState) pendingHeldStateRef.current.delete(peerId);
     const session = new CallLiveSession({
-      fetchToken: async () => {
-        const r = await fetchLiveToken();
+      fetchToken: async (modality) => {
+        const r = await fetchLiveToken(modality === "TEXT" ? "TEXT" : "AUDIO");
         if (r.token) return { token: r.token };
         return { error: mapTokenError(r.error) };
       },
-      systemInstruction: buildInstruction(from, to),
+      systemInstruction: buildInstruction(from, to, voiceModeRef.current === "text"),
       seedHeldState,
       // Mixed speech (Dec 1, 2026): the peer's words arrive in
       // several languages at once, so the session gets the full
@@ -7168,27 +7204,33 @@ export default function Home() {
                     {translatedCaption || (audioConnected && mediaFlowing ? "Listening…" : "Waiting for audio…")}
                   </p>
                 ) : (
-                  transcriptTurns.map((t, i) => {
-                    const isLatest = i === transcriptTurns.length - 1;
-                    const label = turnLabel(t);
-                    return (
-                      <div key={t.id} data-testid="translation-turn" className={isLatest ? "" : "opacity-75"}>
-                        {t.heard && !originalHidden.has(t.id) && (
-                          <p className="text-muted small mb-0" data-testid={isLatest ? "heard-caption" : "translation-turn-heard"}>
-                            {label} said ({t.fromLang ? LANG_NAME[t.fromLang] : ""}): {t.heard}
+                  <div
+                    ref={captionScrollRef}
+                    data-testid="translation-history-strip"
+                    style={{ maxHeight: 240, overflowY: "auto" }}
+                  >
+                    {transcriptTurns.map((t, i) => {
+                      const isLatest = i === transcriptTurns.length - 1;
+                      const label = turnLabel(t);
+                      return (
+                        <div key={t.id} data-testid="translation-turn" className={isLatest ? "" : "opacity-75"}>
+                          {t.heard && !originalHidden.has(t.id) && (
+                            <p className="text-muted small mb-0" data-testid={isLatest ? "heard-caption" : "translation-turn-heard"}>
+                              {label} said ({t.fromLang ? LANG_NAME[t.fromLang] : ""}): {t.heard}
+                            </p>
+                          )}
+                          <p
+                            className="fs-4 mb-2"
+                            style={isLatest ? { minHeight: 60 } : undefined}
+                            data-testid={isLatest ? "translated-caption" : undefined}
+                          >
+                            {t.translated || "…"}
                           </p>
-                        )}
-                        <p
-                          className="fs-4 mb-2"
-                          style={isLatest ? { minHeight: 60 } : undefined}
-                          data-testid={isLatest ? "translated-caption" : undefined}
-                        >
-                          {t.translated || "…"}
-                        </p>
-                        {isLatest && renderRepairButtons(t, "caption")}
-                      </div>
-                    );
-                  })
+                          {isLatest && renderRepairButtons(t, "caption")}
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             </div>

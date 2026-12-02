@@ -159,6 +159,22 @@ export const RESUMPTION_RETRY_DELAYS_MS = [5000, 15000];
  * otherwise the session fails loudly instead of hanging on
  * "Starting translation…" forever with no sound. */
 export const LIVE_CONNECT_TIMEOUT_MS = 15_000;
+/** Stall watchdog (Dec 2, 2026): a Live session that stops
+ * producing ANY server output while the peer keeps speaking is
+ * dead-but-not-dropped (half-open socket on a mobile network) —
+ * the Dec 2 group call sat silent for 91 s and 137 s before
+ * anyone noticed. If the peer spoke within the last
+ * STALL_NO_OUTPUT_MS but the server produced nothing for that
+ * long, the session reconnects proactively via the resumption
+ * path. 20 s is long past normal model latency (a turn takes a
+ * few seconds) and short against the minutes-long stalls seen
+ * live. */
+export const STALL_NO_OUTPUT_MS = 20000;
+/** Grace after a (re)connect before the watchdog may fire — a
+ * fresh session needs time for the first turn. */
+export const STALL_GRACE_MS = 30000;
+/** How often the watchdog checks. */
+export const STALL_CHECK_MS = 5000;
 
 export type CallLiveState = "connecting" | "listening" | "speaking" | "ended";
 export type CallLiveFailureKind =
@@ -232,6 +248,10 @@ interface TestHook {
   connectTimeoutMs?: number;
   /** Resumption-retry backoff override (tests only) — defaults to RESUMPTION_RETRY_DELAYS_MS. */
   resumptionRetryDelayMs?: number;
+  /** Stall-watchdog override (tests only): no-output threshold — defaults to STALL_NO_OUTPUT_MS. */
+  stallNoOutputMs?: number;
+  /** Stall-watchdog override (tests only): grace after (re)connect — defaults to STALL_GRACE_MS. */
+  stallGraceMs?: number;
 }
 
 function getTestHook(): TestHook | null {
@@ -304,8 +324,18 @@ function isRateLimitError(e: unknown): boolean {
   return /429|RESOURCE_EXHAUSTED|quota|exceeded/i.test(msg);
 }
 
+/** Did the Live connect refuse the requested response modality?
+ * The config is otherwise identical to the working AUDIO config,
+ * so an INVALID_ARGUMENT (or an explicit modality complaint) on
+ * a TEXT attempt is the modality, not the network — the engine
+ * falls back to AUDIO once instead of failing the session. */
+function isModalityError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e ?? "");
+  return /modality|responseModalities|INVALID_ARGUMENT/i.test(msg);
+}
+
 export interface CallLiveOptions {
-  fetchToken: () => Promise<CallLiveFetchTokenResult>;
+  fetchToken: (modality?: Modality) => Promise<CallLiveFetchTokenResult>;
   systemInstruction: string;
   callbacks: CallLiveCallbacks;
   /** BCP-47 codes of the languages the peer may speak, the peer's
@@ -441,6 +471,32 @@ export class CallLiveSession {
   private state: CallLiveState = "connecting";
   private ended = false;
   private reconnectAttempts = 0;
+  /** Response modality for THIS session: TEXT when the session
+   * was started in Text only mode — the text is the translation,
+   * so the model answers in text and the words stream at text
+   * speed instead of audio-generation speed (Dec 2: in Text
+   * only the AUDIO modality made the model generate speech
+   * nobody ever hears, and the transcription only arrived as
+   * fast as that audio was generated). AUDIO otherwise. Set
+   * once at construction from speakTranslation; a mid-call flip
+   * keeps the running session's modality (see
+   * setSpeakTranslation) — the next session started in Text
+   * only gets TEXT. */
+  private preferredModality: Modality = Modality.AUDIO;
+  /** The TEXT connect was refused (model or token) — fell back
+   * to AUDIO once. Never retried: the fallback IS the old
+   * behaviour. */
+  private modalityFallbackDone = false;
+  /** Stall watchdog (Dec 2): when the server last produced any
+   * output (input/output transcription, turnComplete, setup) —
+   * 0 means nothing yet from this session. */
+  private lastServerOutputAt = 0;
+  /** When the current session connected (onopen) — the watchdog
+   * grace reads this. */
+  private sessionConnectedAt = 0;
+  /** Stall watchdog timer (STALL_CHECK_MS tick; started with the
+   * session timers, cleared only at end). */
+  private stallCheckTimer: ReturnType<typeof setInterval> | null = null;
   private maxSessionTimer: ReturnType<typeof setTimeout> | null = null;
   private heardTranscript = "";
   private translatedTranscript = "";
@@ -562,6 +618,9 @@ export class CallLiveSession {
     this.remoteInputAllowed = opts.remoteInputAllowed ?? true;
     this.queuedTurnsMax = opts.queuedTurnsMax ?? QUEUED_TURNS_MAX;
     this.maxQueueWaitMs = opts.maxQueueWaitMs ?? null;
+    // Text only answers in TEXT: the model generates words, not
+    // speech nobody hears (see preferredModality).
+    this.preferredModality = this.speakTranslation ? Modality.AUDIO : Modality.TEXT;
   }
 
   /** Group calls queue more turns before dropping the oldest
@@ -595,6 +654,8 @@ export class CallLiveSession {
       hasResumptionHandle: this.resumptionHandle !== null,
       resumptionPending: this.resumptionPending,
       resumptionJitterMs: this.opts.resumptionJitterMs ?? 0,
+      responseModality: this.preferredModality,
+      modalityFallbackDone: this.modalityFallbackDone,
       gated: !this.inputSendAllowed(),
       inputBufferSamples: this.inputBufferSamples,
     };
@@ -737,6 +798,8 @@ export class CallLiveSession {
       playLeadS: PLAYBACK_LEAD_S,
       playedTurns: this.playedTurnCount,
       speakTranslation: this.speakTranslation,
+      responseModality: this.preferredModality,
+      modalityFallbackDone: this.modalityFallbackDone,
       uninterruptible: this.uninterruptiblePlayback,
       turnTextFinal: this.turnTextFinal,
       // The Moderated floor gate (false = remote frames are gated
@@ -754,6 +817,9 @@ export class CallLiveSession {
       },
       get remoteSpeechMsAgo() {
         return Date.now() - self.lastRemoteSpeechAt;
+      },
+      get lastServerOutputMsAgo() {
+        return self.lastServerOutputAt === 0 ? null : Date.now() - self.lastServerOutputAt;
       },
       get queuedSpeech() {
         return self.queuedSpeech.length > 0;
@@ -1097,7 +1163,7 @@ export class CallLiveSession {
         /* resume on next gesture; diagnostics show the lock */
       }
     }
-    const tokenResult = await this.opts.fetchToken();
+    const tokenResult = await this.opts.fetchToken(this.preferredModality);
     if (this.ended) return;
     if (!tokenResult.token) {
       this.fail(
@@ -1111,7 +1177,7 @@ export class CallLiveSession {
     }
     if (this.ended) return;
     try {
-      await this.connectLive(tokenResult.token, null);
+      await this.connectSession(tokenResult.token, null);
     } catch (e) {
       if (this.ended) return;
       this.fail(isRateLimitError(e) ? "rate-limited" : "unavailable");
@@ -1147,8 +1213,12 @@ export class CallLiveSession {
 
   private async connectLive(token: string, resumptionHandle: string | null): Promise<void> {
     this.armConnectTimeout();
+    const textMode = this.preferredModality === Modality.TEXT;
     const config: Record<string, unknown> = {
-      responseModalities: [Modality.AUDIO],
+      // Text only answers in TEXT (see preferredModality): the
+      // model generates words, not speech nobody hears — the
+      // translation streams at text speed.
+      responseModalities: [this.preferredModality],
       systemInstruction: this.opts.systemInstruction,
       sessionResumption: resumptionHandle ? { handle: resumptionHandle } : {},
       // Mixed speech (Dec 1, 2026): the peer's words arrive in
@@ -1161,9 +1231,16 @@ export class CallLiveSession {
         this.opts.sourceLanguageCodes && this.opts.sourceLanguageCodes.length > 0
           ? { languageCodes: [...this.opts.sourceLanguageCodes] }
           : {},
-      outputAudioTranscription: this.opts.targetLanguageCode
-        ? { languageCodes: [this.opts.targetLanguageCode] }
-        : {},
+      // No audio is generated in TEXT mode, so there is no audio
+      // transcription to request — the words arrive as modelTurn
+      // text parts instead (see handleMessage).
+      ...(textMode
+        ? {}
+        : {
+            outputAudioTranscription: this.opts.targetLanguageCode
+              ? { languageCodes: [this.opts.targetLanguageCode] }
+              : {},
+          }),
       // Server VAD tuning (Dec 1, 2026 — the missed-speech fix):
       // the defaults can miss a one-word reply and can end a turn
       // on a mid-sentence breather, clipping its tail. Start HIGH
@@ -1181,6 +1258,10 @@ export class CallLiveSession {
     const callbacks = {
       onopen: () => {
         this.setState("listening");
+        // Stall watchdog: this (re)connect is a fresh start — the
+        // grace re-arms and "no output yet" starts from here.
+        this.sessionConnectedAt = Date.now();
+        this.lastServerOutputAt = 0;
         // A reconnect (or a held flush) may have left remote audio
         // buffered — send it now that the session is live again.
         this.flushInputBuffer();
@@ -1215,8 +1296,42 @@ export class CallLiveSession {
     }
   }
 
+  /** Connect with the session's preferred modality; if a TEXT
+   * connect is refused (model or token does not allow it), fall
+   * back once to AUDIO with a fresh token — the fallback IS the
+   * old behaviour, so a model that cannot do TEXT keeps working
+   * exactly as before. The token is single-use, so the fallback
+   * mints a new one instead of reusing the spent attempt. */
+  private async connectSession(token: string, resumptionHandle: string | null): Promise<void> {
+    try {
+      await this.connectLive(token, resumptionHandle);
+    } catch (e) {
+      if (
+        this.preferredModality === Modality.TEXT &&
+        !this.modalityFallbackDone &&
+        isModalityError(e)
+      ) {
+        this.modalityFallbackDone = true;
+        this.preferredModality = Modality.AUDIO;
+        this.diagEvent(
+          "text-modality-fallback",
+          String(e instanceof Error ? e.message : e).slice(0, 120),
+        );
+        const fresh = await this.opts.fetchToken(this.preferredModality);
+        if (this.ended) return;
+        if (!fresh.token) throw new Error(fresh.error ?? "token_unavailable");
+        await this.connectLive(fresh.token, resumptionHandle);
+        return;
+      }
+      throw e;
+    }
+  }
+
   private handleMessage(msg: LiveServerMessage) {
     if (this.ended) return;
+    // Stall watchdog: ANY server message proves the socket is
+    // alive and the model side is responding.
+    this.lastServerOutputAt = Date.now();
     const content = msg.serverContent;
     if (msg.setupComplete) {
       this.setState("listening");
@@ -1275,6 +1390,22 @@ export class CallLiveSession {
     }
     const parts = content?.modelTurn?.parts ?? [];
     for (const part of parts) {
+      const textPart = (part as { text?: string }).text;
+      if (typeof textPart === "string" && textPart) {
+        // Text-only mode: the model answers in TEXT (no audio) —
+        // its words stream here, part by part, as they are
+        // generated. The deltas are raw token text, so they are
+        // concatenated directly (no added space — the documented
+        // Live API pattern). In audio modes there are no text
+        // parts; if one ever arrived it is ignored (the audio
+        // transcription is the text there). turnComplete below
+        // closes the turn (final = true).
+        if (!this.speakTranslation) {
+          this.translatedTranscript += textPart;
+          this.opts.callbacks.onTranslatedText(this.translatedTranscript, false);
+        }
+        continue;
+      }
       const inline = (part as { inlineData?: { data?: string; mimeType?: string } }).inlineData;
       if (inline?.data && (inline.mimeType ?? "").startsWith("audio/")) {
         // Text-only mode: the audio is never buffered — the text is
@@ -1311,6 +1442,16 @@ export class CallLiveSession {
     }
     if (content?.turnComplete) {
       this.turnCompleteSeen = true;
+      // Text-only mode: the turn's text arrived as modelTurn
+      // text parts with no finished flag — turnComplete IS the
+      // final signal, so close the turn on the caption now
+      // (otherwise the last turn would sit as an unfinished
+      // "…" forever). Audio mode already closed it when the
+      // output transcription finished — never double-close.
+      if (!this.speakTranslation && this.translatedTranscript.trim()) {
+        this.turnTextFinal = true;
+        this.opts.callbacks.onTranslatedText(this.translatedTranscript, true);
+      }
       // turnComplete is the completion signal: the model finished
       // this turn, so its full text is on screen and its buffered
       // audio may play — a turn is voiced only once complete.
@@ -1577,11 +1718,14 @@ export class CallLiveSession {
     // the page's retry budget on the same collision and, once
     // exhausted, leave the session to run into the server's
     // 15-minute cap and die (the call "dropped after 15 minutes").
-    // An unexpected-close keeps its single attempt (the page
-    // retries those). Between attempts the failed attempt's
+    // An unexpected-close gets the SAME retry loop as a
+    // resumption (Dec 2): the Dec 2 call dropped mid-turn with
+    // "live-failed / unavailable" right after the single
+    // reconnect attempt — a network blip at the wrong moment is
+    // not a dead session. Between attempts the failed attempt's
     // connect watchdog is cleared — it would otherwise fire
     // mid-retry and fail the session; each connectLive re-arms it.
-    const attempts = reason === "resumption" ? RESUMPTION_RETRY_DELAYS_MS.length + 1 : 1;
+    const attempts = RESUMPTION_RETRY_DELAYS_MS.length + 1;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt > 0) {
         this.clearConnectTimeout();
@@ -1591,9 +1735,16 @@ export class CallLiveSession {
         await new Promise((r) => setTimeout(r, delayMs));
         if (this.ended) return;
       }
-      const tokenResult = await this.opts.fetchToken();
+      const tokenResult = await this.opts.fetchToken(this.preferredModality);
       if (this.ended) return;
       if (!tokenResult.token) {
+        // No API key in the project is permanent, not transient:
+        // fail at once instead of burning retries (and minutes)
+        // on a token that can never arrive.
+        if (tokenResult.error === "no-key") {
+          this.fail("no-key");
+          return;
+        }
         if (attempt + 1 < attempts) continue;
         this.fail(
           tokenResult.error === "rate-limited"
@@ -1605,7 +1756,7 @@ export class CallLiveSession {
         return;
       }
       try {
-        await this.connectLive(tokenResult.token, this.resumptionHandle);
+        await this.connectSession(tokenResult.token, this.resumptionHandle);
       } catch (e) {
         if (this.ended) return;
         if (attempt + 1 < attempts) continue;
@@ -1640,6 +1791,12 @@ export class CallLiveSession {
 
   private startTimers() {
     const hook = getTestHook();
+    // A successful (re)connect re-arms the one automatic
+    // reconnect: the allowance is per drop, not per session
+    // object — a second drop hours later deserves its own
+    // retry, and a FAILED reconnect never reaches here, so a
+    // persistently dead network cannot loop.
+    this.reconnectAttempts = 0;
     if (this.maxSessionTimer) clearTimeout(this.maxSessionTimer);
     const maxSessionMs =
       (this.opts.maxSessionMs ?? hook?.maxSessionMs ?? LIVE_MAX_SESSION_MS) +
@@ -1657,6 +1814,40 @@ export class CallLiveSession {
       }
       void this.reconnectWithResumption();
     }, maxSessionMs);
+    // Stall watchdog (Dec 2): a session that goes quiet while the
+    // peer keeps talking is reconnected proactively — see
+    // checkStall(). Runs for the life of the session.
+    if (this.stallCheckTimer) clearInterval(this.stallCheckTimer);
+    this.stallCheckTimer = setInterval(() => this.checkStall(), STALL_CHECK_MS);
+  }
+
+  /** Stall watchdog (Dec 2): the server produced nothing while
+   * the peer kept speaking — the session is dead-but-not-dropped
+   * (a half-open socket on a mobile network never fires a close
+   * event). The Dec 2 group call sat silent for 91 s and 137 s;
+   * this reconnects after 20 s of silence instead. Guards: only
+   * while a session is live and not already reconnecting; only
+   * after the post-connect grace; and only while the peer has
+   * spoken recently — a quiet call needs no translation and must
+   * never trigger a reconnect. */
+  private checkStall(): void {
+    if (this.ended || !this.session) return;
+    if (this.state === "connecting") return;
+    if (this.resumptionPending) return;
+    const hook = getTestHook();
+    const noOutputMs = hook?.stallNoOutputMs ?? STALL_NO_OUTPUT_MS;
+    const graceMs = hook?.stallGraceMs ?? STALL_GRACE_MS;
+    const now = Date.now();
+    if (now - this.sessionConnectedAt < graceMs) return;
+    const sinceOutput =
+      this.lastServerOutputAt === 0 ? now - this.sessionConnectedAt : now - this.lastServerOutputAt;
+    if (sinceOutput < noOutputMs) return;
+    if (now - this.lastRemoteSpeechAt >= noOutputMs) return;
+    this.diagEvent("stall-detected", `${Math.round(sinceOutput / 1000)}s without server output`);
+    // The state flips to "connecting" and the grace re-arms on
+    // the new session's open, so the watchdog cannot refire
+    // while this reconnect is in flight.
+    void this.reconnectWithResumption();
   }
 
   /** Hard deadline for a held-back resumption: reconnect regardless
@@ -1976,6 +2167,10 @@ export class CallLiveSession {
     if (this.inputFlushTimer) {
       clearTimeout(this.inputFlushTimer);
       this.inputFlushTimer = null;
+    }
+    if (this.stallCheckTimer) {
+      clearInterval(this.stallCheckTimer);
+      this.stallCheckTimer = null;
     }
     this.inputBuffer = [];
     this.inputBufferSamples = 0;

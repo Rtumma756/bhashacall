@@ -67,6 +67,8 @@ export type DiagEventKind =
   | "live-failed"
   | "live-started"
   | "live-retry"
+  | "stall-detected"
+  | "text-modality-fallback"
   | "mode"
   | "translation-lag"
   | "turn-missed"
@@ -183,7 +185,12 @@ export type DiagEngineEventKind =
   | "resumption-retry"
   | "resumption-ok"
   | "quiet-note"
-  | "live-failed";
+  | "live-failed"
+  // Dec 2: a session that went silent while the peer kept
+  // speaking, and the stall watchdog's proactive reconnect.
+  | "stall-detected"
+  // Dec 2: a TEXT connect was refused and fell back to AUDIO.
+  | "text-modality-fallback";
 
 function emptySummary(): DiagSummary {
   return {
