@@ -594,6 +594,15 @@ export type RosterMessage = {
  * on the data channel AND as metadata on a short return call, so
  * it arrives even when the data channel never opens. */
 export type FullMessage = { type: "full" };
+/** Speaking indicator (Dec 1): one side tells the other it is
+ * speaking right now, so the peer's tile can show the indicator
+ * even when the local RMS meter cannot measure the remote stream
+ * (analyser unavailable). Sent on change (debounced) with a
+ * heartbeat while speaking; `at` is the sender's wall-clock ms.
+ * Best-effort — the local RMS meter is the primary signal and the
+ * peer signal only ORs in, expiring a few seconds after the last
+ * refresh so a stale "true" can never stick the badge on. */
+export type SpeakingMessage = { type: "speaking"; speaking: boolean; at: number };
 /** Group Moderated mode — a waiting participant asks the HOST for
  * the floor (its translation of the holder's turn completed). The
  * host arbitrates and broadcasts the result. */
@@ -609,6 +618,7 @@ export type PeerMessage =
   | ByeMessage
   | FloorMessage
   | ModeMessage
+  | SpeakingMessage
   | RosterMessage
   | FullMessage
   | FloorTakeMessage
@@ -669,6 +679,12 @@ export function isRosterMessage(m: unknown): m is RosterMessage {
 
 export function isFullMessage(m: unknown): m is FullMessage {
   return !!m && typeof m === "object" && (m as { type?: unknown }).type === "full";
+}
+
+export function isSpeakingMessage(m: unknown): m is SpeakingMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; speaking?: unknown; at?: unknown };
+  return o.type === "speaking" && typeof o.speaking === "boolean" && typeof o.at === "number";
 }
 
 export function isFloorTakeMessage(m: unknown): m is FloorTakeMessage {

@@ -21,6 +21,7 @@ import {
   isHelloMessage,
   isModeMessage,
   isRosterMessage,
+  isSpeakingMessage,
   isValidRoomCode,
   makeJoinerId,
   makeRoomCode,
@@ -40,6 +41,7 @@ import {
   type PeerMessage,
   type RosterMessage,
   type RosterPeer,
+  type SpeakingMessage,
   type VoiceMode,
 } from "@/lib/peer";
 import type { Peer } from "peerjs";
@@ -47,6 +49,12 @@ import type { Peer } from "peerjs";
 type Screen = "home" | "waiting" | "calling" | "ended";
 type CallState = "idle" | "connecting" | "connected";
 type LiveFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported";
+
+/** Speaking indicator (Dec 1): a peer-signaled "speaking"
+ * expires this long after the last refresh without one — a lost
+ * "false" can never stick the badge on. Longer than the ~2 s
+ * send heartbeat. */
+const SPEAKING_SIGNAL_TTL_MS = 4000;
 
 const FREE_NOTE =
   "Free — calls run on Gemini's free tier. Fair use applies; if the free tier is busy, translation pauses and you can retry.";
@@ -525,6 +533,14 @@ export default function Home() {
      * peak-hold like the remote meter) — drives the per-peer
      * speaking dot in the roster. */
     speaking: boolean;
+    /** Speaking state signaled BY this peer over the data
+     * channel (their own mic level, measured on their side) +
+     * when it arrived. OR'd with the local RMS meter — the
+     * signal expires SPEAKING_SIGNAL_TTL_MS after the last
+     * refresh, so a stale "true" can never stick the badge on.
+     * (Speaking indicator, Dec 1.) */
+    peerSpeaking: boolean;
+    peerSpeakingAt: number;
     lastSpeechAt: number;
     lastSoundAt: number;
     mediaFlowing: boolean;
@@ -560,6 +576,8 @@ export default function Home() {
     id: string;
     lang: Lang | null;
     speaking: boolean;
+    /** Moderated mode: this participant holds the floor. */
+    hasFloor: boolean;
     isHost: boolean;
     isMe: boolean;
     isPrimary: boolean;
@@ -616,6 +634,20 @@ export default function Home() {
   // exists as analyserRef for the sound meter).
   const localAnalyserRef = useRef<AnalyserNode | null>(null);
   const localAnalyserSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  // Speaking indicator (Dec 1): my own speaking state + the
+  // debounced data-channel signal to the peer. localSpeaking is
+  // the same 0.003 threshold + 3 s peak-hold as the mic "live"
+  // token in the diagnostics tick. lastSpeakingSent records the
+  // last value the send path DECIDED to send (even when the
+  // channel is down, like lastFloorSentRef — the suite reads it
+  // to prove the tick decided to signal). The sender re-sends
+  // while speaking (heartbeat) so the receiver's expiry never
+  // clears a long turn mid-speech.
+  const [localSpeaking, setLocalSpeaking] = useState(false);
+  const localSpeakingRef = useRef(false);
+  const lastSpeakingSentRef = useRef<boolean | null>(null);
+  const lastSpeakingSentAtRef = useRef(0);
+  const speakingSendTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Whether the remote side has spoken at least once since the
   // current floor began — the watchdog (lost-take repair) must
   // not fire before the new holder has even started: after a
@@ -770,6 +802,30 @@ export default function Home() {
     },
     [setFloorState],
   );
+  // Speaking indicator (Dec 1): tell the peer(s) whether I am
+  // speaking, on change with a 150 ms trailing debounce (a
+  // mic-level flicker must not spam the channel) plus a heartbeat
+  // re-send every ~2 s while speaking, so the receiver's 4 s
+  // expiry never clears a long turn mid-speech. Recorded even
+  // when no channel is open (like sendFloor) — the suite reads
+  // lastSpeakingSent to prove the tick DECIDED to signal (the
+  // wire itself is untestable in the VM: the data channel never
+  // opens there). Called from the 1 s diagnostics tick, which is
+  // the only clock that already reads my mic level.
+  const maybeSendSpeaking = useCallback((speaking: boolean) => {
+    const now = Date.now();
+    const changed = lastSpeakingSentRef.current !== speaking;
+    const heartbeatDue = speaking && now - lastSpeakingSentAtRef.current > 1500;
+    if (!changed && !heartbeatDue) return;
+    if (speakingSendTimerRef.current) clearTimeout(speakingSendTimerRef.current);
+    speakingSendTimerRef.current = setTimeout(() => {
+      speakingSendTimerRef.current = null;
+      if (callStateRef.current !== "connected") return;
+      lastSpeakingSentRef.current = speaking;
+      lastSpeakingSentAtRef.current = Date.now();
+      sendToAllDataConnsRef.current({ type: "speaking", speaking, at: Date.now() });
+    }, 150);
+  }, []);
   // Mode sync (user, Nov 30): a switch on either phone applies on
   // both. sendMode is best-effort over the data channel; when the
   // channel is not open the switch is remembered as pending and
@@ -793,6 +849,11 @@ export default function Home() {
     pendingModeRef.current = mode;
   }, []);
   const applyModeMessageRef = useRef<(m: ModeMessage) => void>(() => {});
+  // Speaking indicator (Dec 1): the receiver for a peer's
+  // speaking signal. A ref (like applyModeMessageRef) so the data
+  // handler, defined before applySpeakingMessage, can call it,
+  // and so the test hook always reads the live function.
+  const applySpeakingMessageRef = useRef<(from: string, speaking: boolean) => void>(() => {});
   // How the media is actually flowing (direct / STUN / TURN relay).
   const [icePair, setIcePair] = useState<IcePairInfo | null>(null);
   // Synchronous copy of the latest pair info: the ICE-failure effect
@@ -1211,6 +1272,16 @@ export default function Home() {
       // __BHASHACALL_TEST__, so the suite always reads the live
       // function instead of a stale object it replaced.
       injectFloor: applyFloorMessage,
+      // Speaking indicator (Dec 1): my own speaking state (local
+      // mic level) + the last speaking value the send path decided
+      // to signal (recorded even when the channel is down — the
+      // wire itself is untestable in the VM). injectSpeaking
+      // simulates receiving a peer's signal, through the same
+      // handler as the wire.
+      localSpeaking,
+      lastSpeakingSent: lastSpeakingSentRef.current,
+      injectSpeaking: (from: string, speaking: boolean) =>
+        applySpeakingMessageRef.current(from, speaking),
       // Group calls (max 4, mesh): who is in the call, my id, the
       // host's id, the floor holder + take queue (Moderated), the
       // roster version, and per-peer media state (flow / stall /
@@ -1230,6 +1301,7 @@ export default function Home() {
         rtpDelta: r.rtpDelta,
         heardAny: r.heardAny,
         speaking: r.speaking,
+        peerSpeaking: r.peerSpeaking,
         liveState: r.liveState,
       })),
       // Test-only: simulate receiving a roster from the host (the
@@ -1741,6 +1813,19 @@ export default function Home() {
       // silence is ~0.000, so 0.003 separates "capturing" from
       // "capturing nothing" on both.
       if (localRms > 0.003) lastLocalSoundAtRef.current = Date.now();
+      // Speaking indicator (Dec 1): my own speaking state, same
+      // 0.003 threshold + 3 s peak-hold as the mic "live" token
+      // below. Drives my own tile (via syncParticipants at the
+      // end of this tick) and the debounced data-channel signal
+      // to the peer(s). The mic-gate, the 900 ms pause gate and
+      // the missed-speech fix read their own meters — this only
+      // ADDS a display state + a best-effort signal.
+      const speakingNow = Date.now() - lastLocalSoundAtRef.current < 3000;
+      if (speakingNow !== localSpeakingRef.current) {
+        localSpeakingRef.current = speakingNow;
+        setLocalSpeaking(speakingNow);
+      }
+      maybeSendSpeaking(speakingNow);
       const mic: MediaDiag["mic"] =
         !localTrack || localTrack.readyState !== "live" || !localTrack.enabled
           ? "off"
@@ -1962,7 +2047,7 @@ export default function Home() {
       }
     }, 1000);
     return () => clearInterval(id);
-  }, [screen, callState, ensureLocalAnalyser, tryPlayRemoteAudio, kickRemoteAudio]);
+  }, [screen, callState, ensureLocalAnalyser, tryPlayRemoteAudio, kickRemoteAudio, maybeSendSpeaking]);
 
   // Moderated mode — the floor tick, and the REAL mic handover
   // (user, Nov 30). Every 200 ms while the call is connected and
@@ -2668,6 +2753,8 @@ export default function Home() {
         analyser: null,
         analyserSource: null,
         speaking: false,
+        peerSpeaking: false,
+        peerSpeakingAt: 0,
         lastSpeechAt: 0,
         lastSoundAt: 0,
         mediaFlowing: false,
@@ -2719,10 +2806,37 @@ export default function Home() {
       .map((id) => {
         const rec = peersRef.current.get(id);
         const entry = roster.find((p) => p.id === id);
+        // Speaking indicator (Dec 1): a peer shows as speaking
+        // when the local RMS meter on their stream says so, OR
+        // when they signaled it themselves over the data channel
+        // within the last 4 s. My own row uses my mic level.
+        const speaking =
+          id === myId
+            ? localSpeakingRef.current
+            : rec
+              ? rec.speaking ||
+                (rec.peerSpeaking && Date.now() - rec.peerSpeakingAt < SPEAKING_SIGNAL_TTL_MS)
+              : false;
+        // Moderated mode: who holds the floor — 1:1 from the
+        // floor state, group from the host's floor-state
+        // broadcast. The speaking indicator reflects the holder
+        // (only the holder's mic is live), and their tile also
+        // carries a "Has the floor" badge.
+        const floorHolderId =
+          voiceModeRef.current === "moderated"
+            ? peersRef.current.size >= 2
+              ? floorHolderRef.current
+              : floorRef.current === "mine"
+                ? myId
+                : floorRef.current === "theirs"
+                  ? primaryId
+                  : null
+            : null;
         return {
           id,
           lang: entry?.lang ?? rec?.lang ?? (id === myId ? myLangRef.current : null),
-          speaking: rec?.speaking ?? false,
+          speaking,
+          hasFloor: id === floorHolderId,
           isHost: id === hostId,
           isMe: id === myId,
           isPrimary: id === primaryId,
@@ -2730,6 +2844,21 @@ export default function Home() {
       });
     setParticipants(list);
   }, []);
+
+  // Speaking indicator (Dec 1): apply a peer's speaking signal
+  // (their own mic level, sent over the data channel). The signal
+  // only ORs in — the local RMS meter on their stream is the
+  // primary source, and the signal expires 4 s after the last
+  // refresh, so a lost "false" can never stick the badge on.
+  // Unknown peer id (a stale message after they left) is ignored.
+  const applySpeakingMessage = useCallback((from: string, speaking: boolean) => {
+    const rec = peersRef.current.get(from);
+    if (!rec) return;
+    rec.peerSpeaking = speaking;
+    rec.peerSpeakingAt = Date.now();
+    syncParticipants();
+  }, [syncParticipants]);
+  applySpeakingMessageRef.current = applySpeakingMessage;
 
   // Promote a peer to primary: every single-peer mirror (media
   // conn, pc, stream, lang, session, analyser) moves to them,
@@ -4125,6 +4254,12 @@ export default function Home() {
           // Group Moderated: the host's floor state (non-hosts
           // only — the host never takes a floor-state from a peer).
           if (!amHost && isGroupCall()) applyFloorHolder(data.holder);
+        } else if (isSpeakingMessage(data)) {
+          // Speaking indicator (Dec 1): the peer's own mic
+          // level, OR'd with the local RMS meter on their stream
+          // (see applySpeakingMessage — the signal expires, so a
+          // lost "false" can never stick the badge on).
+          applySpeakingMessageRef.current(id, data.speaking);
         }
       });
       conn.on("close", () => {
@@ -6083,9 +6218,18 @@ export default function Home() {
           </div>
 
           {/* Group calls: who is in this call (host + guests, with
-            a speaking dot per peer). Shows once anyone else is in.
-            Peers have no names (no accounts) — they are Host /
-            Guest 1 / Guest 2, with their language. */}
+            a speaking indicator per participant). Shows once
+            anyone else is in. Peers have no names (no accounts)
+            — they are Host / Guest 1 / Guest 2, with their
+            language. Speaking indicator (Dec 1): a pulsing ring
+            + a "Speaking…" badge on the speaker's tile, obvious
+            at a glance on a phone — driven by the remote-audio
+            RMS on the incoming stream (measured BEFORE any
+            muting, so it works in Translated / Moderated even
+            though the raw playback is muted there), OR the
+            peer's own data-channel signal. Your own tile shows
+            your own mic level. In Moderated mode the floor
+            holder's tile also carries a "Has the floor" badge. */}
           {participants.length > 1 && (
             <div className="card mb-3" data-testid="participants-list">
               <div className="card-body py-2">
@@ -6100,15 +6244,36 @@ export default function Home() {
                   return (
                     <div
                       key={p.id}
-                      className="d-flex justify-content-between align-items-center small"
+                      className="d-flex justify-content-between align-items-center small py-1"
                       data-testid={`participant-row-${i}`}
                     >
-                      <span>
-                        {label}
-                        {p.lang ? ` — ${LANG_NAME[p.lang]}` : ""}
-                        {p.isHost ? " (Host)" : ""}
+                      <span className="d-flex align-items-center gap-2">
+                        <span
+                          className={p.speaking ? "speaking-ring" : "speaking-dot-idle"}
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {label}
+                          {p.lang ? ` — ${LANG_NAME[p.lang]}` : ""}
+                          {p.isHost ? " (Host)" : ""}
+                        </span>
                       </span>
-                      <span>{p.isMe ? "" : p.speaking ? "● speaking" : "○"}</span>
+                      <span className="d-flex align-items-center gap-1">
+                        {voiceMode === "moderated" && p.hasFloor && (
+                          <span className="badge text-bg-warning" data-testid={`participant-floor-${i}`}>
+                            Has the floor
+                          </span>
+                        )}
+                        {p.speaking ? (
+                          <span className="badge text-bg-success" data-testid={`participant-speaking-${i}`}>
+                            Speaking…
+                          </span>
+                        ) : (
+                          <span className="text-muted" data-testid={`participant-speaking-${i}`}>
+                            ○
+                          </span>
+                        )}
+                      </span>
                     </div>
                   );
                 })}
