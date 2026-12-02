@@ -500,11 +500,10 @@ export default function Home() {
   // said earlier — the per-peer rolling transcript as a feed,
   // newest at the bottom, each line labelled with who said it.
   // Memory-only: it derives from transcriptTurns (no second
-  // store), keeps only the last ~5 minutes, and dies with the
-  // call. feedOpen is the phone slide-over; on wide screens the
-  // panel is always visible. feedNow is the trim tick's clock.
+  // store), keeps the WHOLE session, and dies with the call.
+  // feedOpen is the phone slide-over; on wide screens the
+  // panel is always visible.
   const [feedOpen, setFeedOpen] = useState(false);
-  const [feedNow, setFeedNow] = useState(() => Date.now());
   const [muted, setMuted] = useState(false);
   // Synchronous copy of the mute state — the mic gate composes
   // mute + floor-hold, and the gate runs outside render.
@@ -679,8 +678,15 @@ export default function Home() {
     final: boolean;
     at: number;
   };
-  /** How many turns the transcript card keeps (oldest drops). */
-  const TRANSCRIPT_TURNS_MAX = 4;
+  /** The transcript keeps the WHOLE session (Dec 2, user: the
+   * feed was losing turns): every turn from call start until
+   * the call ends, newest at the bottom. There used to be a
+   * 4-turn cap here — in a 3-person call with fast
+   * back-and-forth the 5th turn pushed the 1st off the feed,
+   * so nobody could follow what was said. Memory-only (a few
+   * hundred small rows at most in a call) and wiped when the
+   * call ends, so keeping the full session costs nothing
+   * persistent. */
   const [mediaDiag, setMediaDiag] = useState<MediaDiag>({
     mic: "—",
     rtpBytes: 0,
@@ -1358,8 +1364,8 @@ export default function Home() {
       // is never overwritten by another peer's.
       transcriptTurns,
       // Rolling translation feed (user, Dec 1): the feed's visible
-      // turns (last ~5 minutes) and whether the phone slide-over
-      // is open. The suite reads these to prove the trim + wipe.
+      // turns (the whole session) and whether the phone slide-over
+      // is open. The suite reads these to prove the keep + wipe.
       feedTurns,
       feedOpen,
       muted,
@@ -1494,6 +1500,7 @@ export default function Home() {
         // order) — the suite reads these to prove the timers do
         // not fire together.
         resumptionJitterMs: r.live?.snapshot().resumptionJitterMs ?? null,
+        reconnectJitterMs: r.live?.snapshot().reconnectJitterMs ?? null,
         hasResumptionHandle: r.live?.snapshot().hasResumptionHandle ?? false,
       })),
       // Test-only: simulate receiving a roster from the host (the
@@ -2759,7 +2766,8 @@ export default function Home() {
           final: patch.translatedFinal === true,
           at: Date.now(),
         });
-        while (turns.length > TRANSCRIPT_TURNS_MAX) turns.shift();
+        // No cap (Dec 2): the transcript keeps the whole
+        // session — the old 4-turn cap is gone.
       }
       transcriptTurnsRef.current = turns;
       setTranscriptTurns(turns);
@@ -2799,6 +2807,40 @@ export default function Home() {
       return peerLabel(t.peerId);
     },
     [participants, peerLabel],
+  );
+
+  // Time a turn was spoken (Dec 2, user: track who spoke what,
+  // and when): the phone's local time, e.g. 11:24 AM. Shown on
+  // every feed row beside the speaker label.
+  const formatTurnTime = (at: number): string =>
+    new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+  // Feed view toggle (Dec 2): All (the whole session) vs Last 5
+  // minutes (the quick view). Shared by the side panel and the
+  // phone slide-over, so the two can never drift apart. Switching
+  // the view refreshes the clock, so "Last 5 minutes" is always
+  // measured from now, not from the last 30 s tick.
+  const renderFeedFilterToggle = () => (
+    <div className="btn-group btn-group-sm" role="group" aria-label="Feed view">
+      <button
+        type="button"
+        data-testid="feed-filter-all"
+        className={`btn ${feedFilter === "all" ? "btn-success" : "btn-outline-secondary"}`}
+        aria-pressed={feedFilter === "all"}
+        onClick={() => { setFeedFilter("all"); setFeedNow(Date.now()); }}
+      >
+        All
+      </button>
+      <button
+        type="button"
+        data-testid="feed-filter-recent"
+        className={`btn ${feedFilter === "recent" ? "btn-success" : "btn-outline-secondary"}`}
+        aria-pressed={feedFilter === "recent"}
+        onClick={() => { setFeedFilter("recent"); setFeedNow(Date.now()); }}
+      >
+        Last 5 minutes
+      </button>
+    </div>
   );
 
   // Conversation repair (Dec 2, portfolio review §A): three
@@ -2873,29 +2915,39 @@ export default function Home() {
     diagRef.current?.noteRepair("ask-clarify", shortPeerId(turn.peerId));
   }, []);
 
-  // How long a finished line stays in the feed (user, Dec 1: about
-  // 5 minutes, then erased). A turn still being spoken stays —
-  // its speaker hasn't finished yet. Call only has no translation,
-  // so the feed is empty there. The transcript itself is never
-  // trimmed — only this feed view is time-filtered, so the
-  // translation card keeps its turns.
-  const FEED_RETENTION_MS = 5 * 60 * 1000;
+  // The feed keeps the WHOLE session (Dec 2, user: the feed was
+  // losing turns): every turn from call start until the call
+  // ends. There used to be a 5-minute trim here (a finished line
+  // vanished 5 minutes after it was spoken) — in a real
+  // conversation that cut the history mid-call, so nobody could
+  // follow what was said before. The transcript is memory-only
+  // and wiped when the call ends, so keeping the full session
+  // costs nothing persistent. Call only has no translation, so
+  // the feed is empty there.
+  // "Last 5 minutes" is a VIEW, not a trim (Dec 2, user): the
+  // feed keeps everything, and the filter shows only what was
+  // said in the last 5 minutes — the quick view for tracking
+  // what was just said, timestamps included. An unfinished turn
+  // always shows (its speaker hasn't finished yet).
+  const FEED_RECENT_MS = 5 * 60 * 1000;
+  const [feedFilter, setFeedFilter] = useState<"all" | "recent">("all");
+  const [feedNow, setFeedNow] = useState(() => Date.now());
   const feedTurns = useMemo(() => {
     if (voiceMode === "call") return [];
-    const retention =
-      (window as unknown as { __BHASHACALL_TEST__?: { feedRetentionMs?: number } })
-        .__BHASHACALL_TEST__?.feedRetentionMs ?? FEED_RETENTION_MS;
-    return transcriptTurns.filter((t) => !t.final || feedNow - t.at < retention);
-  }, [transcriptTurns, feedNow, voiceMode]);
+    if (feedFilter === "all") return transcriptTurns;
+    const recentMs =
+      (window as unknown as { __BHASHACALL_TEST__?: { feedRecentMs?: number } })
+        .__BHASHACALL_TEST__?.feedRecentMs ?? FEED_RECENT_MS;
+    return transcriptTurns.filter((t) => !t.final || feedNow - t.at < recentMs);
+  }, [transcriptTurns, feedNow, voiceMode, feedFilter]);
 
-  // The feed trims itself: a 30 s tick re-renders so a line that
-  // crossed the 5-minute mark vanishes even while nobody speaks.
+  // The "Last 5 minutes" view ages turns out on its own: a 30 s
+  // tick re-renders so a line that crossed the 5-minute mark
+  // leaves the filtered view even while nobody speaks. (The full
+  // session is never trimmed — only this view is time-filtered.)
   useEffect(() => {
     if (screen !== "calling") return;
-    const tickMs =
-      (window as unknown as { __BHASHACALL_TEST__?: { feedTickMs?: number } })
-        .__BHASHACALL_TEST__?.feedTickMs ?? 30000;
-    const id = window.setInterval(() => setFeedNow(Date.now()), tickMs);
+    const id = window.setInterval(() => setFeedNow(Date.now()), 30000);
     return () => window.clearInterval(id);
   }, [screen]);
 
@@ -2908,7 +2960,7 @@ export default function Home() {
   // time the next person spoke the old translation looked gone.
   // The strip shows the last few turns; older ones scroll up,
   // newest at the bottom. The drawer / side panel keep the full
-  // 5-minute feed; this strip is the same transcriptTurns, just
+  // session feed; this strip is the same transcriptTurns, just
   // a bounded view of it (never trimmed, wiped at call end
   // with the rest of the transcript).
   const captionScrollRef = useRef<HTMLDivElement | null>(null);
@@ -2997,7 +3049,9 @@ export default function Home() {
     if (feedTurns.length === 0) {
       return (
         <p className="text-muted small mb-0" data-testid="feed-empty">
-          Nothing yet — translations appear here as people speak.
+          {feedFilter === "recent" && transcriptTurns.length > 0
+            ? "Nothing in the last 5 minutes — switch to All to see the whole call."
+            : "Nothing yet — translations appear here as people speak."}
         </p>
       );
     }
@@ -3013,6 +3067,10 @@ export default function Home() {
             <div className="small fw-semibold" data-testid="feed-turn-label">
               {turnLabel(t)}
               {!t.final ? " …" : ""}
+              <span className="text-muted fw-normal" data-testid="feed-turn-time">
+                {" "}
+                · {formatTurnTime(t.at)}
+              </span>
             </div>
             {t.heard && !originalHidden.has(t.id) && (
               <div className="text-muted small" data-testid="feed-turn-heard">
@@ -3137,6 +3195,12 @@ export default function Home() {
       // 429 the token endpoint at once. 1:1 (one peer) gets 0.
       resumptionJitterMs: isGroupCall()
         ? [...peersRef.current.keys()].indexOf(peerId) * 20000
+        : 0,
+      // Dec 2: the same peer-order stagger (0 / 800 / 1600 ms)
+      // for reconnects — three peers dropping at once used to
+      // fetch tokens at the same instant and 429 the free tier.
+      reconnectJitterMs: isGroupCall()
+        ? [...peersRef.current.keys()].indexOf(peerId) * 800
         : 0,
       // The gesture-created AudioContext — the session reuses it for
       // capture and playback (see unlockAudio). Never let the session
@@ -3271,7 +3335,14 @@ export default function Home() {
             rec.liveRetries < LIVE_RETRY_MAX
           ) {
             rec.liveRetries++;
-            const delay = liveRetryDelayMs(rec.liveRetries, peerId);
+            // Rate-limited: the free tier needs real time to
+            // recover — retrying after 5 s just 429s again (Dec
+            // 2: a rate-limited failure was retried 0.1 s
+            // later). Floor the first retry at 15 s.
+            const delay =
+              kind === "rate-limited"
+                ? Math.max(liveRetryDelayMs(rec.liveRetries, peerId), 15000)
+                : liveRetryDelayMs(rec.liveRetries, peerId);
             diagRef.current?.noteSessionRetry(shortPeerId(peerId), rec.liveRetries, kind);
             if (rec.liveRetryTimer) clearTimeout(rec.liveRetryTimer);
             rec.liveRetryTimer = setTimeout(() => {
@@ -6206,6 +6277,36 @@ export default function Home() {
         rawFallbackRef.current = false;
         setRawFallback(false);
       } else {
+        // Modality flip (Dec 2): the response modality is fixed
+        // when a Live session connects — TEXT for Text only,
+        // AUDIO for the spoken modes — so a switch between Text
+        // only and a spoken mode restarts each live session,
+        // otherwise the peer would keep hearing (or not hearing)
+        // the OLD modality: a session started in Translated only
+        // would keep generating audio nobody hears after a flip
+        // to Text only, and one started in Text only would never
+        // generate audio after a flip to Translated only. The
+        // restart is staggered 800 ms apart, as at call start,
+        // so three token fetches never land at once; held state
+        // (buffered audio + queued voice-overs) survives via
+        // the flap-recall handoff. Switching between the two
+        // spoken modes needs no restart (both AUDIO), and
+        // leaving Call only starts fresh sessions anyway.
+        if (prev !== "call" && (prev === "text") !== (mode === "text")) {
+          const ids = [...peersRef.current.keys()];
+          ids.forEach((id, i) => {
+            const rec = peersRef.current.get(id);
+            if (!rec?.live) return;
+            const held = rec.live.takeHeldState();
+            if (held.queue.length > 0 || held.input.length > 0) {
+              pendingHeldStateRef.current.set(id, held);
+            }
+            endLiveFor(id);
+            rec.liveRetries = 0;
+            if (i === 0) maybeStartTranslatorFor(id);
+            else setTimeout(() => maybeStartTranslatorFor(id), i * 800);
+          });
+        }
         // Voice-over on in Translated-only and Moderated, off in
         // Text-only — on every peer's session.
         for (const rec of peersRef.current.values()) {
@@ -7214,9 +7315,21 @@ export default function Home() {
                       const label = turnLabel(t);
                       return (
                         <div key={t.id} data-testid="translation-turn" className={isLatest ? "" : "opacity-75"}>
+                          {/* Teams-style running transcript (Dec 2):
+                            every entry shows who spoke, when, what
+                            was heard and the translation — speaker +
+                            timestamp on the header line, then the
+                            heard line and the translated text. */}
+                          <div className="small text-muted mb-0">
+                            {label}
+                            <span data-testid="translation-turn-time">
+                              {" "}
+                              · {formatTurnTime(t.at)}
+                            </span>
+                          </div>
                           {t.heard && !originalHidden.has(t.id) && (
                             <p className="text-muted small mb-0" data-testid={isLatest ? "heard-caption" : "translation-turn-heard"}>
-                              {label} said ({t.fromLang ? LANG_NAME[t.fromLang] : ""}): {t.heard}
+                              {t.fromLang ? `${LANG_NAME[t.fromLang]}: ` : ""}{t.heard}
                             </p>
                           )}
                           <p
@@ -7481,11 +7594,12 @@ export default function Home() {
               <div className="card-body">
                 <div className="d-flex justify-content-between align-items-baseline">
                   <h2 className="h6 fw-bold mb-0">Feed</h2>
-                  <span className="text-muted small">Last 5 minutes</span>
+                  <span className="text-muted small">Whole call</span>
                 </div>
                 <p className="text-muted small mb-2">
                   What was said earlier — clears when the call ends.
                 </p>
+                <div className="mb-2">{renderFeedFilterToggle()}</div>
                 {renderFeedList(feedDesktopScrollRef)}
               </div>
             </div>
@@ -7514,7 +7628,7 @@ export default function Home() {
             <div className="d-flex justify-content-between align-items-center p-3 pb-2">
               <div>
                 <h2 className="h6 fw-bold mb-0">Feed</h2>
-                <div className="text-muted small">Last 5 minutes — clears when the call ends.</div>
+                <div className="text-muted small">Whole call — clears when the call ends.</div>
               </div>
               <button
                 type="button"
@@ -7526,6 +7640,7 @@ export default function Home() {
                 ✕
               </button>
             </div>
+            <div className="px-3 pb-2">{renderFeedFilterToggle()}</div>
             <div className="px-3 pb-3 d-flex flex-column flex-grow-1" style={{ minHeight: 0 }}>
               {renderFeedList(feedDrawerScrollRef, { maxHeight: "none", flex: "1 1 auto", minHeight: 0 })}
             </div>

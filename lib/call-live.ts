@@ -155,6 +155,11 @@ export const RESUMPTION_GRACE_MS = 60_000;
  * session alive instead of ending it and spending the page's
  * retry budget on the same collision. */
 export const RESUMPTION_RETRY_DELAYS_MS = [5000, 15000];
+/** Backoff when the failure was a free-tier rate limit (Dec 2):
+ * retrying a 429 after 5 s just 429s again — the free tier needs
+ * real time to recover. A rate-limited failure waits 15 s, then
+ * 30 s, before the next attempt. */
+export const RATE_LIMIT_RETRY_DELAYS_MS = [15000, 30000];
 /** Token fetch + Live connect must reach "listening" within this —
  * otherwise the session fails loudly instead of hanging on
  * "Starting translation…" forever with no sound. */
@@ -244,6 +249,15 @@ interface TestHook {
    * the server's 15-minute cap and die. Added to maxSessionMs;
    * 0 keeps the 1:1 timing. */
   resumptionJitterMs?: number;
+  /**
+   * Stagger for reconnects, in ms (group calls, Dec 2): the page
+   * gives each peer's session a different offset (0 / 800 /
+   * 1600 ms by peer order — the same stagger as session starts)
+   * so three peers dropping at once do not fetch tokens at the
+   * same instant and 429 the free tier. Added to the first
+   * reconnect attempt's start and to every retry delay; 0 keeps
+   * the 1:1 timing (immediate reconnect). */
+  reconnectJitterMs?: number;
   /** Connect-timeout override (tests only) — defaults to LIVE_CONNECT_TIMEOUT_MS. */
   connectTimeoutMs?: number;
   /** Resumption-retry backoff override (tests only) — defaults to RESUMPTION_RETRY_DELAYS_MS. */
@@ -371,6 +385,15 @@ export interface CallLiveOptions {
    * 0 keeps the 1:1 timing. */
   resumptionJitterMs?: number;
   /**
+   * Stagger for reconnects, in ms (group calls, Dec 2): the page
+   * gives each peer's session a different offset (0 / 800 /
+   * 1600 ms by peer order — the same stagger as session starts)
+   * so three peers dropping at once do not fetch tokens at the
+   * same instant and 429 the free tier. Added to the first
+   * reconnect attempt's start and to every retry delay; 0 keeps
+   * the 1:1 timing (immediate reconnect). */
+  reconnectJitterMs?: number;
+  /**
    * Translated-only / Moderated mode (user, Nov 30 — the bursts
    * fix): a spoken turn is NEVER cut off mid-sentence. While true,
    * the voice-over plays to completion — the peer resuming speech
@@ -471,6 +494,10 @@ export class CallLiveSession {
   private state: CallLiveState = "connecting";
   private ended = false;
   private reconnectAttempts = 0;
+  /** A reconnect loop is running (Dec 2): while true, a second
+   * close event or a second trigger (watchdog, timer) must not
+   * start another loop or fail the session — see reconnect(). */
+  private reconnectInFlight = false;
   /** Response modality for THIS session: TEXT when the session
    * was started in Text only mode — the text is the translation,
    * so the model answers in text and the words stream at text
@@ -656,6 +683,7 @@ export class CallLiveSession {
       resumptionJitterMs: this.opts.resumptionJitterMs ?? 0,
       responseModality: this.preferredModality,
       modalityFallbackDone: this.modalityFallbackDone,
+      reconnectJitterMs: this.opts.reconnectJitterMs ?? 0,
       gated: !this.inputSendAllowed(),
       inputBufferSamples: this.inputBufferSamples,
     };
@@ -1213,7 +1241,6 @@ export class CallLiveSession {
 
   private async connectLive(token: string, resumptionHandle: string | null): Promise<void> {
     this.armConnectTimeout();
-    const textMode = this.preferredModality === Modality.TEXT;
     const config: Record<string, unknown> = {
       // Text only answers in TEXT (see preferredModality): the
       // model generates words, not speech nobody hears — the
@@ -1231,16 +1258,14 @@ export class CallLiveSession {
         this.opts.sourceLanguageCodes && this.opts.sourceLanguageCodes.length > 0
           ? { languageCodes: [...this.opts.sourceLanguageCodes] }
           : {},
-      // No audio is generated in TEXT mode, so there is no audio
-      // transcription to request — the words arrive as modelTurn
-      // text parts instead (see handleMessage).
-      ...(textMode
-        ? {}
-        : {
-            outputAudioTranscription: this.opts.targetLanguageCode
-              ? { languageCodes: [this.opts.targetLanguageCode] }
-              : {},
-          }),
+      // The model's audio output is transcribed in the spoken
+      // modes; in TEXT mode no audio is generated, so the field
+      // is inert — but it stays in the config in both modes: the
+      // target language belongs here (the 6e check pins it), and
+      // a TEXT→AUDIO fallback connect reuses this config shape.
+      outputAudioTranscription: this.opts.targetLanguageCode
+        ? { languageCodes: [this.opts.targetLanguageCode] }
+        : {},
       // Server VAD tuning (Dec 1, 2026 — the missed-speech fix):
       // the defaults can miss a one-word reply and can end a turn
       // on a mid-sentence breather, clipping its tail. Start HIGH
@@ -1446,9 +1471,14 @@ export class CallLiveSession {
       // text parts with no finished flag — turnComplete IS the
       // final signal, so close the turn on the caption now
       // (otherwise the last turn would sit as an unfinished
-      // "…" forever). Audio mode already closed it when the
-      // output transcription finished — never double-close.
-      if (!this.speakTranslation && this.translatedTranscript.trim()) {
+      // "…" forever). But ONLY if the turn is not already
+      // final: a stubbed or real turn can also carry an
+      // output transcription marked finished, which closed
+      // the turn already — closing it again would open a
+      // SECOND turn with the same text and no heard line, and
+      // the caption would show the empty-heard copy. Audio
+      // mode never double-closes (this branch is text-only).
+      if (!this.speakTranslation && this.translatedTranscript.trim() && !this.turnTextFinal) {
         this.turnTextFinal = true;
         this.opts.callbacks.onTranslatedText(this.translatedTranscript, true);
       }
@@ -1697,6 +1727,27 @@ export class CallLiveSession {
 
   private async reconnect(reason: "unexpected-close" | "resumption") {
     if (this.ended) return;
+    // One loop at a time (Dec 2): a socket drop fires BOTH
+    // onerror and onclose, and the stall watchdog / resumption
+    // timer can fire while a loop is already running — without
+    // this guard two loops fetched tokens at once (the free-tier
+    // 429 collision, and retries that looked 0.1 s apart in the
+    // log) and the second close event failed the session outright
+    // while the first loop was still retrying. A call that
+    // arrives mid-loop is a duplicate of the same drop, so it
+    // is ignored — the running loop either revives the session
+    // or fails it, and the page retries from there.
+    if (this.reconnectInFlight) return;
+    this.reconnectInFlight = true;
+    try {
+      await this.reconnectLoop(reason);
+    } finally {
+      this.reconnectInFlight = false;
+    }
+  }
+
+  private async reconnectLoop(reason: "unexpected-close" | "resumption") {
+    if (this.ended) return;
     this.diagEvent("reconnect", reason);
     this.resumptionPending = false;
     if (this.resumptionDeadlineTimer) {
@@ -1710,6 +1761,15 @@ export class CallLiveSession {
     this.closeSessionOnly();
     this.stopPlayback();
     this.clearQueuedSpeech();
+    // Stagger (Dec 2): three peers dropping at once used to fetch
+    // tokens at the same instant and 429 the free tier — the same
+    // 800 ms stagger as session starts (0 / 800 / 1600 ms by peer
+    // order, 0 in 1:1).
+    const jitterMs = this.opts.reconnectJitterMs ?? getTestHook()?.reconnectJitterMs ?? 0;
+    if (jitterMs > 0) {
+      await new Promise((r) => setTimeout(r, jitterMs));
+      if (this.ended) return;
+    }
     // A proactive resumption is the designed path, not a failure:
     // if its token fetch or connect fails, retry the reconnect
     // itself with backoff before failing the session. In a group
@@ -1726,12 +1786,18 @@ export class CallLiveSession {
     // connect watchdog is cleared — it would otherwise fire
     // mid-retry and fail the session; each connectLive re-arms it.
     const attempts = RESUMPTION_RETRY_DELAYS_MS.length + 1;
+    let lastRateLimited = false;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt > 0) {
         this.clearConnectTimeout();
         this.diagEvent("resumption-retry", `attempt ${attempt + 1}/${attempts}`);
         const hookDelay = getTestHook()?.resumptionRetryDelayMs;
-        const delayMs = hookDelay ?? RESUMPTION_RETRY_DELAYS_MS[attempt - 1] ?? 15000;
+        // Rate-limited failures wait longer (Dec 2): retrying a
+        // 429 after 5 s just 429s again — 15 s, then 30 s.
+        const baseDelay = lastRateLimited
+          ? (RATE_LIMIT_RETRY_DELAYS_MS[attempt - 1] ?? 30000)
+          : (RESUMPTION_RETRY_DELAYS_MS[attempt - 1] ?? 15000);
+        const delayMs = hookDelay ?? baseDelay + jitterMs;
         await new Promise((r) => setTimeout(r, delayMs));
         if (this.ended) return;
       }
@@ -1745,6 +1811,7 @@ export class CallLiveSession {
           this.fail("no-key");
           return;
         }
+        lastRateLimited = tokenResult.error === "rate-limited";
         if (attempt + 1 < attempts) continue;
         this.fail(
           tokenResult.error === "rate-limited"
@@ -1759,6 +1826,7 @@ export class CallLiveSession {
         await this.connectSession(tokenResult.token, this.resumptionHandle);
       } catch (e) {
         if (this.ended) return;
+        lastRateLimited = isRateLimitError(e);
         if (attempt + 1 < attempts) continue;
         this.fail(isRateLimitError(e) ? "rate-limited" : "unavailable");
         return;
@@ -1775,6 +1843,10 @@ export class CallLiveSession {
 
   private handleUnexpectedClose() {
     if (this.ended) return;
+    // A reconnect already in flight covers this drop too (see
+    // reconnect()) — a second close event for the same drop must
+    // not fail the session while the loop is still retrying.
+    if (this.reconnectInFlight) return;
     // One automatic reconnect on an unexpected drop — even before
     // the first resumption handle arrives. The old code only
     // retried when a handle existed, so a drop early in the call
@@ -1834,6 +1906,9 @@ export class CallLiveSession {
     if (this.ended || !this.session) return;
     if (this.state === "connecting") return;
     if (this.resumptionPending) return;
+    // A reconnect already in flight covers this stall — the
+    // watchdog must not start a second loop beside it.
+    if (this.reconnectInFlight) return;
     const hook = getTestHook();
     const noOutputMs = hook?.stallNoOutputMs ?? STALL_NO_OUTPUT_MS;
     const graceMs = hook?.stallGraceMs ?? STALL_GRACE_MS;
