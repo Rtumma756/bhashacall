@@ -2,6 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { CallLiveSession, GROUP_MAX_QUEUE_WAIT_MS, type CallLiveState, type HeldState } from "@/lib/call-live";
+import { CallGroqSession, type GroqFailureKind } from "@/lib/call-groq";
+import {
+  CallWebSpeechSession,
+  speakWithSpeechSynthesis,
+  type WebSpeechFailureKind,
+} from "@/lib/call-webspeech";
 import { CallDiag } from "@/lib/call-diag";
 import {
   LANGS,
@@ -25,6 +31,7 @@ import {
   isRosterMessage,
   isSpeakingMessage,
   isValidRoomCode,
+  isWsTextMessage,
   makeJoinerId,
   makeRoomCode,
   MAX_PARTICIPANTS,
@@ -46,6 +53,7 @@ import {
   type RosterPeer,
   type SpeakingMessage,
   type VoiceMode,
+  type WsTextMessage,
 } from "@/lib/peer";
 import type { Peer } from "peerjs";
 
@@ -661,6 +669,16 @@ export default function Home() {
     liveRetryTimer: ReturnType<typeof setTimeout> | null;
     /** The live-started diagnostic for this peer was logged. */
     liveStartedLogged: boolean;
+    /** Groq fallback session for this peer (Dec 3) — runs only
+     * while the Live session is down; the page pre-empts it the
+     * moment Live recovers. Null when Live (or nothing) is the
+     * translator. */
+    groq: CallGroqSession | null;
+    /** Which engine is currently translating this peer's speech:
+     * "live" (Gemini), "groq" (fallback), "webspeech" (the
+     * speaker-side Web Speech fallback, whose text arrives over
+     * the data/media path), or null (no translation). */
+    translatorKind: "live" | "groq" | "webspeech" | null;
   };
   /** What the roster card renders: one row per participant. */
   type ParticipantView = {
@@ -1221,6 +1239,40 @@ export default function Home() {
   const roleRef = useRef<"host" | "joiner" | null>(null);
   const startRecoveryRef = useRef<(reason: string) => void>(() => {});
   const endRecoveryEpisodeRef = useRef<() => void>(() => {});
+  // Dec 3 host-drop resilience: the room's ORIGINAL host id
+  // (bc-<code>) — a promoted survivor never outranks it, so the
+  // true host reclaims authority if it comes back after a flap.
+  const originalHostIdRef = useRef<string | null>(null);
+  // handleHostLoss (defined below removePeer, so startRecovery
+  // reaches it through this ref) + its re-entry guard: the
+  // election runs once per dead host, even when removePeer's
+  // tail notices the same loss while handleHostLoss is mid-run.
+  const handleHostLossRef = useRef<(deadId: string) => void>(() => {});
+  const hostLossHandlingRef = useRef<string | null>(null);
+  // Dec 3 host-drop resilience, heartbeat + silence watchdog:
+  // the host re-broadcasts the roster every HOST_HEARTBEAT_MS
+  // (same version — liveness, not a change); a joiner records
+  // every roster receipt in lastRosterAtRef, and the watchdog
+  // below treats HOST_SILENCE_MS of roster silence as a dead
+  // host. This is the only signal that fires when a peer
+  // vanishes before an ICE pair is ever nominated — ICE sits at
+  // "checking" forever and no conn/track event ever fires (the
+  // startRecovery comment says the same). Without the heartbeat
+  // the watchdog would false-fire after any 15 s quiet spell, so
+  // the two ship together.
+  const HOST_HEARTBEAT_MS = 5000;
+  const HOST_SILENCE_MS = 15000;
+  const lastRosterAtRef = useRef(0);
+  const lastHeartbeatAtRef = useRef(0);
+  // Dec 3 fallback chain: the speaker-side Web Speech session
+  // (one per call, not per peer) and whether it is running.
+  const webSpeechRef = useRef<CallWebSpeechSession | null>(null);
+  const webSpeechActiveRef = useRef(false);
+  const endWebSpeechRef = useRef<() => void>(() => {});
+  // Dec 3 first-join sync: one speculatively minted Live token,
+  // held for the first session at mode-switch time (see
+  // prefetchLiveToken). Single-use; freshness-checked on use.
+  const liveTokenCacheRef = useRef<{ token: string; mintedAt: number } | null>(null);
 
   screenRef.current = screen;
   myLangRef.current = myLang;
@@ -1410,6 +1462,19 @@ export default function Home() {
       // Translation mode for this phone (Call only / Text only /
       // Translated only / Moderated). Default "call".
       voiceMode,
+      // Dec 3 host-drop resilience: my current role (a promoted
+      // survivor after a handover). The suite reads this to prove
+      // the call survives a host drop and elects a new host.
+      // (hostId is already exposed in the participants block
+      // below.)
+      role: roleRef.current,
+      // Dec 3 fallback chain: which engine is translating each
+      // peer right now ("live" | "groq" | "webspeech" | null),
+      // and whether the speaker-side Web Speech session runs.
+      translatorKinds: Object.fromEntries(
+        [...peersRef.current.entries()].map(([id, r]) => [id, r.translatorKind]),
+      ),
+      webSpeechActive: webSpeechActiveRef.current,
       // The floor in Moderated mode: "open" (nobody speaking),
       // "mine" (my turn), "theirs" (their turn — please wait).
       floor,
@@ -1481,6 +1546,10 @@ export default function Home() {
       peerCount: participants.length,
       myPeerId: myPeerIdRef.current,
       hostId: hostIdRef.current,
+      // Dec 3 host-drop resilience: when a roster was last heard
+      // from the host — the suite reads it to prove the heartbeat
+      // refreshes while the host is alive.
+      lastRosterAt: lastRosterAtRef.current,
       floorHolder: floorHolderRef.current,
       floorTakeQueue: [...floorTakeQueueRef.current],
       rosterVersion: rosterVersionRef.current,
@@ -2722,7 +2791,11 @@ export default function Home() {
   const aggregateLiveState = useCallback(() => {
     const states: CallLiveState[] = [];
     for (const rec of peersRef.current.values()) {
-      if (rec.live) states.push(rec.liveState);
+      // A peer with a Live session OR a Groq fallback session
+      // contributes its (shared) liveState — the Groq engine's
+      // onStateChange maintains rec.liveState the same way, so
+      // the pill stays honest while the fallback is translating.
+      if (rec.live || rec.groq) states.push(rec.liveState);
     }
     if (states.length === 0) {
       setLiveState("connecting");
@@ -3095,8 +3168,26 @@ export default function Home() {
     );
   };
 
+  // Dec 3 first-join sync: mint one Live token speculatively at
+  // join/create time, so the first session at mode-switch time
+  // does not pay the token round-trip on top of the Live setup
+  // (~0.5-1.5 s saved on the first peer). Single-use, AUDIO
+  // (Round 3: the model accepts AUDIO only), freshness-checked
+  // on use (45 s). One wasted mint if the user never leaves Call
+  // only — a single auth_tokens call, not a session, so it does
+  // not touch the Live quota. Fire-and-forget; a failure here is
+  // silent (the session just mints fresh at switch time).
+  const prefetchLiveToken = useCallback(() => {
+    if (liveTokenCacheRef.current) return;
+    void fetchLiveToken("AUDIO").then((r) => {
+      if (r.token) liveTokenCacheRef.current = { token: r.token, mintedAt: Date.now() };
+    });
+  }, []);
+
   // End one peer's translation session (their record is cleared;
-  // the aggregate state is recomputed from the survivors).
+  // the aggregate state is recomputed from the survivors). Ends
+  // the Groq fallback too — a mode switch to Call only (or a
+  // peer leaving) must not leave a fallback session recording.
   const endLiveFor = useCallback((peerId: string) => {
     const rec = peersRef.current.get(peerId);
     if (rec?.liveRetryTimer) {
@@ -3108,6 +3199,11 @@ export default function Home() {
       rec.live = null;
       rec.liveState = "ended";
     }
+    if (rec?.groq) {
+      rec.groq.end("user");
+      rec.groq = null;
+    }
+    if (rec) rec.translatorKind = null;
     if (peerId === primaryPeerIdRef.current && liveRef.current) {
       liveRef.current.end("user");
       liveRef.current = null;
@@ -3122,14 +3218,280 @@ export default function Home() {
         rec.live = null;
         rec.liveState = "ended";
       }
+      if (rec.groq) {
+        rec.groq.end("user");
+        rec.groq = null;
+      }
+      rec.translatorKind = null;
     }
     if (liveRef.current) {
       liveRef.current.end("user");
       liveRef.current = null;
     }
+    // The speaker-side Web Speech fallback ends with the call's
+    // translation (see endWebSpeech below — defined after the
+    // fallback chain; called here through its ref).
+    endWebSpeechRef.current();
     setLiveFailed(null);
     setLiveState("connecting");
   }, []);
+
+  // --- Dec 3 fallback chain: Live -> Groq -> Web Speech ------
+  // Gemini Live is primary. When a Live session fails with
+  // quota/rate-limit (1011) or a session error, the page starts
+  // the Groq cascaded fallback for that peer IN PARALLEL with
+  // Live's own retry timer — translation resumes in seconds via
+  // Groq instead of after 15 s+ of retries. The moment a Live
+  // session recovers, maybeStartTranslatorFor pre-empts the
+  // fallback (endGroqFor) — Live always wins when it is back.
+  // If Groq fails too (no key, rate-limited, unavailable), the
+  // chain advances to the speaker-side Web Speech fallback (one
+  // session per call, not per peer), whose translated text rides
+  // the data channel / media path to each peer.
+  const endGroqFor = useCallback((peerId: string) => {
+    const rec = peersRef.current.get(peerId);
+    if (rec?.groq) {
+      rec.groq.end("user");
+      rec.groq = null;
+    }
+    if (rec && rec.translatorKind === "groq") rec.translatorKind = null;
+    aggregateLiveStateRef.current();
+  }, []);
+
+  // Deliver one Web Speech turn to ONE peer: the data channel
+  // when it is open, else a short return call carrying it in
+  // metadata (the roster-push dual transport). Best-effort — a
+  // turn that cannot be delivered is dropped, never queued.
+  const sendWsText = useCallback((peerId: string, text: string, translated: boolean) => {
+    const rec = peersRef.current.get(peerId);
+    if (!rec) return;
+    const msg: WsTextMessage = {
+      type: "ws-text",
+      from: myPeerIdRef.current ?? "",
+      text,
+      translated,
+      at: Date.now(),
+    };
+    let sent = false;
+    try {
+      if (rec.dataConn?.open) {
+        rec.dataConn.send(msg);
+        sent = true;
+      }
+    } catch {
+      /* closed mid-send */
+    }
+    if (sent) return;
+    try {
+      const peer = peerRef.current;
+      const liveStream = localStreamRef.current;
+      if (!peer || !liveStream) return;
+      const back = peer.call(peerId, liveStream, {
+        metadata: { lang: myLangRef.current, returnCall: true, wsText: true, wsTextMsg: msg },
+      });
+      back.on("error", () => {});
+      setTimeout(() => {
+        try {
+          back.close();
+        } catch {
+          /* already closed */
+        }
+      }, 10000);
+    } catch {
+      /* media path is best-effort */
+    }
+  }, []);
+
+  // Apply a Web Speech turn FROM a peer: their speech, already
+  // translated into my language (or the original, when their
+  // keyless MT failed — shown as the heard line, never as a
+  // translation). In Translated only / Moderated it is voiced
+  // with my phone's own voices.
+  const applyWsText = useCallback(
+    (msg: WsTextMessage) => {
+      const fromId = msg.from;
+      const rec = peersRef.current.get(fromId);
+      const fromLang = rec?.lang ?? null;
+      if (msg.translated) {
+        diagRef.current?.noteTranslated(msg.text, true, shortPeerId(fromId));
+        updateTranscriptTurn(fromId, fromLang, { translated: msg.text, translatedFinal: true });
+        if (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") {
+          speakWithSpeechSynthesis(msg.text, myLangRef.current);
+        }
+      } else {
+        diagRef.current?.noteHeard(msg.text, true, shortPeerId(fromId));
+        updateTranscriptTurn(fromId, fromLang, { heard: msg.text, heardFinal: true });
+      }
+      if (rec) rec.lastTurnActivityAt = Date.now();
+    },
+    [updateTranscriptTurn],
+  );
+
+  const endWebSpeech = useCallback(() => {
+    if (webSpeechRef.current) {
+      webSpeechRef.current.end("user");
+      webSpeechRef.current = null;
+    }
+    webSpeechActiveRef.current = false;
+    for (const rec of peersRef.current.values()) {
+      if (rec.translatorKind === "webspeech") rec.translatorKind = null;
+    }
+  }, []);
+  endWebSpeechRef.current = endWebSpeech;
+
+  // The Web Speech session runs while at least one peer's
+  // translator is "webspeech"; it ends the moment none needs it
+  // (Live/Groq recovered for every peer, or the mode went to
+  // Call only). Called after every chain transition.
+  const updateWebSpeechSession = useCallback(() => {
+    const needed = [...peersRef.current.values()].some((r) => r.translatorKind === "webspeech");
+    if (!needed && webSpeechRef.current) endWebSpeech();
+  }, [endWebSpeech]);
+
+  // Start the speaker-side Web Speech fallback (once per call):
+  // my speech is recognised on this phone, translated into each
+  // peer's language, and fanned out to the peers that need it
+  // (translatorKind "webspeech"). A peer whose Live/Groq
+  // recovers stops receiving it (its kind moves on).
+  const startWebSpeechFor = useCallback(() => {
+    if (webSpeechRef.current) return;
+    if (voiceModeRef.current === "call") return;
+    const targets = [...peersRef.current.values()]
+      .filter((r) => r.translatorKind === "webspeech" && r.lang)
+      .map((r) => r.lang as Lang);
+    if (targets.length === 0) return;
+    const session = new CallWebSpeechSession({
+      myLang: myLangRef.current,
+      targetLangs: targets,
+      callbacks: {
+        onMyTranslatedText: (text, targetLang, translated) => {
+          for (const rec of peersRef.current.values()) {
+            if (rec.translatorKind === "webspeech" && rec.lang === targetLang) {
+              sendWsText(rec.id, text, translated);
+            }
+          }
+        },
+        onFailure: () => {
+          // The chain is exhausted: no engine is left. The
+          // Live retry timer (if any) keeps running, and the
+          // failure card already shows the Live failure.
+          webSpeechRef.current = null;
+          webSpeechActiveRef.current = false;
+          for (const rec of peersRef.current.values()) {
+            if (rec.translatorKind === "webspeech") rec.translatorKind = null;
+          }
+        },
+        onStateChange: () => {
+          /* the session is speaker-side — no peer pill to move */
+        },
+        onDiagEvent: (kind, detail) => {
+          diagRef.current?.noteEngineEvent(kind, detail);
+        },
+      },
+    });
+    webSpeechRef.current = session;
+    webSpeechActiveRef.current = true;
+    session.start();
+  }, [sendWsText]);
+
+  // Advance one peer's chain past Groq: mark it "webspeech" and
+  // make sure the speaker-side session is running. Called when
+  // the Groq session fails (any kind — the engine already
+  // budgets its own consecutive-turn failures) or cannot start.
+  const advanceFallbackFor = useCallback(
+    (peerId: string) => {
+      const rec = peersRef.current.get(peerId);
+      if (!rec) return;
+      if (voiceModeRef.current === "call") return;
+      if (rec.live) return; // Live is back — no fallback needed
+      if (rec.translatorKind === "webspeech") return;
+      rec.translatorKind = "webspeech";
+      startWebSpeechFor();
+    },
+    [startWebSpeechFor],
+  );
+
+  const startGroqFor = useCallback(
+    (peerId: string) => {
+      if (voiceModeRef.current === "call") return;
+      const rec = peersRef.current.get(peerId);
+      if (!rec || rec.live || rec.groq) return;
+      const remote = rec.stream;
+      const from = rec.lang;
+      if (!remote || !from) return;
+      const audioCtx = sharedAudioCtxRef.current;
+      if (!audioCtx) {
+        // No AudioContext yet (the call has not unlocked audio)
+        // — Groq cannot capture; advance the chain.
+        advanceFallbackFor(peerId);
+        return;
+      }
+      const to = myLangRef.current;
+      const session = new CallGroqSession({
+        inputStream: remote,
+        audioCtx,
+        sourceLang: from,
+        targetLang: to,
+        speakTranslation: voiceModeRef.current !== "text",
+        callbacks: {
+          onHeardText: (text, isFinal) => {
+            if (text.trim() && from && !textMatchesSupportedScripts(text)) return;
+            diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId));
+            if (text.trim() && isFinal === true) {
+              setHeardAny(true);
+              rec.lastTurnActivityAt = Date.now();
+              if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
+            }
+            updateTranscriptTurn(peerId, from, { heard: text, heardFinal: isFinal === true });
+          },
+          onTranslatedText: (text, isFinal) => {
+            if (text.trim() && isFinal === true) setSpokeAny(true);
+            if (text.trim()) {
+              lastSpokeAtRef.current = Date.now();
+              rec.lastTurnActivityAt = Date.now();
+              if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
+            }
+            if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
+            diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
+            updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
+          },
+          onFailure: () => {
+            rec.groq = null;
+            if (rec.translatorKind === "groq") rec.translatorKind = null;
+            rec.liveState = "ended";
+            aggregateLiveStateRef.current();
+            advanceFallbackFor(peerId);
+          },
+          onStateChange: (state) => {
+            // Feed the shared pill: the aggregate reads
+            // rec.liveState for any peer with a live OR groq
+            // session (see aggregateLiveState).
+            rec.liveState = state === "listening" ? "listening" : state === "connecting" ? "connecting" : "ended";
+            aggregateLiveStateRef.current();
+          },
+          onDiagEvent: (kind, detail) => {
+            diagRef.current?.noteEngineEvent(kind, detail, shortPeerId(peerId));
+          },
+          onTurnPlayed: (text) => {
+            try {
+              window.speechSynthesis?.cancel();
+            } catch {
+              /* ignore */
+            }
+            playedTurnsTotalRef.current += 1;
+            playedTurnTextsRef.current.push(text);
+            while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
+          },
+        },
+      });
+      rec.groq = session;
+      rec.translatorKind = "groq";
+      rec.liveState = "connecting";
+      aggregateLiveStateRef.current();
+      void session.start();
+    },
+    [advanceFallbackFor, updateTranscriptTurn],
+  );
 
   // One translation session per remote peer: each incoming stream
   // feeds its own Gemini Live session (receiver-side translation,
@@ -3166,6 +3528,21 @@ export default function Home() {
     if (seedHeldState) pendingHeldStateRef.current.delete(peerId);
     const session = new CallLiveSession({
       fetchToken: async (modality) => {
+        // Dec 3 first-join sync: a token prefetched at join time
+        // (prefetchLiveToken) is consumed here by the first
+        // session, so the mode switch does not pay the token
+        // round-trip on top of the Live setup. Single-use and
+        // freshness-checked (45 s — the token's new-session
+        // window is 60 s); AUDIO only — Round 3 established the
+        // model accepts AUDIO alone, so a prefetched AUDIO token
+        // is never spent on a TEXT request.
+        if (modality === "AUDIO") {
+          const cached = liveTokenCacheRef.current;
+          if (cached && Date.now() - cached.mintedAt < 45000) {
+            liveTokenCacheRef.current = null;
+            return { token: cached.token };
+          }
+        }
         const r = await fetchLiveToken(modality === "TEXT" ? "TEXT" : "AUDIO");
         if (r.token) return { token: r.token };
         return { error: mapTokenError(r.error) };
@@ -3383,6 +3760,17 @@ export default function Home() {
               maybeStartTranslatorFor(peerId);
             }, delay);
           }
+          // Dec 3 fallback chain: start the Groq fallback for
+          // this peer NOW — in parallel with the retry timer
+          // above, not after it. A rate-limited Live session
+          // waits 15 s+ per retry (x3); translation resumes in
+          // seconds via Groq, and the Live retry pre-empts it
+          // when it recovers. No-key / session-unavailable never
+          // retry, so the fallback is the only path. (Not during
+          // teardown — a deliberate end must not start a session.)
+          if (!tearingDownRef.current && screenRef.current === "calling") {
+            startGroqFor(peerId);
+          }
           aggregateLiveStateRef.current();
         },
         onInterrupted: () => {
@@ -3425,6 +3813,15 @@ export default function Home() {
         },
       },
     });
+    // Dec 3 fallback chain: Live is back (fresh start or retry)
+    // — pre-empt any Groq fallback still translating for this
+    // peer, or two engines would double-translate the same
+    // speech. Live is primary and always wins when it recovers.
+    // The Web Speech session ends too if no peer needs it
+    // anymore (this peer's kind just moved back to "live").
+    endGroqFor(peerId);
+    rec.translatorKind = "live";
+    updateWebSpeechSession();
     rec.live = session;
     rec.liveState = "connecting";
     if (isPrimary) {
@@ -3435,7 +3832,7 @@ export default function Home() {
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, [localSpeechActive, updateTranscriptTurn]);
+  }, [endGroqFor, localSpeechActive, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
 
   const maybeStartTranslator = useCallback(() => {
     const pid = primaryPeerIdRef.current;
@@ -3548,6 +3945,8 @@ export default function Home() {
         liveRetries: 0,
         liveRetryTimer: null,
         liveStartedLogged: false,
+        groq: null,
+        translatorKind: null,
       };
       peersRef.current.set(id, rec);
     } else if (lang && !rec.lang) {
@@ -3701,6 +4100,10 @@ export default function Home() {
       peers,
       mode: voiceModeRef.current,
       modeAt: modeStampRef.current,
+      // Dec 3 host-drop resilience: who the room's host is now
+      // (the original host, or a promoted survivor after a
+      // handover) — joiners converge on it without a vote.
+      host: hostIdRef.current ?? myPeerIdRef.current ?? "",
     };
   }, []);
 
@@ -3767,6 +4170,74 @@ export default function Home() {
       }
     }
   }, [currentRosterMessage, sendToAllDataConns]);
+
+  // Dec 3 host-drop resilience: the host is gone (flap grace
+  // expired, or its track ended with healthy ICE) and other
+  // peers are still live — the call survives. The dead peer is
+  // dropped; if it was the host, the survivors elect a new one
+  // deterministically (the original host id always wins if it is
+  // a survivor — it never is here, it just died — otherwise the
+  // lowest peer id), so every survivor computes the same winner
+  // from the same roster and no split-brain needs a vote. The
+  // winner becomes host (role, roster, broadcast); a loser just
+  // retargets hostIdRef at the new host (floor-take + bye-host
+  // checks follow it). A non-host loss just drops the peer.
+  // Guarded by hostLossHandlingRef so removePeer's tail (which
+  // calls this when it notices the host is gone) cannot re-run
+  // the election while this run is mid-flight.
+  const handleHostLoss = useCallback((deadId: string) => {
+    if (tearingDownRef.current) return;
+    if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+    if (hostLossHandlingRef.current === deadId) return;
+    const wasHost = deadId === hostIdRef.current;
+    // Already handled: a second path noticed the same loss after
+    // the election moved hostIdRef on (the dead id is nowhere
+    // left — not in the peers, not in the roster).
+    if (
+      wasHost &&
+      !peersRef.current.has(deadId) &&
+      !rosterRef.current.some((p) => p.id === deadId)
+    )
+      return;
+    hostLossHandlingRef.current = deadId;
+    try {
+      // 1. Drop the dead peer's session + conns (removePeer's
+      // tail may call back into here — the guard above stops it).
+      removePeerRef.current(deadId, "flap");
+      // 2. A non-host loss: the call simply goes on with the
+      // survivors (removePeer already promoted the next primary).
+      if (!wasHost) return;
+      // 3. It was the host: prune the roster and elect.
+      rosterVersionRef.current += 1;
+      rosterRef.current = rosterRef.current.filter((p) => p.id !== deadId);
+      const survivors = [myPeerIdRef.current, ...peersRef.current.keys()].filter(
+        (id): id is string => typeof id === "string" && id.length > 0,
+      );
+      if (survivors.length === 0) return;
+      const orig = originalHostIdRef.current;
+      const outranks = (a: string, b: string) => {
+        if (orig && a === orig) return true;
+        if (orig && b === orig) return false;
+        return a < b;
+      };
+      const winner = [...survivors].sort((a, b) => (outranks(a, b) ? -1 : outranks(b, a) ? 1 : 0))[0];
+      hostIdRef.current = winner;
+      if (winner === myPeerIdRef.current) {
+        roleRef.current = "host";
+        rosterRef.current = survivors.map((id) => {
+          const existing = rosterRef.current.find((p) => p.id === id);
+          const rec = peersRef.current.get(id);
+          return { id, lang: existing?.lang ?? rec?.lang ?? (id === myPeerIdRef.current ? myLangRef.current : null) };
+        });
+        broadcastRoster();
+      }
+      diagRef.current?.noteEngineEvent("host-handover", winner, shortPeerId(winner));
+      syncParticipants();
+    } finally {
+      hostLossHandlingRef.current = null;
+    }
+  }, [broadcastRoster, syncParticipants]);
+  handleHostLossRef.current = handleHostLoss;
 
   // Host only: roster membership changes (each bumps the
   // version, so a late duplicate delivery can never rewind it).
@@ -3908,7 +4379,20 @@ export default function Home() {
     if (roleRef.current === "host") removeFromRoster(id);
     aggregateLiveStateRef.current();
     syncParticipants();
-  }, [endLiveFor, setPrimaryPeer, removeFromRoster, syncParticipants]);
+    // Dec 3 host-drop resilience: the host is gone (track ended
+    // with healthy ICE, or a re-dial give-up) and others remain
+    // — elect a survivor instead of leaving the call hostless.
+    // The guard inside handleHostLoss stops a re-run when this
+    // removal was itself triggered by the election.
+    if (
+      id === hostIdRef.current &&
+      roleRef.current === "joiner" &&
+      peersRef.current.size > 0 &&
+      hostLossHandlingRef.current !== id
+    ) {
+      handleHostLoss(id);
+    }
+  }, [endLiveFor, handleHostLoss, setPrimaryPeer, removeFromRoster, syncParticipants]);
 
   // A peer rejoined with a NEW id (recallFrom = old id): the old
   // record is stale — drop it and move the roster slot to the
@@ -3986,6 +4470,11 @@ export default function Home() {
   // delivery never rewinds it), dial any peer I am not already
   // connected to, and drop anyone who left the roster.
   const applyRoster = useCallback((msg: RosterMessage) => {
+    // Any roster receipt is proof the host is alive — record it
+    // BEFORE the stale-version / membership guards below, so the
+    // periodic heartbeat (same version, no state change) still
+    // refreshes liveness for the watchdog.
+    lastRosterAtRef.current = Date.now();
     if (roleRef.current === "host") return; // the host owns the roster
     if (msg.v <= lastRosterVersionRef.current) return; // stale
     // Membership guard: a roster that does not list me is not
@@ -3997,6 +4486,15 @@ export default function Home() {
     lastRosterVersionRef.current = msg.v;
     rosterVersionRef.current = msg.v;
     rosterRef.current = msg.peers;
+    // Dec 3 host-drop resilience: the roster names the room's
+    // current host — a joiner retargets hostIdRef at it (the
+    // original host, or a promoted survivor after a handover).
+    // A promoted survivor that receives a roster naming a
+    // higher-authority host steps down (see the roster branch in
+    // wireDataConn — the host never applies a roster itself).
+    if (msg.host && msg.host !== hostIdRef.current) {
+      hostIdRef.current = msg.host;
+    }
     for (const p of msg.peers) {
       if (p.id === myPeerIdRef.current) continue;
       const rec = peersRef.current.get(p.id);
@@ -4021,6 +4519,48 @@ export default function Home() {
     }
     syncParticipants();
   }, [maybeStartTranslatorFor, syncParticipants]);
+
+  // Dec 3 host-drop resilience: roster heartbeat (host) + silence
+  // watchdog (joiners), on a 2 s tick while the call is up. The
+  // host re-broadcasts the roster every 5 s — through
+  // broadcastRoster, i.e. the data channel AND the media-path
+  // return-call fallback for peers whose data channel is down
+  // (the data channel is the flakiest part of WebRTC and never
+  // opens at all in the VM — a data-only heartbeat would never
+  // arrive there, and a data-down peer in production would
+  // false-fire the watchdog). Each return call is metadata-only
+  // and closed at once by the receiver, so the 5 s beat is one
+  // short call per data-less peer. A joiner that heard a roster
+  // and then hears nothing for 15 s, while another peer is still
+  // in the roster, runs the handover. A lone joiner (1:1) never
+  // triggers — with nobody to talk to, the call ends by the
+  // existing recovery path instead of electing a host of one.
+  // The election is deterministic (same winner on every
+  // survivor), so both sides converging independently is safe
+  // even if the winner's broadcast arrives stale-versioned.
+  useEffect(() => {
+    if (screen !== "calling" || callState !== "connected") return;
+    const id = setInterval(() => {
+      const now = Date.now();
+      if (tearingDownRef.current) return;
+      if (roleRef.current === "host") {
+        if (now - lastHeartbeatAtRef.current >= HOST_HEARTBEAT_MS) {
+          lastHeartbeatAtRef.current = now;
+          broadcastRoster();
+        }
+        return;
+      }
+      const hostId = hostIdRef.current;
+      if (!hostId || lastRosterAtRef.current === 0) return;
+      if (now - lastRosterAtRef.current < HOST_SILENCE_MS) return;
+      const others = rosterRef.current.filter(
+        (p) => p.id !== myPeerIdRef.current && p.id !== hostId,
+      );
+      if (others.length === 0) return;
+      handleHostLossRef.current(hostId);
+    }, 2000);
+    return () => clearInterval(id);
+  }, [screen, callState, broadcastRoster]);
 
   // The host told us the room is full (data channel or a return
   // call carrying {full:true}): show the honest message and go
@@ -4711,6 +5251,8 @@ export default function Home() {
             recallFrom?: unknown;
             full?: unknown;
             bye?: unknown;
+            wsText?: unknown;
+            wsTextMsg?: unknown;
           }
         | undefined;
       const metaLang = meta?.lang;
@@ -4815,6 +5357,12 @@ export default function Home() {
           maybeStartTranslatorFor(fromId);
         }
         if (meta.roster && isRosterMessage(meta.roster)) applyRoster(meta.roster);
+        // Dec 3 Web Speech fallback: a peer's translated turn,
+        // carried on the media path because their data channel
+        // is down. Apply it, then close at once.
+        if (meta.wsText === true && meta.wsTextMsg && isWsTextMessage(meta.wsTextMsg)) {
+          applyWsText(meta.wsTextMsg);
+        }
         try {
           incoming.close();
         } catch {
@@ -4988,7 +5536,7 @@ export default function Home() {
       admitAndReply(fromId);
       syncParticipants();
     },
-    [maybeStartTranslatorFor, wireMediaConn, applyRoster, addToRoster, replacePeerId, currentRosterMessage, handleFull, ensurePeerRecord, syncParticipants, admitAndReply],
+    [maybeStartTranslatorFor, wireMediaConn, applyRoster, applyWsText, addToRoster, replacePeerId, currentRosterMessage, handleFull, ensurePeerRecord, syncParticipants, admitAndReply],
   );
 
   const wireDataConn = useCallback(
@@ -5133,9 +5681,37 @@ export default function Home() {
             removePeer(id, "bye");
           }
         } else if (isRosterMessage(data)) {
+          // Dec 3 host-drop convergence: two survivors can both
+          // promote themselves from divergent rosters. A roster
+          // naming a higher-authority host settles it — the
+          // original host always wins, otherwise the lower id
+          // wins. A promoted host that loses steps down to
+          // joiner (and applies the roster below, like any
+          // joiner). The host never applies a roster itself, so
+          // this runs before the applyRoster guard — and the
+          // guard re-reads the CURRENT role, not the wire-time
+          // amHost, so a step-down above is honoured.
+          if (roleRef.current === "host" && data.host && data.host !== myPeerIdRef.current) {
+            const orig = originalHostIdRef.current;
+            const myId = myPeerIdRef.current ?? "";
+            const claimedOutranksMe =
+              (orig !== null && data.host === orig) ||
+              (orig !== myId && data.host < myId);
+            if (claimedOutranksMe) {
+              roleRef.current = "joiner";
+              hostIdRef.current = data.host;
+              isHostRef.current = false;
+              syncParticipants();
+            }
+          }
           // The host's participant list (joiners only — the host
           // owns the roster and never applies one).
-          if (!amHost) applyRoster(data);
+          if (roleRef.current !== "host") applyRoster(data);
+        } else if (isWsTextMessage(data)) {
+          // Web Speech fallback: a peer's speech, translated on
+          // their phone into my language (or the original, when
+          // their keyless MT failed).
+          applyWsText(data);
         } else if (isFullMessage(data)) {
           // The host says the room is full.
           handleFull();
@@ -5665,6 +6241,27 @@ export default function Home() {
         // first (a stream arrival, or ICE back to connected), so an
         // episode still active here means nothing landed.
         if (screenRef.current === "calling") {
+          // Dec 3 host-drop resilience: the grace expired but at
+          // least one OTHER peer is still live (media conn +
+          // live audio track) — the call survives. If the dead
+          // link was the host, the survivors elect a new one;
+          // otherwise the dead peer is dropped and the call goes
+          // on with the rest. Only when nobody else is live does
+          // the call end.
+          const primaryId = primaryPeerIdRef.current;
+          const liveOther =
+            primaryId !== null &&
+            [...peersRef.current.values()].some(
+              (r) =>
+                r.id !== primaryId &&
+                r.mediaConn &&
+                r.stream &&
+                r.stream.getAudioTracks().some((t) => t.readyState === "live"),
+            );
+          if (liveOther && primaryId) {
+            handleHostLossRef.current(primaryId);
+            return;
+          }
           endCallRef.current(
             "The call dropped — the connection didn't come back. Try again.",
           );
@@ -6065,10 +6662,18 @@ export default function Home() {
     // and the roster starts with just the host.
     myPeerIdRef.current = hostPeerId(code);
     hostIdRef.current = hostPeerId(code);
+    // Dec 3 host-drop resilience: the original host id never
+    // changes, even after a handover — a promoted survivor never
+    // outranks it if it comes back.
+    originalHostIdRef.current = hostPeerId(code);
     rosterRef.current = [{ id: hostPeerId(code), lang: myLangRef.current }];
     rosterVersionRef.current = 0;
     lastRosterVersionRef.current = 0;
     syncParticipants();
+    // Dec 3 first-join sync: mint one Live token now, so the
+    // first session at mode-switch time does not pay the token
+    // round-trip on top of the Live setup.
+    prefetchLiveToken();
     peer.on("open", () => {
       // A reconnect re-firing "open" mid-call must not knock the
       // call back to "connecting".
@@ -6124,7 +6729,7 @@ export default function Home() {
         setScreen("home");
       }
     });
-  }, [getMic, handleIncomingCall, teardown, unlockAudio, wireDataConn, syncParticipants]);
+  }, [getMic, handleIncomingCall, prefetchLiveToken, teardown, unlockAudio, wireDataConn, syncParticipants]);
 
   const joinCall = useCallback(
     async (codeOverride?: string, peerIdOverride?: string, attempt = 0) => {
@@ -6161,6 +6766,9 @@ export default function Home() {
       // not only through the host.
       myPeerIdRef.current = myId;
       hostIdRef.current = hostId;
+      // Dec 3 host-drop resilience: the original host id (see
+      // createCall) — a promoted survivor never outranks it.
+      originalHostIdRef.current = hostId;
       rosterRef.current = [
         { id: hostId, lang: inviteHostLang },
         { id: myId, lang: myLangRef.current },
@@ -6168,6 +6776,9 @@ export default function Home() {
       rosterVersionRef.current = 0;
       lastRosterVersionRef.current = 0;
       syncParticipants();
+      // Dec 3 first-join sync: mint one Live token now (see
+      // createCall).
+      prefetchLiveToken();
       peer.on("connection", (conn) => {
         wireDataConn(conn, conn.peer);
       });
@@ -6265,7 +6876,7 @@ export default function Home() {
         setScreen("home");
       }
     });
-  }, [getMic, handleIncomingCall, joinCode, teardown, unlockAudio, wireDataConn, wireMediaConn, syncParticipants, inviteHostLang]);
+  }, [getMic, handleIncomingCall, joinCode, prefetchLiveToken, teardown, unlockAudio, wireDataConn, wireMediaConn, syncParticipants, inviteHostLang]);
 
   const toggleMute = useCallback(() => {
     const stream = localStreamRef.current;

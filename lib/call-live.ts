@@ -657,6 +657,15 @@ export class CallLiveSession {
    * (outputTranscription finished) — a turn is voiced only once
    * this AND turnComplete have both been seen. Reset per turn. */
   private turnTextFinal = false;
+  /** The current turn's HEARD text has been marked final
+   * (inputTranscription finished) — reset per turn. The heard
+   * side had no turnComplete fallback (unlike the translated
+   * side), so a turn whose input transcription never carried
+   * `finished` streamed forever without ever counting as
+   * final: the Dec 3 calls logged turnsHeard=0 with 44
+   * translated turns and an empty translationLatenciesMs.
+   * turnComplete now closes a pending heard turn too. */
+  private heardTextFinal = false;
   /** When the current turn's first audio chunk was buffered — the
    * 8 s safety flush re-arms while the text is incomplete, but
    * only up to PENDING_AUDIO_MAX_HOLD_MS from here. */
@@ -870,6 +879,7 @@ export class CallLiveSession {
       responseModality: this.RESPONSE_MODALITY,
       uninterruptible: this.uninterruptiblePlayback,
       turnTextFinal: this.turnTextFinal,
+      heardTextFinal: this.heardTextFinal,
       // The Moderated floor gate (false = remote frames are gated
       // out of the pipeline because I hold the floor).
       inputGated: !this.remoteInputAllowed,
@@ -1547,6 +1557,7 @@ export class CallLiveSession {
       // plus the rewritten instruction carry that protection.)
       if (textMatchesSupportedScripts(text)) {
         this.heardTranscript = (this.heardTranscript + " " + text).trim();
+        if (content.inputTranscription.finished) this.heardTextFinal = true;
         this.opts.callbacks.onHeardText(this.heardTranscript, !!content.inputTranscription.finished);
       }
     }
@@ -1641,6 +1652,21 @@ export class CallLiveSession {
         this.turnTextFinal = true;
         this.opts.callbacks.onTranslatedText(this.translatedTranscript, true);
       }
+      // Heard side, same rule (Dec 3): the turn's heard text
+      // arrived as input transcription with no finished flag —
+      // turnComplete IS the final signal, so close the heard
+      // turn on the caption now. In every mode (the translated
+      // close above is text-only because spoken sessions close
+      // on the finished flag; the heard side has no such
+      // protection — a turn whose input transcription never
+      // carried `finished` left turnsHeard at 0 and the
+      // per-turn latency unmeasured). Guarded by
+      // heardTextFinal so a turn already closed on its flag
+      // is never double-closed.
+      if (this.heardTranscript.trim() && !this.heardTextFinal) {
+        this.heardTextFinal = true;
+        this.opts.callbacks.onHeardText(this.heardTranscript, true);
+      }
       // turnComplete is the completion signal: the model finished
       // this turn, so its full text is on screen and its buffered
       // audio may play — a turn is voiced only once complete.
@@ -1655,6 +1681,7 @@ export class CallLiveSession {
     // The next turn starts un-finalised: its text must be marked
     // final before any of its audio is voiced.
     this.turnTextFinal = false;
+    this.heardTextFinal = false;
     // Display first: if the turn's audio is still queued or playing,
     // stay "speaking" until it drains — and hold any pending
     // resumption until then too, so the reconnect cannot drop speech

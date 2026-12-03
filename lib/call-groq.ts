@@ -1,0 +1,600 @@
+/**
+ * Groq cascaded fallback translator (Dec 3, 2026) — the fallback
+ * when Gemini Live fails with quota/rate-limit (1011) or session
+ * errors. Gemini Live stays primary; this engine only runs while
+ * Live is down, and the page pre-empts it the moment a Live
+ * session recovers.
+ *
+ * Pipeline (all server-side, behind /api/groq-* so the key never
+ * reaches the browser):
+ *   remote audio -> MediaRecorder chunks -> Whisper-large-v3-turbo
+ *   (STT) -> gpt-oss-120b (translation) -> Orpheus TTS for
+ *   English voice-over, speechSynthesis for te/hi/gu (Groq's TTS
+ *   is English/Arabic only — Orpheus has no Telugu/Hindi/Gujarati
+ *   voices).
+ *
+ * Chunked Whisper means a turn costs a few seconds: the speaker
+ * pauses (500 ms trailing silence, the same VAD as Live) or the
+ * turn hits the 10 s cap, then Whisper (~0.5-1 s) + gpt-oss
+ * (~0.5-1 s) + TTS. The p50 < 3 s / p95 < 6 s guardrails apply
+ * to the generation latency (heard-final -> translated-final),
+ * measured by the same noteHeard/noteTranslated pair as Live —
+ * the silence wait and STT time are NOT in that number, so the
+ * end-to-end (speech -> translation) latency is longer; the
+ * README says so plainly.
+ *
+ * Free-plan limits (verified Dec 3): Whisper 20 RPM, 2,000
+ * req/day, 7,200 audio-sec/hour; gpt-oss-120b 30 RPM, 1,000
+ * req/day, 200k tokens/day. A turn is ~1 Whisper + 1 LLM
+ * request, so a busy hour of turns is ~700 of each — the
+ * fallback is bounded by Live being down, not by a timer.
+ *
+ * Requires GROQ_API_KEY in the Vercel env (same key as FusionAI).
+ * Without it the routes answer 503 "not-configured" and this
+ * engine fails "no-key" at once, so the page's chain advances to
+ * the Web Speech fallback instead of retrying a missing key.
+ */
+
+import { LANG_BCP47, type Lang } from "./peer";
+import type { DiagEngineEventKind } from "./call-diag";
+import { speakWithSpeechSynthesis } from "./call-webspeech";
+
+export type GroqState = "connecting" | "listening" | "failed" | "ended";
+
+/** Failure kinds mirror CallLiveSession's, so the page's fallback
+ * chain treats both engines uniformly. */
+export type GroqFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported";
+
+export interface GroqSessionCallbacks {
+  onHeardText(text: string, isFinal: boolean): void;
+  onTranslatedText(text: string, isFinal: boolean): void;
+  onFailure(kind: GroqFailureKind): void;
+  onStateChange(state: GroqState): void;
+  onInterrupted?(): void;
+  onTurnPlayed?(text: string): void;
+  onDiagEvent?(kind: DiagEngineEventKind, detail: string): void;
+}
+
+export interface CallGroqSessionOpts {
+  inputStream: MediaStream;
+  audioCtx: AudioContext;
+  sourceLang: Lang;
+  targetLang: Lang;
+  /** Translated only / Moderated: voice the translation. Text only:
+   * display it, never speak it. */
+  speakTranslation: boolean;
+  callbacks: GroqSessionCallbacks;
+  /** Tests only — defaults to the global fetch. */
+  fetchFn?: typeof fetch;
+}
+
+/** Trailing silence that closes a turn (same VAD as Live). */
+export const GROQ_SILENCE_MS = 500;
+/** Minimum audio in a turn — shorter blips are noise, not speech. */
+export const GROQ_MIN_TURN_MS = 1000;
+/** A turn is forced out at 10 s even if the speaker never pauses. */
+export const GROQ_MAX_TURN_MS = 10000;
+/** RMS below this is silence (same threshold as the page's remote
+ * meter). */
+export const GROQ_SILENCE_RMS = 0.02;
+/** Voice-over pause gate: hold the spoken turn while the peer is
+ * talking, up to this long, then play anyway. */
+export const GROQ_TTS_MAX_HOLD_MS = 8000;
+/** Orpheus refuses input over 200 characters — chunk with margin. */
+export const GROQ_TTS_CHUNK_CHARS = 180;
+/** Consecutive un-mappable turn failures before the session gives
+ * up (a single 500 / network blip must not kill the fallback). */
+export const GROQ_MAX_CONSECUTIVE_TURN_FAILURES = 3;
+
+const GROQ_MIME_TYPES = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", ""];
+
+function groqTestOverrides(): {
+  maxTurnMs?: number;
+  silenceMs?: number;
+  minTurnMs?: number;
+  ttsMaxHoldMs?: number;
+} {
+  if (typeof window === "undefined") return {};
+  const hook = (
+    window as unknown as {
+      __BHASHACALL_TEST__?: {
+        groqMaxTurnMs?: number;
+        groqSilenceMs?: number;
+        groqMinTurnMs?: number;
+        groqTtsMaxHoldMs?: number;
+      };
+    }
+  ).__BHASHACALL_TEST__;
+  if (!hook || typeof hook !== "object") return {};
+  return {
+    maxTurnMs: hook.groqMaxTurnMs,
+    silenceMs: hook.groqSilenceMs,
+    minTurnMs: hook.groqMinTurnMs,
+    ttsMaxHoldMs: hook.groqTtsMaxHoldMs,
+  };
+}
+
+function mapGroqHttpToFailure(status: number): GroqFailureKind {
+  if (status === 503) return "no-key";
+  if (status === 429) return "rate-limited";
+  return "unavailable";
+}
+
+export class CallGroqSession {
+  private inputStream: MediaStream;
+  private readonly audioCtx: AudioContext;
+  private readonly sourceLang: Lang;
+  private readonly targetLang: Lang;
+  private readonly speakTranslation: boolean;
+  private readonly callbacks: GroqSessionCallbacks;
+  private readonly fetchFn: typeof fetch;
+
+  private state: GroqState = "connecting";
+  private ended = false;
+  private failed = false;
+
+  private recorder: MediaRecorder | null = null;
+  private recorderMime = "";
+  private analyser: AnalyserNode | null = null;
+  private analyserSource: MediaStreamAudioSourceNode | null = null;
+  private analyserData: Uint8Array | null = null;
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
+
+  /** Blobs of the turn currently accumulating. */
+  private turnBlobs: Blob[] = [];
+  private turnStartedAt = 0;
+  /** ms of trailing silence in the current turn. */
+  private silentMs = 0;
+  /** Turns are processed strictly in order, one at a time. */
+  private processChain: Promise<void> = Promise.resolve();
+  private processedTurns = 0;
+  private consecutiveTurnFailures = 0;
+
+  constructor(opts: CallGroqSessionOpts) {
+    this.inputStream = opts.inputStream;
+    this.audioCtx = opts.audioCtx;
+    this.sourceLang = opts.sourceLang;
+    this.targetLang = opts.targetLang;
+    this.speakTranslation = opts.speakTranslation;
+    this.callbacks = opts.callbacks;
+    this.fetchFn = opts.fetchFn ?? fetch.bind(window);
+  }
+
+  async start(): Promise<void> {
+    if (this.ended || this.failed) return;
+    if (typeof window === "undefined") return;
+    if (typeof MediaRecorder === "undefined") {
+      this.fail("unsupported", "MediaRecorder unavailable in this browser");
+      return;
+    }
+    if (!this.inputStream || this.inputStream.getAudioTracks().length === 0) {
+      this.fail("unsupported", "no remote audio track to transcribe");
+      return;
+    }
+    // Fail fast on a missing key: the configured check is one
+    // cheap GET, and a session that waits for its first turn
+    // before discovering Groq is not configured wastes the
+    // speaker's first sentence. A failed check (network) does
+    // NOT fail the session — the transcribe call surfaces the
+    // real error instead.
+    try {
+      const res = await this.fetchFn("/api/groq-transcribe", { method: "GET" });
+      if (res.ok) {
+        const data = (await res.json()) as { configured?: boolean };
+        if (data.configured === false) {
+          this.fail("no-key", "GROQ_API_KEY not configured");
+          return;
+        }
+      }
+    } catch {
+      /* proceed — transcribe surfaces the real error */
+    }
+    if (this.ended || this.failed) return;
+    this.setState("connecting");
+    try {
+      this.startCapture();
+    } catch {
+      this.fail("unsupported", "could not capture the remote stream");
+      return;
+    }
+    // Test-only: expose the session so Playwright can drive the
+    // engine directly. No production effect.
+    const hook = (
+      window as unknown as { __CALL_LIVE_TEST__?: unknown }
+    ).__CALL_LIVE_TEST__;
+    if (hook) {
+      (window as unknown as { __CALL_GROQ_SESSION__?: CallGroqSession }).__CALL_GROQ_SESSION__ =
+        this;
+    }
+    this.setState("listening");
+  }
+
+  /** Swap the input stream (ICE-flap stream replacement) — the
+   * capture restarts on the new stream; turns in flight finish
+   * on the old audio. */
+  retargetInput(newStream: MediaStream): boolean {
+    if (this.ended || this.failed) return false;
+    if (newStream === this.inputStream) return false;
+    this.stopCapture();
+    this.inputStream = newStream;
+    try {
+      this.startCapture();
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  end(_reason: string): void {
+    if (this.ended) return;
+    this.ended = true;
+    this.stopCapture();
+    this.processChain = Promise.resolve();
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      /* ignore */
+    }
+    this.setState("ended");
+  }
+
+  debug(): Record<string, unknown> {
+    return {
+      state: this.state,
+      sourceLang: this.sourceLang,
+      targetLang: this.targetLang,
+      speakTranslation: this.speakTranslation,
+      turnAgeMs: this.turnStartedAt ? Date.now() - this.turnStartedAt : 0,
+      silentMs: this.silentMs,
+      processedTurns: this.processedTurns,
+      consecutiveTurnFailures: this.consecutiveTurnFailures,
+      bcp47: LANG_BCP47[this.sourceLang],
+    };
+  }
+
+  // -- capture ----------------------------------------------------
+
+  private startCapture(): void {
+    const stream = this.inputStream;
+    // Silence detector: an AnalyserNode on the remote stream
+    // (never connected to the destination — no feedback).
+    const analyser = this.audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    const source = this.audioCtx.createMediaStreamSource(stream);
+    source.connect(analyser);
+    this.analyser = analyser;
+    this.analyserSource = source;
+    this.analyserData = new Uint8Array(analyser.fftSize);
+
+    // Mime-type fallbacks (AGENTS.md): iOS Safari records
+    // audio/mp4, desktop Chrome audio/webm;opus. The first
+    // supported type wins; "" lets the browser choose.
+    let mimeType = "";
+    for (const candidate of GROQ_MIME_TYPES) {
+      if (candidate === "" || MediaRecorder.isTypeSupported(candidate)) {
+        mimeType = candidate;
+        break;
+      }
+    }
+    const recorder = mimeType
+      ? new MediaRecorder(stream, { mimeType })
+      : new MediaRecorder(stream);
+    this.recorderMime = recorder.mimeType || mimeType || "audio/webm";
+    this.turnBlobs = [];
+    this.turnStartedAt = Date.now();
+    this.silentMs = 0;
+    recorder.ondataavailable = (e: BlobEvent) => {
+      if (e.data && e.data.size > 0) this.turnBlobs.push(e.data);
+    };
+    recorder.onerror = () => {
+      // A recorder error mid-call is a turn-level failure, not a
+      // session failure — the next turn restarts capture.
+      this.callbacks.onDiagEvent?.("quiet-note", "groq recorder error");
+    };
+    recorder.start(250);
+    this.recorder = recorder;
+
+    const overrides = groqTestOverrides();
+    const silenceMs = overrides.silenceMs ?? GROQ_SILENCE_MS;
+    const minTurnMs = overrides.minTurnMs ?? GROQ_MIN_TURN_MS;
+    const maxTurnMs = overrides.maxTurnMs ?? GROQ_MAX_TURN_MS;
+    this.tickTimer = setInterval(() => {
+      if (this.ended || this.failed) return;
+      const silent = this.isSilentNow();
+      this.silentMs = silent ? this.silentMs + 100 : 0;
+      const turnAgeMs = Date.now() - this.turnStartedAt;
+      if (turnAgeMs < minTurnMs) return;
+      if ((this.silentMs >= silenceMs && this.turnBlobs.length > 0) || turnAgeMs >= maxTurnMs) {
+        this.flushTurn();
+      }
+    }, 100);
+  }
+
+  private stopCapture(): void {
+    if (this.tickTimer) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+    if (this.recorder && this.recorder.state !== "inactive") {
+      try {
+        this.recorder.stop();
+      } catch {
+        /* already stopped */
+      }
+    }
+    this.recorder = null;
+    this.turnBlobs = [];
+    try {
+      this.analyserSource?.disconnect();
+    } catch {
+      /* already disconnected */
+    }
+    this.analyserSource = null;
+    this.analyser = null;
+    this.analyserData = null;
+  }
+
+  /** RMS of the remote stream right now, below the silence
+   * threshold. */
+  private isSilentNow(): boolean {
+    if (!this.analyser || !this.analyserData) return true;
+    this.analyser.getByteTimeDomainData(this.analyserData as Uint8Array<ArrayBuffer>);
+    let sum = 0;
+    for (let i = 0; i < this.analyserData.length; i++) {
+      const v = (this.analyserData[i] - 128) / 128;
+      sum += v * v;
+    }
+    return Math.sqrt(sum / this.analyserData.length) < GROQ_SILENCE_RMS;
+  }
+
+  private flushTurn(): void {
+    const blobs = this.turnBlobs;
+    this.turnBlobs = [];
+    this.turnStartedAt = Date.now();
+    this.silentMs = 0;
+    if (blobs.length === 0) return;
+    const audio = new Blob(blobs, { type: this.recorderMime || "audio/webm" });
+    // A turn that is only a few hundred ms of audio is noise —
+    // the min-turn gate already filtered it at flush time, but a
+    // max-turn flush of a silent stretch still reaches here; the
+    // transcribe step drops empty results, so nothing is shown.
+    this.processChain = this.processChain
+      .then(() => this.processTurn(audio))
+      .catch(() => {
+        /* a single turn's failure is handled inside processTurn */
+      });
+  }
+
+  // -- pipeline ---------------------------------------------------
+
+  private async processTurn(audio: Blob): Promise<void> {
+    if (this.ended || this.failed) return;
+    const heard = await this.transcribe(audio);
+    if (heard === null) return; // session already failed inside transcribe
+    if (!heard.trim()) return; // no speech in this turn
+    if (this.ended || this.failed) return;
+    this.callbacks.onHeardText(heard, true);
+    const translated = await this.translate(heard);
+    if (translated === null) return;
+    if (!translated.trim()) return;
+    if (this.ended || this.failed) return;
+    this.processedTurns++;
+    this.callbacks.onTranslatedText(translated, true);
+    if (this.speakTranslation) {
+      await this.voiceOver(translated);
+      if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(translated);
+    }
+    this.consecutiveTurnFailures = 0;
+  }
+
+  private async transcribe(audio: Blob): Promise<string | null> {
+    try {
+      const form = new FormData();
+      form.append("file", audio, "turn.webm");
+      form.append("language", this.sourceLang);
+      const res = await this.fetchFn("/api/groq-transcribe", { method: "POST", body: form });
+      if (!res.ok) {
+        return this.handleTurnHttpError(res.status, "transcribe");
+      }
+      const data = (await res.json()) as { text?: string };
+      return typeof data.text === "string" ? data.text : "";
+    } catch {
+      return this.handleTurnError("transcribe");
+    }
+  }
+
+  private async translate(text: string): Promise<string | null> {
+    try {
+      const res = await this.fetchFn("/api/groq-translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, from: this.sourceLang, to: this.targetLang }),
+      });
+      if (!res.ok) {
+        return this.handleTurnHttpError(res.status, "translate");
+      }
+      const data = (await res.json()) as { translated?: string };
+      return typeof data.translated === "string" ? data.translated : "";
+    } catch {
+      return this.handleTurnError("translate");
+    }
+  }
+
+  /** A turn-level HTTP failure: no-key / rate-limited fail the
+   * session at once (the page advances the chain); anything else
+   * counts toward the consecutive-failure budget and only fails
+   * the session after 3 in a row. Returns null (the turn is
+   * dropped either way). */
+  private handleTurnHttpError(status: number, step: string): null {
+    const kind = mapGroqHttpToFailure(status);
+    if (kind === "no-key" || kind === "rate-limited") {
+      this.fail(kind, `groq ${step} HTTP ${status}`);
+      return null;
+    }
+    this.consecutiveTurnFailures++;
+    this.callbacks.onDiagEvent?.("quiet-note", `groq ${step} HTTP ${status}`);
+    if (this.consecutiveTurnFailures >= GROQ_MAX_CONSECUTIVE_TURN_FAILURES) {
+      this.fail("unavailable", `groq ${step} failed ${this.consecutiveTurnFailures}x`);
+    }
+    return null;
+  }
+
+  private handleTurnError(step: string): null {
+    this.consecutiveTurnFailures++;
+    this.callbacks.onDiagEvent?.("quiet-note", `groq ${step} network error`);
+    if (this.consecutiveTurnFailures >= GROQ_MAX_CONSECUTIVE_TURN_FAILURES) {
+      this.fail("unavailable", `groq ${step} network failed ${this.consecutiveTurnFailures}x`);
+    }
+    return null;
+  }
+
+  // -- voice-over ---------------------------------------------------
+
+  private async voiceOver(text: string): Promise<void> {
+    if (this.targetLang === "en") {
+      await this.voiceOverOrpheus(text);
+    } else {
+      // Groq's TTS is English/Arabic only — Telugu, Hindi and
+      // Gujarati voice-over uses the phone's own voices.
+      speakWithSpeechSynthesis(text, this.targetLang);
+    }
+  }
+
+  /** Orpheus TTS (English only): chunk the translation into
+   * <=180-char pieces, synthesise each, and play them in order
+   * through the call's AudioContext — held for a pause in the
+   * peer's speech (max 8 s), so the voice-over never talks over
+   * them. */
+  private async voiceOverOrpheus(text: string): Promise<void> {
+    const chunks = chunkForTts(text, GROQ_TTS_CHUNK_CHARS);
+    for (const chunk of chunks) {
+      if (this.ended || this.failed) return;
+      let wav: ArrayBuffer | null = null;
+      try {
+        const res = await this.fetchFn("/api/groq-tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: chunk, lang: "en" }),
+        });
+        if (!res.ok) {
+          if (mapGroqHttpToFailure(res.status) === "no-key") {
+            this.fail("no-key", `groq tts HTTP ${res.status}`);
+            return;
+          }
+          // A single TTS failure must not kill the translation —
+          // the text is already on screen; skip the voice.
+          this.callbacks.onDiagEvent?.("quiet-note", `groq tts HTTP ${res.status}`);
+          continue;
+        }
+        wav = await res.arrayBuffer();
+      } catch {
+        this.callbacks.onDiagEvent?.("quiet-note", "groq tts network error");
+        continue;
+      }
+      if (!wav || wav.byteLength === 0) continue;
+      try {
+        const buffer = await this.audioCtx.decodeAudioData(wav.slice(0));
+        await this.playGated(buffer);
+      } catch {
+        /* un-decodable chunk — skip it, keep the next one */
+      }
+    }
+  }
+
+  /** Hold the buffer until the peer pauses (>=300 ms of silence)
+   * or the hold cap expires, then play it through the call's
+   * AudioContext. */
+  private async playGated(buffer: AudioBuffer): Promise<void> {
+    const overrides = groqTestOverrides();
+    const maxHoldMs = overrides.ttsMaxHoldMs ?? GROQ_TTS_MAX_HOLD_MS;
+    const started = Date.now();
+    while (!this.ended && !this.failed && Date.now() - started < maxHoldMs) {
+      if (this.isSilentNow()) {
+        // One quiet tick is not a pause — wait for a sustained
+        // 300 ms of silence before speaking over them.
+        await sleep(300);
+        if (this.isSilentNow()) break;
+      } else {
+        await sleep(100);
+      }
+    }
+    if (this.ended || this.failed) return;
+    if (this.audioCtx.state === "suspended") {
+      try {
+        await this.audioCtx.resume();
+      } catch {
+        /* play on next gesture */
+      }
+    }
+    const src = this.audioCtx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(this.audioCtx.destination);
+    src.start();
+    await new Promise<void>((resolve) => {
+      src.onended = () => resolve();
+      // A buffer that never fires onended (detached context)
+      // must not stall the turn chain.
+      setTimeout(resolve, Math.ceil(buffer.duration * 1000) + 500);
+    });
+  }
+
+  // -- state ------------------------------------------------------
+
+  private setState(state: GroqState): void {
+    if (this.state === state) return;
+    this.state = state;
+    try {
+      this.callbacks.onStateChange(state);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private fail(kind: GroqFailureKind, detail: string): void {
+    if (this.failed || this.ended) return;
+    this.failed = true;
+    this.stopCapture();
+    this.setState("failed");
+    this.callbacks.onDiagEvent?.("groq-failed", detail);
+    this.callbacks.onFailure(kind);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Split text into <=maxChars pieces on sentence boundaries (a
+ * piece never splits mid-word unless a single word exceeds the
+ * cap). */
+export function chunkForTts(text: string, maxChars: number): string[] {
+  const sentences = text.match(/[^.!?]+[.!?]+["')\]]*\s*|[^.!?]+$/g) ?? [text];
+  const chunks: string[] = [];
+  let current = "";
+  for (const sentence of sentences) {
+    const piece = sentence.trim();
+    if (!piece) continue;
+    if ((current + " " + piece).trim().length <= maxChars) {
+      current = (current + " " + piece).trim();
+      continue;
+    }
+    if (current) chunks.push(current);
+    if (piece.length <= maxChars) {
+      current = piece;
+      continue;
+    }
+    // One very long sentence: hard-split on word boundaries.
+    const words = piece.split(/\s+/);
+    current = "";
+    for (const word of words) {
+      if ((current + " " + word).trim().length <= maxChars) {
+        current = (current + " " + word).trim();
+      } else {
+        if (current) chunks.push(current);
+        current = word;
+      }
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks.length > 0 ? chunks : [text];
+}

@@ -86,7 +86,11 @@ export type DiagEventKind =
   | "repair-repeat"
   | "repair-show-original"
   | "repair-ask-clarify"
-  | "repair-clarify-received";
+  | "repair-clarify-received"
+  // Dec 3: the host dropped and the survivors elected a new one.
+  | "host-handover"
+  // Dec 3: the Groq fallback engine failed.
+  | "groq-failed";
 
 export interface DiagEvent {
   /** ms since call start. */
@@ -223,6 +227,13 @@ export type DiagEngineEventKind =
   // ("resume") or the connect was already fresh ("fresh"), so
   // triage can tell a dead handle from an upstream refusal.
   | "session-expired"
+  // Dec 3: the host dropped and the survivors elected a new
+  // host (lowest peer id among the survivors) instead of
+  // ending the call. The detail names the new host id.
+  | "host-handover"
+  // Dec 3: the Groq fallback engine failed (no-key /
+  // rate-limited / unavailable). The detail names the step.
+  | "groq-failed"
   // Dec 2 round 2: the Live socket's own close code/reason
   // (1011 server internal vs 1006 network vs 1000 clean). The
   // close code was never captured, so the outage log could not
