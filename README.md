@@ -81,6 +81,50 @@ RTCPeerConnection data channels do not open in this VM (media flows,
 SCTP never associates) — the app no longer depends on the data channel
 for anything, by design.
 
+## Translation quality guardrails (Dec 2, 2026 — user quality bar)
+
+Every caller — host and guests alike — must get: (1) clear, non-choppy
+translation, (2) the meaning and essence preserved, not word-for-word,
+(3) flow as close to real-time as possible. Pinned settings (do not
+change without re-measuring turn latency — see below):
+
+- **Response modality is ALWAYS AUDIO** (`RESPONSE_MODALITY` in
+  `lib/call-live.ts`): gemini-3.8-live refuses TEXT setups (code 1007).
+  Text only runs the AUDIO session and suppresses the voice-over.
+- **Turn silence `TURN_SILENCE_MS = 500`** (`lib/call-live.ts`): the
+  server-VAD trailing silence before a turn is committed. Was 800 ms
+  (Dec 1 missed-speech fix); 500 ms still waits out a mid-sentence
+  breather while cutting 300 ms off every turn's finalisation.
+  `END_SENSITIVITY_LOW` is the real breather protection.
+- **System instruction** (`buildInstruction` in `app/page.tsx`):
+  "Translate the meaning, not just the words" — natural target-language
+  phrasing, sense/intent/tone preserved; never invent, never drop.
+
+How to know quality is degrading (all from the silent diagnostics,
+`lib/call-diag.ts` → `POST /api/diag` → Vercel runtime log `[diag]`,
+plus on-device localStorage `bhashacall-diag-logs`, last 50 calls):
+
+- **`translationLatenciesMs`** (heard-final → translated-final per
+  turn): healthy p50 < 3 s, p95 < 6 s in a clean call. A climbing p50
+  is the earliest regression signal — it catches a slow pipeline
+  before users report "translation is slow".
+- **`translationLags`** (a heard turn arriving while an earlier one
+  is still untranslated): 0 in a clean call; > 0 means the model is
+  falling behind the conversation.
+- **`stall-detected` / `live-close` / `live-retry` events**: any in a
+  call means a session died or half-hung and reconnected — check the
+  close code (1011 server internal vs 1006 network vs 1000 clean).
+- **`turnsMissed`** (heard but never translated by call end): 0 in a
+  clean call.
+- **`speakingLatenciesMs`** (sender `at` → arrival): if this is high
+  for one caller's leg while translation latencies are normal, the
+  slowness is the media path (TURN relay / network), not translation.
+
+Regression rule: any change to the Live setup config, the system
+instruction, or turn handling must re-run the Playwright suite AND a
+real two-phone call, and the call's `translationLatenciesMs` p50 must
+stay under 3 s on every caller's side.
+
 ## Known v1 limits (honest)
 
 - No TURN server: some strict networks cannot connect peer-to-peer.

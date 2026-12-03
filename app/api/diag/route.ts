@@ -176,6 +176,9 @@ export async function POST(req: Request): Promise<NextResponse> {
             voiceOverDelaysMs: Array.isArray(summary.voiceOverDelaysMs)
               ? (summary.voiceOverDelaysMs as unknown[]).filter((n) => typeof n === "number").slice(0, 100)
               : [],
+            translationLatenciesMs: Array.isArray(summary.translationLatenciesMs)
+              ? (summary.translationLatenciesMs as unknown[]).filter((n) => typeof n === "number").slice(0, 100)
+              : [],
             speakingLatenciesMs: Array.isArray(summary.speakingLatenciesMs)
               ? (summary.speakingLatenciesMs as unknown[]).filter((n) => typeof n === "number").slice(0, 100)
               : [],

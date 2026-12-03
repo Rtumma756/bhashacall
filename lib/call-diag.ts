@@ -145,6 +145,16 @@ export interface DiagSummary {
   speakingEvents: number;
   /** Voice-over delay, translated-final -> speaking, in ms. */
   voiceOverDelaysMs: number[];
+  /** Per-turn translation latency, heard-final -> translated-final,
+   * in ms (Dec 2, 2026 — the host-slowness fix's evidence): the
+   * one number that says whether translation is keeping up with
+   * the conversation, per turn. A turn whose heard-final has no
+   * translated-final yet is exactly what the "translation-lag"
+   * event flags live; this array is the measured backlog. The
+   * paired heard/translated lines (with `at` + peer) already let
+   * triage compute the same per peer — this is the at-a-glance
+   * summary. Quality bar: p50 < 3 s, p95 < 6 s in a clean call. */
+  translationLatenciesMs: number[];
   /** Receiver-measured speaking-signal latency (sender's `at` to
    * arrival), in ms — the indicator-lag evidence. */
   speakingLatenciesMs: number[];
@@ -239,6 +249,7 @@ function emptySummary(): DiagSummary {
     failures: [],
     speakingEvents: 0,
     voiceOverDelaysMs: [],
+    translationLatenciesMs: [],
     speakingLatenciesMs: [],
     retries: 0,
     repairs: { repeat: 0, showOriginal: 0, askClarify: 0, clarifyReceived: 0 },
@@ -420,9 +431,18 @@ export class CallDiag {
       // Pair with the oldest heard turn still waiting FROM THE
       // SAME PEER — never another peer's turn (group calls mix
       // turns; the old global pairing blamed the wrong peer).
+      // Record the turn's translation latency (heard-final ->
+      // translated-final): the regression signal for the Dec 2
+      // host-slowness fix — if this array's p50/p95 climbs, the
+      // pipeline is falling behind the conversation again.
       const idx = this.pendingHeard.findIndex((p) => p.peer === peer);
-      if (idx >= 0) this.pendingHeard.splice(idx, 1);
-      else this.pendingHeard.shift();
+      if (idx >= 0) {
+        const latencyMs = this.at() - this.pendingHeard[idx].at;
+        if (latencyMs >= 0 && latencyMs < 600_000) {
+          this.log.summary.translationLatenciesMs.push(Math.round(latencyMs));
+        }
+        this.pendingHeard.splice(idx, 1);
+      } else this.pendingHeard.shift();
       this.addLine("translated", clean, peer);
       this.persist();
       // Realtime triage: a completed turn goes to the endpoint now,

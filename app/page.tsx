@@ -224,6 +224,12 @@ function buildInstruction(fromLang: Lang, toLang: Lang, textOnly = false): strin
     // language, and nothing is invented.
     `The person you hear speaks mainly ${LANG_NAME[fromLang]}, but they often mix in words from other languages — especially English and Hindi. Expect mixed speech. ` +
     `Translate EVERYTHING you hear — every word, whatever language it was spoken in — into ${LANG_NAME[toLang]}. ` +
+    // Meaning, not words (Dec 2, 2026 — quality bar): the
+    // translation must carry the sense, intent and tone of what
+    // was said, in natural target-language phrasing — a literal
+    // word-for-word rendering that loses the meaning is a wrong
+    // translation, even if every word is accounted for.
+    `Translate the meaning, not just the words — say it the way a native ${LANG_NAME[toLang]} speaker would, keeping the sense, intent and tone; prefer a natural sentence over a word-for-word rendering. ` +
     // Text only (Dec 2, 2026): the receiver reads the
     // translation — nothing is played out loud on their phone —
     // but the model still SPEAKS it: audio is the only response

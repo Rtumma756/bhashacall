@@ -56,6 +56,18 @@ export const PLAYBACK_LEAD_S = 0.2;
 export const PLAYBACK_MAX_AHEAD_S = 1.0;
 /** Proactive resumption reconnect before the server ends a long call. */
 export const LIVE_MAX_SESSION_MS = 9 * 60 * 1000;
+/** Server-VAD trailing silence before a turn is committed (Dec 2,
+ * quality fix — was 800 ms since the Dec 1 missed-speech fix):
+ * every turn's final text waits out this silence after the
+ * speaker stops, so it is pure latency on every turn, for every
+ * caller — host and guests alike. 500 ms still waits out a
+ * mid-sentence breather (typically 200–400 ms) while cutting
+ * 300 ms off every turn's finalisation; END_SENSITIVITY_LOW
+ * below is the real breather protection (it needs a strong
+ * silence signal, not just a pause). Pinned: see README
+ * "Translation quality guardrails" — do not raise without
+ * re-measuring turn latency (CallDiag translationLatenciesMs). */
+export const TURN_SILENCE_MS = 500;
 /** After the last model buffer drains, hold the input gate this long
  * so the speaker echo dies before frames flow again. */
 export const MIC_GATE_TAIL_MS = 250;
@@ -1301,7 +1313,8 @@ export class CallLiveSession {
       outputAudioTranscription: this.opts.targetLanguageCode
         ? { languageCodes: [this.opts.targetLanguageCode] }
         : {},
-      // Server VAD tuning (Dec 1, 2026 — the missed-speech fix):
+      // Server VAD tuning (Dec 1, 2026 — the missed-speech fix;
+      // silence shortened Dec 2, see TURN_SILENCE_MS):
       // the defaults can miss a one-word reply and can end a turn
       // on a mid-sentence breather, clipping its tail. Start HIGH
       // + a short prefix commits short speech; end LOW + a longer
@@ -1311,7 +1324,7 @@ export class CallLiveSession {
           startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
           endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
           prefixPaddingMs: 100,
-          silenceDurationMs: 800,
+          silenceDurationMs: TURN_SILENCE_MS,
         },
       },
     };
