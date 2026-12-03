@@ -74,7 +74,18 @@ export async function POST(req: Request): Promise<NextResponse> {
   } catch {
     return groqUnreachable();
   }
-  if (!upstream.ok) return groqUpstreamError(upstream.status);
+  if (!upstream.ok) {
+    // Log the upstream body server-side (never to the client):
+    // a bare 502 hid a 400 for an invalid voice for a full round
+    // because nothing recorded WHY Groq refused it.
+    try {
+      const detail = (await upstream.text()).slice(0, 200);
+      console.error(`[groq-tts] upstream ${upstream.status}: ${detail}`);
+    } catch {
+      console.error(`[groq-tts] upstream ${upstream.status}: (unreadable body)`);
+    }
+    return groqUpstreamError(upstream.status);
+  }
   const wav = await upstream.arrayBuffer();
   return new NextResponse(wav, {
     status: 200,

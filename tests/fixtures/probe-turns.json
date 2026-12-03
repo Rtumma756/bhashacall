@@ -1,0 +1,12 @@
+[
+ {"from":"en","to":"te","text":"Good morning, how are you?"},
+ {"from":"te","to":"en","text":"మీరు ఎలా ఉన్నారు?"},
+ {"from":"en","to":"te","text":"I will pay two thousand five hundred rupees tomorrow at 3 pm"},
+ {"from":"hi","to":"en","text":"मुझे कल सुबह दस बजे डॉक्टर से मिलना है"},
+ {"from":"en","to":"hi","text":"The meeting is at 10:30 on December 5th, please bring the report"},
+ {"from":"te","to":"en","text":"అమ్మాయి స్కూల్ కి వెళ్ళింది"},
+ {"from":"en","to":"te","text":"I was thinking we should book the tickets today itself, yaar, otherwise price will go up"},
+ {"from":"hi","to":"te","text":"मुझे यह काम आज ही खत्म करना है"},
+ {"from":"en","to":"gu","text":"Please send me the address and phone number"},
+ {"from":"gu","to":"en","text":"તમે કેમ છો, મને મદદ જોઈએ છે"}
+]

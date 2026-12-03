@@ -478,6 +478,11 @@ export interface CallLiveOptions {
    * wait for a pause forever (1:1 default). Changeable mid-call
    * via setMaxQueueWaitMs(). */
   maxQueueWaitMs?: number | null;
+  /** When the max-wait fires, still require MY side to be quiet
+   * before playing (see the field). 1:1 spoken modes set this;
+   * group calls leave it false (the old bypass). Changeable
+   * mid-call via setMaxQueueWaitNeedsLocalQuiet(). */
+  maxQueueWaitNeedsLocalQuiet?: boolean;
   /**
    * Silent call diagnostics (Dec 1): pipeline events the page
    * cannot see — a voice-over dropped from the FIFO queue, remote
@@ -637,6 +642,12 @@ export class CallLiveSession {
    * before it plays anyway (GROUP_MAX_QUEUE_WAIT_MS in group
    * Translated calls; null = wait forever, 1:1 default). */
   private maxQueueWaitMs: number | null = null;
+  /** When the max-wait fires, the voice-over still waits for MY
+   * side to be quiet (Dec 3: in a 1:1 call the voice-over speaks
+   * in MY ear, so playing it while I am talking talks over me —
+   * group calls keep the old bypass, where several peers'
+   * turns interleave and nobody's ear is the only one). */
+  private maxQueueWaitNeedsLocalQuiet = false;
   /** When the head of the queue was enqueued (0 = queue empty) —
    * the max-wait clock reads this. */
   private queueSince = 0;
@@ -694,6 +705,7 @@ export class CallLiveSession {
     this.remoteInputAllowed = opts.remoteInputAllowed ?? true;
     this.queuedTurnsMax = opts.queuedTurnsMax ?? QUEUED_TURNS_MAX;
     this.maxQueueWaitMs = opts.maxQueueWaitMs ?? null;
+    this.maxQueueWaitNeedsLocalQuiet = opts.maxQueueWaitNeedsLocalQuiet ?? false;
     // The session always answers in AUDIO (see
     // RESPONSE_MODALITY): Text only suppresses the voice-over
     // via speakTranslation=false and reads the text from
@@ -717,6 +729,14 @@ export class CallLiveSession {
     this.debug();
   }
 
+  /** Whether the max-wait still requires MY side to be quiet
+   * before playing (1:1 spoken modes: the voice-over speaks in
+   * my ear). Changeable mid-call alongside setMaxQueueWaitMs. */
+  setMaxQueueWaitNeedsLocalQuiet(v: boolean) {
+    this.maxQueueWaitNeedsLocalQuiet = v;
+    this.debug();
+  }
+
   /** Test + diagnostics snapshot: queue depth, wait, caps, state.
    * The page exposes it per peer so the suite can prove the group
    * queue holds more turns and the max-wait fires. */
@@ -728,6 +748,7 @@ export class CallLiveSession {
       playedTurns: this.playedTurnCount,
       queuedTurnsMax: this.queuedTurnsMax,
       maxQueueWaitMs: this.maxQueueWaitMs,
+      maxQueueWaitNeedsLocalQuiet: this.maxQueueWaitNeedsLocalQuiet,
       queueWaitMs: this.queueSince > 0 ? Date.now() - this.queueSince : 0,
       hasResumptionHandle: this.resumptionHandle !== null,
       resumptionPending: this.resumptionPending,
@@ -1822,7 +1843,11 @@ export class CallLiveSession {
       const waitedLong =
         this.maxQueueWaitMs !== null &&
         this.queueSince > 0 &&
-        Date.now() - this.queueSince >= this.maxQueueWaitMs;
+        Date.now() - this.queueSince >= this.maxQueueWaitMs &&
+        // Dec 3 (1:1 spoken modes): the wait cap is an escape
+        // hatch for a peer who never pauses — it must not talk
+        // over ME. Group keeps the old full bypass.
+        (!this.maxQueueWaitNeedsLocalQuiet || !this.isLocalSpeaking());
       if (this.isPaused() || waitedLong) this.playQueuedSpeech();
     }, PAUSE_CHECK_MS);
   }

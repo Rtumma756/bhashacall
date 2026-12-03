@@ -21,7 +21,12 @@ export const GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 export const GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
 export const GROQ_TRANSLATE_MODEL = "openai/gpt-oss-120b";
 export const GROQ_TTS_MODEL = "canopylabs/orpheus-v1-english";
-export const GROQ_TTS_VOICE = "tara";
+// Groq's Orpheus English voices are autumn / diana / hannah /
+// austin / daniel / troy (Groq docs, Dec 3, 2026). "tara" is NOT
+// one of them — it 400s upstream, which took the whole Groq TTS
+// fallback down (live suite test 7, Dec 3). Autumn is Groq's
+// documented default.
+export const GROQ_TTS_VOICE = "autumn";
 
 export function groqApiKey(): string | null {
   return process.env.GROQ_API_KEY ?? null;

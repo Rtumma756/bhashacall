@@ -9,6 +9,7 @@ import {
   type WebSpeechFailureKind,
 } from "@/lib/call-webspeech";
 import { CallDiag } from "@/lib/call-diag";
+import { warmUpVoices, pickVoiceForLang } from "@/lib/voice-warmup";
 import {
   LANGS,
   LANG_NAME,
@@ -20,6 +21,7 @@ import {
   getPeerConfig,
   getResolvedIceServers,
   hostPeerId,
+  isBackgroundedMessage,
   isByeMessage,
   isClarifyMessage,
   isFloorMessage,
@@ -128,6 +130,13 @@ function audioBlockedAdvice(noRelay: boolean): string {
  * once, and the call only ends if nothing comes back within the
  * grace. */
 const ICE_RECOVERY_GRACE_MS = 30000;
+/** Recovery grace for a peer who told us they backgrounded the
+ * app (Dec 3 minimize fix): iOS suspends the WKWebView and its
+ * socket dies, but the user is coming back — give them 3 minutes
+ * before the call ends for them, and show a "stepped away" note
+ * meanwhile. Without the backgrounded signal the 30 s grace
+ * above still applies. */
+const BACKGROUNDED_GRACE_MS = 180000;
 const ICE_RECOVERY_ATTEMPT_MS = 2500;
 const ICE_MAX_RECALLS_PER_CALL = 3;
 /** sessionStorage key for the live call — a tab reload (iOS
@@ -168,6 +177,11 @@ function speakHello(lang: Lang): void {
     synth.cancel();
     const u = new SpeechSynthesisUtterance(LANG_META[lang].hello);
     u.lang = LANG_META[lang].speech;
+    // Dec 3 voice-pick fix: the voice comes from the warmed-up
+    // cache (loaded at app start), so the greeting speaks in the
+    // right voice immediately instead of racing iOS's async load.
+    const voice = pickVoiceForLang(LANG_META[lang].speech);
+    if (voice) u.voice = voice;
     synth.speak(u);
   } catch {
     /* tap-to-hear is a nicety, never a blocker */
@@ -390,6 +404,13 @@ const MODE_HINT: Record<VoiceMode, string> = {
  * room in the URL, so it never becomes a permanent record. */
 const LOCAL_KEY = "bhashacall-session";
 const SESSION_TTL_MS = 60 * 60 * 1000;
+/** Auto-rejoin window (Dec 3 share/minimize fix): a saved host
+ * session fresher than this is rejoined AUTOMATICALLY on mount
+ * — the user left seconds ago (WhatsApp share, minimize) and is
+ * back, so the room must just be there, no tap. Older than this
+ * the restore card shows instead (manual tap), so a stale room
+ * never rejoins itself. */
+const AUTO_REJOIN_FRESH_MS = 5 * 60 * 1000;
 
 type SavedSession = {
   role: "host" | "joiner";
@@ -1126,6 +1147,38 @@ export default function Home() {
     if (changed) diagRef.current?.noteSpeaking("me", speaking);
     sendToAllDataConnsRef.current({ type: "speaking", speaking, at: now });
   }, []);
+  // Minimize / background (Dec 3): tell the peer(s) I am leaving
+  // the foreground, so they extend my recovery grace to 3 minutes
+  // instead of ending the call at 30 s. Best-effort over the data
+  // channel — sent on hide and on pagehide; if it never arrives
+  // the normal 30 s grace still applies. Never ends anything
+  // locally: this tab only resumes/reconnects on return.
+  const sendBackgrounded = useCallback(() => {
+    if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+    if (callStateRef.current !== "connected" && callStateRef.current !== "connecting") return;
+    sendToAllDataConnsRef.current({ type: "backgrounded", at: Date.now() });
+    diagRef.current?.noteEngineEvent("backgrounded", "tab hidden — peers told");
+  }, []);
+  // Ref mirror (same pattern as startRecoveryRef): the
+  // visibilitychange/pagehide effects have [] deps and must reach
+  // the current sender without re-subscribing.
+  const sendBackgroundedRef = useRef(sendBackgrounded);
+  sendBackgroundedRef.current = sendBackgrounded;
+  // A peer told us they backgrounded the app: mark them away
+  // (the "stepped away" note) and remember the timestamp — the
+  // recovery grace for them is 3 minutes while the flag is set.
+  const markPeerBackgrounded = useCallback((id: string) => {
+    backgroundedPeersRef.current.set(id, Date.now());
+    setAwayPeers((prev) => (prev.includes(id) ? prev : [...prev, id]));
+    diagRef.current?.noteEngineEvent("backgrounded", `peer ${shortPeerId(id)} stepped away`);
+  }, []);
+  // The peer is back: media, a speaking signal, or a fresh hello
+  // clears the away flag (and the 3-minute grace with it).
+  const clearPeerBackgrounded = useCallback((id: string) => {
+    if (!backgroundedPeersRef.current.has(id)) return;
+    backgroundedPeersRef.current.delete(id);
+    setAwayPeers((prev) => prev.filter((p) => p !== id));
+  }, []);
   // Mode sync (user, Nov 30): a switch on either phone applies on
   // both. sendMode is best-effort over the data channel; when the
   // channel is not open the switch is remembered as pending and
@@ -1300,6 +1353,18 @@ export default function Home() {
   const rosterVersionRef = useRef(0);
   const lastRosterVersionRef = useRef(0);
   const [participants, setParticipants] = useState<ParticipantView[]>([]);
+  /** Peers who told us they backgrounded the app (Dec 3
+   * minimize fix) — shown as "stepped away" until they come
+   * back. Ref holds the timestamps; state drives the note. */
+  const backgroundedPeersRef = useRef(new Map<string, number>());
+  const [awayPeers, setAwayPeers] = useState<string[]>([]);
+  // Dec 3 voice-pick fix: warm the speech-synthesis voice list
+  // at app start (and again on the first gesture — see
+  // createCall/joinCall), so a voice pick applies instantly
+  // instead of racing iOS's async voice load.
+  useEffect(() => {
+    warmUpVoices();
+  }, []);
   // Per-peer hidden <audio> elements (additional peers only — the
   // primary plays through remoteAudioRef above). Callback refs
   // fill this map; teardown clears it.
@@ -1552,6 +1617,14 @@ export default function Home() {
   }, [screen, voiceMode]);
   useEffect(() => {
     const onPageHide = () => {
+      // Dec 3 minimize fix: tell the peer(s) this tab is going
+      // away (best-effort — the channel may already be dead), so
+      // they extend the recovery grace instead of ending the call.
+      try {
+        sendBackgroundedRef.current();
+      } catch {
+        /* best-effort only */
+      }
       const d = diagRef.current;
       if (d?.active) d.finalize("pagehide", true);
     };
@@ -1937,6 +2010,41 @@ export default function Home() {
   }, []);
 
   /**
+   * Remote-stream level meter for one peer (the speaking dot +
+   * the "heard them" latch). Factored out of the stream-attach
+   * path so the 150 ms speaking tick can attach it LAZILY: if the
+   * stream arrived before the shared AudioContext existed (iOS
+   * gesture timing), the attach path skipped the analyser and the
+   * RMS leg of the speaking indicator stayed dead for that peer
+   * for the whole call. The tick retries once the context exists.
+   * The analyser must reach the destination to pull audio on
+   * Safari — a zero-gain sink keeps it silent while making the
+   * graph live (same as the local meter).
+   */
+  const ensureRemoteAnalyser = useCallback((rec: PeerRecord): void => {
+    if (rec.analyser || !rec.stream || !sharedAudioCtxRef.current) return;
+    try {
+      const ctx = sharedAudioCtxRef.current;
+      const src = ctx.createMediaStreamSource(rec.stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      src.connect(analyser);
+      const sink = ctx.createGain();
+      sink.gain.value = 0;
+      analyser.connect(sink);
+      sink.connect(ctx.destination);
+      rec.analyserSource = src;
+      rec.analyser = analyser;
+      if (rec.id === primaryPeerIdRef.current) {
+        analyserSourceRef.current = src;
+        analyserRef.current = analyser;
+      }
+    } catch {
+      /* level meter is diagnostics only */
+    }
+  }, []);
+
+  /**
    * Local-mic speech signal for the translation engine (Bug 7):
    * the voice-over must not start while I am speaking. Same 0.02
    * threshold as the Moderated floor tick. No analyser = not
@@ -2241,6 +2349,11 @@ export default function Home() {
       ).__BHASHACALL_TEST__?.groupFloorSpeech;
       for (const rec of peersRef.current.values()) {
         let loud = false;
+        // Dec 3 (host indicator): attach the RMS meter lazily —
+        // a stream that arrived before the shared AudioContext
+        // existed never got an analyser, and the RMS leg of the
+        // speaking indicator stayed dead for that peer.
+        if (!rec.analyser && rec.stream) ensureRemoteAnalyser(rec);
         if (rec.analyser) {
           const arr = new Float32Array(rec.analyser.fftSize);
           rec.analyser.getFloatTimeDomainData(arr);
@@ -2277,7 +2390,7 @@ export default function Home() {
     // []-deps stable callback defined below this effect (the 1 s
     // tick reads it the same way), and listing it here would be a
     // TDZ use-before-declaration at render time.
-  }, [screen, callState, ensureLocalAnalyser, maybeSendSpeaking]);
+  }, [screen, callState, ensureLocalAnalyser, ensureRemoteAnalyser, maybeSendSpeaking]);
 
   useEffect(() => {
     if (screen !== "calling" || callState !== "connected") return;
@@ -3035,6 +3148,42 @@ export default function Home() {
     },
     [],
   );
+
+  // Missed-turn catch-up (Dec 3): when a Live session ends — a
+  // mode switch across the text/spoken boundary, or a failure
+  // that falls back to Groq — its open (heard but untranslated)
+  // turns must not be silently dropped (the Dec 3 test call lost
+  // 7 turns in one burst at a restart). Translate each pending
+  // turn through the Groq route (meaning-first) and close it with
+  // the translation, so the feed shows it instead of a gap.
+  // Best-effort and sequential: a Groq failure leaves the turn
+  // exactly as it is today (missed), never worse.
+  const catchUpPendingTurns = useCallback(async (peerId: string): Promise<void> => {
+    const from = peersRef.current.get(peerId)?.lang ?? null;
+    const to = myLangRef.current;
+    if (!from || from === to) return;
+    const pending = transcriptTurnsRef.current.filter(
+      (t) => t.peerId === peerId && !t.final && (t.heard ?? "").trim() && !(t.translated ?? "").trim(),
+    );
+    for (const turn of pending) {
+      try {
+        const res = await fetch("/api/groq-translate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: turn.heard, from, to }),
+        });
+        if (!res.ok) continue;
+        const data = (await res.json()) as { translated?: unknown };
+        const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
+        if (!translated) continue;
+        updateTranscriptTurn(peerId, from, { translated, translatedFinal: true });
+        diagRef.current?.noteTranslated(translated, true, shortPeerId(peerId));
+        diagRef.current?.noteEngineEvent("catch-up", turn.heard.slice(0, 60), shortPeerId(peerId));
+      } catch {
+        /* best-effort — the turn stays missed, as today */
+      }
+    }
+  }, [updateTranscriptTurn]);
 
   // Speaker label for one participant id — the same Host /
   // Guest 1 / Guest 2 names as the participants card.
@@ -3923,6 +4072,11 @@ export default function Home() {
           rec.live = null;
           rec.liveState = "ended";
           if (isPrimary) liveRef.current = null;
+          // Dec 3 missed-turn fix: translate the open heard turns
+          // before they are orphaned with the dead session (the
+          // 7-turn burst in the Dec 3 test call). The retry /
+          // fallback below then only has to handle FUTURE turns.
+          void catchUpPendingTurns(peerId);
           // The failure card is primary-scoped (as in 1:1): a
           // non-primary session failing just ends that pipeline —
           // the other peers' translations keep going.
@@ -4036,7 +4190,7 @@ export default function Home() {
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, [endGroqFor, localSpeechActive, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
+  }, [catchUpPendingTurns, endGroqFor, localSpeechActive, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
 
   const maybeStartTranslator = useCallback(() => {
     const pid = primaryPeerIdRef.current;
@@ -4247,6 +4401,13 @@ export default function Home() {
     syncParticipants();
   }, [syncParticipants]);
   applySpeakingMessageRef.current = applySpeakingMessage;
+  // Dec 3 minimize fix: ref mirrors so the data handler (defined
+  // later, in wireDataConn) can mark/clear the away flag without
+  // dragging the callbacks into its dependency list.
+  const markPeerBackgroundedRef = useRef(markPeerBackgrounded);
+  markPeerBackgroundedRef.current = markPeerBackgrounded;
+  const clearPeerBackgroundedRef = useRef(clearPeerBackgrounded);
+  clearPeerBackgroundedRef.current = clearPeerBackgrounded;
 
   // Promote a peer to primary: every single-peer mirror (media
   // conn, pc, stream, lang, session, analyser) moves to them,
@@ -4980,34 +5141,10 @@ export default function Home() {
       }
       // Remote-sound level meter for the diagnostics line: an
       // AnalyserNode on the remote stream, driven by the shared
-      // gesture-created AudioContext.
-      const ctx = sharedAudioCtxRef.current;
-      if (ctx) {
-        try {
-          const src = ctx.createMediaStreamSource(stream);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 512;
-          src.connect(analyser);
-          // The analyser must reach the destination to pull audio
-          // on Safari — a graph that ends at the analyser can read
-          // flat zeros even while RTP flows (round 7 follow-up:
-          // "No sound arriving" must measure the real stream, not
-          // a stalled graph). A zero-gain node keeps it silent
-          // while making the graph live in every browser.
-          const sink = ctx.createGain();
-          sink.gain.value = 0;
-          analyser.connect(sink);
-          sink.connect(ctx.destination);
-          rec.analyserSource = src;
-          rec.analyser = analyser;
-          if (isPrimary) {
-            analyserSourceRef.current = src;
-            analyserRef.current = analyser;
-          }
-        } catch {
-          /* level meter is diagnostics only */
-        }
-      }
+      // gesture-created AudioContext (see ensureRemoteAnalyser —
+      // the 150 ms tick retries the attach if the context did
+      // not exist yet when the stream arrived).
+      ensureRemoteAnalyser(rec);
       // Hangup detection that needs no signaling and no data channel:
       // when the other side closes its peer connection, our inbound
       // track ends. (PeerJS MediaConnection.close() is local-only and
@@ -5968,8 +6105,16 @@ export default function Home() {
           // Speaking indicator (Dec 1): the peer's own mic
           // level, OR'd with the local RMS meter on their stream
           // (see applySpeakingMessage — the signal expires, so a
-          // lost "false" can never stick the badge on).
+          // lost "false" can never stick the badge on). A speaking
+          // signal also means they are back from backgrounding.
+          clearPeerBackgroundedRef.current(id);
           applySpeakingMessageRef.current(id, data.speaking, data.at);
+        } else if (isBackgroundedMessage(data)) {
+          // Dec 3 minimize fix: the peer left the foreground —
+          // their socket may die, but they are coming back: mark
+          // them away and give them the 3-minute grace instead of
+          // the 30 s one (see startRecovery).
+          markPeerBackgroundedRef.current(id);
         } else if (isClarifyMessage(data)) {
           // Conversation repair (Dec 2): a peer asked me to repeat
           // that — a small notice only, never an interruption.
@@ -6479,8 +6624,21 @@ export default function Home() {
       const hookGrace = (
         window as unknown as { __BHASHACALL_TEST__?: { iceGraceMs?: number } }
       ).__BHASHACALL_TEST__?.iceGraceMs;
+      // Dec 3 minimize fix: a peer who told us they backgrounded
+      // the app gets the 3-minute grace — iOS suspends their
+      // WKWebView and the socket dies, but they are coming back
+      // (share-to-WhatsApp and minimize alike). The flag clears
+      // when they speak or their media returns, so a peer who
+      // never comes back still ends the call — just later.
+      const anyBackgrounded = [...backgroundedPeersRef.current.values()].some(
+        (at) => Date.now() - at < BACKGROUNDED_GRACE_MS,
+      );
       const grace =
-        typeof hookGrace === "number" && hookGrace > 0 ? hookGrace : ICE_RECOVERY_GRACE_MS;
+        typeof hookGrace === "number" && hookGrace > 0
+          ? hookGrace
+          : anyBackgrounded
+            ? BACKGROUNDED_GRACE_MS
+            : ICE_RECOVERY_GRACE_MS;
       rec.endTimer = setTimeout(() => {
         if (recoveryRef.current !== rec) return;
         if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
@@ -6557,6 +6715,19 @@ export default function Home() {
   // back/forward cache) restores via the saved session instead.
   useEffect(() => {
     const onVisible = () => {
+      if (document.visibilityState === "hidden") {
+        // Dec 3 minimize fix: tell the peer(s) this tab is
+        // leaving the foreground, so they extend the recovery
+        // grace to 3 minutes instead of ending the call at 30 s.
+        // Nothing ends locally — on return the handler below
+        // reconnects/resumes instead.
+        try {
+          sendBackgroundedRef.current();
+        } catch {
+          /* best-effort only */
+        }
+        return;
+      }
       if (document.visibilityState !== "visible") return;
       if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
       const peer = peerRef.current;
@@ -6564,6 +6735,17 @@ export default function Home() {
         if (peer && !peer.destroyed && peer.disconnected) peer.reconnect();
       } catch {
         /* recovery owns the outcome */
+      }
+      // Dec 3 share/minimize: if the peer is gone entirely
+      // (destroyed, or never created — the tab was discarded and
+      // the reload did not restore it), reconnecting cannot help:
+      // re-create the call with the same room + peer id instead
+      // of leaving a dead room on screen. rejoinCall no-ops when
+      // no session is saved, so this is safe to attempt blindly.
+      const peerAfter = peerRef.current;
+      if (!peerAfter || peerAfter.destroyed) {
+        void rejoinCallRef.current();
+        return;
       }
       if (sharedAudioCtxRef.current?.state === "suspended") {
         void sharedAudioCtxRef.current.resume().catch(() => undefined);
@@ -7011,7 +7193,25 @@ export default function Home() {
     }
     setCallState("connecting");
     setScreen("waiting");
-    const peer = await createPeer(hostPeerId(code), peerConfigRef.current ?? undefined);
+    // Dec 3 quick connect: warm the voice list on the Create tap
+    // (a gesture — what unlocks voice loading on iOS) and mint
+    // the Live token IN PARALLEL with the peer registration, so
+    // the first session does not pay the token round-trip on top
+    // of the signaling round-trip.
+    warmUpVoices();
+    // Signaling config must be resolved before the peer is built:
+    // the mount effect fetches it async, and a fast first tap can
+    // beat it — the peer would then silently fall back to the
+    // PeerJS cloud default even when the deployment overrides the
+    // signaling server (e.g. the suite's local PeerServer). Await
+    // the cached fetch when the ref is still empty; after the first
+    // resolution this costs nothing.
+    const peerCfg = peerConfigRef.current ?? (await getPeerConfig());
+    peerConfigRef.current = peerCfg;
+    const peerPromise = createPeer(hostPeerId(code), peerCfg);
+    peerPromise.catch(() => undefined); // awaited below; no unhandled rejection meanwhile
+    prefetchLiveToken();
+    const peer = await peerPromise;
     peerRef.current = peer;
     // Group: this tab is the host — its id is the room's host id,
     // and the roster starts with just the host.
@@ -7025,10 +7225,6 @@ export default function Home() {
     rosterVersionRef.current = 0;
     lastRosterVersionRef.current = 0;
     syncParticipants();
-    // Dec 3 first-join sync: mint one Live token now, so the
-    // first session at mode-switch time does not pay the token
-    // round-trip on top of the Live setup.
-    prefetchLiveToken();
     peer.on("open", () => {
       // A reconnect re-firing "open" mid-call must not knock the
       // call back to "connecting".
@@ -7122,17 +7318,40 @@ export default function Home() {
       // opens the data connection (the host dials them — PeerJS
       // cannot place a call without a stream, but it can ANSWER
       // one) and the mic banner offers a retry once in the call.
-      const stream = await getMic({ silent: true });
-      if (!stream) setMicMissingBoth(true);
+      // Dec 3 link-join speed: the mic prompt is the slow step
+      // (the user decides), and the peer registration + token
+      // mint do not need to wait for the answer — start them IN
+      // PARALLEL with the prompt, so the room join is already
+      // warm when the user taps Allow. The screen moves to
+      // "connecting" at once (progress while deciding); the
+      // media call still waits for the stream. Voice list warmed
+      // on the language-card tap (a gesture).
+      warmUpVoices();
       roleRef.current = "joiner";
       setRoomCode(code);
       setCallState("connecting");
       setScreen("calling");
+      const myId = peerIdOverride ?? makeJoinerId();
+      // Same signaling-config race as createCall (see there): the
+      // mount fetch may not have resolved yet. Resolve it as a
+      // promise IN PARALLEL with the mic prompt, so the peer is
+      // still built without waiting for the user — but always with
+      // the resolved config, never the cloud default.
+      const peerPromise = (peerConfigRef.current
+        ? Promise.resolve(peerConfigRef.current)
+        : getPeerConfig()
+      ).then((cfg) => {
+        peerConfigRef.current = cfg;
+        return createPeer(myId, cfg);
+      });
+      peerPromise.catch(() => undefined); // awaited below; no unhandled rejection meanwhile
+      prefetchLiveToken();
+      const stream = await getMic({ silent: true });
+      if (!stream) setMicMissingBoth(true);
       // A rejoin re-registers with the SAME peer id (round 5) so the
       // host recognises the re-call as the same peer. If the old
       // registration has not expired yet, retry once with a fresh id.
-      const myId = peerIdOverride ?? makeJoinerId();
-      const peer = await createPeer(myId, peerConfigRef.current ?? undefined);
+      const peer = await peerPromise;
       peerRef.current = peer;
       const hostId = hostPeerId(code);
       // Group: my id is the peer id I registered with; the host is
@@ -7152,9 +7371,6 @@ export default function Home() {
       rosterVersionRef.current = 0;
       lastRosterVersionRef.current = 0;
       syncParticipants();
-      // Dec 3 first-join sync: mint one Live token now (see
-      // createCall).
-      prefetchLiveToken();
       peer.on("connection", (conn) => {
         wireDataConn(conn, conn.peer);
       });
@@ -7162,7 +7378,19 @@ export default function Home() {
       // language in its metadata. Without this the joiner would never
       // learn the host's language when the data channel cannot open.
       peer.on("call", (incoming) => handleIncomingCall(incoming, stream));
-      peer.on("open", () => {
+      // PeerJS fires "open" exactly once, with no replay — and
+      // this peer was constructed BEFORE the mic prompt above, so
+      // on a fast signaling server "open" can already have fired
+      // by the time this handler is attached. The dial would then
+      // never happen and the joiner would sit on "calling /
+      // connecting" until a recovery re-dial rescued it minutes
+      // later (the Dec 3 slow-link-join symptom). So the placement
+      // runs immediately when the peer is already open, guarded to
+      // run once either way.
+      let initialDialPlaced = false;
+      const placeInitialCall = () => {
+        if (initialDialPlaced) return;
+        initialDialPlaced = true;
         // A reconnect re-firing "open" mid-call must not place a second
         // media call — the recovery re-call (attemptRecall) owns that.
         // Only place the call when there is no live one yet.
@@ -7222,7 +7450,9 @@ export default function Home() {
           teardown();
           setScreen("home");
         });
-      });
+      };
+      peer.on("open", placeInitialCall);
+      if (peer.open) placeInitialCall();
       peer.on("error", (err: unknown) => {
         const type = (err as { type?: string })?.type ?? "";
         if (type === "unavailable-id") {
@@ -7367,6 +7597,10 @@ export default function Home() {
             if (held.queue.length > 0 || held.input.length > 0) {
               pendingHeldStateRef.current.set(id, held);
             }
+            // Dec 3 missed-turn fix: translate the open heard
+            // turns before the old session dies, or they are lost
+            // with it (the 7-turn burst in the Dec 3 test call).
+            void catchUpPendingTurns(id);
             endLiveFor(id);
             rec.liveRetries = 0;
             if (i === 0) maybeStartTranslatorFor(id);
@@ -7379,17 +7613,22 @@ export default function Home() {
           rec.live?.setSpeakTranslation(mode !== "text");
         }
         liveRef.current?.setSpeakTranslation(mode !== "text");
-        // Group lag fix (Dec 1): a queued voice-over waits at
-        // most 5 s for a pause in group Translated calls (a full
-        // pause is rare with three peers talking), and the queue
-        // holds 5 turns before dropping the oldest. 1:1 and the
-        // other modes keep the old wait-for-a-pause + cap of 3.
+        // Group lag fix (Dec 1), extended to 1:1 (Dec 3): a queued
+        // voice-over waits at most 5 s for a pause in Translated
+        // and Moderated calls — the Dec 3 test call's voice-overs
+        // waited 21–63 s in 1:1 because there was no wait cap at
+        // all (null = wait forever). In 1:1 the cap still waits
+        // for MY side to be quiet (the voice-over speaks in my
+        // ear); group keeps the old full bypass, where several
+        // peers' turns interleave. The queue holds 5 turns in
+        // group, 3 in 1:1.
         const group = isGroupCall();
         for (const rec of peersRef.current.values()) {
           rec.live?.setQueuedTurnsMax(group ? 5 : 3);
           rec.live?.setMaxQueueWaitMs(
-            mode === "translated" && group ? GROUP_MAX_QUEUE_WAIT_MS : null,
+            mode === "translated" || mode === "moderated" ? GROUP_MAX_QUEUE_WAIT_MS : null,
           );
+          rec.live?.setMaxQueueWaitNeedsLocalQuiet(!group);
         }
         // Leaving Call only for a translation mode: (re)start the
         // sessions. A no-op until the remote stream / peer language
@@ -7438,7 +7677,7 @@ export default function Home() {
       modeStampRef.current = at;
       sendMode(mode, at);
     },
-    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced],
+    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns],
   );
 
   /**
@@ -7647,6 +7886,26 @@ export default function Home() {
       await joinCall(saved.room, saved.peerId ?? undefined);
     }
   }, [restoreSession, createCall, joinCall]);
+  // Ref mirror (same pattern as startRecoveryRef): the
+  // visibilitychange/pageshow effect has [] deps and must reach
+  // the current rejoin without re-subscribing.
+  const rejoinCallRef = useRef(rejoinCall);
+  rejoinCallRef.current = rejoinCall;
+  // Dec 3 share/minimize round-trip: the host left seconds ago
+  // (WhatsApp share, minimize) and is back on a reloaded tab —
+  // rejoin the same room immediately, no tap. Only for a FRESH
+  // saved session (< 5 min): an older one still shows the card,
+  // so a stale room never rejoins itself. Host-only, same rule
+  // as the card (Nov 30): a joiner arriving on a link always
+  // gets the normal join flow.
+  const autoRejoinDoneRef = useRef(false);
+  useEffect(() => {
+    if (!restoreSession || autoRejoinDoneRef.current) return;
+    const savedAt = restoreSession.savedAt ?? 0;
+    if (Date.now() - savedAt > AUTO_REJOIN_FRESH_MS) return;
+    autoRejoinDoneRef.current = true;
+    void rejoinCall();
+  }, [restoreSession, rejoinCall]);
 
   const isIOS =
     typeof navigator !== "undefined" &&
@@ -7669,6 +7928,16 @@ export default function Home() {
   // watched.
   const liveTurn = transcriptTurns.length > 0 ? transcriptTurns[transcriptTurns.length - 1] : null;
   const historyTurns = liveTurn ? transcriptTurns.slice(0, -1) : [];
+  // Dec 3 (host sees who is talking): who is speaking RIGHT NOW
+  // — the first speaking remote participant, else me. The caption
+  // shows "Listening to <label>…" the moment speech starts (the
+  // speaking signal arrives in ~10 ms), instead of sitting on a
+  // static "Listening…" until the first translated text lands
+  // seconds later. That was the visible gap in the Dec 3 test:
+  // the ring is small on a phone; the caption is the big element,
+  // and it did not change while anyone talked.
+  const speakingPeer = participants.find((p) => !p.isMe && p.speaking);
+  const speakingLabel = speakingPeer ? peerLabel(speakingPeer.id) : localSpeaking ? "You" : null;
   // P2-4 (Dec 3): the connected card's peer language — the
   // primary peer's lang, falling back to any other participant's
   // lang from the roster when peerLang is null (the media
@@ -8355,6 +8624,18 @@ export default function Home() {
             </div>
           )}
 
+          {/* Dec 3 minimize fix (honest copy): on iPhone the
+            system can end the call when the app is minimized —
+            the app never ends it itself, and coming back rejoins,
+            but keeping the app open is the sure way to stay in
+            the call. Shown on iOS only. */}
+          {isIOS && (
+            <p className="text-muted small mb-3" data-testid="keep-open-note">
+              Keep this app open during the call — on iPhone, minimizing can end the call. If
+              you leave and come back, you rejoin the same room automatically.
+            </p>
+          )}
+
           <div className="card mb-3">
             <div className="card-body text-center">
               {audioConnected && mediaFlowing ? (
@@ -8493,6 +8774,17 @@ export default function Home() {
                   );
                 })}
                 </div>
+                {/* Dec 3 minimize fix: a peer who backgrounded the
+                  app (minimize, WhatsApp share) is marked away
+                  until they come back — their socket may be dead,
+                  but the call is waiting for them (3-minute grace),
+                  not ended. */}
+                {awayPeers.length > 0 && (
+                  <div className="text-muted small mt-1" data-testid="away-note">
+                    {awayPeers.map((id) => peerLabel(id)).join(", ")} stepped away — waiting for
+                    them to come back…
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -8579,8 +8871,27 @@ export default function Home() {
                   last final one), or the listening placeholder. */}
                 <p className="fs-4 mb-2" data-testid="translated-caption" style={{ minHeight: 60 }}>
                   {liveTurn
-                    ? renderRichText(liveTurn.translated || "…")
-                    : translatedCaption || (audioConnected && mediaFlowing ? "Listening…" : "Waiting for audio…")}
+                    ? renderRichText(
+                        liveTurn.translated ||
+                          (liveTurn.heard
+                            ? `Listening to ${turnLabel(liveTurn)}…`
+                            : speakingLabel
+                              ? `Listening to ${speakingLabel}…`
+                              : "…"),
+                      )
+                    : translatedCaption ||
+                      // A live speaking signal IS the proof someone
+                      // is talking — show it at once, without
+                      // waiting for the media-flow latch (the
+                      // signal can arrive a beat before the path
+                      // is marked flowing; on a phone the text is
+                      // identical either way, since media is
+                      // flowing while anyone speaks).
+                      (speakingLabel
+                        ? `Listening to ${speakingLabel}…`
+                        : audioConnected && mediaFlowing
+                          ? "Listening…"
+                          : "Waiting for audio…")}
                   {liveTurn && !liveTurn.final && (
                     <span
                       className="spinner-grow spinner-grow-sm text-success ms-2"

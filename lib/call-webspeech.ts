@@ -6,12 +6,13 @@
  * Architecture — SPEAKER-side, by necessity: the browser's
  * SpeechRecognition hears ONLY the device microphone; it cannot
  * transcribe a remote audio stream. So this engine transcribes
- * MY speech (my language) on my phone, translates it with a
- * keyless MT endpoint, and the page sends the translated text to
- * each peer (data channel if open, else the media-path return
- * call — the same transport as the roster push). The peer
- * displays it (Text only) or speaks it via speechSynthesis
- * (Translated only). The direction is reversed from Live/Groq
+ * MY speech (my language) on my phone, translates it (Groq's
+ * meaning-first route first, MyMemory only when Groq does not
+ * answer), and the page sends the translated text to each peer
+ * (data channel if open, else the media-path return call — the
+ * same transport as the roster push). The peer displays it
+ * (Text only) or speaks it via speechSynthesis (Translated
+ * only). The direction is reversed from Live/Groq
  * (receiver-side) — that is the only shape the Web Speech API
  * allows, and the README says so.
  *
@@ -44,6 +45,7 @@
 
 import { LANG_BCP47, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
+import { pickVoiceForLang } from "./voice-warmup";
 
 export type WebSpeechState = "connecting" | "listening" | "failed" | "ended";
 export type WebSpeechFailureKind = "rate-limited" | "unavailable" | "unsupported";
@@ -117,8 +119,10 @@ function recognitionCtor(): SpeechRecognitionCtor | null {
  * engine for non-English targets and by the Web Speech peer
  * side). Cancels any utterance in progress first — a live call
  * always speaks the latest turn, never a stale queue. Picks a
- * voice matching the language when one is installed; otherwise
- * the browser's default for the utterance language.
+ * voice matching the language from the warmed-up cache
+ * (lib/voice-warmup — the list is loaded at app start, so the
+ * pick is instant instead of racing iOS's async voice load);
+ * otherwise the browser's default for the utterance language.
  */
 export function speakWithSpeechSynthesis(text: string, lang: Lang): void {
   try {
@@ -128,12 +132,7 @@ export function speakWithSpeechSynthesis(text: string, lang: Lang): void {
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = LANG_BCP47[lang];
     utterance.rate = 1;
-    const voices = synth.getVoices();
-    const prefix = LANG_BCP47[lang].split("-")[0].toLowerCase();
-    const voice =
-      voices.find((v) => (v.lang ?? "").toLowerCase().startsWith(prefix + "-")) ??
-      voices.find((v) => (v.lang ?? "").toLowerCase() === prefix) ??
-      null;
+    const voice = pickVoiceForLang(LANG_BCP47[lang]);
     if (voice) utterance.voice = voice;
     synth.speak(utterance);
   } catch {
@@ -355,12 +354,36 @@ export class CallWebSpeechSession {
     }
   }
 
-  /** Translate one turn into one language via MyMemory. Returns
-   * the translation, or null when MT failed (the caller delivers
-   * the original text instead). A 429 means the daily cap is
-   * spent — the engine stops translating and delivers originals
-   * from then on (the session itself keeps listening). */
+  /**
+   * Translate one turn into one language. Meaning-first, always
+   * (Dec 3 standing rule): the Groq route carries the
+   * meaning-first prompt, so it is tried FIRST whenever it
+   * answers — MyMemory is a raw MT endpoint with no instruction
+   * and a tiny anonymous daily quota (429 = spent for the day,
+   * measured live Dec 3), so it is only the no-key fallback.
+   * Returns the translation, or null when both failed (the caller
+   * delivers the original text instead). A MyMemory 429 means the
+   * daily cap is spent — the engine stops translating and
+   * delivers originals from then on (the session itself keeps
+   * listening). */
   private async translateOne(text: string, target: Lang): Promise<string | null> {
+    // Groq first (meaning-first). A non-OK status (503 no key,
+    // 429 free-tier, 502 upstream) falls through to MyMemory —
+    // never fail the turn while the fallback might work.
+    try {
+      const res = await this.fetchFn("/api/groq-translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, from: this.myLang, to: target }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { translated?: unknown };
+        const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
+        if (translated) return translated;
+      }
+    } catch {
+      /* Groq unreachable — fall through to MyMemory */
+    }
     const chunks = splitForMyMemory(text);
     const out: string[] = [];
     for (const chunk of chunks) {

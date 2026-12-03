@@ -609,6 +609,14 @@ export type FullMessage = { type: "full" };
  * peer signal only ORs in, expiring a few seconds after the last
  * refresh so a stale "true" can never stick the badge on. */
 export type SpeakingMessage = { type: "speaking"; speaking: boolean; at: number };
+/** Minimize / background (Dec 3): a side tells its peers it is
+ * leaving the foreground — its socket may die within seconds
+ * (iOS suspends the WKWebView), so the receiver extends the ICE
+ * recovery grace for that peer to 3 minutes instead of ending
+ * the call at 30 s, and shows a "stepped away" note. Best-effort
+ * — sent on hide/pagehide; if it never arrives, the normal 30 s
+ * grace still applies. `at` is the sender's wall-clock ms. */
+export type BackgroundedMessage = { type: "backgrounded"; at: number };
 /** Group Moderated mode — a waiting participant asks the HOST for
  * the floor (its translation of the holder's turn completed). The
  * host arbitrates and broadcasts the result. */
@@ -652,6 +660,7 @@ export type PeerMessage =
   | FloorTakeMessage
   | FloorStateMessage
   | ClarifyMessage
+  | BackgroundedMessage
   | WsTextMessage;
 
 export function isFloorMessage(m: unknown): m is FloorMessage {
@@ -715,6 +724,12 @@ export function isSpeakingMessage(m: unknown): m is SpeakingMessage {
   if (!m || typeof m !== "object") return false;
   const o = m as { type?: unknown; speaking?: unknown; at?: unknown };
   return o.type === "speaking" && typeof o.speaking === "boolean" && typeof o.at === "number";
+}
+
+export function isBackgroundedMessage(m: unknown): m is BackgroundedMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; at?: unknown };
+  return o.type === "backgrounded" && typeof o.at === "number";
 }
 
 export function isFloorTakeMessage(m: unknown): m is FloorTakeMessage {

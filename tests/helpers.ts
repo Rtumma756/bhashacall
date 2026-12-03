@@ -1,0 +1,130 @@
+import type { Page } from "@playwright/test";
+
+/** The page's test hook — the live state the suite reads. */
+export type Hook = {
+  screen: string;
+  callState: string;
+  liveState: string;
+  liveFailed: string | null;
+  voiceMode: string;
+  role: string | null;
+  roomCode: string;
+  error: string;
+  mediaFlowing: boolean;
+  mediaIce: string;
+  micTrackId: string | null;
+  peerCount: number;
+  hostId: string | null;
+  myPeerId: string | null;
+  iceServers: Array<{ urls?: string | string[] }>;
+  participants: Array<{ id: string; isMe: boolean; isHost: boolean; speaking: boolean; lang: string | null }>;
+  peers: Array<{
+    id: string;
+    maxQueueWaitMs: number | null;
+    queuedTurnsMax: number;
+    liveState: string;
+  }>;
+  translatedCaption: string;
+  transcriptTurns: Array<{ peerId: string; heard?: string; translated?: string; final?: boolean }>;
+  translatorKinds: Record<string, string | null>;
+  modePending: boolean;
+  injectSpeaking: (from: string, speaking: boolean) => void;
+  injectMode: (mode: string) => void;
+  injectFull: () => void;
+};
+
+export async function hook(page: Page): Promise<Hook> {
+  return (await page.evaluate(() => (window as unknown as { __BHASHACALL__?: unknown }).__BHASHACALL__)) as Hook;
+}
+
+export async function waitForHook(
+  page: Page,
+  pred: (h: Hook) => boolean,
+  timeoutMs = 15_000,
+): Promise<Hook> {
+  const start = Date.now();
+  let last: Hook | null = null;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      last = await hook(page);
+      if (last && pred(last)) return last;
+    } catch {
+      /* hook not mounted yet */
+    }
+    await page.waitForTimeout(250);
+  }
+  throw new Error(`hook condition not met in ${timeoutMs}ms; last=${JSON.stringify(last)}`);
+}
+
+/** Host creates a room (default language te) and lands on the
+ * waiting screen. Returns the 6-letter room code. */
+export async function createRoom(page: Page): Promise<string> {
+  await page.goto("/");
+  await page.getByTestId("create-btn").click();
+  await page.getByTestId("room-code").waitFor({ timeout: 15_000 });
+  const code = ((await page.getByTestId("room-code").textContent()) ?? "").trim().toLowerCase();
+  if (!code) throw new Error("no room code on the waiting screen");
+  return code;
+}
+
+/** Joiner opens the invite link, picks a language, and lands on
+ * the calling screen with the media connected and the mic live.
+ * (The screen flips to "calling" as soon as the join starts, so
+ * the wait is for connected + mic — that is what a join means.) */
+export async function joinRoom(page: Page, code: string, lang = "en"): Promise<void> {
+  await page.goto(`/?room=${code}&hostLang=te`);
+  await page.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await page.getByTestId(`joiner-lang-${lang}`).click();
+  await waitForHook(
+    page,
+    (h) => h.screen === "calling" && h.callState === "connected" && h.micTrackId !== null,
+    30_000,
+  );
+}
+
+/** Two pages in one call: host (te) + joiner (en), both on the
+ * calling screen. Returns [host, joiner]. */
+export async function twoPageCall(
+  browser: import("@playwright/test").Browser,
+): Promise<[Page, Page]> {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  // Both sides connected (media flowing on the host proves the
+  // peer connection is up, not just the screens).
+  await waitForHook(host, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+  await waitForHook(joiner, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+  return [host, joiner];
+}
+
+/** The one-time earphone modal fires on the first entry into a
+ * translation mode (fresh localStorage per test) and blocks
+ * clicks until dismissed. Call after any mode switch that can
+ * open it; a no-op when it never appeared. */
+export async function dismissEarphone(page: Page): Promise<void> {
+  const modal = page.getByTestId("earphone-nudge-modal");
+  try {
+    await modal.waitFor({ state: "visible", timeout: 3000 });
+    await page.getByRole("button", { name: "Got it" }).click({ timeout: 3000 });
+  } catch {
+    /* never appeared — nothing to dismiss */
+  }
+}
+
+/** Read a repo file from the test (source-level assertions — the
+ * instruction must be present in every translation path, the
+ * default must stay Call only, the free rule must hold). */
+export async function readRepoFile(rel: string): Promise<string> {
+  const { readFile } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  return readFile(join(process.cwd(), rel), "utf-8");
+}
+
+/** Extract every digit group from a string (numbers must survive
+ * translation intact). */
+export function digitGroups(s: string): string[] {
+  return s.match(/\d+/g) ?? [];
+}

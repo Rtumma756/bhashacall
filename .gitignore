@@ -10,3 +10,7 @@ out/
 .env.local
 .env*.local
 tsconfig.tsbuildinfo
+
+# Playwright regression suite output
+test-results/
+tests/report/

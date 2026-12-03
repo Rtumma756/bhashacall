@@ -90,7 +90,13 @@ export type DiagEventKind =
   // Dec 3: the host dropped and the survivors elected a new one.
   | "host-handover"
   // Dec 3: the Groq fallback engine failed.
-  | "groq-failed";
+  | "groq-failed"
+  // Dec 3: a side backgrounded the app (minimize / WhatsApp
+  // share) and told its peers, or a peer stepped away.
+  | "backgrounded"
+  // Dec 3: an open heard turn was translated through the Groq
+  // route after its Live session ended, instead of being dropped.
+  | "catch-up";
 
 export interface DiagEvent {
   /** ms since call start. */
@@ -234,6 +240,15 @@ export type DiagEngineEventKind =
   // Dec 3: the Groq fallback engine failed (no-key /
   // rate-limited / unavailable). The detail names the step.
   | "groq-failed"
+  // Dec 3: a side backgrounded the app (minimize / WhatsApp
+  // share) and told its peers, or a peer stepped away. The
+  // detail names the side / peer.
+  | "backgrounded"
+  // Dec 3: an open heard turn was translated through the Groq
+  // route after its Live session ended (mode switch / failure),
+  // instead of being silently dropped. The detail is the heard
+  // text (truncated).
+  | "catch-up"
   // Dec 2 round 2: the Live socket's own close code/reason
   // (1011 server internal vs 1006 network vs 1000 clean). The
   // close code was never captured, so the outage log could not

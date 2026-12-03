@@ -1,0 +1,72 @@
+[
+ {
+  "from": "en",
+  "to": "te",
+  "text": "Good morning, how are you?",
+  "translated": "శుభోదయం, మీరు ఎలా ఉన్నారు?",
+  "error": null
+ },
+ {
+  "from": "te",
+  "to": "en",
+  "text": "మీరు ఎలా ఉన్నారు?",
+  "translated": "How are you?",
+  "error": null
+ },
+ {
+  "from": "en",
+  "to": "te",
+  "text": "I will pay two thousand five hundred rupees tomorrow at 3 pm",
+  "translated": "నేను రేపు మధ్యాహ్నం 3 గంటలకు రెండు వేల ఐదు వందల రూపాయలు చెల్లిస్తాను.",
+  "error": null
+ },
+ {
+  "from": "hi",
+  "to": "en",
+  "text": "मुझे कल सुबह दस बजे डॉक्टर से मिलना है",
+  "translated": "I have to see the doctor at ten tomorrow morning.",
+  "error": null
+ },
+ {
+  "from": "en",
+  "to": "hi",
+  "text": "The meeting is at 10:30 on December 5th, please bring the report",
+  "translated": "बैठक 5 दिसंबर को 10:30 बजे है, कृपया रिपोर्ट लाएँ।",
+  "error": null
+ },
+ {
+  "from": "te",
+  "to": "en",
+  "text": "అమ్మాయి స్కూల్ కి వెళ్ళింది",
+  "translated": "The girl went to school.",
+  "error": null
+ },
+ {
+  "from": "en",
+  "to": "te",
+  "text": "I was thinking we should book the tickets today itself, yaar, otherwise price will go up",
+  "translated": "నేను అనుకుంటున్నాను, టికెట్లు నేడు బుక్ చేయాలి, యార్, లేకపోతే ధర పెరుగుతుంది",
+  "error": null
+ },
+ {
+  "from": "hi",
+  "to": "te",
+  "text": "मुझे यह काम आज ही खत्म करना है",
+  "translated": "నాకు ఈ పని ఇవాళే ముగించాలి",
+  "error": null
+ },
+ {
+  "from": "en",
+  "to": "gu",
+  "text": "Please send me the address and phone number",
+  "translated": "મહેરબાની કરીને મને સરનામું અને ફોન નંબર મોકલો",
+  "error": null
+ },
+ {
+  "from": "gu",
+  "to": "en",
+  "text": "તમે કેમ છો, મને મદદ જોઈએ છે",
+  "translated": "How are you? I need help.",
+  "error": null
+ }
+]
