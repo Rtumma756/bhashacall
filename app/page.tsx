@@ -68,7 +68,7 @@ type LiveFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported"
 const SPEAKING_SIGNAL_TTL_MS = 4000;
 
 const FREE_NOTE =
-  "Free — calls run on Gemini's free tier. Fair use applies; if the free tier is busy, translation pauses and you can retry.";
+  "Free — calls run on Gemini's free tier. Fair use applies; if the free tier is busy, translation retries on its own a few times — or tap Retry to restart it.";
 
 /**
  * The network this device is on, best-effort. The Network
@@ -295,7 +295,7 @@ function liveRetryDelayMs(attempt: number, peerId?: string): number {
   return base + (peerId ? liveRetryJitterMs(peerId) : 0);
 }
 
-async function fetchLiveToken(modality?: "TEXT" | "AUDIO"): Promise<{ token?: string; error?: string }> {
+async function fetchLiveToken(): Promise<{ token?: string; error?: string }> {
   // Test-only: force a token error (e.g. "not_configured") so the
   // suite can drive the no-key banner without unsetting the key.
   if (typeof window !== "undefined") {
@@ -305,13 +305,11 @@ async function fetchLiveToken(modality?: "TEXT" | "AUDIO"): Promise<{ token?: st
     if (typeof forced === "string" && forced) return { error: forced };
   }
   try {
-    // The modality rides in the body (Dec 2): Text only mints a
-    // TEXT token so the model answers in text; every other mode
-    // mints AUDIO. No body -> the route defaults to AUDIO.
+    // AUDIO only (Dec 2 round 3, enforced server-side Dec 3):
+    // the model refuses TEXT setups, so no modality is sent —
+    // the route mints AUDIO whatever the caller asks.
     const res = await fetch("/api/live-token", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ modality: modality ?? "AUDIO" }),
     });
     const data: unknown = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -362,12 +360,22 @@ const MODERATED_WATCHDOG_MS = 4000;
  * __BHASHACALL_TEST__.moderatedMaxTurnMs overrides it. */
 const MODERATED_MAX_TURN_MS = 60000;
 /** Plain-words mode labels, shared by the picker and the
- * "They switched to …" notice. */
+ * "They switched to …" notice. Renamed Dec 3 (review P1-1):
+ * the old names (Call only / Text only / Translated only /
+ * Moderated) read as settings; the new ones say what you get. */
 const MODE_LABEL: Record<VoiceMode, string> = {
-  call: "Call only",
-  text: "Text only",
-  translated: "Translated only",
-  moderated: "Moderated",
+  call: "Original voice",
+  text: "Read translation",
+  translated: "Hear translation",
+  moderated: "Take turns",
+};
+/** One-line hint per mode, shown under its picker button so
+ * the choice is clear BEFORE tapping (review P1-1). */
+const MODE_HINT: Record<VoiceMode, string> = {
+  call: "Just their voice, no translation",
+  text: "Hear them, read the translation",
+  translated: "Only the translated voice",
+  moderated: "One speaks at a time",
 };
 
 /** The live call, persisted so a tab reload restores it (round 5):
@@ -521,7 +529,100 @@ export default function Home() {
   // feedOpen is the phone slide-over; on wide screens the
   // panel is always visible.
   const [feedOpen, setFeedOpen] = useState(false);
+  // P0-4 (Dec 3): the diagnostics strip (mic rms / RTP / Rx /
+  // Play) is hidden by default — the live pill above it is the
+  // human status line. It appears with ?debug=1 in the URL, or
+  // by tapping the live pill 5 times within 2 s (tap again 5
+  // times to hide it). Initialised false and enabled in an
+  // effect, so the server render and the first client render
+  // agree (no hydration mismatch on ?debug=1).
+  const [showDiag, setShowDiag] = useState(false);
+  const diagTapRef = useRef({ count: 0, firstAt: 0 });
+  useEffect(() => {
+    try {
+      if (new URLSearchParams(window.location.search).get("debug") === "1") {
+        setShowDiag(true);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
+  const onLivePillTap = useCallback((e: React.MouseEvent) => {
+    // The pill sits inside the tap-to-retry-audio area — the
+    // diag toggle must not also fire an audio retry.
+    e.stopPropagation();
+    const now = Date.now();
+    const t = diagTapRef.current;
+    if (now - t.firstAt > 2000) {
+      t.count = 1;
+      t.firstAt = now;
+    } else {
+      t.count += 1;
+    }
+    if (t.count >= 5) {
+      t.count = 0;
+      t.firstAt = 0;
+      setShowDiag((v) => !v);
+    }
+  }, []);
   const [muted, setMuted] = useState(false);
+  // P0-2 (Dec 3): the call is up but this phone has no mic
+  // stream (blocked, or the device has none) — the user hears
+  // the other side but cannot be heard. The banner offers a
+  // retry; a successful retry re-dials with the new stream
+  // (redialAfterMic) because a receive-only connection cannot
+  // gain a sender without renegotiation.
+  const [micMissing, setMicMissing] = useState(false);
+  const micMissingRef = useRef(false);
+  const setMicMissingBoth = useCallback((v: boolean) => {
+    micMissingRef.current = v;
+    setMicMissing(v);
+  }, []);
+  // P1-1 (Dec 3): the mic watchdog caught the speakerphone AEC
+  // gray zone (mic reads live, nothing audible leaves it) —
+  // suggest Take turns once per call. Reset in teardown.
+  const [echoSuggest, setEchoSuggest] = useState(false);
+  const echoSuggestShownRef = useRef(false);
+  // P1-4 (Dec 3): "Show what they said" — the heard (original)
+  // line under each translation. Default ON: the current
+  // behaviour is to show it; the toggle hides it everywhere
+  // (caption + history + feed) at once.
+  const [showOriginal, setShowOriginal] = useState(true);
+  // P1-6 (Dec 3): on a phone the participants list collapses to
+  // an avatar strip; tap to expand the full list. Desktop always
+  // shows the full list.
+  const [participantsExpanded, setParticipantsExpanded] = useState(false);
+  // P2-3 (Dec 3): the earphone nudge is a one-time modal on the
+  // first connect in a translation mode — not a footer paragraph
+  // nobody reads. localStorage flag, once per device.
+  const [earphoneNudge, setEarphoneNudge] = useState(false);
+  const earphoneNudgeShownRef = useRef(false);
+  // P2-5 (Dec 3): offline banner — navigator.onLine + the
+  // online/offline events, on the home, waiting and calling
+  // screens. A call cannot start or survive offline, and the
+  // "Connecting…" spinner alone never says why. Initialised true
+  // and synced in an effect, so the server render and the first
+  // client render agree (no hydration mismatch when offline).
+  const [isOnline, setIsOnline] = useState(true);
+  useEffect(() => {
+    setIsOnline(navigator.onLine);
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+  const dismissEarphoneNudge = useCallback(() => {
+    setEarphoneNudge(false);
+    try {
+      window.localStorage.setItem("bhashacall-earphone-nudge-seen", "1");
+    } catch {
+      /* ignore */
+    }
+  }, []);
   // Synchronous copy of the mute state — the mic gate composes
   // mute + floor-hold, and the gate runs outside render.
   const mutedRef = useRef(false);
@@ -729,7 +830,8 @@ export default function Home() {
   // (capture alive) and did the model ever speak (playback has data)?
   const [heardAny, setHeardAny] = useState(false);
   const [spokeAny, setSpokeAny] = useState(false);
-  // Four call modes (user, Nov 30, confirmed; default Call only):
+  // Four call modes (user, Nov 30, confirmed; renamed Dec 3,
+  // review P1-1 — default Hear translation since Dec 3):
   // "call" = a plain voice call — no text, no translation, no Live
   // session at all; "text" = raw voice + text translation, no
   // voice-over (the fallback when the spoken translation sounds
@@ -741,8 +843,33 @@ export default function Home() {
   // synced over the data channel (see sendMode /
   // applyModeMessage) — and the other side sees a "They switched
   // to …" notice. The choice persists across calls in the tab.
-  const [voiceMode, setVoiceModeState] = useState<VoiceMode>("call");
-  const voiceModeRef = useRef<VoiceMode>("call");
+  // P1-1 (Dec 3): the default room mode is now Hear translation
+  // ("translated") — a first-time caller hears the translation
+  // without finding the picker. NOTE: this changes the Nov 30
+  // user-confirmed default (Call only); the Dec 3 review asked
+  // for it and the user approved the review. A joiner still
+  // adopts the host's mode on join (P0-1).
+  const [voiceMode, setVoiceModeState] = useState<VoiceMode>("translated");
+  // P1-1: the ref must match the state default — it is the copy
+  // the engine reads (translator gating, instruction builder),
+  // and only setVoiceMode writes it.
+  const voiceModeRef = useRef<VoiceMode>("translated");
+  // P2-3 (Dec 3): the earphone nudge fires once, on the first
+  // connect in a translation mode — a modal, not a footer
+  // paragraph. The ref stops it re-firing within the session;
+  // the localStorage flag stops it on later calls.
+  useEffect(() => {
+    if (callState !== "connected" || voiceMode === "call") return;
+    if (earphoneNudgeShownRef.current) return;
+    earphoneNudgeShownRef.current = true;
+    try {
+      if (!window.localStorage.getItem("bhashacall-earphone-nudge-seen")) {
+        setEarphoneNudge(true);
+      }
+    } catch {
+      /* storage unavailable — no modal */
+    }
+  }, [callState, voiceMode]);
   // Moderated mode — the floor. "open": nobody is speaking, either
   // side can take it by speaking. "mine": my turn to speak.
   // "theirs": their turn — I wait, my mic HELD. Synced over the
@@ -840,6 +967,23 @@ export default function Home() {
   const lastModeSentRef = useRef<VoiceMode | null>(null);
   const pendingModeRef = useRef<VoiceMode | null>(null);
   const modeStampRef = useRef(0);
+  // P0-1 (Dec 3): the room's mode converges on the HOST's mode.
+  // joinedAtRef marks when this side entered the call; for the
+  // first 30 s the host's mode wins outright — a roster carrying
+  // it is applied even if this side switched mode more recently,
+  // so a guest's default "Hear translation" can never stick while
+  // the host is in another mode. modeSynced is false for a joiner
+  // until the first roster / mode message lands (the host is the
+  // authority, so it starts synced); while false the mode toggle
+  // shows "Syncing the room's mode…" instead of presenting the
+  // default as the room's mode.
+  const joinedAtRef = useRef(0);
+  const [modeSynced, setModeSynced] = useState(true);
+  const modeSyncedRef = useRef(true);
+  const markModeSynced = useCallback(() => {
+    modeSyncedRef.current = true;
+    setModeSynced(true);
+  }, []);
   // The transient "They switched to …" notice (the other side's
   // mode switch), cleared after 5 s.
   const [modeNotice, setModeNotice] = useState<string | null>(null);
@@ -1005,7 +1149,7 @@ export default function Home() {
     }
     pendingModeRef.current = mode;
   }, []);
-  const applyModeMessageRef = useRef<(m: ModeMessage) => void>(() => {});
+  const applyModeMessageRef = useRef<(m: ModeMessage, opts?: { silent?: boolean }) => void>(() => {});
   // Speaking indicator (Dec 1): the receiver for a peer's
   // speaking signal. A ref (like applyModeMessageRef) so the data
   // handler, defined before applySpeakingMessage, can call it,
@@ -1094,10 +1238,30 @@ export default function Home() {
   const reacquireMicRef = useRef<(reason: "devicechange" | "silent") => Promise<boolean>>(
     async () => false,
   );
+  // P0-2: same pattern for ensureMic — handleIncomingCall (defined
+  // before ensureMic) awaits the mic before answering a real call.
+  const ensureMicRef = useRef<() => Promise<MediaStream | null>>(async () => null);
   // ICE-flap recovery (round 5): the call is wobbling and we are
   // trying to bring it back — the screen stays up, the timer keeps
   // running, and the call only ends if the grace runs out.
   const [reconnecting, setReconnecting] = useState(false);
+  // P0-3 (Dec 3): the joiner could not reach the room yet
+  // (host's peer id not registered — the host is still creating
+  // it, or the link was opened a beat early). joinRetry is the
+  // current retry attempt (1..3, 0 = not retrying); the timer
+  // re-joins with the same peer id on a backoff. Cleared when
+  // the host is reached (first data conn opens) or on teardown.
+  const [joinRetry, setJoinRetry] = useState(0);
+  const joinRetryRef = useRef(0);
+  const joinRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const setJoinRetryBoth = useCallback((v: number) => {
+    joinRetryRef.current = v;
+    setJoinRetry(v);
+  }, []);
+  // P0-3: the primary Live session's current retry attempt
+  // (1..3, 0 = not retrying) — surfaced as "Translation paused
+  // — retrying (N/3)" while the backoff runs.
+  const [liveRetryCount, setLiveRetryCount] = useState(0);
   // A call was live in this tab when the page went away (reload,
   // discarded background tab) — offer to rejoin it.
   const [restoreSession, setRestoreSession] = useState<SavedSession | null>(null);
@@ -2294,6 +2458,14 @@ export default function Home() {
           silentSwapCountRef.current < 2
         ) {
           void reacquireMicRef.current("silent");
+          // P1-1: the mic reads live but nothing audible leaves
+          // it — the speakerphone AEC gray zone (echo). Take turns
+          // is built for exactly this: one person speaks at a
+          // time, so echo cannot build. Suggest it once per call.
+          if (voiceModeRef.current !== "moderated" && !echoSuggestShownRef.current) {
+            echoSuggestShownRef.current = true;
+            setEchoSuggest(true);
+          }
         }
       }
       // Test-only: this VM's ICE never completes (0 RTP bytes), so
@@ -2897,6 +3069,20 @@ export default function Home() {
   const formatTurnTime = (at: number): string =>
     new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
+  // P1-4 (Dec 3): numbers, amounts, dates and times stand out
+  // in translated text — a price, a date or a time is the part
+  // of a sentence you must not misread. One capturing group, so
+  // String.split returns [plain, match, plain, match, …] and the
+  // odd segments are bolded. Alternation order matters: times
+  // before plain numbers ("3:00 p.m." must match whole, not as
+  // a bare "3"), amounts before numbers ("$5,000" whole).
+  const RICH_TEXT_RE =
+    /([$₹€£]\s?\d[\d,]*(?:\.\d+)?|\d{1,2}:\d{2}\s*(?:a\.?m\.?|p\.?m\.?)?|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+\d{1,2}(?:st|nd|rd|th)?|\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|\d[\d,]*(?:\.\d+)?)/gi;
+  const renderRichText = (text: string): React.ReactNode =>
+    text.split(RICH_TEXT_RE).map((part, i) =>
+      i % 2 === 1 ? <strong key={i}>{part}</strong> : part,
+    );
+
   // Feed view toggle (Dec 2): All (the whole session) vs Last 5
   // minutes (the quick view). Shared by the side panel and the
   // phone slide-over, so the two can never drift apart. Switching
@@ -3010,17 +3196,27 @@ export default function Home() {
   // feed keeps everything, and the filter shows only what was
   // said in the last 5 minutes — the quick view for tracking
   // what was just said, timestamps included. An unfinished turn
-  // always shows (its speaker hasn't finished yet).
+  // that is NOT the latest always shows (its speaker hasn't
+  // finished yet); the latest open turn is in the live caption
+  // instead (P1-5), so it never shows twice.
   const FEED_RECENT_MS = 5 * 60 * 1000;
   const [feedFilter, setFeedFilter] = useState<"all" | "recent">("all");
   const [feedNow, setFeedNow] = useState(() => Date.now());
   const feedTurns = useMemo(() => {
     if (voiceMode === "call") return [];
-    if (feedFilter === "all") return transcriptTurns;
+    // P1-5 (Dec 3): the latest OPEN turn lives in the live
+    // caption — the feed drops it, so the same turn never shows
+    // twice. Once it finalises it appears here. (An open turn
+    // that is NOT the latest — a group peer mid-turn — still
+    // shows in the recent view, as before.)
+    const turns = transcriptTurns;
+    const deduped =
+      turns.length > 0 && !turns[turns.length - 1].final ? turns.slice(0, -1) : turns;
+    if (feedFilter === "all") return deduped;
     const recentMs =
       (window as unknown as { __BHASHACALL_TEST__?: { feedRecentMs?: number } })
         .__BHASHACALL_TEST__?.feedRecentMs ?? FEED_RECENT_MS;
-    return transcriptTurns.filter((t) => !t.final || feedNow - t.at < recentMs);
+    return deduped.filter((t) => !t.final || feedNow - t.at < recentMs);
   }, [transcriptTurns, feedNow, voiceMode, feedFilter]);
 
   // The "Last 5 minutes" view ages turns out on its own: a 30 s
@@ -3067,14 +3263,16 @@ export default function Home() {
 
   // The repair controls for one finished turn (Dec 2) — shared
   // by the feed rows and the live caption's latest turn, so the
-  // two can never drift apart. Repeat only where a voice-over
-  // exists (Translated only / Moderated); Original and Ask to
-  // clarify in every mode with translation, Text only included.
+  // two can never drift apart. Repeat is a LOCAL re-speak via
+  // speechSynthesis (not the Live voice-over), so P2-1 (Dec 3)
+  // shows it in every translation mode — Read translation
+  // included, where hearing the line again is just as useful.
+  // Original and Ask to clarify in every mode with translation.
   const renderRepairButtons = (turn: TranscriptTurn, prefix: string) => {
     if (!turn.final) return null;
     return (
       <div className="d-flex gap-1 mt-1 flex-wrap">
-        {(voiceMode === "translated" || voiceMode === "moderated") && turn.translated && (
+        {voiceMode !== "call" && turn.translated && (
           <button
             type="button"
             className="btn btn-sm btn-outline-secondary py-0 px-1"
@@ -3123,8 +3321,8 @@ export default function Home() {
     if (voiceMode === "call") {
       return (
         <p className="text-muted small mb-0" data-testid="feed-empty">
-          No translations in Call only mode — switch to Text only, Translated only or Moderated to
-          see them here.
+          No translations in Original voice mode — switch to Read translation, Hear translation or
+          Take turns to see them here.
         </p>
       );
     }
@@ -3154,13 +3352,13 @@ export default function Home() {
                 · {formatTurnTime(t.at)}
               </span>
             </div>
-            {t.heard && !originalHidden.has(t.id) && (
+            {t.heard && showOriginal && !originalHidden.has(t.id) && (
               <div className="text-muted small" data-testid="feed-turn-heard">
                 {t.fromLang ? `${LANG_NAME[t.fromLang]}: ` : ""}
                 {t.heard}
               </div>
             )}
-            <div data-testid="feed-turn-text">{t.translated || "…"}</div>
+            <div data-testid="feed-turn-text">{renderRichText(t.translated || "…")}</div>
             {renderRepairButtons(t, "feed")}
           </div>
         ))}
@@ -3179,7 +3377,7 @@ export default function Home() {
   // silent (the session just mints fresh at switch time).
   const prefetchLiveToken = useCallback(() => {
     if (liveTokenCacheRef.current) return;
-    void fetchLiveToken("AUDIO").then((r) => {
+    void fetchLiveToken().then((r) => {
       if (r.token) liveTokenCacheRef.current = { token: r.token, mintedAt: Date.now() };
     });
   }, []);
@@ -3527,23 +3725,21 @@ export default function Home() {
     const seedHeldState = pendingHeldStateRef.current.get(peerId);
     if (seedHeldState) pendingHeldStateRef.current.delete(peerId);
     const session = new CallLiveSession({
-      fetchToken: async (modality) => {
+      fetchToken: async () => {
         // Dec 3 first-join sync: a token prefetched at join time
         // (prefetchLiveToken) is consumed here by the first
         // session, so the mode switch does not pay the token
         // round-trip on top of the Live setup. Single-use and
         // freshness-checked (45 s — the token's new-session
-        // window is 60 s); AUDIO only — Round 3 established the
-        // model accepts AUDIO alone, so a prefetched AUDIO token
-        // is never spent on a TEXT request.
-        if (modality === "AUDIO") {
-          const cached = liveTokenCacheRef.current;
-          if (cached && Date.now() - cached.mintedAt < 45000) {
-            liveTokenCacheRef.current = null;
-            return { token: cached.token };
-          }
+        // window is 60 s). AUDIO only (Round 3): the engine
+        // always asks for AUDIO, and the route mints AUDIO
+        // whatever is asked — the modality argument is ignored.
+        const cached = liveTokenCacheRef.current;
+        if (cached && Date.now() - cached.mintedAt < 45000) {
+          liveTokenCacheRef.current = null;
+          return { token: cached.token };
         }
-        const r = await fetchLiveToken(modality === "TEXT" ? "TEXT" : "AUDIO");
+        const r = await fetchLiveToken();
         if (r.token) return { token: r.token };
         return { error: mapTokenError(r.error) };
       },
@@ -3623,6 +3819,8 @@ export default function Home() {
           // retry counter, so a later failure retries fresh.
           if (s === "listening") {
             rec.liveRetries = 0;
+            // P0-3: the retry banner clears — translation is back.
+            if (isPrimary) setLiveRetryCount(0);
             if (!rec.liveStartedLogged) {
               rec.liveStartedLogged = true;
               diagRef.current?.noteSessionStart(shortPeerId(peerId), from, to);
@@ -3745,6 +3943,9 @@ export default function Home() {
             rec.liveRetries < LIVE_RETRY_MAX
           ) {
             rec.liveRetries++;
+            // P0-3: surface the retry on screen — "Translation
+            // paused — retrying (N/3)".
+            if (isPrimary) setLiveRetryCount(rec.liveRetries);
             // Rate-limited: the free tier needs real time to
             // recover — retrying after 5 s just 429s again (Dec
             // 2: a rate-limited failure was retried 0.1 s
@@ -3759,6 +3960,10 @@ export default function Home() {
               rec.liveRetryTimer = null;
               maybeStartTranslatorFor(peerId);
             }, delay);
+          } else if (isPrimary) {
+            // P0-3: no retry is coming (max reached, or no-key) —
+            // the retry banner must not linger.
+            setLiveRetryCount(0);
           }
           // Dec 3 fallback chain: start the Groq fallback for
           // this peer NOW — in parallel with the retry timer
@@ -4510,9 +4715,25 @@ export default function Home() {
     }
     // The host's mode rides in the roster — a late joiner (or a
     // peer whose data channel was down during a switch) converges
-    // on it. applyModeMessage dedupes stale switches.
-    if (msg.mode && msg.modeAt && msg.modeAt > modeStampRef.current) {
-      applyModeMessageRef.current({ type: "mode", mode: msg.mode, at: msg.modeAt });
+    // on it. P0-1: for the first 30 s after joining, the host's
+    // mode wins outright — the roster is applied even if this
+    // side switched mode more recently (its stamp is newer),
+    // so a guest's default "Hear translation" can never stick
+    // while the host is in another mode. After 30 s the usual
+    // stamp comparison resumes. Silent: joining is not a
+    // switch, so no "They switched" notice.
+    if (msg.mode && msg.modeAt) {
+      const hostWinsFirst30s = Date.now() - joinedAtRef.current < 30000;
+      if (hostWinsFirst30s || msg.modeAt > modeStampRef.current) {
+        applyModeMessageRef.current(
+          { type: "mode", mode: msg.mode, at: msg.modeAt },
+          { silent: true },
+        );
+      } else {
+        markModeSynced();
+      }
+    } else {
+      markModeSynced();
     }
     for (const id of [...peersRef.current.keys()]) {
       if (!msg.peers.some((p) => p.id === id)) removePeerRef.current(id, "left");
@@ -5240,7 +5461,7 @@ export default function Home() {
    * the handshake rides on media both ways.)
    */
   const handleIncomingCall = useCallback(
-    (incoming: MediaConnection, localStream: MediaStream) => {
+    async (incoming: MediaConnection, localStream: MediaStream | null) => {
       const meta = incoming.metadata as
         | {
             lang?: unknown;
@@ -5262,8 +5483,11 @@ export default function Home() {
       // Round 11: answer with the CURRENT mic — a Bluetooth swap
       // before connect (devicechange while waiting) replaces
       // localStreamRef, and the stale parameter would answer with
-      // the dead track.
-      const liveStream = localStreamRef.current ?? localStream;
+      // the dead track. P0-2: the stream may be absent entirely
+      // (mic blocked / not yet requested) — answer() takes no
+      // stream (receive-only) in that case.
+      let liveStream: MediaStream | undefined =
+        localStreamRef.current ?? localStream ?? undefined;
 
       // Turn a peer away at the cap: remember them (so their data
       // channel gets {type:"full"} too) and tell them on the media
@@ -5272,12 +5496,13 @@ export default function Home() {
       // wireDataConn). The roster is the authoritative head count
       // (the host + every joined peer) — the peer-record map can
       // hold a stale record for someone who left, which must never
-      // make a room look full.
+      // make a room look full. With no mic there is no return
+      // call to place — the data channel carries the refusal.
       const rejectFull = () => {
         fullRejectedRef.current.add(fromId);
         try {
           const peer = peerRef.current;
-          if (peer) {
+          if (peer && liveStream) {
             const back = peer.call(fromId, liveStream, {
               metadata: { lang: myLangRef.current, returnCall: true, full: true },
             });
@@ -5370,6 +5595,17 @@ export default function Home() {
         }
         return;
       }
+
+      // P0-2: mic at JOIN, not create. A real call is the moment
+      // the mic is requested: await it (the permission prompt)
+      // before answering, so the answer carries a live track when
+      // the user allows it. Re-calls mid-call return at once —
+      // the stream already exists. A denial answers receive-only
+      // (answer() with no stream) and the mic banner offers a
+      // retry. Metadata-only calls above return before this, so
+      // a roster push never prompts for the mic.
+      await ensureMicRef.current();
+      liveStream = localStreamRef.current ?? localStream ?? undefined;
 
       // 2. Known peer: a re-call, a glare, or a stray duplicate.
       // NOTE: the record may have been created by the DATA
@@ -5578,6 +5814,9 @@ export default function Home() {
       conn.on("open", () => {
         dataOpenCountRef.current += 1;
         setDataReady(true);
+        // P0-3: a data channel opened — the other side IS there,
+        // so the join retry (if any) is over.
+        setJoinRetryBoth(0);
         trackIce();
         if (isPrimary) {
           dataConnOpenCountRef.current += 1;
@@ -5660,6 +5899,10 @@ export default function Home() {
             peerLangRef.current = data.lang;
           }
           maybeStartTranslatorFor(id);
+          // P0-2: a joiner whose mic is blocked cannot place the
+          // media call — the host dials them (after a short wait
+          // for their own call, the normal path).
+          if (roleRef.current === "host") scheduleHostDial(id);
           syncParticipants();
         } else if (isByeMessage(data)) {
           // Graceful hangup from this peer — remember it, so an ICE
@@ -5776,6 +6019,9 @@ export default function Home() {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
+    // P0-2: scheduleHostDial is intentionally absent — it is
+    // defined below (after getMic) and is only ever invoked from
+    // a data event, long after the component has rendered.
     [maybeStartTranslatorFor, applyRoster, enqueueFloorTake, applyFloorHolder, removePeer, handleFull, ensurePeerRecord, isGroupCall, currentRosterMessage, syncParticipants],
   );
 
@@ -5783,6 +6029,15 @@ export default function Home() {
 
   const teardown = useCallback(() => {
     tearingDownRef.current = true;
+    // P0-3: a pending join retry must not re-join after the user
+    // cancelled / the call ended.
+    if (joinRetryTimerRef.current) {
+      clearTimeout(joinRetryTimerRef.current);
+      joinRetryTimerRef.current = null;
+    }
+    setJoinRetryBoth(0);
+    setEchoSuggest(false);
+    echoSuggestShownRef.current = false;
     // Conversation repair (Dec 2): a repeat must not outlive
     // the call.
     try {
@@ -6415,10 +6670,15 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const getMic = useCallback(async (): Promise<MediaStream | null> => {
+  const getMic = useCallback(async (opts?: { silent?: boolean }): Promise<MediaStream | null> => {
     // Round 11 — initial acquisition with a Bluetooth mic already
     // connected (the reported bug: AirPods on before the call, mic
     // silent from the start). Two things, both cheap:
+    // P0-2 (Dec 3): `silent` skips the error banner — the join /
+    // first-call paths acquire the mic in the background and show
+    // the mic-missing banner instead; only an explicit retry
+    // (the user tapped "Try the mic again") reports the failure
+    // as an error.
     // (a) kick the audio session BEFORE the grant too — MDN's own
     // example sets play-and-record before getUserMedia, and the
     // post-grant kick below stays (kody-video: before works ~half
@@ -6448,12 +6708,14 @@ export default function Home() {
           audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
         });
       } catch (e) {
-        const name = e instanceof Error ? e.name : "";
-        setError(
-          name === "NotAllowedError" || name === "SecurityError"
-            ? "Microphone blocked — allow the mic for this site in your browser settings, then try again."
-            : "Could not open the microphone on this device.",
-        );
+        if (!opts?.silent) {
+          const name = e instanceof Error ? e.name : "";
+          setError(
+            name === "NotAllowedError" || name === "SecurityError"
+              ? "Microphone blocked — allow the mic for this site in your browser settings, then try again."
+              : "Could not open the microphone on this device.",
+          );
+        }
         return null;
       }
     }
@@ -6621,6 +6883,93 @@ export default function Home() {
     };
   }, []);
 
+  // P0-2 (Dec 3): mic at JOIN, not create. Creating a room no
+  // longer requires mic permission — the link is produced with no
+  // mic at all — and the mic is requested when the call actually
+  // starts (first incoming call on the host, join on the guest).
+  // A side whose mic is blocked still joins: it answers / is
+  // dialed receive-only and the mic-missing banner offers a
+  // retry. Two helpers:
+  // - ensureMic(): the current stream, or a quiet acquisition
+  //   (no error banner — the banner owns the failure). Concurrent
+  //   callers share one in-flight prompt.
+  // - redialAfterMic(): once a mic IS acquired mid-call, the
+  //   receive-only connection cannot gain a sender without
+  //   renegotiation, so the call is re-placed (recall:true — the
+  //   far side accepts it as a replacement, same as a flap
+  //   re-call).
+  const micPromiseRef = useRef<Promise<MediaStream | null> | null>(null);
+  const ensureMic = useCallback(async (): Promise<MediaStream | null> => {
+    if (localStreamRef.current) return localStreamRef.current;
+    if (tearingDownRef.current) return null;
+    if (!micPromiseRef.current) {
+      micPromiseRef.current = getMic({ silent: true }).finally(() => {
+        micPromiseRef.current = null;
+      });
+    }
+    const s = await micPromiseRef.current;
+    const inCall =
+      screenRef.current === "calling" || screenRef.current === "waiting";
+    setMicMissingBoth(inCall && !s);
+    return s;
+  }, [getMic, setMicMissingBoth]);
+  ensureMicRef.current = ensureMic;
+
+  const redialAfterMic = useCallback(() => {
+    const peer = peerRef.current;
+    const stream = localStreamRef.current;
+    const target = mediaConnRef.current?.peer ?? primaryPeerIdRef.current;
+    if (!peer || peer.destroyed || !stream || !target) return;
+    if (screenRef.current !== "calling") return;
+    expectReplacementRef.current = true;
+    try {
+      const rec = peer.call(target, stream, {
+        metadata: { lang: myLangRef.current, recall: true },
+      });
+      wireMediaConn(rec);
+    } catch {
+      /* the recovery grace governs the end */
+    }
+  }, [wireMediaConn]);
+
+  // Explicit mic retry from the mic-missing banner: loud (a
+  // failure reports as an error — the user asked), and a success
+  // re-dials with the new stream.
+  const retryMic = useCallback(async () => {
+    const s = await getMic();
+    if (!s) return;
+    setMicMissingBoth(false);
+    redialAfterMic();
+  }, [getMic, redialAfterMic, setMicMissingBoth]);
+
+  // P0-2 host side: a joiner whose mic is blocked cannot place
+  // the media call at all (PeerJS requires a stream to call) —
+  // so the host dials THEM. The hello proves the joiner is here;
+  // wait 2.5 s for their own call first (the normal path — the
+  // joiner's call lands within ~1 s of the hello), then dial if
+  // they still have no media connection. Admit them to the roster
+  // first, so the dial is a roster member's call. A host with no
+  // mic of its own cannot dial (dialPeer needs a stream) — then
+  // both sides wait on their mic banners.
+  const hostDialTimersRef = useRef<Set<string>>(new Set());
+  const scheduleHostDial = useCallback((id: string) => {
+    if (roleRef.current !== "host") return;
+    if (hostDialTimersRef.current.has(id)) return;
+    hostDialTimersRef.current.add(id);
+    setTimeout(() => {
+      hostDialTimersRef.current.delete(id);
+      if (tearingDownRef.current) return;
+      if (roleRef.current !== "host") return;
+      if (!localStreamRef.current) return;
+      const rec = peersRef.current.get(id);
+      if (!rec || rec.mediaConn) return;
+      if (!rosterRef.current.some((p) => p.id === id)) {
+        addToRoster(id, rec.lang ?? null);
+      }
+      dialPeerRef.current(id, rec.lang ?? null);
+    }, 2500);
+  }, [addToRoster]);
+
   const createCall = useCallback(async (codeOverride?: string, attempt = 0) => {
     // A previous peer left registered answers stale rooms (round 7
     // follow-up): creating a second call without destroying the
@@ -6633,8 +6982,15 @@ export default function Home() {
     unlockAudio(); // gesture-time unlock for iOS Safari
     tearingDownRef.current = false;
     setError("");
-    const stream = await getMic();
-    if (!stream) return;
+    // P0-1: the host IS the room's mode authority — synced from
+    // the start, and the 30 s host-wins clock starts now.
+    joinedAtRef.current = Date.now();
+    markModeSynced();
+    // P0-2: NO mic here — the room + link are produced with no
+    // mic at all. The mic is requested when the first peer
+    // arrives (handleIncomingCall awaits ensureMic before
+    // answering a real call); with the mic blocked the host
+    // answers receive-only and the mic banner offers a retry.
     // A rejoin reuses the saved room code (the peer id is derived
     // from it, so the joiner can reach the same room); a fresh call
     // makes a new one.
@@ -6683,7 +7039,10 @@ export default function Home() {
     peer.on("connection", (conn) => {
       wireDataConn(conn, conn.peer);
     });
-    peer.on("call", (incoming) => handleIncomingCall(incoming, stream));
+    // P0-2: no mic is held at create time — handleIncomingCall
+    // reads the CURRENT mic from the ref (and requests it on the
+    // first real call), so pass the ref's value, not a capture.
+    peer.on("call", (incoming) => handleIncomingCall(incoming, localStreamRef.current));
     peer.on("error", (err: unknown) => {
       const type = (err as { type?: string })?.type ?? "";
       if (type === "unavailable-id") {
@@ -6732,7 +7091,7 @@ export default function Home() {
   }, [getMic, handleIncomingCall, prefetchLiveToken, teardown, unlockAudio, wireDataConn, syncParticipants]);
 
   const joinCall = useCallback(
-    async (codeOverride?: string, peerIdOverride?: string, attempt = 0) => {
+    async (codeOverride?: string, peerIdOverride?: string, attempt = 0, joinRetryAttempt = 0) => {
       // Same stale-peer rule as createCall (round 7 follow-up): a
       // double-tap on a language card must not leave two live
       // joiner peers — the first one's continuation stalls harmlessly
@@ -6740,14 +7099,32 @@ export default function Home() {
       teardown();
       unlockAudio(); // gesture-time unlock for iOS Safari
       tearingDownRef.current = false;
+      // P0-3: teardown() above resets the join-retry display —
+      // a retry invocation restores its own attempt number, so
+      // "Still finding the room…" stays up until the host is
+      // reached (first data conn open clears it).
+      if (joinRetryAttempt > 0) setJoinRetryBoth(joinRetryAttempt);
       const code = (codeOverride ?? joinCode).trim().toLowerCase();
       if (!isValidRoomCode(code)) {
         setError("Enter the 6-character room code from the other person.");
         return;
       }
       setError("");
-      const stream = await getMic();
-      if (!stream) return;
+      // P0-1: a joiner starts UNSYNCED — the room's mode is the
+      // host's, learned from the first roster / mode message
+      // (host wins for the first 30 s). Until then the mode
+      // toggle shows "Syncing the room's mode…" so the default
+      // is never presented as the room's mode.
+      joinedAtRef.current = Date.now();
+      modeSyncedRef.current = false;
+      setModeSynced(false);
+      // P0-2: mic at join — requested here, but a failure no
+      // longer aborts the join. With no mic the joiner still
+      // opens the data connection (the host dials them — PeerJS
+      // cannot place a call without a stream, but it can ANSWER
+      // one) and the mic banner offers a retry once in the call.
+      const stream = await getMic({ silent: true });
+      if (!stream) setMicMissingBoth(true);
       roleRef.current = "joiner";
       setRoomCode(code);
       setCallState("connecting");
@@ -6807,13 +7184,20 @@ export default function Home() {
         // (round 5) — recallFrom carries the old id, so in a group
         // call the host can replace the stale roster entry instead of
         // counting the rejoiner as a 5th person.
-        const call = peer.call(hostId, stream, {
-          metadata: {
-            lang: myLangRef.current,
-            ...(peerIdOverride ? { recall: true, recallFrom: peerIdOverride } : {}),
-          },
-        });
-        wireMediaConn(call, hostId);
+        // P0-2: no mic, no outbound call — PeerJS refuses to call
+        // without a stream. The data connection above is still
+        // placed, and the host dials this side on the hello
+        // (scheduleHostDial); the incoming call is answered
+        // receive-only and the mic banner offers a retry.
+        if (stream) {
+          const call = peer.call(hostId, stream, {
+            metadata: {
+              lang: myLangRef.current,
+              ...(peerIdOverride ? { recall: true, recallFrom: peerIdOverride } : {}),
+            },
+          });
+          wireMediaConn(call, hostId);
+        }
         conn.on("error", () => {
           // A data-connection error is NOT a room failure (round 7):
           // the data channel has its own peer connection, and its
@@ -6830,6 +7214,11 @@ export default function Home() {
           dataConnErrorsRef.current++;
           if (reconnectingRef.current) return;
           if (mediaConnRef.current) return;
+          // P0-2: with no mic this side placed no media call —
+          // the host dials on the hello instead. A data error
+          // then is not conclusive (the media pc is separate
+          // and may still land); the audio-stuck path governs.
+          if (micMissingRef.current) return;
           setError("Could not reach that room — check the code and try again.");
           teardown();
           setScreen("home");
@@ -6859,6 +7248,35 @@ export default function Home() {
         // During recovery a failed re-call to a gone peer is not a
         // setup failure — the grace timer governs the end.
         if (reconnectingRef.current) return;
+        // P0-3: during the JOIN (never connected) the host may
+        // simply not be registered yet — the link was opened a
+        // beat before the host created the room, or the host's
+        // registration is still propagating. Retry up to 3 times
+        // on a backoff with the SAME peer id, showing "Still
+        // finding the room…", instead of failing at once. Only
+        // after the third failure is it an honest "nobody is
+        // waiting". A peer-unavailable AFTER a connection is not
+        // a join — it is a gone peer, and the grace governs it.
+        if (!everConnectedRef.current && callStateRef.current !== "connected") {
+          if (joinRetryAttempt < 3) {
+            const next = joinRetryAttempt + 1;
+            setJoinRetryBoth(next);
+            const backoff = [2500, 5000, 10000][joinRetryAttempt] ?? 10000;
+            try {
+              peer.destroy();
+            } catch {
+              /* ignore */
+            }
+            peerRef.current = null;
+            if (joinRetryTimerRef.current) clearTimeout(joinRetryTimerRef.current);
+            joinRetryTimerRef.current = setTimeout(() => {
+              joinRetryTimerRef.current = null;
+              if (tearingDownRef.current) return;
+              void joinCall(codeOverride, myId, 0, next);
+            }, backoff);
+            return;
+          }
+        }
         setError("Nobody is waiting in that room yet — check the code with the other person.");
         teardown();
         setScreen("home");
@@ -6887,13 +7305,14 @@ export default function Home() {
   }, [muted]);
 
   /**
-   * Four call modes (user, Nov 30, confirmed; default Call only):
-   * switch between Call only (a plain voice call — the Live
-   * session stops, no text, no translation), Text only (raw
+   * Four call modes (user, Nov 30, confirmed; renamed Dec 3,
+   * review P1-1 — default Hear translation since Dec 3):
+   * switch between Original voice (a plain voice call — the Live
+   * session stops, no text, no translation), Read translation (raw
    * voice + text, no voice-over — the fallback when the spoken
-   * translation sounds off), Translated only (text + voice-over,
+   * translation sounds off), Hear translation (text + voice-over,
    * raw voice muted entirely — the clean mode when both sides talk
-   * at once) and Moderated (turn-taking with a real mic handover,
+   * at once) and Take turns (turn-taking with a real mic handover,
    * translated-only audio).
    * SHARED, not per-phone (user, Nov 30): a switch made here is
    * broadcast over the data channel and applies on the other
@@ -6911,6 +7330,9 @@ export default function Home() {
       const prev = voiceModeRef.current;
       voiceModeRef.current = mode;
       setVoiceModeState(mode);
+      // My own switch defines the mode (P0-1): the room is
+      // synced by definition once I choose.
+      markModeSynced();
       if (mode === "call") {
         // Plain voice call: stop the Live session and clear any
         // stale translation so nothing lingers on screen.
@@ -6921,20 +7343,21 @@ export default function Home() {
         rawFallbackRef.current = false;
         setRawFallback(false);
       } else {
-        // Modality flip (Dec 2): the response modality is fixed
-        // when a Live session connects — TEXT for Text only,
-        // AUDIO for the spoken modes — so a switch between Text
-        // only and a spoken mode restarts each live session,
-        // otherwise the peer would keep hearing (or not hearing)
-        // the OLD modality: a session started in Translated only
-        // would keep generating audio nobody hears after a flip
-        // to Text only, and one started in Text only would never
-        // generate audio after a flip to Translated only. The
-        // restart is staggered 800 ms apart, as at call start,
-        // so three token fetches never land at once; held state
+        // Instruction flip (Dec 2, wording corrected Dec 3):
+        // the system instruction is fixed when a Live session
+        // connects — Text only gets the short-pieces instruction,
+        // the spoken modes the speak-only-the-translation one —
+        // so a switch between Text only and a spoken mode
+        // restarts each live session, otherwise the peer would
+        // keep hearing (or not hearing) the OLD behaviour. The
+        // response modality is AUDIO in both cases (Dec 2 round
+        // 3 — the model refuses TEXT setups), so the restart is
+        // for the instruction, not the modality. The restart is
+        // staggered 800 ms apart, as at call start, so three
+        // token fetches never land at once; held state
         // (buffered audio + queued voice-overs) survives via
         // the flap-recall handoff. Switching between the two
-        // spoken modes needs no restart (both AUDIO), and
+        // spoken modes needs no restart (same instruction), and
         // leaving Call only starts fresh sessions anyway.
         if (prev !== "call" && (prev === "text") !== (mode === "text")) {
           const ids = [...peersRef.current.keys()];
@@ -7016,7 +7439,7 @@ export default function Home() {
       modeStampRef.current = at;
       sendMode(mode, at);
     },
-    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode],
+    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced],
   );
 
   /**
@@ -7034,7 +7457,10 @@ export default function Home() {
    *    transient "They switched to …" notice for 5 s.
    */
   const applyModeMessage = useCallback(
-    (msg: ModeMessage) => {
+    (msg: ModeMessage, opts?: { silent?: boolean }) => {
+      // Any mode message received means the room's mode is known
+      // (P0-1): the joiner's "syncing" state clears here too.
+      markModeSynced();
       const dt = msg.at - modeStampRef.current;
       if (dt < -1500) return; // stale — my mode is newer
       if (msg.mode === voiceModeRef.current) return; // already there
@@ -7052,6 +7478,10 @@ export default function Home() {
       }
       modeStampRef.current = Math.max(modeStampRef.current, msg.at);
       setVoiceMode(msg.mode, { broadcast: false });
+      // Silent applies (roster convergence on join) show no
+      // "They switched" notice — nobody switched, the guest is
+      // just adopting the room's mode.
+      if (opts?.silent) return;
       setModeNotice(`They switched to ${MODE_LABEL[msg.mode]}`);
       if (modeNoticeTimerRef.current) clearTimeout(modeNoticeTimerRef.current);
       modeNoticeTimerRef.current = setTimeout(() => {
@@ -7059,7 +7489,7 @@ export default function Home() {
         setModeNotice(null);
       }, 5000);
     },
-    [setVoiceMode, sendMode],
+    [setVoiceMode, sendMode, markModeSynced],
   );
   applyModeMessageRef.current = applyModeMessage;
 
@@ -7099,28 +7529,44 @@ export default function Home() {
     }
   }, [shareLink]);
 
+  // P1-7 (Dec 3): each share button does what its label says.
+  // "Share on WhatsApp" goes DIRECTLY to wa.me — the old version
+  // opened the native sheet first, so the label lied (and on iOS
+  // returning from WhatsApp could land on a stray blank tab).
+  // The native sheet has its own "Share…" button now.
   const shareWhatsApp = useCallback(() => {
     const link = shareLink();
     const text = `Join my JusTalk — we talk, each of us hears it in our own language. Room code ${roomCode.toUpperCase()}: ${link}`;
-    // Round 6: prefer the native share sheet. window.open(wa.me)
-    // creates a NEW tab, and on iOS returning from WhatsApp can
-    // land the user on that tab — blank, address bar empty —
-    // instead of the call tab. navigator.share presents the sheet
-    // IN this tab, so there is no stray tab to land on. Fall back
-    // to wa.me where Web Share is unavailable; a cancelled sheet
-    // (AbortError) is not an error — the user just stays on the
-    // waiting screen.
+    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank");
+  }, [roomCode, shareLink]);
+
+  // P1-7: the native share sheet, as its own button ("Share…").
+  // A cancelled sheet (AbortError) is not an error — the user
+  // just stays on the waiting screen. Where Web Share is
+  // unavailable the link is copied instead.
+  const shareNative = useCallback(() => {
+    const link = shareLink();
+    const text = `Join my JusTalk — we talk, each of us hears it in our own language. Room code ${roomCode.toUpperCase()}: ${link}`;
     const nav = window.navigator as Navigator & {
       share?: (data: ShareData) => Promise<void>;
     };
     if (typeof nav.share === "function") {
       void nav.share({ text, url: link }).catch((e: unknown) => {
         if (e instanceof Error && e.name === "AbortError") return;
-        window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank");
+        void copyLink();
       });
       return;
     }
-    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank");
+    void copyLink();
+  }, [roomCode, shareLink, copyLink]);
+
+  // P1-7: invite by text message — opens the phone's SMS app
+  // with the invite pre-filled. The "?&body=" form works on both
+  // iOS and Android.
+  const shareSms = useCallback(() => {
+    const link = shareLink();
+    const text = `Join my JusTalk — we talk, each of us hears it in our own language. Room code ${roomCode.toUpperCase()}: ${link}`;
+    window.location.href = `sms:?&body=${encodeURIComponent(text)}`;
   }, [roomCode, shareLink]);
 
   /** In-call invite (user, Dec 1): add someone to the LIVE call.
@@ -7217,20 +7663,49 @@ export default function Home() {
   // heard). "Speaking" = the voice-over is playing now; "queued" =
   // a finished turn waits for the next pause; "Listening" = waiting
   // for the peer to speak.
+  // P1-2 (Dec 3): the live caption is the LATEST turn — open
+  // (still streaming) or the last final one. The history strip
+  // below holds every older turn. The feed (P1-5) drops the open
+  // turn, but the caption keeps it: this is where streaming is
+  // watched.
+  const liveTurn = transcriptTurns.length > 0 ? transcriptTurns[transcriptTurns.length - 1] : null;
+  const historyTurns = liveTurn ? transcriptTurns.slice(0, -1) : [];
+  // P2-4 (Dec 3): the connected card's peer language — the
+  // primary peer's lang, falling back to any other participant's
+  // lang from the roster when peerLang is null (the media
+  // handshake hasn't delivered it yet). The group header lists
+  // the distinct languages in the room.
+  const otherParticipants = participants.filter((p) => !p.isMe);
+  const cardPeerLang =
+    peerLang ?? otherParticipants.find((p) => p.lang)?.lang ?? null;
+  const groupLangs = [
+    ...new Set(otherParticipants.filter((p) => p.lang).map((p) => p.lang as Lang)),
+  ];
+  // P1-3: seconds since the open turn started — the pill's
+  // "Translating (Ns)" ticks off the existing 1 s call timer
+  // (elapsed re-renders every second), so no new interval.
+  const translatingSecs = liveTurn
+    ? Math.max(0, Math.floor((Date.now() - liveTurn.at) / 1000))
+    : 0;
+
   const livePill =
     voiceMode === "call"
-      ? { label: "Call only", cls: "bg-secondary" }
+      ? { label: "Original voice", cls: "bg-secondary" }
       : liveState === "connecting"
         ? { label: "Starting translation…", cls: "bg-warning text-dark" }
-        : liveFailed
-          ? { label: "Translation paused", cls: "bg-danger" }
+        : reconnecting
+          ? { label: "Reconnecting…", cls: "bg-warning text-dark" }
+          : liveFailed
+            ? { label: "Translation paused", cls: "bg-danger" }
           : translationQueued
             ? { label: "Translation queued — speaks at the next pause", cls: "bg-warning text-dark" }
             : liveState === "speaking"
-              ? { label: "Translating • Speaking…", cls: "bg-success" }
-              : liveState === "listening"
-                ? { label: "Translating • Listening", cls: "bg-success" }
-                : { label: "Translation off", cls: "bg-secondary" };
+              ? { label: "Speaking", cls: "bg-success" }
+              : liveTurn && !liveTurn.final
+                ? { label: `Translating (${translatingSecs}s)`, cls: "bg-success" }
+                : liveState === "listening"
+                  ? { label: "Listening", cls: "bg-success" }
+                  : { label: "Translation off", cls: "bg-secondary" };
 
   // Diagnostics line (plain words, small text under the timer): how
   // the call connected, how the audio is flowing, whether translation
@@ -7448,6 +7923,13 @@ export default function Home() {
 
       {screen === "home" && !inviteHostLang && (
         <div>
+          {/* P2-5: offline — a call cannot start without a connection. */}
+          {!isOnline && (
+            <div className="alert alert-danger" role="alert" data-testid="offline-banner">
+              You&apos;re offline — check your connection. A call can&apos;t start until you&apos;re back
+              online.
+            </div>
+          )}
           {/* Looping silent demo: Hindi ↔ Telugu, translated live. */}
           <div className="card mb-3" data-testid="demo-animation">
             <div className="card-body py-2">
@@ -7680,15 +8162,22 @@ export default function Home() {
           <p className="text-muted small">
             No account. No recording, no stored calls. Calls are peer-to-peer, with a relay
             server to help on strict networks — a few very strict office networks may still
-            fail to connect. For the clearest translation, use earphones — speakerphone can
-            echo the translation back. Speak in short sentences and pause — the translation
-            plays after each sentence.
+            fail to connect. Translation runs on Google&apos;s speech service: your voice audio
+            is sent to Google to be translated, and nothing is stored. Speak in short
+            sentences and pause — the translation plays after each sentence.
           </p>
         </div>
       )}
 
       {screen === "waiting" && (
         <div className="text-center">
+          {/* P2-5: offline — nobody can join until the connection is back. */}
+          {!isOnline && (
+            <div className="alert alert-danger" role="alert" data-testid="offline-banner">
+              You&apos;re offline — check your connection. Nobody can join until you&apos;re back
+              online.
+            </div>
+          )}
           <div className="card mb-3">
             <div className="card-body">
               <div className="text-muted">Room code — share it</div>
@@ -7715,6 +8204,24 @@ export default function Home() {
                 >
                   Share on WhatsApp
                 </button>
+                {/* P1-7: SMS + the native share sheet, as their own
+                  buttons — WhatsApp is no longer the only route. */}
+                <button
+                  type="button"
+                  data-testid="sms-share"
+                  className="btn btn-outline-secondary btn-lg"
+                  onClick={shareSms}
+                >
+                  Share by SMS
+                </button>
+                <button
+                  type="button"
+                  data-testid="native-share"
+                  className="btn btn-outline-secondary btn-lg"
+                  onClick={shareNative}
+                >
+                  Share…
+                </button>
               </div>
             </div>
           </div>
@@ -7728,6 +8235,13 @@ export default function Home() {
           <p className="text-muted small">
             They open the link, tap their language, and join. Your language:{" "}
             <strong>{LANG_NAME[myLang]}</strong>.
+          </p>
+          {/* P0-2: the mic is requested when someone joins — the
+            link is created without it, so a blocked mic never
+            stops the room from existing. */}
+          <p className="text-muted small">
+            The mic is requested when someone joins — a blocked mic won&apos;t stop the call
+            from starting.
           </p>
           {error && (
             <div className="alert alert-danger" role="alert" data-testid="error">
@@ -7752,7 +8266,12 @@ export default function Home() {
         <div className="d-lg-flex gap-3 align-items-start">
           <div onClick={retryAudioOnTap} className="flex-grow-1" style={{ minWidth: 0 }}>
           <div className="d-flex align-items-center justify-content-between mb-2">
-            <span className={`badge fs-6 ${livePill.cls}`} data-testid="live-pill">
+            <span
+              className={`badge fs-6 ${livePill.cls}`}
+              data-testid="live-pill"
+              onClick={onLivePillTap}
+              title="Tap 5 times to show diagnostics"
+            >
               {livePill.label}
             </span>
             {/* Rolling feed (user, Dec 1): on a phone the feed is a
@@ -7772,25 +8291,68 @@ export default function Home() {
             </span>
           </div>
 
-          <div className="text-muted small mb-2" data-testid="call-diag">
-            {mediaLabel} • {audioLabel} • {translationLabel} • {soundLabel}
-            <br />
-            Heard them: {heardAny ? "yes" : "no"} • Translation spoke: {spokeAny ? "yes" : "no"} • Audio:{" "}
-            {audioLocked ? "locked — tap the screen" : "unlocked"}
-            <br />
-            <span data-testid="call-diag-media">
-              Mic: {mediaDiag.mic}
-              {mediaDiag.micLabel ? ` (${mediaDiag.micLabel})` : ""} rms {mediaDiag.localRms} • RTP{" "}
-              {mediaDiag.rtpBytes.toLocaleString()} (+{mediaDiag.rtpDelta.toLocaleString()}
-              {mediaDiag.rtpStalled ? " · stalled" : ""}) • Rx: {mediaDiag.rxTrack} • Play: {mediaDiag.play}
-              {mediaDiag.playMuted ? " (muted)" : ""}
-              {participants.length > 1 ? ` • Peers: ${participants.length}/4` : ""}
-            </span>
-          </div>
+          {/* P0-4: hidden by default — ?debug=1 or 5 taps on the
+            live pill. The pill is the human status line. */}
+          {showDiag && (
+            <div className="text-muted small mb-2" data-testid="call-diag">
+              {mediaLabel} • {audioLabel} • {translationLabel} • {soundLabel}
+              <br />
+              Heard them: {heardAny ? "yes" : "no"} • Translation spoke: {spokeAny ? "yes" : "no"} • Audio:{" "}
+              {audioLocked ? "locked — tap the screen" : "unlocked"}
+              <br />
+              <span data-testid="call-diag-media">
+                Mic: {mediaDiag.mic}
+                {mediaDiag.micLabel ? ` (${mediaDiag.micLabel})` : ""} rms {mediaDiag.localRms} • RTP{" "}
+                {mediaDiag.rtpBytes.toLocaleString()} (+{mediaDiag.rtpDelta.toLocaleString()}
+                {mediaDiag.rtpStalled ? " · stalled" : ""}) • Rx: {mediaDiag.rxTrack} • Play: {mediaDiag.play}
+                {mediaDiag.playMuted ? " (muted)" : ""}
+                {participants.length > 1 ? ` • Peers: ${participants.length}/4` : ""}
+              </span>
+            </div>
+          )}
+
+          {/* P2-5: offline — the call cannot start or survive
+            without a connection, and "Connecting…" never says why. */}
+          {!isOnline && (
+            <div className="alert alert-danger" role="alert" data-testid="offline-banner">
+              You&apos;re offline — check your connection. The call can&apos;t connect until you&apos;re
+              back online.
+            </div>
+          )}
 
           {reconnecting && (
             <div className="alert alert-warning" role="status" data-testid="reconnecting-note">
               Connection wobbled — reconnecting… The call stays up while we retry.
+            </div>
+          )}
+
+          {/* P2-3: one-time earphone nudge, first connect in a
+            translation mode. Dismissing remembers it per device. */}
+          {earphoneNudge && (
+            <div
+              className="position-fixed top-0 start-0 w-100 h-100 d-flex align-items-center justify-content-center"
+              style={{ background: "rgba(0,0,0,0.5)", zIndex: 1050 }}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Use earphones"
+              data-testid="earphone-nudge-modal"
+            >
+              <div className="card mx-3" style={{ maxWidth: 360 }}>
+                <div className="card-body text-center">
+                  <div className="fs-4 mb-2">🎧 Use earphones</div>
+                  <p className="mb-3">
+                    For the clearest translation, use earphones — speakerphone can echo the
+                    translation back into your mic.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-success w-100 fw-bold"
+                    onClick={dismissEarphoneNudge}
+                  >
+                    Got it
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 
@@ -7800,9 +8362,11 @@ export default function Home() {
                 <>
                   <div className="fs-5 fw-semibold mb-1">
                     {participants.length > 2
-                      ? `${participants.length} people in this call`
-                      : peerLang
-                        ? `They speak ${LANG_NAME[peerLang]}`
+                      ? groupLangs.length > 0
+                        ? `${participants.length} people in this call — ${groupLangs.map((l) => LANG_NAME[l]).join(", ")}`
+                        : `${participants.length} people in this call`
+                      : cardPeerLang
+                        ? `They speak ${LANG_NAME[cardPeerLang]}`
                         : "Connected"}
                     {"  →  "}
                     {`You hear ${LANG_NAME[myLang]}`}
@@ -7849,6 +8413,43 @@ export default function Home() {
             <div className="card mb-3" data-testid="participants-list">
               <div className="card-body py-2">
                 <div className="text-muted small mb-1">In this call ({participants.length}/4)</div>
+                {/* P1-6: on a phone the list collapses to an avatar
+                  strip — one circle per person, green ring while
+                  they speak. Tap to expand the full list; desktop
+                  always shows the full list. */}
+                <button
+                  type="button"
+                  className="btn p-0 border-0 bg-transparent d-lg-none mb-1"
+                  data-testid="participants-strip"
+                  aria-expanded={participantsExpanded}
+                  aria-label={`${participants.length} people in this call — tap for details`}
+                  onClick={() => setParticipantsExpanded((v) => !v)}
+                >
+                  <span className="d-flex gap-2 align-items-center">
+                    {participants.map((p, i) => {
+                      const guests = participants.filter((q) => !q.isMe && !q.isHost);
+                      const label = p.isMe
+                        ? "You"
+                        : p.isHost
+                          ? "Host"
+                          : `Guest ${guests.findIndex((q) => q.id === p.id) + 1}`;
+                      return (
+                        <span
+                          key={p.id}
+                          className={`participant-avatar${p.speaking ? " participant-avatar-speaking" : ""}`}
+                          title={label}
+                          data-testid={`participant-avatar-${i}`}
+                        >
+                          {label.slice(0, 1)}
+                        </span>
+                      );
+                    })}
+                    <span className="text-muted small">
+                      {participantsExpanded ? "Hide details" : "Tap for details"}
+                    </span>
+                  </span>
+                </button>
+                <div className={participantsExpanded ? "" : "d-none d-lg-block"}>
                 {participants.map((p, i) => {
                   const guests = participants.filter((q) => !q.isMe && !q.isHost);
                   const label = p.isMe
@@ -7892,6 +8493,7 @@ export default function Home() {
                     </div>
                   );
                 })}
+                </div>
               </div>
             </div>
           )}
@@ -7919,6 +8521,17 @@ export default function Home() {
               >
                 ➕ Add someone
               </button>
+              {/* P1-7: invite by SMS from inside the call too —
+                same pre-filled text as the waiting screen. */}
+              <button
+                type="button"
+                data-testid="add-someone-sms-btn"
+                className="btn btn-outline-secondary w-100 mt-2"
+                onClick={shareSms}
+                disabled={participants.length >= 4}
+              >
+                Invite by SMS
+              </button>
               {participants.length >= 4 && (
                 <div className="text-muted small mt-1" data-testid="call-full-note">
                   Call is full (4/4)
@@ -7939,26 +8552,72 @@ export default function Home() {
 
           {/* Call only has no translation UI at all — no Live
             session, no captions. The other three modes show the
-            translation card. */}
+            translation card. P1-2 (Dec 3): the ACTIVE turn is a
+            big live caption at the TOP — its text grows in place
+            as partials stream in, with a pulsing dot while it is
+            still open — and the history strip below holds the
+            older turns, newest at the bottom. */}
           {voiceMode !== "call" && (
             <div className="card mb-3" style={{ minHeight: 180 }}>
               <div className="card-body">
-                <div className="text-muted small mb-1">Translation — in {LANG_NAME[myLang]}</div>
-                {transcriptTurns.length === 0 ? (
-                  <p className="fs-4 mb-2" data-testid="translated-caption" style={{ minHeight: 60 }}>
-                    {translatedCaption || (audioConnected && mediaFlowing ? "Listening…" : "Waiting for audio…")}
+                <div className="d-flex align-items-center justify-content-between mb-1">
+                  <div className="text-muted small">Translation — in {LANG_NAME[myLang]}</div>
+                  {/* P1-4: "Show what they said" — the heard line
+                    under each translation, everywhere at once. */}
+                  <label className="form-check form-switch mb-0 d-flex align-items-center gap-1">
+                    <input
+                      type="checkbox"
+                      className="form-check-input"
+                      role="switch"
+                      data-testid="show-original-toggle"
+                      checked={showOriginal}
+                      onChange={(e) => setShowOriginal(e.target.checked)}
+                    />
+                    <span className="text-muted small">Show what they said</span>
+                  </label>
+                </div>
+                {/* Big live caption: the latest turn (open or the
+                  last final one), or the listening placeholder. */}
+                <p className="fs-4 mb-2" data-testid="translated-caption" style={{ minHeight: 60 }}>
+                  {liveTurn
+                    ? renderRichText(liveTurn.translated || "…")
+                    : translatedCaption || (audioConnected && mediaFlowing ? "Listening…" : "Waiting for audio…")}
+                  {liveTurn && !liveTurn.final && (
+                    <span
+                      className="spinner-grow spinner-grow-sm text-success ms-2"
+                      role="status"
+                      aria-label="Still translating"
+                      data-testid="caption-streaming-indicator"
+                    />
+                  )}
+                </p>
+                {liveTurn && liveTurn.heard && showOriginal && !originalHidden.has(liveTurn.id) && (
+                  <p className="text-muted small mb-0" data-testid="heard-caption">
+                    {liveTurn.fromLang ? `${LANG_NAME[liveTurn.fromLang]}: ` : ""}{liveTurn.heard}
                   </p>
-                ) : (
+                )}
+                {liveTurn && (
+                  <div className="small text-muted mb-1">
+                    {turnLabel(liveTurn)}
+                    <span data-testid="translation-turn-time">
+                      {" "}
+                      · {formatTurnTime(liveTurn.at)}
+                    </span>
+                  </div>
+                )}
+                {liveTurn && renderRepairButtons(liveTurn, "caption")}
+                {/* History strip: every turn before the live one. */}
+                {historyTurns.length > 0 && (
                   <div
                     ref={captionScrollRef}
                     data-testid="translation-history-strip"
+                    className="mt-2"
                     style={{ maxHeight: 240, overflowY: "auto" }}
                   >
-                    {transcriptTurns.map((t, i) => {
-                      const isLatest = i === transcriptTurns.length - 1;
+                    {historyTurns.map((t) => {
                       const label = turnLabel(t);
                       return (
-                        <div key={t.id} data-testid="translation-turn" className={isLatest ? "" : "opacity-75"}>
+                        <div key={t.id} data-testid="translation-turn" className="opacity-75">
                           {/* Teams-style running transcript (Dec 2):
                             every entry shows who spoke, when, what
                             was heard and the translation — speaker +
@@ -7971,19 +8630,13 @@ export default function Home() {
                               · {formatTurnTime(t.at)}
                             </span>
                           </div>
-                          {t.heard && !originalHidden.has(t.id) && (
-                            <p className="text-muted small mb-0" data-testid={isLatest ? "heard-caption" : "translation-turn-heard"}>
+                          {t.heard && showOriginal && !originalHidden.has(t.id) && (
+                            <p className="text-muted small mb-0" data-testid="translation-turn-heard">
                               {t.fromLang ? `${LANG_NAME[t.fromLang]}: ` : ""}{t.heard}
                             </p>
                           )}
-                          <p
-                            className="fs-4 mb-2"
-                            style={isLatest ? { minHeight: 60 } : undefined}
-                            data-testid={isLatest ? "translated-caption" : undefined}
-                          >
-                            {t.translated || "…"}
-                          </p>
-                          {isLatest && renderRepairButtons(t, "caption")}
+                          <p className="mb-2">{renderRichText(t.translated || "…")}</p>
+                          {renderRepairButtons(t, "caption")}
                         </div>
                       );
                     })}
@@ -7993,16 +8646,18 @@ export default function Home() {
             </div>
           )}
 
-          {/* Four call modes (user, Nov 30): Call only (default — a
-            plain voice call), Text only (the fallback when the
-            spoken translation sounds off), Translated only (one
-            clean translated voice, raw muted) and Moderated (a
-            real mic handover: one person speaks at a time, the
-            waiting side's mic is held, the turn passes only after
-            the full translation has played). SHARED, not per-phone:
-            a switch on either phone applies on both, over the data
-            channel, with a "They switched to …" notice. */}
-          <div className="mb-3" data-testid="voice-mode-toggle">
+          {/* Four call modes (renamed Dec 3, review P1-1):
+            Original voice (a plain voice call), Read translation
+            (the fallback when the spoken translation sounds off),
+            Hear translation (default — one clean translated voice,
+            raw muted) and Take turns (a real mic handover: one
+            person speaks at a time, the waiting side's mic is held,
+            the turn passes only after the full translation has
+            played). SHARED, not per-phone: a switch on either phone
+            applies on both, over the data channel, with a "They
+            switched to …" notice. Each button carries its own
+            one-line hint, so the choice is clear before tapping. */}
+          <div className="mb-3 voice-mode-sticky" data-testid="voice-mode-toggle">
             <div className="d-grid gap-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
               <button
                 type="button"
@@ -8011,7 +8666,8 @@ export default function Home() {
                 aria-pressed={voiceMode === "call"}
                 onClick={() => setVoiceMode("call")}
               >
-                Call only
+                <span className="d-block fw-bold">Original voice</span>
+                <span className="d-block small fw-normal">{MODE_HINT.call}</span>
               </button>
               <button
                 type="button"
@@ -8020,7 +8676,8 @@ export default function Home() {
                 aria-pressed={voiceMode === "text"}
                 onClick={() => setVoiceMode("text")}
               >
-                Text only
+                <span className="d-block fw-bold">Read translation</span>
+                <span className="d-block small fw-normal">{MODE_HINT.text}</span>
               </button>
               <button
                 type="button"
@@ -8029,7 +8686,8 @@ export default function Home() {
                 aria-pressed={voiceMode === "translated"}
                 onClick={() => setVoiceMode("translated")}
               >
-                Translated only
+                <span className="d-block fw-bold">Hear translation</span>
+                <span className="d-block small fw-normal">{MODE_HINT.translated}</span>
               </button>
               <button
                 type="button"
@@ -8038,9 +8696,15 @@ export default function Home() {
                 aria-pressed={voiceMode === "moderated"}
                 onClick={() => setVoiceMode("moderated")}
               >
-                Moderated
+                <span className="d-block fw-bold">Take turns</span>
+                <span className="d-block small fw-normal">{MODE_HINT.moderated}</span>
               </button>
             </div>
+            {!modeSynced && (
+              <p className="text-muted small text-center mt-1 mb-0" data-testid="mode-syncing-note">
+                Syncing the room&apos;s mode…
+              </p>
+            )}
             <p className="text-muted small text-center mt-1 mb-0">
               {voiceMode === "call"
                 ? "A plain voice call — no text, no translation."
@@ -8142,11 +8806,27 @@ export default function Home() {
             </div>
           )}
 
+          {/* P0-3: the joiner is retrying to reach the room — the
+            host may still be creating it. */}
+          {joinRetry > 0 && (
+            <div className="alert alert-info" role="status" data-testid="still-finding-room-note">
+              Still finding the room… (attempt {joinRetry} of 3)
+            </div>
+          )}
+
+          {/* P0-3: translation is retrying on its backoff — the
+            call continues, and the retry count is visible. */}
+          {liveRetryCount > 0 && liveFailed && voiceMode !== "call" && (
+            <div className="alert alert-info" role="status" data-testid="live-retrying-note">
+              Translation paused — retrying ({liveRetryCount}/3)
+            </div>
+          )}
+
           {liveFailed && voiceMode !== "call" && (
             <div className="alert alert-warning" role="alert" data-testid="live-error">
               {liveFailed === "no-key"
                 ? voiceMode === "translated" || voiceMode === "moderated"
-                  ? "Translation is not set up on this site yet — in this mode you won't hear the other person's words at all (the raw voice is muted by design). Switch to Call only to talk without translation."
+                  ? "Translation is not set up on this site yet — in this mode you won't hear the other person's words at all (the raw voice is muted by design). Switch to Original voice to talk without translation."
                   : "Translation is not set up on this site yet — the call itself still works, but you will hear the other person untranslated."
                 : liveFailed === "rate-limited"
                   ? "The free translation tier is busy right now. The call continues — tap Retry to restart translation."
@@ -8165,6 +8845,52 @@ export default function Home() {
           {audioStuck && !reconnecting && (
             <div className="alert alert-danger" role="alert" data-testid="audio-failed-note">
               The audio couldn&apos;t connect — {audioBlockedAdvice(!icePair?.hasRelay)}
+            </div>
+          )}
+
+          {/* P1-1: speakerphone echo suspected (mic reads live,
+            nothing audible leaves it) — Take turns is built for
+            this. One tap switches; the × dismisses for this call. */}
+          {echoSuggest && voiceMode !== "moderated" && (
+            <div className="alert alert-info d-flex justify-content-between align-items-center" role="status" data-testid="echo-suggest-note">
+              <span>
+                <span className="fw-bold">Your mic sounds very quiet</span> — speakerphone echo can
+                do this. <span className="fw-bold">Take turns</span> works better on speakerphone.
+                <button
+                  type="button"
+                  className="btn btn-sm btn-info ms-2 fw-bold"
+                  onClick={() => {
+                    setEchoSuggest(false);
+                    setVoiceMode("moderated");
+                  }}
+                >
+                  Switch to Take turns
+                </button>
+              </span>
+              <button
+                type="button"
+                className="btn-close"
+                aria-label="Dismiss"
+                onClick={() => setEchoSuggest(false)}
+              />
+            </div>
+          )}
+
+          {/* P0-2: the call is up but this phone has no mic — the
+            user hears the other side but cannot be heard. Retry
+            re-requests the mic and re-dials with it. */}
+          {micMissing && (
+            <div className="alert alert-warning" role="alert" data-testid="mic-missing-note">
+              <div className="fw-bold">They can&apos;t hear you — the mic is blocked.</div>
+              <div>
+                You can still hear them. Check the mic permission in your browser settings, or
+                try again.
+              </div>
+              <div className="mt-2">
+                <button type="button" className="btn btn-warning btn-sm fw-bold" onClick={() => void retryMic()}>
+                  Try the mic again
+                </button>
+              </div>
             </div>
           )}
 

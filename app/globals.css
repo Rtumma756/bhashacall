@@ -395,3 +395,39 @@ body {
     font-size: 2.1rem;
   }
 }
+
+/* P1-6 (Dec 3): on a phone the mode control sticks to the bottom
+   of the screen so it is always reachable mid-call; on wide
+   screens it stays in flow. */
+@media (max-width: 991.98px) {
+  .voice-mode-sticky {
+    position: sticky;
+    bottom: 0;
+    z-index: 20;
+    background: var(--bs-body-bg);
+    padding: 0.5rem 0;
+    margin-bottom: 0;
+  }
+}
+
+/* P1-6 (Dec 3): the mobile avatar strip — one circle per
+   participant (initial letter), green pulsing ring while they
+   speak, grey while quiet. Tap to expand the full list. */
+.participant-avatar {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--bs-secondary-bg);
+  color: var(--bs-body-color);
+  font-weight: 700;
+  font-size: 0.85rem;
+  border: 2px solid var(--bs-border-color);
+}
+.participant-avatar-speaking {
+  border-color: #198754;
+  animation: speakingPulse 0.7s ease-out infinite;
+}

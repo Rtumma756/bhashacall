@@ -262,7 +262,7 @@ let cachedMintedTurn: MintedTurnCache | null = null;
  * set in Vercel env). Any failure — unconfigured route, network,
  * timeout — returns [] so call setup falls back to the no-signup
  * relay instead of hanging. Cached 1 h (the minted credentials
- * themselves live 24 h).
+ * themselves live 1 h, Dec 3 — was 24 h).
  */
 async function fetchMintedTurn(): Promise<RTCIceServer[]> {
   if (typeof window === "undefined") return [];

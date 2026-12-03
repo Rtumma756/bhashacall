@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isAllowedOrigin, checkRateLimit } from "@/lib/rate-limit";
 
 /**
  * POST /api/live-token — mint a short-lived ephemeral token for
@@ -9,14 +10,23 @@ import { NextResponse } from "next/server";
  * response. The browser gets a single-use token that expires 30 minutes
  * after minting and can only start a new session within 1 minute.
  *
- * Body (optional JSON): { modality: "TEXT" | "AUDIO" } — the response
- * modality the session will answer in. The token PINs that modality
- * in bidiGenerateContentSetup (the Nov 29 finding: the modality must
- * be pinned here, or the server treats the session as no-audio and
- * returns no output transcription). Text only sessions mint a TEXT
- * token so the model answers in text at text speed; every other mode
- * mints AUDIO (the default when no body is sent — any older caller
- * keeps working exactly as before).
+ * Response modality is ALWAYS AUDIO (Dec 2 round 3, confirmed Dec 3):
+ * gemini-3.8-live accepts ONLY the AUDIO response modality — a TEXT
+ * setup is refused by the server at setup with code 1007. The client
+ * no longer asks for TEXT (every fetchToken call passes AUDIO), and
+ * the route no longer honours a TEXT body either: any modality in
+ * the body is ignored, so a stale or hostile caller cannot mint a
+ * token the model will refuse. Text only mode runs the same AUDIO
+ * session and suppresses the voice-over client-side.
+ *
+ * Guards (Dec 3, SEC-1): origin check + per-IP bucket (20 mints /
+ * IP / hour). Each mint burns one of the ~20/day free-tier
+ * requests, so an unguarded route could exhaust the quota by
+ * itself. A legit call mints a handful (1 prefetch + 1 per peer
+ * session + retries / mode-flip restarts); the cap leaves
+ * headroom for that. Exceeding it answers 429 with the same
+ * { error: "rate_limited" } the client already maps to its
+ * "free tier is busy" UI.
  *
  * No key configured -> clean 503 { error: "not_configured" } and the
  * call continues untranslated (the peer's original voice is NOT played
@@ -57,6 +67,21 @@ function isoIn(minutes: number): string {
 }
 
 export async function POST(req: Request): Promise<NextResponse> {
+  // SEC-1: reject cross-origin browser calls, then bound mints
+  // per IP. Both guards run before any upstream call, so a
+  // rejected request burns no quota at all.
+  if (!isAllowedOrigin(req)) {
+    return NextResponse.json(
+      { error: "forbidden", reason: "origin_not_allowed" },
+      { status: 403 },
+    );
+  }
+  if (!checkRateLimit(req, "live-token", 20).ok) {
+    return NextResponse.json(
+      { error: "rate_limited", reason: "too_many_requests" },
+      { status: 429 },
+    );
+  }
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return NextResponse.json(
@@ -64,23 +89,10 @@ export async function POST(req: Request): Promise<NextResponse> {
       { status: 503 },
     );
   }
-  // The session's response modality (Dec 2): Text only mints a
-  // TEXT token, every other mode AUDIO. Absent or invalid -> AUDIO
-  // (the pre-Dec-2 behaviour, so older callers are unaffected).
-  let modality: "TEXT" | "AUDIO" = "AUDIO";
-  try {
-    const body: unknown = await req.json().catch(() => null);
-    if (
-      body &&
-      typeof body === "object" &&
-      "modality" in body &&
-      (body as { modality?: unknown }).modality === "TEXT"
-    ) {
-      modality = "TEXT";
-    }
-  } catch {
-    /* empty body -> AUDIO default */
-  }
+  // AUDIO only (Dec 2 round 3): the model refuses TEXT setups.
+  // Any request body is ignored — the modality is not
+  // caller-controlled.
+  const modality = "AUDIO" as const;
   let upstream: Response;
   try {
     upstream = await fetch(AUTH_TOKENS_URL, {
@@ -151,7 +163,15 @@ export async function POST(req: Request): Promise<NextResponse> {
   return NextResponse.json({ token: result.token });
 }
 
-/** Lightweight configured check — mints no token, calls no upstream. */
-export async function GET(): Promise<NextResponse> {
+/** Lightweight configured check — mints no token, calls no upstream.
+ * Origin-checked like POST (it costs nothing to check), but not
+ * rate-limited: it mints nothing. */
+export async function GET(req: Request): Promise<NextResponse> {
+  if (!isAllowedOrigin(req)) {
+    return NextResponse.json(
+      { error: "forbidden", reason: "origin_not_allowed" },
+      { status: 403 },
+    );
+  }
   return NextResponse.json({ configured: Boolean(process.env.GEMINI_API_KEY) });
 }

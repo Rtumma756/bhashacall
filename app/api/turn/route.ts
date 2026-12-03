@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isAllowedOrigin, checkRateLimit } from "@/lib/rate-limit";
 
 /**
  * GET /api/turn — short-lived Cloudflare Realtime TURN credentials.
@@ -24,14 +25,27 @@ import { NextResponse } from "next/server";
  * falls back to the no-signup static-auth relay — call setup never
  * blocks on this route. Nothing secret is ever logged or returned:
  * only the short-lived iceServers array goes to the browser.
+ *
+ * Guards (Dec 3, SEC-2): origin check + per-IP bucket (30
+ * credential sets / IP / hour) — a harvested credential is only
+ * useful for 1 h now (TTL cut from 24 h), and the client caches
+ * a set for 1 h anyway, so legit calls fetch a few times at
+ * most. Rejected / over-limit requests degrade to
+ * {configured:false} exactly like an unconfigured route, so the
+ * client falls back to the no-signup relay — never an error.
  */
 export const dynamic = "force-dynamic";
 
 const CF_TURN_BASE = "https://rtc.live.cloudflare.com/v1/turn/keys";
 const FETCH_TIMEOUT_MS = 4000;
-const CREDENTIAL_TTL_S = 86400; // 24 h (Cloudflare max 48 h)
+const CREDENTIAL_TTL_S = 3600; // 1 h (Cloudflare max 48 h) — Dec 3: was 24 h
 
-export async function GET(): Promise<NextResponse> {
+export async function GET(req: Request): Promise<NextResponse> {
+  // SEC-2: cross-origin harvesters and over-limit callers get
+  // the same unconfigured shape — nothing usable, no error.
+  if (!isAllowedOrigin(req) || !checkRateLimit(req, "turn", 30).ok) {
+    return NextResponse.json({ configured: false, iceServers: null });
+  }
   const keyId = process.env.CF_TURN_KEY_ID;
   const token = process.env.CF_TURN_KEY_API_TOKEN;
   if (!keyId || !token) {
