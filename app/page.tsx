@@ -843,17 +843,16 @@ export default function Home() {
   // synced over the data channel (see sendMode /
   // applyModeMessage) — and the other side sees a "They switched
   // to …" notice. The choice persists across calls in the tab.
-  // P1-1 (Dec 3): the default room mode is now Hear translation
-  // ("translated") — a first-time caller hears the translation
-  // without finding the picker. NOTE: this changes the Nov 30
-  // user-confirmed default (Call only); the Dec 3 review asked
-  // for it and the user approved the review. A joiner still
-  // adopts the host's mode on join (P0-1).
-  const [voiceMode, setVoiceModeState] = useState<VoiceMode>("translated");
+  // P1-1 (Dec 3): the default room mode was Hear translation
+  // ("translated") per the Dec 3 review. Reverted Dec 3, ~3:25 p.m.
+  // at the user's choice — back to the Nov 30 user-confirmed
+  // default (Call only). A joiner still adopts the host's mode
+  // on join (P0-1).
+  const [voiceMode, setVoiceModeState] = useState<VoiceMode>("call");
   // P1-1: the ref must match the state default — it is the copy
   // the engine reads (translator gating, instruction builder),
   // and only setVoiceMode writes it.
-  const voiceModeRef = useRef<VoiceMode>("translated");
+  const voiceModeRef = useRef<VoiceMode>("call");
   // P2-3 (Dec 3): the earphone nudge fires once, on the first
   // connect in a translation mode — a modal, not a footer
   // paragraph. The ref stops it re-firing within the session;
