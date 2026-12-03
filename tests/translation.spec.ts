@@ -28,13 +28,26 @@ async function loadProbes(): Promise<{ turns: ProbeTurn[]; baseline: BaselineTur
 // Node fetch, not Playwright's request fixture: the VM's proxy
 // breaks Playwright's TLS stack to production (EPROTO "wrong
 // version number"), while node fetch / curl go through fine.
+// One retry on a non-ok response: the Groq free tier 429s
+// occasionally when the suite runs back-to-back, and a single
+// hiccup is not a translation regression — but if the retry
+// also fails, the test fails (a genuinely-down Groq still
+// goes red).
 async function groqTranslate(turn: ProbeTurn): Promise<{ translated: string; ms: number }> {
   const start = Date.now();
-  const res = await fetch(`${BASE}/api/groq-translate`, {
+  let res = await fetch(`${BASE}/api/groq-translate`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(turn),
   });
+  if (!res.ok) {
+    await new Promise((r) => setTimeout(r, 2000));
+    res = await fetch(`${BASE}/api/groq-translate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(turn),
+    });
+  }
   const ms = Date.now() - start;
   expect(res.ok).toBe(true);
   const translated = ((await res.json()) as { translated: string }).translated;
@@ -81,12 +94,15 @@ test("2. meaning-based translation, always — every path carries the instructio
   expect(groqSrc).toMatch(/not word-for-word/i);
   // Web Speech path: Groq (meaning-first) is tried FIRST;
   // MyMemory (no instruction, tiny quota) is only the fallback.
+  // Compare the CALL sites, not the identifier: MYMEMORY_URL is
+  // a const defined near the top of the file, so a bare indexOf
+  // finds its definition, not its (later) fallback use.
   const wsSrc = await readRepoFile("lib/call-webspeech.ts");
-  const groqFirst = wsSrc.indexOf('/api/groq-translate');
-  const myMemory = wsSrc.indexOf("MYMEMORY_URL");
-  expect(groqFirst).toBeGreaterThan(-1);
-  expect(myMemory).toBeGreaterThan(-1);
-  expect(groqFirst).toBeLessThan(myMemory);
+  const groqCall = wsSrc.indexOf('"/api/groq-translate"');
+  const myMemoryCall = wsSrc.indexOf("MYMEMORY_URL}?${params");
+  expect(groqCall).toBeGreaterThan(-1);
+  expect(myMemoryCall).toBeGreaterThan(-1);
+  expect(groqCall).toBeLessThan(myMemoryCall);
   // And on real turns: the greeting renders as the natural
   // greeting, not a literal word gloss.
   const { translated } = await groqTranslate({
