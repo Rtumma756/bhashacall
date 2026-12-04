@@ -73,7 +73,13 @@ project tests production, where the Groq + Gemini keys live.
 
 1. Leaving must not kill the call — minimize (reload = discarded
    tab) auto-rejoins the same room, no tap; WhatsApp share
-   round-trip (wa.me popup + reload) auto-rejoins the same room.
+   opens no new tab and (without Web Share) copies the link with
+   no navigation at all; swipe-down (destroyed page) reopens into
+   the same room — host (1d) and joiner (1g); a stale session
+   shows the restore card instead (1h); the Safari move link
+   restores the host in a fresh browser (1j) and re-registers the
+   joiner as the same peer (1k); explicit End leaves nothing to
+   restore (1e); pagehide never cancels (1f).
 2. Reload restore — the call survives a reload, both sides stay in.
    SKIPPED in the VM by design (see the test comment): the
    joiner's recovery re-dial needs a real media transport's

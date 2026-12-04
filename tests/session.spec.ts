@@ -61,14 +61,14 @@ test("1b. leaving must not kill the call — WhatsApp share opens no new tab", a
   expect((await hook(page)).screen).toBe("waiting");
 });
 
-test("1c. WhatsApp share without Web Share — same tab, back returns to the same room", async ({
+test("1c. WhatsApp share without Web Share — link copied, no navigation, room untouched", async ({
   page,
 }) => {
-  // Fallback path (no navigator.share): the share must still open
-  // NO new tab — it navigates the SAME tab to wa.me, and coming
-  // back re-enters the same room via the saved session
-  // (auto-rejoin, round 5/6). A popup here is the same blank-tab
-  // failure as 1b, so the test fails if one opens.
+  // Fallback path (no navigator.share): the share must NOT
+  // navigate anywhere — the old same-tab wa.me navigation
+  // destroyed the call page (Dec 4 "share closes the call":
+  // the user was stranded on a blank wa.me page). The link is
+  // copied instead and the room stays put; no popup either.
   const code = await createRoom(page);
   await page.evaluate(() => {
     try {
@@ -77,19 +77,21 @@ test("1c. WhatsApp share without Web Share — same tab, back returns to the sam
       /* ignore */
     }
   });
-  await page.context().route("**/wa.me/**", (route) =>
-    route.fulfill({ status: 200, contentType: "text/html", body: "<html>wa stub</html>" }),
-  );
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   const pagesBefore = page.context().pages().length;
+  const urlBefore = page.url();
   await page.getByTestId("whatsapp-share").click();
-  // Same-tab navigation to wa.me — the original page goes there.
-  await page.waitForURL("**/wa.me/**", { timeout: 10_000 });
+  // The button confirms the copy…
+  await expect(page.getByTestId("whatsapp-share")).toContainText(/Link copied/, {
+    timeout: 5_000,
+  });
+  // …no popup, no navigation — the page never left the room.
   expect(page.context().pages().length).toBe(pagesBefore);
-  // Coming back: the saved session auto-rejoins the same room.
-  await page.goBack();
-  await expect(page.getByTestId("room-code")).toHaveText(code.toUpperCase(), { timeout: 20_000 });
-  await expect(page.getByTestId("restore-call")).toHaveCount(0);
-  expect((await hook(page)).roomCode).toBe(code);
+  expect(page.url()).toBe(urlBefore);
+  const clip = await page.evaluate(() => navigator.clipboard.readText());
+  expect(clip).toContain(code);
+  await expect(page.getByTestId("room-code")).toHaveText(code.toUpperCase());
+  expect((await hook(page)).screen).toBe("waiting");
 });
 
 test("1d. swipe-down dismiss — destroyed page reopens into the same room", async ({
@@ -136,9 +138,10 @@ test("1e. explicit end disconnects — no restore after End", async ({ browser }
   await host.reload();
   await waitForHook(host, (h) => h.screen === "home", 15_000);
   await expect(host.getByTestId("restore-call")).toHaveCount(0);
-  // A fresh visit starts clean (the reloaded URL still carries
-  // ?room=…&hostLang=…, which shows the joiner question — the
-  // call itself is gone, which is what this test proves).
+  // A fresh visit starts clean (Dec 4: teardown strips the room
+  // from the URL, so the reload lands on home, not the joiner
+  // question — the call itself is gone, which is what this test
+  // proves).
   await host.goto("/");
   await expect(host.getByTestId("create-btn")).toBeVisible();
   await host.context().close();
@@ -159,6 +162,144 @@ test("1f. backgrounding (pagehide) does not cancel the call", async ({ page }) =
   const saved = await page.evaluate(() => localStorage.getItem("bhashacall-session"));
   expect(saved).not.toBeNull();
   expect(JSON.parse(saved as string).room).toBe(code);
+});
+
+test("1g. joiner restore — destroyed joiner page auto-rejoins the same room", async ({
+  browser,
+}) => {
+  // Dec 4 swipe-down fix: the restore card + auto-rejoin were
+  // host-only, so a joiner whose page was destroyed landed on
+  // the home screen with no way back. A same-room saved joiner
+  // session now auto-rejoins exactly like a host session.
+  const [host, joiner] = await twoPageCall(browser);
+  const code = (await hook(host)).roomCode;
+  const joinerCtx = joiner.context();
+  await joiner.close();
+  const page2 = await joinerCtx.newPage();
+  await page2.goto("/");
+  // No tap: the fresh (< 5 min) joiner session auto-rejoins,
+  // and the call resumes on both sides.
+  await waitForHook(
+    page2,
+    (h) => h.screen === "calling" && h.roomCode === code && h.callState === "connected",
+    30_000,
+  );
+  await expect(page2.getByTestId("restore-call")).toHaveCount(0);
+  await expect(page2.getByTestId("in-call-room-code")).toHaveText(code.toUpperCase());
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+  await host.context().close();
+  await joinerCtx.close();
+});
+
+test("1h. joiner restore card — stale session shows the card, tap rejoins", async ({
+  browser,
+}) => {
+  // Same-room saved joiner session older than the 5-minute
+  // auto-rejoin window: no silent rejoin — the card offers it,
+  // and the tap rejoins the same room.
+  const [host, joiner] = await twoPageCall(browser);
+  const code = (await hook(host)).roomCode;
+  // Age the saved session past the auto-rejoin window (inside
+  // the 1-hour card window).
+  await joiner.evaluate(() => {
+    const raw = localStorage.getItem("bhashacall-session");
+    if (!raw) throw new Error("no saved session");
+    const s = JSON.parse(raw) as { savedAt?: number };
+    s.savedAt = Date.now() - 10 * 60 * 1000;
+    localStorage.setItem("bhashacall-session", JSON.stringify(s));
+  });
+  const joinerCtx = joiner.context();
+  await joiner.close();
+  const page2 = await joinerCtx.newPage();
+  await page2.goto("/");
+  await expect(page2.getByTestId("restore-call")).toBeVisible({ timeout: 15_000 });
+  await expect(page2.getByTestId("restore-call")).toContainText(code.toUpperCase());
+  // No auto-rejoin: still on the home screen behind the card.
+  expect((await hook(page2)).screen).toBe("home");
+  await page2.getByTestId("rejoin-btn").click();
+  await waitForHook(
+    page2,
+    (h) => h.screen === "calling" && h.roomCode === code && h.callState === "connected",
+    30_000,
+  );
+  await host.context().close();
+  await joinerCtx.close();
+});
+
+test("1j. Move to Safari — host link restores as host in a fresh browser", async ({
+  browser,
+}) => {
+  // Dec 4: the in-app sheet is destroyed on swipe-down, so the
+  // call has to live in Safari. The host's move link carries
+  // &host=1; a fresh browser (no stored session — Safari has a
+  // different localStorage from the sheet) offers the restore
+  // CARD, never an auto-rejoin, and the tap re-registers as host.
+  const ctxA = await browser.newContext();
+  const host = await ctxA.newPage();
+  const code = await createRoom(host);
+  await host.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await host.getByTestId("safari-move-btn").click();
+  await expect(host.getByTestId("safari-move-note")).toBeVisible({ timeout: 5_000 });
+  const link = await host.evaluate(() => navigator.clipboard.readText());
+  expect(link).toContain(`room=${code}`);
+  expect(link).toContain("host=1");
+  // The sheet is gone (swiped down) — its registration dies with
+  // it, so the Safari tab can re-register the same room.
+  await host.close();
+  // Fresh browser context: no stored session anywhere.
+  const ctxB = await browser.newContext();
+  const safari = await ctxB.newPage();
+  await safari.goto(link);
+  // Card, not auto-rejoin and not the joiner question.
+  await expect(safari.getByTestId("restore-call")).toBeVisible({ timeout: 15_000 });
+  await expect(safari.getByTestId("joiner-question")).toHaveCount(0);
+  expect((await hook(safari)).restoreSource).toBe("url");
+  await safari.getByTestId("rejoin-btn").click();
+  await expect(safari.getByTestId("room-code")).toHaveText(code.toUpperCase(), {
+    timeout: 20_000,
+  });
+  expect((await hook(safari)).screen).toBe("waiting");
+  await ctxA.close();
+  await ctxB.close();
+});
+
+test("1k. Move to Safari — joiner link re-registers as the same peer", async ({
+  browser,
+}) => {
+  // Dec 4: the joiner's move link carries &peer=<id> so the
+  // Safari tab re-registers as the SAME peer (recall) instead
+  // of a duplicate the host would count twice.
+  const [host, joiner] = await twoPageCall(browser);
+  const code = (await hook(host)).roomCode;
+  const joinerId = (await hook(joiner)).myPeerId;
+  expect(joinerId).not.toBeNull();
+  await joiner.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await joiner.getByTestId("safari-move-btn").click();
+  await expect(joiner.getByTestId("safari-move-note")).toBeVisible({ timeout: 5_000 });
+  const link = await joiner.evaluate(() => navigator.clipboard.readText());
+  expect(link).toContain(`room=${code}`);
+  expect(link).toContain(`peer=${joinerId}`);
+  // The sheet is gone (swiped down).
+  const joinerCtx = joiner.context();
+  await joiner.close();
+  // Fresh browser context: the Safari tab, no stored session.
+  const ctxB = await browser.newContext();
+  const safari = await ctxB.newPage();
+  await safari.goto(link);
+  // The normal joiner question (one tap), then the same peer id.
+  await safari.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await safari.getByTestId("joiner-lang-en").click();
+  await waitForHook(
+    safari,
+    (h) => h.screen === "calling" && h.roomCode === code && h.callState === "connected",
+    30_000,
+  );
+  expect((await hook(safari)).myPeerId).toBe(joinerId);
+  // And the host sees the same peer back, not a duplicate.
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+  await host.context().close();
+  await joinerCtx.close();
+  await ctxB.close();
 });
 
 // SKIPPED in the VM, by design: a reload-restore re-dial needs

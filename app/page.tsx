@@ -444,11 +444,13 @@ type SavedSession = {
   peerId: string | null;
   /** Unix ms when the session was saved (localStorage expiry). */
   savedAt?: number;
-  /** Where this restore came from — session storage or the
-   * localStorage mirror (round 6). The URL alone never restores:
-   * ?host=1 without a matching stored host session is a joiner
-   * (host-only restore rule, Nov 30). */
-  source?: "session" | "local";
+  /** Where this restore came from — session storage, the
+   * localStorage mirror (round 6), or the URL itself (Dec 4 Move
+   * to Safari: a Safari tab has a different localStorage from
+   * the in-app sheet, so the host's &host=1 URL is the only
+   * signal there). A URL restore is card-only, never
+   * auto-rejoin: the URL alone must not claim host by itself. */
+  source?: "session" | "local" | "url";
 };
 
 function saveSession(s: SavedSession): void {
@@ -675,6 +677,13 @@ export default function Home() {
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
+  // Dec 4 swipe-down fix: the WhatsApp share fallback (no Web
+  // Share) copies the link instead of navigating — the button
+  // shows the confirmation, and the call page stays alive.
+  const [waCopied, setWaCopied] = useState(false);
+  // Dec 4 — Move to Safari: the button copies the move link and
+  // shows the confirmation + how-to note.
+  const [safariMoveCopied, setSafariMoveCopied] = useState(false);
   // In-call invite feedback (Dec 1): which confirmation the
   // Add-someone tap produced — native-sheet shared, or link
   // copied as the fallback. Memory-only, gone when the call ends.
@@ -1330,6 +1339,11 @@ export default function Home() {
   // A call was live in this tab when the page went away (reload,
   // discarded background tab) — offer to rejoin it.
   const [restoreSession, setRestoreSession] = useState<SavedSession | null>(null);
+  // Dec 4 — Move to Safari (joiner): ?peer= from the move link,
+  // so the Safari tab re-registers as the SAME peer id (recall)
+  // instead of a duplicate. Captured at mount; the joiner-question
+  // tap passes it to joinCall.
+  const mountPeerIdRef = useRef<string | null>(null);
 
   const peerRef = useRef<Peer | null>(null);
   const peerConfigRef = useRef<PeerConfig | null>(null);
@@ -1536,34 +1550,46 @@ export default function Home() {
       // An unknown/missing value falls back to the normal home flow.
       if (hostLang) setInviteHostLang(hostLang);
     }
-    // Reload restore (round 5, extended round 6) — HOST ONLY (user
-    // rule, Nov 30): the "Your call was interrupted" card belongs
-    // ONLY to the person who created the session, on the device
-    // that created it, for that same room. A joiner arriving on a
-    // room link must always get the normal join flow — the stored
-    // session history must never leak the card to them.
-    // - The stored session must be a HOST session for the same
-    //   room (or no room in the URL — this device's own host
-    //   session, e.g. a bare reload).
+    // Reload restore (round 5, extended round 6, Dec 4 joiner +
+    // URL restores): a call was live on this device when the
+    // page went away (reload, discarded background tab, swiped-down
+    // in-app sheet) — offer to rejoin it instead of silently
+    // losing it. The Nov 30 rule still holds for FRESH arrivals:
+    // a room link with NO saved session for that room never
+    // produces a card — the stored session is the proof this
+    // device was in the call.
+    // - The stored session must be for the same room (or no room
+    //   in the URL — this device's own session, e.g. a bare
+    //   reload). Dec 4: this covers JOINERS too — the old
+    //   host-only gate left a joiner whose page was destroyed
+    //   with no way back (home screen, call "closed"), while
+    //   rejoinCall already had a joiner branch no UI path ever
+    //   reached.
     // - A room in the URL WITHOUT ?host=1 is a join-link arrival:
     //   never a restore card, whatever storage holds.
-    // - ?host=1 alone proves nothing: it must ALSO match a stored
-    //   host session for the same room (a joiner opening a shared
-    //   address-bar URL carries ?host=1 too) — otherwise the
-    //   visitor is a joiner.
+    // - ?host=1 with a matching stored host session restores as
+    //   host (round 6). ?host=1 with NO stored session is the
+    //   host moving browsers (Dec 4 Move to Safari — a Safari
+    //   tab has a different localStorage from the in-app sheet):
+    //   offer the card, never auto-rejoin — the URL alone must
+    //   not claim host by itself. The share link never carries
+    //   host=1, so a stranger with an invite link cannot reach
+    //   this path.
     // - A stored room that differs from the URL room is stale:
     //   drop it so it can never surface a card later.
     // The localStorage mirror (round 6) still covers the host's
     // own fresh tab (share-and-return blank): the stored session
-    // IS there, so the host restores from the mirror — the URL
-    // alone no longer restores anything.
+    // IS there, so the host restores from the mirror.
     const saved = readSession();
     const hostFlag = params.get("host") === "1";
     const isHostRestore =
       saved !== null &&
       saved.role === "host" &&
       (!room || (room === saved.room && hostFlag));
-    if (isHostRestore) {
+    const isJoinerRestore =
+      saved !== null && saved.role === "joiner" && (!room || room === saved.room);
+    const isUrlHostRestore = saved === null && room.length > 0 && hostFlag;
+    if (isHostRestore || isJoinerRestore) {
       setRestoreSession(saved);
       setJoinCode(saved.room);
       setRoomCode(saved.room);
@@ -1574,9 +1600,32 @@ export default function Home() {
         peerLangRef.current = saved.peerLang;
       }
       setInviteHostLang(null);
+    } else if (isUrlHostRestore) {
+      // Card only (source "url" — the auto-rejoin effect skips
+      // it). savedAt is now, but the card is the manual gate.
+      const urlHost: SavedSession = {
+        role: "host",
+        room,
+        myLang: hostLang ?? "te",
+        peerLang: null,
+        peerId: null,
+        savedAt: Date.now(),
+        source: "url",
+      };
+      setRestoreSession(urlHost);
+      setJoinCode(room);
+      setRoomCode(room);
+      setMyLang(urlHost.myLang);
+      myLangRef.current = urlHost.myLang;
+      setInviteHostLang(null);
     } else if (saved && room && room !== saved.room) {
       clearSession();
     }
+    // Dec 4 — Move to Safari (joiner): the move link carries the
+    // peer id as ?peer=; the joiner-question tap passes it to
+    // joinCall so the Safari tab re-registers as the same peer.
+    const peerParam = (params.get("peer") ?? "").trim();
+    if (peerParam) mountPeerIdRef.current = peerParam;
     // Signaling config (defaults to the free PeerJS cloud).
     void getPeerConfig().then((c) => {
       peerConfigRef.current = c;
@@ -6242,6 +6291,21 @@ export default function Home() {
     }
     endRecoveryEpisodeRef.current();
     clearSession();
+    // Dec 4 swipe-down fix: the room must not linger in the URL
+    // after the call ends — a reload of ?room=…&host=1 would
+    // otherwise offer the host restore card for a call the user
+    // deliberately ended (and the ended screen used to reload
+    // into the joiner question instead of home). Strip the query
+    // so a reload is a fresh visit. createCall re-sets the URL
+    // right after its own teardown() call, so this costs nothing
+    // on the create path; joinCall sets no URL, so the joiner's
+    // address bar goes bare — the saved session (not the URL)
+    // is what brings a rejoin back.
+    try {
+      window.history.replaceState(null, "", "/");
+    } catch {
+      /* history unavailable — the session is still cleared */
+    }
     stopTimer();
     // Privacy rule (Nov 30): no record of the call survives it —
     // the elapsed time is cleared with the captions, so nothing
@@ -7841,17 +7905,29 @@ export default function Home() {
     }
   }, [shareLink]);
 
-  // P1-7 (Dec 3), fixed Dec 3 (phone test): "Share on WhatsApp"
-  // must NOT open a new tab. The old window.open(wa.me, "_blank")
-  // left a blank wa.me tab on top — wa.me redirects to the
-  // WhatsApp app, so on return from WhatsApp the user saw that
-  // blank tab, not the call (the Dec 3 "blank page" report, after
-  // the minimize fix had supposedly covered this). The native
-  // sheet opens WhatsApp from the SAME page, so the waiting screen
-  // — and the call — is still underneath on return. No Web Share:
-  // same-tab wa.me navigation, never a popup — the saved session
-  // auto-rejoins on return (round 5/6). A cancelled sheet
-  // (AbortError) is not an error — the user just stays put.
+  // P1-7 (Dec 3), fixed Dec 4 (phone test): "Share on WhatsApp"
+  // must NOT open a new tab and must NOT navigate away. The old
+  // window.open(wa.me, "_blank") left a blank wa.me tab on top
+  // (wa.me redirects to the WhatsApp app, so on return from
+  // WhatsApp the user saw that blank tab, not the call — the Dec 3
+  // "blank page" report). The Dec 3 same-tab fix still destroyed
+  // the call page — it navigated the tab to wa.me, stranding the
+  // user on a blank page with no way back to the call (the Dec 4
+  // "share closes the call" report). The native sheet opens
+  // WhatsApp from the SAME page, so the waiting screen — and the
+  // call — is still underneath on return. No Web Share: the link
+  // is COPIED and the user pastes it in WhatsApp; the call page
+  // stays alive underneath. No navigation, ever. A cancelled
+  // sheet (AbortError) is not an error — the user just stays put.
+  const copyWhatsAppLink = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(shareLink());
+      setWaCopied(true);
+      setTimeout(() => setWaCopied(false), 3000);
+    } catch {
+      setError("Copy didn't work — long-press the link to copy it.");
+    }
+  }, [shareLink]);
   const shareWhatsApp = useCallback(() => {
     const link = shareLink();
     const text = `Join my JusTalk — we talk, each of us hears it in our own language. Room code ${roomCode.toUpperCase()}: ${link}`;
@@ -7861,12 +7937,12 @@ export default function Home() {
     if (typeof nav.share === "function") {
       void nav.share({ text, url: link }).catch((e: unknown) => {
         if (e instanceof Error && e.name === "AbortError") return;
-        window.location.href = `https://wa.me/?text=${encodeURIComponent(text)}`;
+        void copyWhatsAppLink();
       });
       return;
     }
-    window.location.href = `https://wa.me/?text=${encodeURIComponent(text)}`;
-  }, [roomCode, shareLink]);
+    void copyWhatsAppLink();
+  }, [roomCode, shareLink, copyWhatsAppLink]);
 
   // P1-7: the native share sheet, as its own button ("Share…").
   // A cancelled sheet (AbortError) is not an error — the user
@@ -7896,6 +7972,37 @@ export default function Home() {
     const text = `Join my JusTalk — we talk, each of us hears it in our own language. Room code ${roomCode.toUpperCase()}: ${link}`;
     window.location.href = `sms:?&body=${encodeURIComponent(text)}`;
   }, [roomCode, shareLink]);
+
+  // Dec 4 — Move to Safari (the swipe-down report): the in-app
+  // browser sheet is DESTROYED when swiped down, so no in-page
+  // fix can keep the call alive while the user is in Muse — the
+  // call has to live in Safari, which keeps running across app
+  // switches. A web page cannot open Safari.app itself, so this
+  // copies the right link and says how. The link is role-aware:
+  // the host's carries &host=1, so the Safari tab restores as
+  // host via the card (no stored session exists there — a
+  // different localStorage); the joiner's carries &peer=<id>,
+  // so the Safari tab re-registers as the SAME peer (recall)
+  // instead of a duplicate. Swipe this browser away first — a
+  // live registration in the sheet blocks the same id in Safari
+  // (the host's re-register retries once, then reports the room
+  // busy).
+  const safariMoveLink = useCallback(() => {
+    if (roleRef.current === "host") {
+      return `${window.location.origin}/?room=${roomCode}&hostLang=${myLang}&host=1`;
+    }
+    const peer = myPeerIdRef.current;
+    return `${window.location.origin}/?room=${roomCode}&hostLang=${peerLang ?? myLang}${peer ? `&peer=${peer}` : ""}`;
+  }, [roomCode, myLang, peerLang]);
+  const copySafariMoveLink = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(safariMoveLink());
+      setSafariMoveCopied(true);
+      setTimeout(() => setSafariMoveCopied(false), 5000);
+    } catch {
+      setError("Copy didn't work — long-press the link to copy it.");
+    }
+  }, [safariMoveLink]);
 
   /** In-call invite (user, Dec 1): add someone to the LIVE call.
    * Shares the same JOINER link shareLink() builds — never the
@@ -7959,13 +8066,14 @@ export default function Home() {
   }, [teardown]);
 
   /** Rejoin the saved call after a reload (round 5): the same room,
-   * the same role — the host re-registers as bc-<code>. The restore
-   * card itself is host-only (Nov 30), so in practice this is only
-   * ever reached as host; the joiner branch is kept so the function
-   * stays correct if ever called with a joiner session, but no UI
-   * path offers a joiner a rejoin — a joiner reloads into the
-   * normal join flow instead. A tap, so getUserMedia has its
-   * gesture. */
+   * the same role — the host re-registers as bc-<code>, the
+   * joiner re-registers with the SAME peer id (recall) so the host
+   * recognises the re-call as the same peer. Dec 4: both roles
+   * rejoin — the old host-only card rule left a returning joiner
+   * with no path back. A tap, so getUserMedia has its gesture
+   * (the auto-rejoin path calls this without one — the mic then
+   * comes back receive-only with the mic banner, same as the
+   * host's auto-rejoin). */
   const rejoinCall = useCallback(async () => {
     const saved = restoreSession ?? readSession();
     if (!saved) return;
@@ -7985,12 +8093,15 @@ export default function Home() {
   // (WhatsApp share, minimize) and is back on a reloaded tab —
   // rejoin the same room immediately, no tap. Only for a FRESH
   // saved session (< 5 min): an older one still shows the card,
-  // so a stale room never rejoins itself. Host-only, same rule
-  // as the card (Nov 30): a joiner arriving on a link always
-  // gets the normal join flow.
+  // so a stale room never rejoins itself. Dec 4: both roles —
+  // the old host-only gate left a returning joiner on the home
+  // screen. A URL-derived host restore (source "url", Move to
+  // Safari) is card-only, never auto-rejoin: the URL alone must
+  // not claim host by itself.
   const autoRejoinDoneRef = useRef(false);
   useEffect(() => {
     if (!restoreSession || autoRejoinDoneRef.current) return;
+    if (restoreSession.source === "url") return;
     const savedAt = restoreSession.savedAt ?? 0;
     if (Date.now() - savedAt > AUTO_REJOIN_FRESH_MS) return;
     autoRejoinDoneRef.current = true;
@@ -8256,7 +8367,9 @@ export default function Home() {
                     setPeerLang(inviteHostLang);
                     peerLangRef.current = inviteHostLang;
                   }
-                  void joinCall(joinCode);
+                  // Dec 4 — Move to Safari: ?peer= from the move
+                  // link re-registers as the same peer (recall).
+                  void joinCall(joinCode, mountPeerIdRef.current ?? undefined);
                 }}
               />
               <p className="text-muted small mt-3 mb-2">Room {joinCode.toUpperCase()}</p>
@@ -8560,7 +8673,7 @@ export default function Home() {
                   className="btn btn-success btn-lg"
                   onClick={shareWhatsApp}
                 >
-                  Share on WhatsApp
+                  {waCopied ? "✓ Link copied — paste it in WhatsApp" : "Share on WhatsApp"}
                 </button>
                 {/* P1-7: SMS + the native share sheet, as their own
                   buttons — WhatsApp is no longer the only route. */}
@@ -8580,9 +8693,33 @@ export default function Home() {
                 >
                   Share…
                 </button>
+                {/* Dec 4 — Move to Safari: the in-app browser is
+                  destroyed on swipe-down, so a call that must
+                  survive switching apps has to live in Safari. */}
+                <button
+                  type="button"
+                  data-testid="safari-move-btn"
+                  className="btn btn-outline-secondary btn-lg"
+                  onClick={() => void copySafariMoveLink()}
+                >
+                  {safariMoveCopied ? "✓ Link copied — paste it in Safari" : "Move call to Safari"}
+                </button>
+                {safariMoveCopied && (
+                  <div className="text-muted small mt-1" data-testid="safari-move-note">
+                    Swipe this browser away first, then paste the link in Safari — the call keeps
+                    running while you switch apps. Or tap the compass icon at the bottom of this
+                    browser to open this page in Safari.
+                  </div>
+                )}
               </div>
             </div>
           </div>
+          {isIOS && (
+            <p className="text-muted small" data-testid="safari-hint">
+              On iPhone, this in-app browser closes the call when you swipe it away — move the
+              call to Safari to keep talking while you use other apps.
+            </p>
+          )}
           <div className="spinner-border text-success mb-2" role="status" aria-label="Waiting" />
           <p className="fw-semibold">Waiting for the other person…</p>
           {reconnecting && (
@@ -8913,6 +9050,24 @@ export default function Home() {
               >
                 Invite by SMS
               </button>
+              {/* Dec 4 — Move to Safari, in-call: same as the
+                waiting screen — the call keeps running while the
+                user switches apps, which the in-app sheet cannot
+                do (it is destroyed on swipe-down). */}
+              <button
+                type="button"
+                data-testid="safari-move-btn"
+                className="btn btn-outline-secondary w-100 mt-2"
+                onClick={() => void copySafariMoveLink()}
+              >
+                {safariMoveCopied ? "✓ Link copied — paste it in Safari" : "Move call to Safari"}
+              </button>
+              {safariMoveCopied && (
+                <div className="text-muted small mt-1" data-testid="safari-move-note">
+                  Swipe this browser away first, then paste the link in Safari — the call keeps
+                  running while you switch apps.
+                </div>
+              )}
               {participants.length >= 4 && (
                 <div className="text-muted small mt-1" data-testid="call-full-note">
                   Call is full (4/4)

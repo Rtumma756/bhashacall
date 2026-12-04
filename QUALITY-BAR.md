@@ -34,8 +34,29 @@ Last updated: Dec 3, 2026.
    WhatsApp" opened wa.me in a new tab (`window.open`, `_blank`),
    and on the phone the user came back to that blank wa.me tab,
    not the call. Sharing must open NO new tab: native share sheet
-   first, same-tab wa.me navigation as the fallback. The suite
-   (1b/1c) fails if a popup opens.
+   first, clipboard copy as the fallback (Dec 4 — the same-tab
+   wa.me navigation that replaced the popup still destroyed the
+   call page and stranded the user on a blank page). The suite
+   (1b/1c) fails if a popup opens or the page navigates away.
+   **Dec 4 correction — the swipe-down report:** the Dec 3 fix
+   held for the host, but the call still closed: (a) a JOINER had
+   no restore path at all (card + auto-rejoin were host-only), so
+   a destroyed joiner page landed on the home screen; (b) without
+   Web Share, "Share on WhatsApp" navigated the tab to wa.me —
+   the call page was gone; (c) when the sheet is destroyed the
+   peer often gets no "backgrounded" signal, so its grace is 30 s
+   instead of 3 min — and the other side ends the call while the
+   user is away in Muse. Fixes: the joiner restores exactly like
+   the host (same-room saved session → auto-rejoin < 5 min,
+   restore card < 1 h; suite 1g/1h); the share fallback copies
+   the link and stays on the page (suite 1c); a "Move call to
+   Safari" path (suite 1j/1k — host link carries &host=1, joiner
+   link carries &peer=<id>) — Safari keeps the call running while
+   the user switches apps, which no in-app sheet can do: the
+   sheet is destroyed on swipe-down, so "survives" means
+   hold-the-seat + auto-rejoin, never uninterrupted audio in a
+   dead webview. The ended call strips the room from the URL, so
+   a reload after End is a fresh visit (suite 1e).
    **Disconnect rule (Dec 3, user-set):** the call disconnects ONLY
    on an explicit end (End / Cancel) or when the app is closed —
    NEVER on swipe-down, backgrounding, or a WhatsApp round-trip.

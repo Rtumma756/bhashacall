@@ -26,6 +26,13 @@ export type Hook = {
   }>;
   translatedCaption: string;
   transcriptTurns: Array<{ peerId: string; heard?: string; translated?: string; final?: boolean }>;
+  // Dec 4 swipe-down fix: whether a restore card is showing, for
+  // which room/role, and where it came from ("session" | "local" |
+  // "url" — the URL source is the Move-to-Safari host restore).
+  restoreSession: boolean;
+  restoreRoom: string | null;
+  restoreRole: string | null;
+  restoreSource: string | null;
   translatorKinds: Record<string, string | null>;
   // Dec 3 translation fix: engine attempts in start order, and
   // the injectTurn test seam (FIFO pairing probe).
