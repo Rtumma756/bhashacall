@@ -327,21 +327,38 @@ test("8. code-mixed speech auto-detects — any language in, the listener's lang
   }
 });
 
+// Test 9's direct calls get the same single retry as groqTranslate:
+// the Groq free tier 429s occasionally when the suite runs
+// back-to-back, and a single hiccup is not a translation
+// regression — but if the retry also fails, the test fails.
+async function groqTranslateRaw(body: Record<string, unknown>): Promise<Response> {
+  let res = await fetch(`${BASE}/api/groq-translate`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    await new Promise((r) => setTimeout(r, 2000));
+    res = await fetch(`${BASE}/api/groq-translate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+  return res;
+}
+
 test("9. a fragment translates with the conversation behind it, not in isolation", async () => {
   // Dec 3: "take the context and sentence along with the
   // meaning". A fragment like "give that to me" only resolves
   // against the turn before it — the route takes the last two
   // turns as context and must use them instead of guessing, and
   // must never repeat the context lines as the translation.
-  const res = await fetch(`${BASE}/api/groq-translate`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      text: "అది నాకు ఇవ్వండి",
-      from: "auto",
-      to: "en",
-      context: ["నాకు 2500 రూపాయలు కావాలి => I need 2500 rupees"],
-    }),
+  const res = await groqTranslateRaw({
+    text: "అది నాకు ఇవ్వండి",
+    from: "auto",
+    to: "en",
+    context: ["నాకు 2500 రూపాయలు కావాలి => I need 2500 rupees"],
   });
   expect(res.ok).toBe(true);
   const translated = ((await res.json()) as { translated: string }).translated;
@@ -354,15 +371,11 @@ test("9. a fragment translates with the conversation behind it, not in isolation
   expect(lower).not.toContain("rupees");
 
   // Second fragment: "it got cancelled" against a meeting.
-  const res2 = await fetch(`${BASE}/api/groq-translate`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      text: "అది cancel అయింది",
-      from: "auto",
-      to: "en",
-      context: ["నేను రేపు ఉదయం 9 గంటలకు meeting కి వెళ్తున్నాను => I am going to the meeting tomorrow morning at 9"],
-    }),
+  const res2 = await groqTranslateRaw({
+    text: "అది cancel అయింది",
+    from: "auto",
+    to: "en",
+    context: ["నేను రేపు ఉదయం 9 గంటలకు meeting కి వెళ్తున్నాను => I am going to the meeting tomorrow morning at 9"],
   });
   expect(res2.ok).toBe(true);
   const translated2 = ((await res2.json()) as { translated: string }).translated;
