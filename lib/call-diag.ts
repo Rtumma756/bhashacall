@@ -96,7 +96,10 @@ export type DiagEventKind =
   | "backgrounded"
   // Dec 3: an open heard turn was translated through the Groq
   // route after its Live session ended, instead of being dropped.
-  | "catch-up";
+  | "catch-up"
+  // Dec 4: an open heard turn was translated through the Groq
+  // route while its Live session was still up (lag watchdog).
+  | "lag-rescue";
 
 export interface DiagEvent {
   /** ms since call start. */
@@ -249,6 +252,12 @@ export type DiagEngineEventKind =
   // instead of being silently dropped. The detail is the heard
   // text (truncated).
   | "catch-up"
+  // Dec 4: an open heard turn was translated through the Groq
+  // route while its Live session was STILL UP — the session was
+  // alive but stalled (transcribing without completing a turn),
+  // so the lag watchdog rescued it. The detail is the heard
+  // text (truncated).
+  | "lag-rescue"
   // Dec 2 round 2: the Live socket's own close code/reason
   // (1011 server internal vs 1006 network vs 1000 clean). The
   // close code was never captured, so the outage log could not

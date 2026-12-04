@@ -1,16 +1,17 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
-import { CallLiveSession, GROUP_MAX_QUEUE_WAIT_MS, type CallLiveState, type HeldState } from "@/lib/call-live";
+import { CallLiveSession, GROUP_MAX_QUEUE_WAIT_MS, VOICE_OVER_MAX_WAIT_ABSOLUTE_MS, type CallLiveState, type HeldState } from "@/lib/call-live";
 import { CallGroqSession, type GroqFailureKind } from "@/lib/call-groq";
 import {
   CallWebSpeechSession,
   speakWithSpeechSynthesis,
   type WebSpeechFailureKind,
 } from "@/lib/call-webspeech";
-import { CallDiag } from "@/lib/call-diag";
+import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
   applyTranscriptTurnPatch,
+  type DeliveredFinals,
   type TranscriptTurn,
   type TranscriptTurnPatch,
 } from "@/lib/transcript-turns";
@@ -280,7 +281,14 @@ function buildInstruction(fromLang: Lang, toLang: Lang, textOnly = false): strin
       ? `Speak the translation out loud — the receiver reads the transcript of your words. ` +
         `Translate each complete sentence as soon as its meaning is clear — never speak a fragment or a guess; if the sentence is still unfolding, wait for it to finish, then translate the whole sentence with its meaning and context. ` +
         `Close each turn promptly when they pause. `
-      : `Speak ONLY the translation, in ${LANG_NAME[toLang]}. `) +
+      : `Speak ONLY the translation, in ${LANG_NAME[toLang]}. ` +
+        // Dec 4: the spoken branch had none of the
+        // complete-sentence guidance the text branch carries — a
+        // pause mid-sentence split the sentence into fragments
+        // that lost sense. A short pause is a breather, not the
+        // end of the sentence: keep it together, translate the
+        // whole sentence once its meaning is clear.
+        `Translate each complete sentence as soon as its meaning is clear — never speak a fragment or a guess; a short pause mid-sentence is a breather, not the end of the sentence — keep the sentence together and translate the whole sentence once its meaning is clear. `) +
     `Never add explanations, greetings, or commentary. ` +
     // Dec 3: the old line told the model to "transcribe what they
     // said exactly as you heard it" — in the model's mouth that
@@ -307,6 +315,16 @@ function shortPeerId(id: string): string {
  * never retries). */
 const LIVE_RETRY_MAX = 3;
 const LIVE_RETRY_DELAYS_MS = [5000, 15000, 30000];
+/** Lag-rescue threshold (Dec 4): a heard-final turn with no
+ * translation this long is translated by Groq even while the Live
+ * session is still up — the Dec 4 call's Live session transcribed
+ * for ~175 s without ever completing a turn, and the stall
+ * watchdog never fired because ANY server message (including a
+ * transcription) reset it. Healthy Live turns complete in ~1–3 s,
+ * so 6 s rescues only the stalled tail without racing good turns.
+ * First-wins: whichever engine delivers first shows; the late
+ * final is dropped as a duplicate. */
+const LAG_RESCUE_MS = 6000;
 /** Per-peer jitter, 0–3 s, stable per peer id: three sessions
  * failing together used to retry at the same instant and 429
  * again as one — the jitter spreads the retries so they do not
@@ -1439,6 +1457,25 @@ export default function Home() {
   const connectedAtRef = useRef(0);
   const lastSpokeAtRef = useRef(0);
   const rawFallbackRef = useRef(false);
+  // Delivered translation finals, shared by every engine (Dec 4):
+  // normalised translated text -> the heard text it was delivered
+  // for. A late final for DIFFERENT heard text with the same
+  // translation is a re-delivery, not a new translation — the
+  // turn store drops it instead of pairing it onto the next turn.
+  const deliveredFinalsRef = useRef<DeliveredFinals>(new Map());
+  // Turns already claimed by the lag rescue / catch-up (Dec 4):
+  // the rescue fires from two places (the 1 s watchdog and the
+  // session-end catch-up) and must never translate the same turn
+  // twice. A claim is dropped again when the fetch fails, so a
+  // later rescue can retry it.
+  const rescueClaimedRef = useRef(new Set<string>());
+  // Voice-over sources currently playing on this phone (Dec 4):
+  // "live" (the model's audio), "groq" (Groq TTS / synth), "synth"
+  // (speechSynthesis voice-overs + Repeat). While any source is
+  // playing, the local mic is muted — the app's own TTS must never
+  // be picked up and translated again (the feedback loop).
+  const voiceOverSourcesRef = useRef(new Set<string>());
+  const voiceOverUnmuteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Remote-sound analyser (level meter on the remote stream).
   const analyserRef = useRef<AnalyserNode | null>(null);
   const analyserSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
@@ -1851,6 +1888,12 @@ export default function Home() {
         const fromLang = peersRef.current.get(peerId)?.lang ?? null;
         updateTranscriptTurn(peerId, fromLang, patch);
       },
+      // Test-only (Dec 4 lag rescue): run the shared rescue for
+      // one peer through the same path the watchdog and the
+      // session-end catch-up use — the suite intercepts
+      // /api/groq-translate to prove a stalled turn is translated
+      // exactly once, even when the rescue fires twice.
+      rescueTurns: (peerId: string) => rescuePendingTurns(peerId, { reason: "catch-up" }),
       // Group calls (max 4, mesh): who is in the call, my id, the
       // host's id, the floor holder + take queue (Moderated), the
       // roster version, and per-peer media state (flow / stall /
@@ -3112,12 +3155,19 @@ export default function Home() {
   //   depth for a raced floor message or a failed sender gate).
   // - voice-over: Translated-only and Moderated turns are
   //   uninterruptible — they play to completion (the bursts fix).
+  // - voice-over mute (Dec 4): while ANY voice-over plays on this
+  //   phone — Live model audio, Groq TTS, or a speechSynthesis
+  //   voice-over — my local mic track is HELD too. The app's own
+  //   TTS must never be picked up by the mic and translated again
+  //   (the Dec 4 feedback loop: the translated voice was
+  //   re-translated on the other side, then re-translated back).
   const syncModeratedGates = useCallback(() => {
     const mode = voiceModeRef.current;
     const f = floorRef.current;
     const held = mode === "moderated" && f === "theirs";
+    const voiceOverMuted = voiceOverSourcesRef.current.size > 0;
     const track = localStreamRef.current?.getAudioTracks()[0];
-    if (track) track.enabled = !mutedRef.current && !held;
+    if (track) track.enabled = !mutedRef.current && !held && !voiceOverMuted;
     // Every peer's session gets the same gates (the receiver-side
     // gate drops a waiting peer's frames; the voice-over gate
     // keeps Translated/Moderated turns uninterruptible).
@@ -3130,6 +3180,39 @@ export default function Home() {
     liveRef.current?.setRemoteInputAllowed(remoteInputAllowed);
     liveRef.current?.setUninterruptiblePlayback(uninterruptible);
   }, []);
+
+  // Voice-over mic mute (Dec 4): mark one voice-over source
+  // playing or stopped. The mic stays muted while ANY source
+  // plays; when the last one stops, the unmute waits 150 ms so
+  // the speaker's ring-out does not leak into the mic either.
+  // A new voice-over starting inside that window cancels the
+  // unmute — the mic never flaps open between back-to-back
+  // voice-overs.
+  const setVoiceOverSource = useCallback((source: string, playing: boolean) => {
+    if (voiceOverUnmuteTimerRef.current) {
+      clearTimeout(voiceOverUnmuteTimerRef.current);
+      voiceOverUnmuteTimerRef.current = null;
+    }
+    if (playing) {
+      voiceOverSourcesRef.current.add(source);
+      syncModeratedGates();
+      return;
+    }
+    voiceOverSourcesRef.current.delete(source);
+    if (voiceOverSourcesRef.current.size > 0) return;
+    voiceOverUnmuteTimerRef.current = setTimeout(() => {
+      voiceOverUnmuteTimerRef.current = null;
+      if (voiceOverSourcesRef.current.size === 0) syncModeratedGates();
+    }, 150);
+  }, [syncModeratedGates]);
+
+  // Live voice-over playing (Dec 4): the aggregate liveState is
+  // "speaking" while any Live session's model audio plays — that
+  // is the voice-over-mute signal for the Live engine. (Groq and
+  // speechSynthesis report through their own callbacks, below.)
+  useEffect(() => {
+    setVoiceOverSource("live", liveState === "speaking");
+  }, [liveState, setVoiceOverSource]);
 
   useEffect(() => {
     syncModeratedGates();
@@ -3188,65 +3271,155 @@ export default function Home() {
   // the turn THIS patch touched, not the latest turn — a lagged
   // translation landing on an older turn used to blank the live
   // caption with the latest turn's (still empty) text.
+  // Returns true when the patch was dropped as a late duplicate
+  // final (Dec 4, no repeats) — callers skip their caption/diag
+  // notes for a dropped patch, so a re-delivery is never counted
+  // or shown twice.
   const updateTranscriptTurn = useCallback(
-    (peerId: string, fromLang: Lang | null, patch: TranscriptTurnPatch) => {
-      const { turns, patched } = applyTranscriptTurnPatch(
+    (peerId: string, fromLang: Lang | null, patch: TranscriptTurnPatch): boolean => {
+      const { turns, patched, dropped } = applyTranscriptTurnPatch(
         transcriptTurnsRef.current,
         peerId,
         fromLang,
         patch,
         () => `${peerId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        deliveredFinalsRef.current,
       );
       transcriptTurnsRef.current = turns;
       setTranscriptTurns(turns);
+      if (dropped) return true;
       // Mirror only the field this patch touched — a heard chunk
       // arriving before any translated chunk must not blank the
       // last translation on the legacy caption.
       if (patch.translated !== undefined) setTranslatedCaption(patched.translated);
       if (patch.heard !== undefined) setHeardCaption(patched.heard);
+      return false;
     },
     [],
   );
 
+  // Missed-turn rescue (Dec 3 catch-up, Dec 4 lag watchdog): an
+  // open (heard but untranslated) turn must not be silently
+  // dropped. Two triggers share this one function, so a turn is
+  // translated at most once no matter how many times either fires:
+  // - session end (Dec 3): a mode switch or a failure that falls
+  //   back to Groq — the Dec 3 test call lost 7 turns in one
+  //   burst at a restart.
+  // - lag (Dec 4): the 1 s watchdog calls with onlyStaleMs while
+  //   the Live session is STILL UP — the Dec 4 call's Live session
+  //   transcribed for ~175 s without ever completing a turn, and
+  //   no fallback engaged because the session never failed. The
+  //   rescue translates the stalled turn through Groq (meaning-
+  //   first, whole sentences, last two turns as context) WITHOUT
+  //   tearing Live down: Live keeps running, and if its own late
+  //   final arrives afterwards the turn store drops it as a
+  //   duplicate. That is the seamless switch — no dropped turns,
+  //   no restart gap, no user-visible break.
+  // Best-effort and sequential: a Groq failure leaves the turn
+  // exactly as it is today (missed), never worse; a failed claim
+  // is released so a later rescue can retry it.
+  const rescuePendingTurns = useCallback(
+    async (peerId: string, opts?: { onlyStaleMs?: number; reason?: DiagEngineEventKind }): Promise<void> => {
+      const from = peersRef.current.get(peerId)?.lang ?? null;
+      const to = myLangRef.current;
+      if (!from || from === to) return;
+      const now = Date.now();
+      const staleMs = opts?.onlyStaleMs;
+      const pending = transcriptTurnsRef.current.filter((t) => {
+        if (t.peerId !== peerId || t.final) return false;
+        if (!(t.heard ?? "").trim() || (t.translated ?? "").trim()) return false;
+        // A rescue only ever translates a COMPLETE sentence: the
+        // heard side must have finalised (a pause does not split
+        // a sentence — the turn stays open until its meaning
+        // resolves). Staleness is measured from the heard-final,
+        // not from turn creation, so a long sentence is never
+        // rescued while it is still being spoken.
+        if (!t.heardFinal) return false;
+        if (staleMs !== undefined && now - (t.heardFinalAt ?? t.at) < staleMs) return false;
+        return true;
+      });
+      // Last two finished turns as context (Dec 3 rule): a
+      // fragment resolves against the conversation, never alone.
+      const context = transcriptTurnsRef.current
+        .filter((t) => t.peerId === peerId && t.final && (t.heard ?? "").trim() && (t.translated ?? "").trim())
+        .slice(-2)
+        .map((t) => `${t.heard.trim().slice(0, 120)} => ${t.translated.trim().slice(0, 120)}`);
+      for (const turn of pending) {
+        // First-wins claim: the watchdog and the catch-up race
+        // each other (and the watchdog re-fires every second) —
+        // only the first caller translates a given turn.
+        if (rescueClaimedRef.current.has(turn.id)) continue;
+        rescueClaimedRef.current.add(turn.id);
+        try {
+          const res = await fetch("/api/groq-translate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            // "auto" (Dec 3): the pending turn may be in any
+            // language the peer actually spoke — never assume the
+            // declared one (the wrong pin returns an empty
+            // translation).
+            body: JSON.stringify({ text: turn.heard, from: "auto", to, context }),
+          });
+          if (!res.ok) {
+            rescueClaimedRef.current.delete(turn.id);
+            continue;
+          }
+          const data = (await res.json()) as { translated?: unknown };
+          const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
+          if (!translated) {
+            rescueClaimedRef.current.delete(turn.id);
+            continue;
+          }
+          const dropped = updateTranscriptTurn(peerId, from, { translated, translatedFinal: true });
+          if (!dropped) {
+            diagRef.current?.noteTranslated(translated, true, shortPeerId(peerId));
+            diagRef.current?.noteEngineEvent(
+              opts?.reason ?? "catch-up",
+              turn.heard.slice(0, 60),
+              shortPeerId(peerId),
+            );
+          }
+        } catch {
+          /* best-effort — the turn stays missed, as today */
+          rescueClaimedRef.current.delete(turn.id);
+        }
+      }
+    },
+    [updateTranscriptTurn],
+  );
+
   // Missed-turn catch-up (Dec 3): when a Live session ends — a
   // mode switch across the text/spoken boundary, or a failure
-  // that falls back to Groq — its open (heard but untranslated)
-  // turns must not be silently dropped (the Dec 3 test call lost
-  // 7 turns in one burst at a restart). Translate each pending
-  // turn through the Groq route (meaning-first) and close it with
-  // the translation, so the feed shows it instead of a gap.
-  // Best-effort and sequential: a Groq failure leaves the turn
-  // exactly as it is today (missed), never worse.
-  const catchUpPendingTurns = useCallback(async (peerId: string): Promise<void> => {
-    const from = peersRef.current.get(peerId)?.lang ?? null;
-    const to = myLangRef.current;
-    if (!from || from === to) return;
-    const pending = transcriptTurnsRef.current.filter(
-      (t) => t.peerId === peerId && !t.final && (t.heard ?? "").trim() && !(t.translated ?? "").trim(),
-    );
-    for (const turn of pending) {
-      try {
-        const res = await fetch("/api/groq-translate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          // "auto" (Dec 3): the pending turn may be in any
-          // language the peer actually spoke — never assume the
-          // declared one (the wrong pin returns an empty
-          // translation).
-          body: JSON.stringify({ text: turn.heard, from: "auto", to }),
-        });
-        if (!res.ok) continue;
-        const data = (await res.json()) as { translated?: unknown };
-        const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
-        if (!translated) continue;
-        updateTranscriptTurn(peerId, from, { translated, translatedFinal: true });
-        diagRef.current?.noteTranslated(translated, true, shortPeerId(peerId));
-        diagRef.current?.noteEngineEvent("catch-up", turn.heard.slice(0, 60), shortPeerId(peerId));
-      } catch {
-        /* best-effort — the turn stays missed, as today */
-      }
+  // that falls back to Groq — its open turns are rescued through
+  // the shared path above (same claim guard, same context).
+  const catchUpPendingTurns = useCallback(
+    async (peerId: string): Promise<void> => {
+      await rescuePendingTurns(peerId, { reason: "catch-up" });
+    },
+    [rescuePendingTurns],
+  );
+
+  // Lag watchdog (Dec 4): runs on the 1 s call timer. A Live
+  // session that is alive but stalled — transcribing without ever
+  // completing a turn — never trips the stall watchdog (ANY server
+  // message resets it) and never fires onFailure, so the Groq
+  // fallback never engages. This is the seamless switch: stale
+  // heard-final turns are rescued through Groq while Live keeps
+  // running. Only peers whose Live session is up are rescued
+  // (Groq-active peers translate their own turns in ~1–2 s and
+  // fail fast on their own budget; Text only and Call only have
+  // no Live session to stall).
+  useEffect(() => {
+    if (screen !== "calling" || callState !== "connected") return;
+    if (voiceModeRef.current !== "translated" && voiceModeRef.current !== "moderated") return;
+    for (const rec of peersRef.current.values()) {
+      if (!rec.live) continue;
+      void rescuePendingTurns(rec.id, { onlyStaleMs: LAG_RESCUE_MS, reason: "lag-rescue" });
     }
-  }, [updateTranscriptTurn]);
+    // Runs once a second on the call timer; rescuePendingTurns
+    // claims each turn, so re-fires are no-ops.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [elapsed]);
 
   // Speaker label for one participant id — the same Host /
   // Guest 1 / Guest 2 names as the participants card.
@@ -3347,13 +3520,19 @@ export default function Home() {
         synth.cancel(); // a second tap restarts, never stacks
         const u = new SpeechSynthesisUtterance(text);
         u.lang = LANG_BCP47[myLang];
+        // Dec 4: the repeat is a voice-over on this phone too —
+        // mute the mic while it plays, so it is never picked up
+        // and translated again.
+        u.onstart = () => setVoiceOverSource("synth", true);
+        u.onend = () => setVoiceOverSource("synth", false);
+        u.onerror = () => setVoiceOverSource("synth", false);
         synth.speak(u);
       } catch {
         /* repeat is a nicety, never a blocker */
       }
       diagRef.current?.noteRepair("repeat", shortPeerId(turn.peerId));
     },
-    [liveState, translationQueued, myLang],
+    [liveState, myLang, setVoiceOverSource, translationQueued],
   );
 
   const toggleOriginal = useCallback(
@@ -3725,7 +3904,14 @@ export default function Home() {
         diagRef.current?.noteTranslated(msg.text, true, shortPeerId(fromId));
         updateTranscriptTurn(fromId, fromLang, { translated: msg.text, translatedFinal: true });
         if (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") {
-          speakWithSpeechSynthesis(msg.text, myLangRef.current);
+          // Dec 4: the peer-side voice-over mutes the local mic
+          // while it plays — same feedback-loop guard as Live
+          // and Groq (the app's own TTS must never re-enter the
+          // pipeline).
+          void speakWithSpeechSynthesis(msg.text, myLangRef.current, {
+            onStart: () => setVoiceOverSource("synth", true),
+            onEnd: () => setVoiceOverSource("synth", false),
+          });
         }
       } else {
         diagRef.current?.noteHeard(msg.text, true, shortPeerId(fromId));
@@ -3733,7 +3919,7 @@ export default function Home() {
       }
       if (rec) rec.lastTurnActivityAt = Date.now();
     },
-    [updateTranscriptTurn],
+    [setVoiceOverSource, updateTranscriptTurn],
   );
 
   const endWebSpeech = useCallback(() => {
@@ -3893,6 +4079,10 @@ export default function Home() {
             playedTurnTextsRef.current.push(text);
             while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
           },
+          // Dec 4: Groq's voice-over (Orpheus / speechSynthesis)
+          // mutes the local mic while it plays — the app's own
+          // TTS must never re-enter the pipeline.
+          onVoiceOverPlaying: (playing) => setVoiceOverSource("groq", playing),
         },
       });
       rec.groq = session;
@@ -3903,7 +4093,7 @@ export default function Home() {
       aggregateLiveStateRef.current();
       void session.start();
     },
-    [advanceFallbackFor, updateTranscriptTurn],
+    [advanceFallbackFor, setVoiceOverSource, updateTranscriptTurn],
   );
 
   // One Live session per remote peer: each incoming stream feeds
@@ -3987,14 +4177,30 @@ export default function Home() {
       // Moderated floor gate: while I hold the floor, the incoming
       // audio is the waiting side's and never enters the pipeline.
       remoteInputAllowed: !(voiceModeRef.current === "moderated" && floorRef.current === "mine"),
-      // Group lag fix (Dec 1): more queued turns before the
-      // oldest drops (three peers' turns interleave), and a
-      // max wait for a pause in group Translated calls — a
-      // queued voice-over plays after 5 s even without a pause.
-      // 1:1 keeps the old cap of 3 and waits for a pause.
+      // Group lag fix (Dec 1), extended to 1:1 (Dec 3 + Dec 4):
+      // more queued turns before the oldest drops (three peers'
+      // turns interleave), and a max wait for a pause in
+      // Translated / Moderated calls — a queued voice-over plays
+      // after 5 s even without a pause. In 1:1 the polite cap
+      // still waits for MY side to be quiet (the voice-over
+      // speaks in my ear); the absolute ceiling (Dec 4) plays it
+      // after 10 s no matter what — in a two-phones-in-one-room
+      // test the local mic hears the other phone's speaker, so
+      // "my side quiet" never happens and the polite cap alone
+      // never fires (Dec 4 call: 53–185 s voice-over delays).
+      // Set here at session start, not only in the mode effect:
+      // a session started after the mode is already set (a
+      // joiner) would otherwise run with no caps at all.
       queuedTurnsMax: isGroupCall() ? 5 : 3,
       maxQueueWaitMs:
-        voiceModeRef.current === "translated" && isGroupCall() ? GROUP_MAX_QUEUE_WAIT_MS : null,
+        voiceModeRef.current === "translated" || voiceModeRef.current === "moderated"
+          ? GROUP_MAX_QUEUE_WAIT_MS
+          : null,
+      maxQueueWaitAbsoluteMs:
+        voiceModeRef.current === "translated" || voiceModeRef.current === "moderated"
+          ? VOICE_OVER_MAX_WAIT_ABSOLUTE_MS
+          : null,
+      maxQueueWaitNeedsLocalQuiet: !isGroupCall(),
       // Group 15-minute fix (Dec 1): stagger the proactive
       // resumption timers — 0 / 20 s / 40 s by peer order — so
       // three sessions' 9-minute timers do not fire together and
@@ -7766,8 +7972,18 @@ export default function Home() {
           rec.live?.setMaxQueueWaitMs(
             mode === "translated" || mode === "moderated" ? GROUP_MAX_QUEUE_WAIT_MS : null,
           );
+          // Dec 4 absolute ceiling: a voice-over that has waited
+          // 10 s plays even if both sides are still talking (the
+          // polite cap above needs my side quiet, which never
+          // happens in a two-phones-in-one-room test).
+          rec.live?.setMaxQueueWaitAbsoluteMs(
+            mode === "translated" || mode === "moderated" ? VOICE_OVER_MAX_WAIT_ABSOLUTE_MS : null,
+          );
           rec.live?.setMaxQueueWaitNeedsLocalQuiet(!group);
         }
+        liveRef.current?.setMaxQueueWaitAbsoluteMs(
+          mode === "translated" || mode === "moderated" ? VOICE_OVER_MAX_WAIT_ABSOLUTE_MS : null,
+        );
         // Leaving Call only for a translation mode: (re)start the
         // sessions. A no-op until the remote stream / peer language
         // is in — the onRemoteStream / hello paths start them then.
@@ -8157,24 +8373,38 @@ export default function Home() {
     ? Math.max(0, Math.floor((Date.now() - liveTurn.at) / 1000))
     : 0;
 
+  // A translation is in flight when a heard-final turn has no
+  // translation yet (Dec 4): the pill tells the speaker to wait
+  // for it to finish before speaking, so nobody talks over an
+  // in-flight translation. Covers the spoken modes and Text only
+  // (the pill is shared) — the speaker is the one who must wait
+  // in every mode.
+  const translationPending =
+    voiceMode !== "call" &&
+    transcriptTurns.some(
+      (t) => t.heardFinal && !t.final && !(t.translated ?? "").trim() && (t.heard ?? "").trim(),
+    );
+
   const livePill =
     voiceMode === "call"
       ? { label: "Original voice", cls: "bg-secondary" }
-      : liveState === "connecting"
-        ? { label: "Starting translation…", cls: "bg-warning text-dark" }
-        : reconnecting
-          ? { label: "Reconnecting…", cls: "bg-warning text-dark" }
-          : liveFailed
-            ? { label: "Translation paused", cls: "bg-danger" }
-          : translationQueued
-            ? { label: "Translation queued — speaks at the next pause", cls: "bg-warning text-dark" }
-            : liveState === "speaking"
-              ? { label: "Speaking", cls: "bg-success" }
-              : liveTurn && !liveTurn.final
-                ? { label: `Translating (${translatingSecs}s)`, cls: "bg-success" }
-                : liveState === "listening"
-                  ? { label: "Listening", cls: "bg-success" }
-                  : { label: "Translation off", cls: "bg-secondary" };
+      : translationPending
+        ? { label: "Translating — please wait…", cls: "bg-warning text-dark" }
+        : liveState === "connecting"
+          ? { label: "Starting translation…", cls: "bg-warning text-dark" }
+          : reconnecting
+            ? { label: "Reconnecting…", cls: "bg-warning text-dark" }
+            : liveFailed
+              ? { label: "Translation paused", cls: "bg-danger" }
+              : translationQueued
+                ? { label: "Translation queued — speaks at the next pause", cls: "bg-warning text-dark" }
+                : liveState === "speaking"
+                  ? { label: "Speaking", cls: "bg-success" }
+                  : liveTurn && !liveTurn.final
+                    ? { label: `Translating (${translatingSecs}s)`, cls: "bg-success" }
+                    : liveState === "listening"
+                      ? { label: "Listening", cls: "bg-success" }
+                      : { label: "Translation off", cls: "bg-secondary" };
 
   // Diagnostics line (plain words, small text under the timer): how
   // the call connected, how the audio is flowing, whether translation

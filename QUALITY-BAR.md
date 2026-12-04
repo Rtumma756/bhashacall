@@ -106,9 +106,15 @@ Last updated: Dec 3, 2026.
    the meaning and essence of the speaker's language; flow as real-time
    as possible; for ALL callers, not just the host.
 6. **Voice pick is quick** — picking/changing the spoken-translation
-   voice applies fast, no lag.
+   voice applies fast, no lag. Within a language the pick prefers
+   a natural-sounding voice ("Natural" / "Neural" / "Enhanced" /
+   Google) over the first (legacy) match — the translated
+   voice-over must not sound robotic when a natural voice is on
+   the phone. (Dec 4; proven by the voice-warmup unit test.)
 7. **TTS is clean** — Dec 3 review: peak −1.3 dBFS, RMS −16 dB, nothing
-   hallucinated.
+   hallucinated. Orpheus voice "autumn" is Groq's documented
+   default (Dec 4 check — "tara" is not a Groq Orpheus voice and
+   400s); the Live voice-over is the model's default voice.
 8. **Any language in, the listener's language out** — the speaker may
    speak any language, or mix languages mid-sentence, whatever
    language they picked; the translation always goes into the OTHER
@@ -146,6 +152,58 @@ Last updated: Dec 3, 2026.
     Speech — never to Live-as-text. The spoken modes (Translated
     / Moderated) keep Live primary, Groq as the fallback. The
     suite (local 1b) proves which engine starts first per mode.
+12. **Stalled Live turns are rescued in-call (lag watchdog)** — a
+    heard-final turn with no translation after 6 s is translated
+    through Groq while the Live session is STILL UP: no teardown,
+    no restart gap, no user-visible break. First-wins claim, so
+    the watchdog and the session-end catch-up never translate the
+    same turn twice; the last two turns travel as context; only
+    complete (heard-final) sentences are rescued, and staleness
+    is measured from the heard-final, not from turn creation (a
+    long sentence is never rescued while it is still being
+    spoken). (Dec 4 call: Live transcribed for ~175 s without
+    ever completing a turn — 19 heard / 12 translated, 7 missed,
+    latencies 69–175 s. The stall watchdog never fired because
+    ANY server message, including a transcription, reset it; the
+    fallback never engaged because the session never failed.
+    The rescue bounds every turn to ~6 s + Groq time.)
+13. **No repeats** — a translated-final whose text was already
+    delivered for DIFFERENT heard text is a late re-delivery, not
+    a new translation: it is dropped, never paired onto the next
+    open turn. A genuine repeat of the same sentence (same heard
+    text) is kept. (Dec 4 log: "Say something." ×2, "Mom, what
+    are you doing?" ×2, translations landing on wrong turns.)
+14. **A voice-over never waits forever** — a queued voice-over
+    plays after 5 s at a pause (the polite cap; in 1:1 it still
+    waits for MY side to be quiet) and after 10 s no matter what
+    (the absolute ceiling). The ceiling exists because the polite
+    cap never fires in a two-phones-in-one-room test: the local
+    mic hears the other phone's speaker, so "my side quiet"
+    never happens. (Dec 4 call: voice-over delays 53–185 s.)
+    Both caps are set at session start, not only on mode switch,
+    so a session started after the mode is set (a joiner) gets
+    them from birth.
+15. **The app's own voice-over never re-enters the pipeline** —
+    while ANY voice-over plays on this phone (Live model audio,
+    Groq Orpheus / speechSynthesis, a peer-side Web Speech
+    voice-over, or a Repeat), the local mic track is held at the
+    source; it re-opens 150 ms after the last voice-over ends.
+    Covers Translated-only and Moderated. (Dec 4 feedback loop:
+    the translated voice was picked up by the mic and translated
+    again, then again on the other side.)
+16. **The pill says wait while a translation is in flight** —
+    "Translating — please wait…" outranks engine state, in the
+    spoken modes and Text only: the speaker waits for the
+    in-flight translation to finish before speaking, so nobody
+    talks over it.
+17. **Seamless engine switching (standing rule, Dec 4)** — when
+    Live falters, the switch to Groq (then Web Speech) drops no
+    turns and shows no break: the turn store is engine-agnostic,
+    the lag watchdog rescues stalled turns without tearing Live
+    down, first-wins dedupe makes late engine finals harmless,
+    and the fallback chain still advances on a real failure.
+    This is the durable pattern for every new build, not just
+    JusTalk: a clean engine-switch that never drops turns.
 
 ## Process rule (user, Dec 3)
 

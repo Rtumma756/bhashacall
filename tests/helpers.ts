@@ -25,7 +25,7 @@ export type Hook = {
     liveState: string;
   }>;
   translatedCaption: string;
-  transcriptTurns: Array<{ peerId: string; heard?: string; translated?: string; final?: boolean }>;
+  transcriptTurns: Array<{ peerId: string; heard?: string; heardFinal?: boolean; translated?: string; final?: boolean }>;
   // Dec 4 swipe-down fix: whether a restore card is showing, for
   // which room/role, and where it came from ("session" | "local" |
   // "url" — the URL source is the Move-to-Safari host restore).
@@ -38,6 +38,9 @@ export type Hook = {
   // the injectTurn test seam (FIFO pairing probe).
   engineAttempts: string[];
   injectTurn: (peerId: string, patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean }) => void;
+  // Dec 4 lag rescue: run the shared rescue for one peer (the
+  // watchdog and session-end catch-up use the same path).
+  rescueTurns: (peerId: string) => Promise<void>;
   modePending: boolean;
   injectSpeaking: (from: string, speaking: boolean) => void;
   injectMode: (mode: string) => void;

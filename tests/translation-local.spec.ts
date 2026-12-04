@@ -213,3 +213,188 @@ test("1c. every translation path detects the spoken language and translates whol
   expect(Array.isArray(probes)).toBe(true);
   expect(probes.length).toBeGreaterThanOrEqual(10);
 });
+
+test("1d. no repeats in the live page + the pill says wait while a translation is in flight", async ({
+  browser,
+}) => {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+  const pid = (await hook(host)).peers[0].id;
+  expect(pid).toBeTruthy();
+
+  // Translated only: the spoken mode where the Dec 4 call lost
+  // turns and repeated translations.
+  await host.getByTestId("voice-mode-translated").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "translated", 15_000);
+
+  // Two heard-final turns, no translations yet: the pill must
+  // tell the speaker to WAIT for the in-flight translation
+  // instead of inviting the next sentence.
+  await injectTurn(host, pid, { heard: "Sentence one in Telugu", heardFinal: true });
+  await injectTurn(host, pid, { heard: "Sentence two in Telugu", heardFinal: true });
+  await host.getByTestId("live-pill").waitFor({ timeout: 15_000 });
+  await expect(host.getByTestId("live-pill")).toHaveText("Translating — please wait…", {
+    timeout: 15_000,
+  });
+
+  // Turn 1's translation arrives — turn 2 stays empty, and the
+  // pill still says wait (turn 2 is still pending).
+  await injectTurn(host, pid, { translated: "Translation of sentence one", translatedFinal: true });
+  let state = await waitForHook(
+    host,
+    (h) =>
+      h.transcriptTurns[0].translated === "Translation of sentence one" &&
+      h.transcriptTurns[0].final === true &&
+      h.transcriptTurns[1].translated === "",
+    15_000,
+  );
+  expect(state.transcriptTurns[1].translated).toBe("");
+  await expect(host.getByTestId("live-pill")).toHaveText("Translating — please wait…");
+
+  // The SAME final arrives again (Live's slow final after the
+  // rescue closed the turn — the Dec 4 log's "Say something." x2):
+  // it must be dropped, never paired onto turn 2.
+  await injectTurn(host, pid, { translated: "Translation of sentence one", translatedFinal: true });
+  await host.waitForTimeout(1500);
+  state = await hook(host);
+  expect(state.transcriptTurns).toHaveLength(2);
+  expect(state.transcriptTurns[1].translated).toBe("");
+  expect(state.transcriptTurns[1].final).toBe(false);
+
+  // Turn 2's own translation arrives — now nothing is pending
+  // and the pill leaves the wait state.
+  await injectTurn(host, pid, { translated: "Translation of sentence two", translatedFinal: true });
+  state = await waitForHook(
+    host,
+    (h) => h.transcriptTurns[1].translated === "Translation of sentence two",
+    15_000,
+  );
+  expect(state.transcriptTurns[1].translated).toBe("Translation of sentence two");
+  await expect(host.getByTestId("live-pill")).not.toHaveText("Translating — please wait…");
+});
+
+test("1e. lag rescue translates a stalled turn exactly once (first-wins claim)", async ({
+  browser,
+}) => {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+  const pid = (await hook(host)).peers[0].id;
+  expect(pid).toBeTruthy();
+
+  // The Groq route has no key in dev — intercept it with a canned
+  // translation so the rescue path itself is what is proven.
+  let translateCalls = 0;
+  const lastBodyHolder: { body: { from?: string; to?: string; context?: string[] } | null } = {
+    body: null,
+  };
+  await host.route("**/api/groq-translate", async (route) => {
+    translateCalls += 1;
+    try {
+      lastBodyHolder.body = JSON.parse(route.request().postData() ?? "{}");
+    } catch {
+      lastBodyHolder.body = null;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ translated: "Rescued translation" }),
+    });
+  });
+
+  // One heard-final turn with no translation — the Dec 4 stall
+  // shape (Live transcribing, never completing).
+  await injectTurn(host, pid, { heard: "Stalled sentence in Telugu", heardFinal: true });
+  await waitForHook(
+    host,
+    (h) => h.transcriptTurns.length === 1 && h.transcriptTurns[0].heardFinal === true,
+    15_000,
+  );
+
+  // Fire the rescue twice in a row (watchdog + catch-up racing):
+  // the turn is translated exactly once, by exactly one fetch.
+  const rescue = (page: import("@playwright/test").Page) =>
+    page.evaluate(([id]) => {
+      const h = (
+        window as unknown as {
+          __BHASHACALL__?: { rescueTurns: (peerId: string) => Promise<void> };
+        }
+      ).__BHASHACALL__;
+      return h?.rescueTurns(id);
+    }, [pid] as const);
+  await rescue(host);
+  await rescue(host);
+  const state = await waitForHook(
+    host,
+    (h) =>
+      h.transcriptTurns[0].translated === "Rescued translation" && h.transcriptTurns[0].final === true,
+    15_000,
+  );
+  expect(state.transcriptTurns[0].translated).toBe("Rescued translation");
+  expect(state.transcriptTurns).toHaveLength(1);
+  // A second rescue after the turn closed must not re-fetch.
+  await rescue(host);
+  await host.waitForTimeout(1000);
+  expect(translateCalls).toBe(1);
+  // The rescue auto-detects the spoken language and carries the
+  // conversation context (Dec 3 rules, now on the rescue path too).
+  expect(lastBodyHolder.body?.from).toBe("auto");
+  expect(Array.isArray(lastBodyHolder.body?.context)).toBe(true);
+});
+
+test("1f. Dec 4 mechanisms are wired in source (lag watchdog, voice-over cap, mic mute)", async () => {
+  const page = await readRepoFile("app/page.tsx");
+
+  // Lag watchdog: a stalled Live turn is rescued through Groq
+  // while the session is still up (6 s), with a first-wins claim
+  // so two triggers never translate the same turn twice, and the
+  // last two turns travelling as context.
+  expect(page).toContain("LAG_RESCUE_MS = 6000");
+  expect(page).toContain("rescuePendingTurns");
+  expect(page).toContain("rescueClaimedRef");
+  expect(page).toContain('reason: "lag-rescue"');
+  expect(page).toContain("onlyStaleMs: LAG_RESCUE_MS");
+
+  // Voice-over absolute ceiling: a queued voice-over plays after
+  // 10 s even if both sides are still talking (the polite 5 s
+  // cap needs my side quiet, which never happens in a
+  // two-phones-in-one-room test).
+  expect(page).toContain("VOICE_OVER_MAX_WAIT_ABSOLUTE_MS");
+  expect(page).toContain("setMaxQueueWaitAbsoluteMs");
+  const live = await readRepoFile("lib/call-live.ts");
+  expect(live).toContain("maxQueueWaitAbsoluteMs");
+  expect(live).toContain("waitedAbsolute");
+
+  // Mic mute during voice-over: Live speaking, Groq TTS and the
+  // speechSynthesis voice-overs all feed one source set, and the
+  // mic gate holds the track while any source plays.
+  expect(page).toContain('setVoiceOverSource("live", liveState === "speaking")');
+  expect(page).toContain('onVoiceOverPlaying: (playing) => setVoiceOverSource("groq", playing)');
+  expect(page).toContain("voiceOverSourcesRef.current.size > 0");
+  const groq = await readRepoFile("lib/call-groq.ts");
+  expect(groq).toContain("onVoiceOverPlaying");
+
+  // No repeats: the turn store drops a late duplicate final
+  // (same translation, different heard text).
+  const turns = await readRepoFile("lib/transcript-turns.ts");
+  expect(turns).toContain("dropped: true");
+  expect(turns).toContain("DELIVERED_FINAL_TTL_MS");
+
+  // Wait pill: the speaker is told to wait while a translation
+  // is in flight.
+  expect(page).toContain("Translating — please wait…");
+
+  // Spoken-mode instruction: a pause mid-sentence is a breather,
+  // not the end of the sentence.
+  expect(page).toContain("a short pause mid-sentence is a breather");
+});

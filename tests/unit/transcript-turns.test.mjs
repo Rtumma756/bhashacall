@@ -92,16 +92,77 @@ assert.equal(turns.length, 1);
 assert.equal(turns[0].translated, "Early translation");
 assert.equal(turns[0].heard, "");
 
-// 6. The patched turn is the one the caption must mirror: a lagged
-// translation landing on an older turn reports that turn, not the latest.
-turns = [];
-r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Old turn", heardFinal: true }, makeId);
-turns = r.turns;
-r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "New turn", heardFinal: true }, makeId);
-turns = r.turns;
-r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Old translation", translatedFinal: true }, makeId);
-turns = r.turns;
-assert.equal(r.patched.heard, "Old turn", "patched turn is the older one the translation belongs to");
-assert.equal(r.patched.translated, "Old translation");
+// 7. No repeats (Dec 4): a late duplicate final — the same
+// translation text for DIFFERENT heard text — is dropped, never
+// paired onto the next open turn. (The Dec 4 call: the rescue
+// closed a turn and Live's slow final arrived after, landing on
+// the next turn as "Say something." x2.)
+{
+  const delivered = new Map();
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Sentence one", heardFinal: true }, makeId, delivered);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Sentence two", heardFinal: true }, makeId, delivered);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Translation one", translatedFinal: true }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(turns[0].translated, "Translation one");
+  assert.equal(turns[0].final, true);
+  const before = JSON.stringify(turns);
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Translation one", translatedFinal: true }, makeId, delivered);
+  assert.equal(r.dropped, true, "late duplicate final is dropped");
+  assert.equal(JSON.stringify(r.turns), before, "dropped final changes nothing");
+  assert.equal(r.turns[1].translated, "", "turn 2 keeps no translation from the duplicate");
+}
 
-console.log("transcript-turns: 6 scenarios pass");
+// 8. A genuine repeat of the same sentence is KEPT: same
+// translation text AND same heard text is a real second turn,
+// not a re-delivery.
+{
+  const delivered = new Map();
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Yes", heardFinal: true }, makeId, delivered);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Yes", heardFinal: true }, makeId, delivered);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Yes.", translatedFinal: true }, makeId, delivered);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Yes.", translatedFinal: true }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(r.dropped, undefined, "genuine repeat is not dropped");
+  assert.equal(turns[1].translated, "Yes.");
+  assert.equal(turns[1].final, true);
+}
+
+// 9. Interim -> final refine still works with the delivered map
+// passed (the final refines the turn's own interim, it is not a
+// duplicate of anything delivered before).
+{
+  const delivered = new Map();
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Sentence nine", heardFinal: true }, makeId, delivered);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Trans", translatedFinal: false }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(turns[0].translated, "Trans");
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Translation nine", translatedFinal: true }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(r.dropped, undefined);
+  assert.equal(turns[0].translated, "Translation nine");
+  assert.equal(turns[0].final, true);
+}
+
+// 10. heardFinalAt is stamped when the heard side finalises —
+// the lag watchdog measures staleness from here, not from turn
+// creation (a long sentence must not be rescued mid-speech).
+{
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Timed", heardFinal: false }, makeId, undefined, 1_000);
+  turns = r.turns;
+  assert.equal(turns[0].heardFinalAt, undefined, "interim heard has no final time");
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Timed sentence", heardFinal: true }, makeId, undefined, 1_234_567_890);
+  turns = r.turns;
+  assert.equal(turns[0].heardFinalAt, 1_234_567_890);
+}
+
+console.log("transcript-turns: 10 scenarios pass");

@@ -75,17 +75,26 @@ function liveVoiceList(): SpeechSynthesisVoice[] {
  * bare language), but from the warmed-up cache so the pick is
  * instant instead of racing the async voice load. Returns null
  * when no voice matches (caller uses the browser default).
+ *
+ * Dec 4: within each match group prefer a natural-sounding voice
+ * ("Natural" / "Neural" / "Enhanced" / Google) — the first match
+ * in the list can be a legacy robotic voice while a natural one
+ * sits further down. iOS system voices carry no such marker, so
+ * the pick falls through to first match there, unchanged.
  */
 export function pickVoiceForLang(bcp47: string): SpeechSynthesisVoice | null {
   try {
     const prefix = (bcp47 ?? "").split("-")[0].toLowerCase();
     if (!prefix) return null;
     const voices = liveVoiceList();
-    return (
-      voices.find((v) => (v.lang ?? "").toLowerCase().startsWith(prefix + "-")) ??
-      voices.find((v) => (v.lang ?? "").toLowerCase() === prefix) ??
-      null
-    );
+    const langOf = (v: SpeechSynthesisVoice) => (v.lang ?? "").toLowerCase();
+    const natural = (list: SpeechSynthesisVoice[]) =>
+      list.find((v) => /natural|neural|enhanced|google/i.test(v.name ?? "")) ?? list[0];
+    const region = voices.filter((v) => langOf(v).startsWith(prefix + "-"));
+    if (region.length > 0) return natural(region) ?? null;
+    const bare = voices.filter((v) => langOf(v) === prefix);
+    if (bare.length > 0) return natural(bare) ?? null;
+    return null;
   } catch {
     return null;
   }

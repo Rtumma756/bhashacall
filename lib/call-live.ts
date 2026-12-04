@@ -93,6 +93,12 @@ export const PENDING_AUDIO_MAX_HOLD_MS = 12000;
  * speech is buffered by the input gate and translated next. Null
  * (default, 1:1) keeps the old wait-for-a-pause behaviour. */
 export const GROUP_MAX_QUEUE_WAIT_MS = 5000;
+/** Absolute ceiling on a queued voice-over's wait (Dec 4): past
+ * this the voice-over plays even if both sides are still talking
+ * — see maxQueueWaitAbsoluteMs. Twice the polite cap, so a normal
+ * call (pause gate opens in ~1–2 s, polite cap at 5 s) never
+ * reaches it. */
+export const VOICE_OVER_MAX_WAIT_ABSOLUTE_MS = 10000;
 /** A silence gap this long in the remote audio counts as a natural
  * pause — only then does a queued translation start speaking. */
 export const PAUSE_GATE_MS = 900;
@@ -478,6 +484,17 @@ export interface CallLiveOptions {
    * wait for a pause forever (1:1 default). Changeable mid-call
    * via setMaxQueueWaitMs(). */
   maxQueueWaitMs?: number | null;
+  /** Absolute ceiling on the queued wait (Dec 4): a voice-over
+   * that has waited this long plays even if BOTH sides are still
+   * talking. The polite cap above still requires my side to be
+   * quiet in 1:1 — and in a two-phones-in-one-room test the local
+   * mic hears the other phone's speaker, so "my side quiet"
+   * never happens and the polite cap never fires (Dec 4 call:
+   * voice-overs waited 53–185 s). A late translation is worthless;
+   * a voice-over that briefly overlaps speech is not. Null =
+   * no ceiling. Changeable mid-call via
+   * setMaxQueueWaitAbsoluteMs(). */
+  maxQueueWaitAbsoluteMs?: number | null;
   /** When the max-wait fires, still require MY side to be quiet
    * before playing (see the field). 1:1 spoken modes set this;
    * group calls leave it false (the old bypass). Changeable
@@ -642,6 +659,9 @@ export class CallLiveSession {
    * before it plays anyway (GROUP_MAX_QUEUE_WAIT_MS in group
    * Translated calls; null = wait forever, 1:1 default). */
   private maxQueueWaitMs: number | null = null;
+  /** Absolute ceiling on the queued wait (Dec 4) — see the
+   * option above. Null = no ceiling. */
+  private maxQueueWaitAbsoluteMs: number | null = null;
   /** When the max-wait fires, the voice-over still waits for MY
    * side to be quiet (Dec 3: in a 1:1 call the voice-over speaks
    * in MY ear, so playing it while I am talking talks over me —
@@ -705,6 +725,7 @@ export class CallLiveSession {
     this.remoteInputAllowed = opts.remoteInputAllowed ?? true;
     this.queuedTurnsMax = opts.queuedTurnsMax ?? QUEUED_TURNS_MAX;
     this.maxQueueWaitMs = opts.maxQueueWaitMs ?? null;
+    this.maxQueueWaitAbsoluteMs = opts.maxQueueWaitAbsoluteMs ?? null;
     this.maxQueueWaitNeedsLocalQuiet = opts.maxQueueWaitNeedsLocalQuiet ?? false;
     // The session always answers in AUDIO (see
     // RESPONSE_MODALITY): Text only suppresses the voice-over
@@ -729,6 +750,14 @@ export class CallLiveSession {
     this.debug();
   }
 
+  /** Absolute ceiling on the queued wait (Dec 4): a voice-over
+   * that has waited this long plays even if both sides are still
+   * talking. Changeable mid-call alongside setMaxQueueWaitMs. */
+  setMaxQueueWaitAbsoluteMs(ms: number | null) {
+    this.maxQueueWaitAbsoluteMs = ms;
+    this.debug();
+  }
+
   /** Whether the max-wait still requires MY side to be quiet
    * before playing (1:1 spoken modes: the voice-over speaks in
    * my ear). Changeable mid-call alongside setMaxQueueWaitMs. */
@@ -748,6 +777,7 @@ export class CallLiveSession {
       playedTurns: this.playedTurnCount,
       queuedTurnsMax: this.queuedTurnsMax,
       maxQueueWaitMs: this.maxQueueWaitMs,
+      maxQueueWaitAbsoluteMs: this.maxQueueWaitAbsoluteMs,
       maxQueueWaitNeedsLocalQuiet: this.maxQueueWaitNeedsLocalQuiet,
       queueWaitMs: this.queueSince > 0 ? Date.now() - this.queueSince : 0,
       hasResumptionHandle: this.resumptionHandle !== null,
@@ -1848,7 +1878,20 @@ export class CallLiveSession {
         // hatch for a peer who never pauses — it must not talk
         // over ME. Group keeps the old full bypass.
         (!this.maxQueueWaitNeedsLocalQuiet || !this.isLocalSpeaking());
-      if (this.isPaused() || waitedLong) this.playQueuedSpeech();
+      // Dec 4 absolute ceiling: the polite cap above still needs
+      // MY side quiet in 1:1, and in a two-phones-in-one-room test
+      // the local mic hears the other phone's speaker, so "my side
+      // quiet" never happens and the polite cap never fires (Dec 4
+      // call: voice-overs waited 53–185 s). Past the ceiling the
+      // voice-over plays anyway — a late translation is worthless,
+      // a brief overlap is not. In a normal call the pause gate
+      // opens in ~1–2 s, so the ceiling only fires when nothing
+      // is ever quiet.
+      const waitedAbsolute =
+        this.maxQueueWaitAbsoluteMs !== null &&
+        this.queueSince > 0 &&
+        Date.now() - this.queueSince >= this.maxQueueWaitAbsoluteMs;
+      if (this.isPaused() || waitedLong || waitedAbsolute) this.playQueuedSpeech();
     }, PAUSE_CHECK_MS);
   }
 

@@ -34,9 +34,13 @@ execFileSync(
 
 // Mock speechSynthesis: voices load ASYNC (like iOS — the first
 // getVoices() call returns [], the list arrives on voiceschanged).
+// The en-US list puts a legacy voice FIRST and a natural one
+// second (Dec 4: the pick must prefer the natural voice, not the
+// first match).
 const voices = [
   { lang: "te-IN", name: "Telugu" },
   { lang: "en-US", name: "English US" },
+  { lang: "en-US", name: "Microsoft Aria Online (Natural) - English (United States)" },
   { lang: "hi-IN", name: "Hindi" },
 ];
 let getVoicesCalls = 0;
@@ -77,6 +81,10 @@ const ms = Date.now() - start;
 assert.equal(te?.lang, "te-IN");
 assert.equal(en?.lang, "en-US");
 assert.equal(hi?.lang, "hi-IN");
+// Dec 4: within a language the pick prefers a natural voice over
+// the first (legacy) match — the translated voice-over must not
+// sound robotic when a natural voice is on the phone.
+assert.equal(en?.name, "Microsoft Aria Online (Natural) - English (United States)");
 assert.ok(ms < 50, `pick took ${ms}ms, expected < 50ms`);
 // …and it does NOT re-call getVoices() (no re-race of the load).
 assert.equal(getVoicesCalls, callsBeforePick);

@@ -153,10 +153,30 @@ speech (the VM has none):
     as context, translates whole sentences (never a fragment or
     a guess), never repeats the original words back, and the
     Groq turn cap is 15 s.
+1d. No repeats + wait pill (Dec 4) — a late duplicate final is
+    dropped in the live page (the turn it would have mis-paired
+    onto stays empty); while a heard-final turn has no
+    translation the pill reads "Translating — please wait…",
+    and it leaves the wait state once every turn is translated.
+1e. Lag rescue, exactly once (Dec 4) — the shared rescue path
+    (same as the watchdog and the catch-up) translates a stalled
+    heard-final turn through /api/groq-translate (intercepted —
+    no key in dev) with from:"auto" + context, and a second
+    rescue fires no second fetch (first-wins claim).
+1f. Dec 4 mechanisms in source — the lag watchdog (6 s), the
+    voice-over absolute ceiling (10 s), the mic mute during
+    voice-over (Live / Groq / synth sources), the duplicate-final
+    drop, the wait pill, and the pause-tolerant instruction.
 
 Unit tests (node, no browser): `tests/unit/transcript-turns.test.mjs`
-(6 FIFO-pairing scenarios) and `tests/unit/diag-pairing.test.mjs`
-(the same rule at the diagnostics level).
+(10 scenarios: 6 FIFO-pairing + Dec 4 no-repeats — a late
+duplicate final is dropped, a genuine repeat is kept, interim ->
+final refine still works, heardFinalAt is stamped),
+`tests/unit/diag-pairing.test.mjs` (the same rule at the
+diagnostics level), and `tests/unit/voice-warmup.test.mjs`
+(instant pick from cache + Dec 4 natural-voice preference). Run
+the voice one with `npm run test:unit`; the others directly with
+`node tests/unit/<name>.test.mjs`.
 
 ## Cost per run
 

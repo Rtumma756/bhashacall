@@ -40,6 +40,11 @@ export interface TranscriptTurn {
   /** Heard-final: this turn's original is complete. A later
    * heard-final starts a new turn instead of overwriting this one. */
   heardFinal?: boolean;
+  /** When the heard side finalised (ms epoch). The lag watchdog
+   * (Dec 4) measures staleness from here, not from turn creation
+   * — a long sentence must not be rescued while it is still
+   * being spoken. */
+  heardFinalAt?: number;
   at: number;
 }
 
@@ -50,13 +55,33 @@ export interface TranscriptTurnPatch {
   translatedFinal?: boolean;
 }
 
+/** Normalise text for duplicate comparison: case, spacing and
+ * surrounding whitespace must not hide the same translation
+ * arriving twice. */
+function normText(s: string): string {
+  return s.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/** Delivered finals, shared by every engine (the page passes its
+ * map in): normalised translated text -> the heard text it was
+ * delivered for, and when. A final arriving for DIFFERENT heard
+ * text with the same translation is a late re-delivery of an
+ * already-closed turn, not a new translation. */
+export type DeliveredFinals = Map<string, { heard: string; at: number }>;
+/** A delivered final stops counting as a duplicate after this
+ * long — the same sentence said again much later is a genuine
+ * repeat, not a re-delivery. */
+export const DELIVERED_FINAL_TTL_MS = 120_000;
+
 export function applyTranscriptTurnPatch(
   turns: TranscriptTurn[],
   peerId: string,
   fromLang: Lang | null,
   patch: TranscriptTurnPatch,
   makeId: () => string,
-): { turns: TranscriptTurn[]; patched: TranscriptTurn } {
+  delivered?: DeliveredFinals,
+  nowMs?: number,
+): { turns: TranscriptTurn[]; patched: TranscriptTurn; dropped?: boolean } {
   const next = turns.map((t) => ({ ...t }));
   const openIndices = (): number[] => {
     const idx: number[] = [];
@@ -78,6 +103,7 @@ export function applyTranscriptTurnPatch(
     next.push(t);
     return t;
   };
+  const now = nowMs ?? Date.now();
   let patched: TranscriptTurn | null = null;
   if (patch.heard !== undefined) {
     // Latest open turn still waiting for its heard-final; a
@@ -92,7 +118,10 @@ export function applyTranscriptTurnPatch(
     }
     const target = idx < 0 ? newTurn() : next[idx];
     target.heard = patch.heard;
-    if (patch.heardFinal === true) target.heardFinal = true;
+    if (patch.heardFinal === true) {
+      target.heardFinal = true;
+      target.heardFinalAt = now;
+    }
     patched = target;
   }
   if (patch.translated !== undefined) {
@@ -108,8 +137,35 @@ export function applyTranscriptTurnPatch(
     }
     if (idx < 0 && open.length > 0) idx = open[open.length - 1];
     const target = idx < 0 ? newTurn() : next[idx];
+    // No repeats (Dec 4): a translated-FINAL whose text was
+    // already delivered for DIFFERENT heard text is a late
+    // re-delivery of an already-closed turn — the rescue (Groq)
+    // closed it and Live's slow final is arriving after. It must
+    // NOT attach to the next open turn (that is the Dec 4 log's
+    // "Say something." x2 / mispaired turns). Drop it; the turn
+    // it belongs to already shows the translation. A genuine
+    // repeat of the same sentence has the SAME heard text, so it
+    // is kept. A final for a turn whose interim is already on
+    // screen refines that turn, as before.
+    if (patch.translatedFinal === true && delivered) {
+      const norm = normText(patch.translated);
+      const prior = norm ? delivered.get(norm) : undefined;
+      if (prior && prior.heard !== normText(target.heard) && now - prior.at < DELIVERED_FINAL_TTL_MS) {
+        return { turns: next, patched: target, dropped: true };
+      }
+    }
     target.translated = patch.translated;
-    if (patch.translatedFinal === true) target.final = true;
+    if (patch.translatedFinal === true) {
+      target.final = true;
+      if (delivered && patch.translated.trim()) {
+        // Prune stale entries so the map never grows, then
+        // record this final for the duplicate check above.
+        for (const [k, v] of delivered) {
+          if (now - v.at >= DELIVERED_FINAL_TTL_MS) delivered.delete(k);
+        }
+        delivered.set(normText(patch.translated), { heard: normText(target.heard), at: now });
+      }
+    }
     patched = target;
   }
   if (!patched) {

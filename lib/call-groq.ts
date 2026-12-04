@@ -52,6 +52,10 @@ export interface GroqSessionCallbacks {
   onStateChange(state: GroqState): void;
   onInterrupted?(): void;
   onTurnPlayed?(text: string): void;
+  /** A voice-over started / finished playing on this phone
+   * (Dec 4): the page mutes the local mic while it plays, so the
+   * app's own TTS is never picked up and translated again. */
+  onVoiceOverPlaying?(playing: boolean): void;
   onDiagEvent?(kind: DiagEngineEventKind, detail: string): void;
 }
 
@@ -472,12 +476,26 @@ export class CallGroqSession {
   // -- voice-over ---------------------------------------------------
 
   private async voiceOver(text: string): Promise<void> {
-    if (this.targetLang === "en") {
-      await this.voiceOverOrpheus(text);
-    } else {
-      // Groq's TTS is English/Arabic only — Telugu, Hindi and
-      // Gujarati voice-over uses the phone's own voices.
-      speakWithSpeechSynthesis(text, this.targetLang);
+    // Dec 4: the page mutes the mic while a voice-over plays —
+    // the signal brackets the actual audio. Orpheus awaits its
+    // buffer end. The speechSynthesis path stays non-blocking
+    // (the next turn's text must not wait behind the utterance):
+    // its promise resolves when the utterance actually ends, and
+    // that is what fires the end signal.
+    this.callbacks.onVoiceOverPlaying?.(true);
+    try {
+      if (this.targetLang === "en") {
+        await this.voiceOverOrpheus(text);
+      } else {
+        // Groq's TTS is English/Arabic only — Telugu, Hindi and
+        // Gujarati voice-over uses the phone's own voices.
+        speakWithSpeechSynthesis(text, this.targetLang).then(
+          () => this.callbacks.onVoiceOverPlaying?.(false),
+          () => this.callbacks.onVoiceOverPlaying?.(false),
+        );
+      }
+    } finally {
+      if (this.targetLang === "en") this.callbacks.onVoiceOverPlaying?.(false);
     }
   }
 
