@@ -119,6 +119,38 @@ project tests production, where the Groq + Gemini keys live.
 7. TTS is clean — Orpheus WAV, no clipping (peak ≤ −0.5 dBFS),
    clearly audible (RMS > −35 dBFS). Dec 3 review: peak −1.3,
    RMS −16.
+8. Code-mixed auto-detect (Dec 3 fix) — five realistic te/hi/en
+   mixed turns (incl. Hindi in Telugu script, the exact Dec 3
+   log lines) sent with from:"auto": each must actually translate
+   (never echo, never empty), keep every digit, carry at least
+   one meaning keyword, and come back in the target script.
+9. Context (Dec 3 fix) — a fragment sent with the last turns as
+   context must resolve against that context ("give that to me",
+   "it got cancelled") and must never repeat the context lines
+   as the translation.
+
+### Translation — local (`tests/translation-local.spec.ts`, local)
+
+Dec 3 fix — proves the two live-call regressions without real
+speech (the VM has none):
+
+1a. FIFO pairing — a lagged translation attaches to the turn it
+    belongs to, not the next one (injectTurn drives the page's
+    own updateTranscriptTurn through a lagged heard/translated
+    sequence); the live caption mirrors the patched turn.
+1b. Engine routing — Text only starts Groq first, the spoken
+    modes start Live first, and switching back to Text only
+    starts Groq again (the mode-switch restart loop must not
+    skip a Groq-primary peer).
+1c. Source assertions — every path detects the spoken language
+    ("auto", never the declared one), carries the last two turns
+    as context, translates whole sentences (never a fragment or
+    a guess), never repeats the original words back, and the
+    Groq turn cap is 15 s.
+
+Unit tests (node, no browser): `tests/unit/transcript-turns.test.mjs`
+(6 FIFO-pairing scenarios) and `tests/unit/diag-pairing.test.mjs`
+(the same rule at the diagnostics level).
 
 ## Cost per run
 

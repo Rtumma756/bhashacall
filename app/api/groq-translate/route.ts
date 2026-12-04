@@ -14,14 +14,20 @@ import {
  * POST /api/groq-translate — Groq fallback translation (Dec 3, 2026).
  * gpt-oss-120b over the Whisper transcript.
  *
- * Body (JSON): { text, from, to } — from/to are one of
- * hi/te/gu/en. Returns { translated }.
+ * Body (JSON): { text, from, to, context? } — from/to are one of
+ * hi/te/gu/en, or from is "auto" (detect the spoken language —
+ * the peer may speak a different language than declared, and may
+ * mix languages mid-sentence). context is an optional array of
+ * recent turn summaries ("heard => translated") so a fragment
+ * translates with the sentence and conversation behind it, not in
+ * isolation. Returns { translated }.
  *
  * The prompt is meaning-first (the same bar as the Live
  * instruction): preserve the meaning and essence, not
  * word-for-word; keep the speaker's tone and intent; output
- * ONLY the translation. A fragment is translated as a fragment;
- * non-speech input returns an empty string.
+ * ONLY the translation. A fragment is translated as a fragment
+ * unless the context resolves it; non-speech input returns an
+ * empty string.
  *
  * No key -> 503 { error: "not_configured" }. Groq 429 -> 429
  * { error: "rate_limited" }. Any other upstream failure -> 502.
@@ -51,12 +57,35 @@ export async function POST(req: Request): Promise<NextResponse> {
   if (typeof text !== "string" || !text.trim() || text.length > 2000) {
     return NextResponse.json({ error: "bad_request", reason: "text_required" }, { status: 400 });
   }
-  if (typeof from !== "string" || !GROQ_LANGS.has(from) || typeof to !== "string" || !GROQ_LANGS.has(to)) {
+  if (
+    typeof from !== "string" ||
+    (from !== "auto" && !GROQ_LANGS.has(from)) ||
+    typeof to !== "string" ||
+    !GROQ_LANGS.has(to)
+  ) {
     return NextResponse.json({ error: "bad_request", reason: "lang_required" }, { status: 400 });
   }
+  // Optional conversation context: recent turns ("heard =>
+  // translated") so a fragment translates with the sentence and
+  // conversation behind it. Bounded — a caller sending the whole
+  // call history would blow the token budget.
+  const context =
+    body && typeof body === "object" && "context" in body
+      ? (body as { context?: unknown }).context
+      : undefined;
+  const contextLines = Array.isArray(context)
+    ? context
+        .filter((c): c is string => typeof c === "string" && !!c.trim())
+        .slice(-4)
+        .map((c) => c.trim().slice(0, 200))
+    : [];
+  const contextBlock =
+    contextLines.length > 0
+      ? `\nConversation so far (for context only — translate ONLY the new input below, never repeat these lines):\n${contextLines.join("\n")}`
+      : "";
   if (from === to) return NextResponse.json({ translated: text });
 
-  const fromName = GROQ_LANG_NAME[from];
+  const fromName = from === "auto" ? "whatever language was spoken (it may mix languages)" : GROQ_LANG_NAME[from];
   const toName = GROQ_LANG_NAME[to];
   let upstream: Response;
   try {
@@ -73,7 +102,7 @@ export async function POST(req: Request): Promise<NextResponse> {
         messages: [
           {
             role: "system",
-            content: `You translate spoken ${fromName} into ${toName} for a live phone call. Preserve the meaning and essence of what the speaker is saying — not word-for-word. Keep the speaker's tone and intent. Output ONLY the translation: no explanation, no quotes, no preamble. If the input is a fragment, translate the fragment. If the input is not speech (noise, a filler sound), output an empty string.`,
+            content: `You translate spoken ${fromName} into ${toName} for a live phone call. Preserve the meaning and essence of what the speaker is saying — not word-for-word. Keep the speaker's tone and intent. Translate the whole sentence with its meaning — if the input is a fragment, use the conversation context to resolve what it refers to instead of guessing from the fragment alone. Output ONLY the translation: no explanation, no quotes, no preamble. If the input is not speech (noise, a filler sound), output an empty string.${contextBlock}`,
           },
           { role: "user", content: text },
         ],

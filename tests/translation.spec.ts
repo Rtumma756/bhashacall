@@ -265,3 +265,107 @@ test("7. TTS is clean — Orpheus WAV, no clipping, not silent", async () => {
   expect(peakDb).toBeLessThanOrEqual(-0.5);
   expect(rmsDb).toBeGreaterThan(-35);
 });
+test("8. code-mixed speech auto-detects — any language in, the listener's language out", async () => {
+  // Dec 3 live call (room e6e826-mx87355n-ol7y): translation
+  // lagged on exactly this speech — Telugu, Hindi, and
+  // code-mixed turns, including Hindi spoken in Telugu script.
+  // The route must detect what was ACTUALLY spoken (from:"auto")
+  // and translate it into the listener's chosen language —
+  // never echo the original, never return an empty string.
+  const probes: Array<{ text: string; to: string; keywords: string[] }> = [
+    {
+      // Telugu + English mix.
+      text: "నాకు కావాలి అది, please send it by tomorrow evening",
+      to: "en",
+      keywords: ["tomorrow", "evening", "send"],
+    },
+    {
+      // Hindi spoken in Telugu script, with English words — the
+      // exact Dec 3 log line. ("What caption option is there,
+      // in which the 'show what they said' option is there?")
+      text: "క్యా ప్షన్ ఆప్షన్ హే, జిస్మే షో వాట్ దే సెడ్ ఆప్షన్ హే",
+      to: "en",
+      keywords: ["option", "caption", "show"],
+    },
+    {
+      // The Dec 3 mixed turn: "If I speak in Telugu, will you
+      // get it in English? If I speak in Hindi, will it come
+      // directly in Hindi?"
+      text: "ఉ నేను తెలుగులో మాట్లాడితే నీకు ఇంగ్లీష్ లో వస్తుందా? హిందీలో మాట్లాడితే హిందీ డైరెక్ట్ గా వస్తుందా?",
+      to: "en",
+      keywords: ["telugu", "english", "hindi"],
+    },
+    {
+      // Hindi + numbers: digits must survive intact.
+      text: "मुझे 2500 रुपये कल सुबह 10 बजे तक चाहिए",
+      to: "en",
+      keywords: ["2500", "rupees", "10"],
+    },
+    {
+      // Telugu + numbers + an English word.
+      text: "రేపు ఉదయం 9 గంటలకు meeting ఉంది, 15 నిమిషాలు late అవుతాను",
+      to: "en",
+      keywords: ["9", "15", "meeting", "late"],
+    },
+  ];
+  for (const probe of probes) {
+    const { translated, ms } = await groqTranslate({ from: "auto", to: probe.to, text: probe.text });
+    // It must actually translate — never echo the original (the
+    // Dec 3 "Hindi to Hindi"), never come back empty.
+    expect(translated.trim().length).toBeGreaterThan(0);
+    expect(translated.trim()).not.toBe(probe.text.trim());
+    // Numbers survive intact (the Text-only floor).
+    expect(digitGroups(translated)).toEqual(digitGroups(probe.text));
+    // The meaning lands: at least one expected keyword, and the
+    // output is in the target script (no source-script residue).
+    const lower = translated.toLowerCase();
+    expect(probe.keywords.some((k) => lower.includes(k.toLowerCase()))).toBe(true);
+    expect(translated).not.toMatch(/[\u0900-\u097F\u0C00-\u0C7F\u0A80-\u0AFF]/);
+    // Near-instant per turn (the bar is < 3 s p50 on the probe
+    // set; a single auto-detect turn must not take > 10 s).
+    expect(ms).toBeLessThan(10_000);
+  }
+});
+
+test("9. a fragment translates with the conversation behind it, not in isolation", async () => {
+  // Dec 3: "take the context and sentence along with the
+  // meaning". A fragment like "give that to me" only resolves
+  // against the turn before it — the route takes the last two
+  // turns as context and must use them instead of guessing, and
+  // must never repeat the context lines as the translation.
+  const res = await fetch(`${BASE}/api/groq-translate`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      text: "అది నాకు ఇవ్వండి",
+      from: "auto",
+      to: "en",
+      context: ["నాకు 2500 రూపాయలు కావాలి => I need 2500 rupees"],
+    }),
+  });
+  expect(res.ok).toBe(true);
+  const translated = ((await res.json()) as { translated: string }).translated;
+  const lower = translated.toLowerCase();
+  // "Give that/it to me" — the referent comes from the context.
+  expect(lower).toContain("give");
+  expect(lower.includes("that") || lower.includes("it")).toBe(true);
+  // The context itself is never the translation.
+  expect(lower).not.toContain("2500");
+  expect(lower).not.toContain("rupees");
+
+  // Second fragment: "it got cancelled" against a meeting.
+  const res2 = await fetch(`${BASE}/api/groq-translate`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      text: "అది cancel అయింది",
+      from: "auto",
+      to: "en",
+      context: ["నేను రేపు ఉదయం 9 గంటలకు meeting కి వెళ్తున్నాను => I am going to the meeting tomorrow morning at 9"],
+    }),
+  });
+  expect(res2.ok).toBe(true);
+  const translated2 = ((await res2.json()) as { translated: string }).translated;
+  expect(translated2.toLowerCase()).toContain("cancel");
+});
+

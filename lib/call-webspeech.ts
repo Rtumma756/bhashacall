@@ -374,7 +374,10 @@ export class CallWebSpeechSession {
       const res = await this.fetchFn("/api/groq-translate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, from: this.myLang, to: target }),
+        // "auto" (Dec 3): the speaker may slip into another
+        // language mid-sentence — the route detects what was
+        // actually said instead of trusting the declared language.
+        body: JSON.stringify({ text, from: "auto", to: target }),
       });
       if (res.ok) {
         const data = (await res.json()) as { translated?: unknown };

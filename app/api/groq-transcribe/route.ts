@@ -15,8 +15,19 @@ import {
  *
  * Body (multipart/form-data): file (audio blob: webm/opus from
  * Chrome, mp4 from iOS Safari — Whisper accepts both), language
- * (one of hi/te/gu/en — the peer's language, a hint, not a lock).
- * Returns { text } — "" when the turn held no speech.
+ * (one of hi/te/gu/en — the peer's declared language — or "auto").
+ * Returns { text, detectedLanguage? } — "" when the turn held no
+ * speech.
+ *
+ * "auto" (Dec 3 translation fix): the language is NOT pinned.
+ * The old client pinned the peer's DECLARED language, so when the
+ * peer spoke a different language than declared — the user's
+ * exact test ("if I speak Hindi, will it translate?") — Whisper
+ * transcribed it in the wrong language and the turn came back
+ * empty or garbage. With "auto" the `language` field is omitted
+ * and Whisper detects the spoken language itself (verbose_json,
+ * which also reports it back as detectedLanguage). A pinned
+ * language is still accepted for callers that know it.
  *
  * No key -> 503 { error: "not_configured" } (the client chain
  * advances to the Web Speech fallback). Groq 429 -> 429
@@ -45,15 +56,19 @@ export async function POST(req: Request): Promise<NextResponse> {
   if (!(file instanceof Blob) || file.size === 0) {
     return NextResponse.json({ error: "bad_request", reason: "file_required" }, { status: 400 });
   }
-  if (typeof language !== "string" || !GROQ_LANGS.has(language)) {
+  if (typeof language !== "string" || (language !== "auto" && !GROQ_LANGS.has(language))) {
     return NextResponse.json({ error: "bad_request", reason: "language_required" }, { status: 400 });
   }
+  const autoDetect = language === "auto";
 
   const upstreamForm = new FormData();
   upstreamForm.append("file", file, "turn.webm");
   upstreamForm.append("model", GROQ_WHISPER_MODEL);
-  upstreamForm.append("language", language);
-  upstreamForm.append("response_format", "json");
+  if (!autoDetect) upstreamForm.append("language", language);
+  // Auto-detect needs verbose_json: plain "json" never reports the
+  // detected language, and the translate step needs to know what
+  // was actually spoken (it must not assume the declared language).
+  upstreamForm.append("response_format", autoDetect ? "verbose_json" : "json");
   upstreamForm.append("temperature", "0");
 
   let upstream: Response;
@@ -80,7 +95,14 @@ export async function POST(req: Request): Promise<NextResponse> {
     data && typeof data === "object" && "text" in data
       ? (data as { text?: unknown }).text
       : undefined;
-  return NextResponse.json({ text: typeof text === "string" ? text : "" });
+  const detected =
+    autoDetect && data && typeof data === "object" && "language" in data
+      ? (data as { language?: unknown }).language
+      : undefined;
+  return NextResponse.json({
+    text: typeof text === "string" ? text : "",
+    ...(typeof detected === "string" && detected ? { detectedLanguage: detected } : {}),
+  });
 }
 
 export async function GET(): Promise<NextResponse> {

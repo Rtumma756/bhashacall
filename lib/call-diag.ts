@@ -461,12 +461,20 @@ export class CallDiag {
       // translated-final): the regression signal for the Dec 2
       // host-slowness fix — if this array's p50/p95 climbs, the
       // pipeline is falling behind the conversation again.
+      // Dec 3: the realtime turn post below must carry THIS
+      // paired heard text — the old code read the LATEST heard
+      // line for the peer, which under lag is the NEXT turn's
+      // original, so every lagged turn was logged (and triaged)
+      // as the wrong pair (live call e6e826: "Mom." logged
+      // against "Tell me").
       const idx = this.pendingHeard.findIndex((p) => p.peer === peer);
+      let pairedHeard: string | null = null;
       if (idx >= 0) {
         const latencyMs = this.at() - this.pendingHeard[idx].at;
         if (latencyMs >= 0 && latencyMs < 600_000) {
           this.log.summary.translationLatenciesMs.push(Math.round(latencyMs));
         }
+        pairedHeard = this.pendingHeard[idx].text;
         this.pendingHeard.splice(idx, 1);
       } else this.pendingHeard.shift();
       this.addLine("translated", clean, peer);
@@ -479,8 +487,11 @@ export class CallDiag {
         seq: ++this.seq,
         at: this.startedAtWall + this.at(),
         peer: peer ?? null,
-        heard: this.log.lines.filter((l) => l.kind === "heard" && l.peer === peer).slice(-1)[0]?.text
-          ?? this.log.lines.filter((l) => l.kind === "heard").slice(-1)[0]?.text ?? null,
+        heard:
+          pairedHeard ??
+          this.log.lines.filter((l) => l.kind === "heard" && l.peer === peer).slice(-1)[0]?.text ??
+          this.log.lines.filter((l) => l.kind === "heard").slice(-1)[0]?.text ??
+          null,
         translated: clean,
         turnsHeard: this.log.summary.turnsHeard,
         turnsTranslated: this.log.summary.turnsTranslated,

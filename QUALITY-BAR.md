@@ -88,6 +88,43 @@ Last updated: Dec 3, 2026.
    voice applies fast, no lag.
 7. **TTS is clean** — Dec 3 review: peak −1.3 dBFS, RMS −16 dB, nothing
    hallucinated.
+8. **Any language in, the listener's language out** — the speaker may
+   speak any language, or mix languages mid-sentence, whatever
+   language they picked; the translation always goes into the OTHER
+   person's chosen language. The spoken language is auto-detected
+   per turn (Groq Whisper + gpt-oss, Live follows the speaker) —
+   never pinned to the declared language. (Dec 3 live call:
+   translation lagged on Telugu / Hindi / code-mixed speech,
+   including Hindi spoken in Telugu script; the pinned declared
+   language made Whisper transcribe garbage and the turn come
+   back empty.)
+9. **Whole sentences, with context** — a turn translates as a complete
+   sentence, as soon as its meaning is clear — never a fragment or
+   a guess; the last two turns travel as context so a fragment
+   resolves against the conversation instead of being guessed
+   from the fragment alone. (Dec 3, his words: "take the context
+   and sentence along with the meaning", "not jumbled", "understand
+   the nuances". A 15 s turn cap replaces the old 10 s — a long
+   sentence was cut mid-thought.)
+10. **Lagged turns pair with their own original** — a translation
+    that arrives late attaches to the turn it belongs to (FIFO per
+    peer), never to the turn that happened after it; the live
+    caption mirrors the turn the patch touched. (Dec 3 live call:
+    40 of 44 turns lagged; the old latest-open-turn rule paired
+    every lagged turn with the NEXT turn's original — the "jumbled"
+    feed. The fix is in lib/transcript-turns.ts, proven by the
+    unit tests + the local suite's injectTurn probe.)
+11. **Text only runs the Groq TEXT pipeline first** — Live speaks its
+    translation in real time (AUDIO is its only modality) and the
+    text only finalises when the speech ends: p50 13 s, p95 32 s
+    in the Dec 3 call, 40 of 44 turns lagged, even though the
+    session never failed. Text can never be instant through a
+    voice that speaks in real time, and the audio is thrown away
+    in Text only anyway. So Text only translates whole sentences
+    via Groq (Whisper + gpt-oss, ~1 s) and falls back to Web
+    Speech — never to Live-as-text. The spoken modes (Translated
+    / Moderated) keep Live primary, Groq as the fallback. The
+    suite (local 1b) proves which engine starts first per mode.
 
 ## Process rule (user, Dec 3)
 

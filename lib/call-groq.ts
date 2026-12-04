@@ -72,8 +72,11 @@ export interface CallGroqSessionOpts {
 export const GROQ_SILENCE_MS = 500;
 /** Minimum audio in a turn — shorter blips are noise, not speech. */
 export const GROQ_MIN_TURN_MS = 1000;
-/** A turn is forced out at 10 s even if the speaker never pauses. */
-export const GROQ_MAX_TURN_MS = 10000;
+/** A turn is forced out at 15 s even if the speaker never pauses
+ * (was 10 s — a long sentence was cut mid-thought, and the
+ * fragment then translated without its ending; the silence close
+ * is the normal path, the cap is only the exception). */
+export const GROQ_MAX_TURN_MS = 15000;
 /** RMS below this is silence (same threshold as the page's remote
  * meter). */
 export const GROQ_SILENCE_RMS = 0.02;
@@ -149,6 +152,13 @@ export class CallGroqSession {
   private processChain: Promise<void> = Promise.resolve();
   private processedTurns = 0;
   private consecutiveTurnFailures = 0;
+  /** Last completed turns ("heard => translated") — sent with
+   * each translate call so a fragment translates with the
+   * sentence and conversation behind it, not in isolation
+   * (Dec 3: "take the context and sentence along with the
+   * meaning"). Kept to 2 turns, truncated, so the prompt stays
+   * small. */
+  private recentContext: string[] = [];
 
   constructor(opts: CallGroqSessionOpts) {
     this.inputStream = opts.inputStream;
@@ -380,6 +390,8 @@ export class CallGroqSession {
     if (this.ended || this.failed) return;
     this.processedTurns++;
     this.callbacks.onTranslatedText(translated, true);
+    this.recentContext.push(`${heard.trim().slice(0, 120)} => ${translated.trim().slice(0, 120)}`);
+    while (this.recentContext.length > 2) this.recentContext.shift();
     if (this.speakTranslation) {
       await this.voiceOver(translated);
       if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(translated);
@@ -391,7 +403,12 @@ export class CallGroqSession {
     try {
       const form = new FormData();
       form.append("file", audio, "turn.webm");
-      form.append("language", this.sourceLang);
+      // "auto" (Dec 3): never pin the peer's DECLARED language —
+      // the peer may speak a different language than declared, and
+      // Whisper's `language` is a lock, not a hint: a pinned wrong
+      // language transcribes garbage and the turn comes back empty.
+      // Whisper detects the spoken language itself.
+      form.append("language", "auto");
       const res = await this.fetchFn("/api/groq-transcribe", { method: "POST", body: form });
       if (!res.ok) {
         return this.handleTurnHttpError(res.status, "transcribe");
@@ -408,7 +425,11 @@ export class CallGroqSession {
       const res = await this.fetchFn("/api/groq-translate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, from: this.sourceLang, to: this.targetLang }),
+        // "auto" (Dec 3): the transcript may be in any language
+        // (or mixed) — the route detects it instead of trusting
+        // the peer's declared language. Context is the last two
+        // turns, so a fragment resolves against the conversation.
+        body: JSON.stringify({ text, from: "auto", to: this.targetLang, context: this.recentContext }),
       });
       if (!res.ok) {
         return this.handleTurnHttpError(res.status, "translate");

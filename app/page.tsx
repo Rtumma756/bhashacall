@@ -9,6 +9,11 @@ import {
   type WebSpeechFailureKind,
 } from "@/lib/call-webspeech";
 import { CallDiag } from "@/lib/call-diag";
+import {
+  applyTranscriptTurnPatch,
+  type TranscriptTurn,
+  type TranscriptTurnPatch,
+} from "@/lib/transcript-turns";
 import { warmUpVoices, pickVoiceForLang } from "@/lib/voice-warmup";
 import {
   LANGS,
@@ -245,6 +250,12 @@ function buildInstruction(fromLang: Lang, toLang: Lang, textOnly = false): strin
     // translated; nothing is dropped for being the "wrong"
     // language, and nothing is invented.
     `The person you hear speaks mainly ${LANG_NAME[fromLang]}, but they often mix in words from other languages — especially English and Hindi. Expect mixed speech. ` +
+    // Any language, any switch (Dec 3 — the bar): the speaker
+    // may switch language mid-call, or speak a different language
+    // than the one they picked. Follow THEM — translate whatever
+    // language they are speaking now, into the target. Never
+    // assume the picked language is the spoken one.
+    `If the speaker switches to another language mid-call, follow them — translate whatever language they are speaking now into ${LANG_NAME[toLang]}. ` +
     `Translate EVERYTHING you hear — every word, whatever language it was spoken in — into ${LANG_NAME[toLang]}. ` +
     // Meaning, not words (Dec 2, 2026 — quality bar): the
     // translation must carry the sense, intent and tone of what
@@ -252,24 +263,33 @@ function buildInstruction(fromLang: Lang, toLang: Lang, textOnly = false): strin
     // word-for-word rendering that loses the meaning is a wrong
     // translation, even if every word is accounted for.
     `Translate the meaning, not just the words — say it the way a native ${LANG_NAME[toLang]} speaker would, keeping the sense, intent and tone; prefer a natural sentence over a word-for-word rendering. ` +
-    // Text only (Dec 2, 2026): the receiver reads the
-    // translation — nothing is played out loud on their phone —
-    // but the model still SPEAKS it: audio is the only response
-    // modality gemini-3.8-live supports, and the transcript of
-    // that speech is what the receiver reads (a TEXT setup is
-    // refused by the server, code 1007 — Dec 2 round 3). So:
-    // speak the translation, in short pieces as the person
-    // speaks (do not wait for the sentence to finish), and
-    // close each turn promptly when they pause. Short, fast
-    // pieces — never a long wait for a polished whole sentence.
+    // Text only (Dec 2, 2026; wording corrected Dec 3): the
+    // receiver reads the translation — nothing is played out loud
+    // on their phone — but the model still SPEAKS it: audio is
+    // the only response modality gemini-3.8-live supports, and
+    // the transcript of that speech is what the receiver reads
+    // (a TEXT setup is refused by the server, code 1007 — Dec 2
+    // round 3). The old wording told the model to speak "in short
+    // pieces as the person speaks — do not wait for the sentence
+    // to finish": for code-mixed speech that forces a guess
+    // before the sentence's meaning resolves, and the guess is
+    // what the user reads as "jumbled". Translate each complete
+    // sentence as soon as its meaning is clear — never a fragment
+    // or a guess — and close each turn promptly when they pause.
     (textOnly
-      ? `Speak the translation out loud — the receiver reads the transcript of your words, so keep each piece short. ` +
-        `Send the translation as soon as you have words, in short pieces as the person speaks — do not wait for the sentence to finish. ` +
+      ? `Speak the translation out loud — the receiver reads the transcript of your words. ` +
+        `Translate each complete sentence as soon as its meaning is clear — never speak a fragment or a guess; if the sentence is still unfolding, wait for it to finish, then translate the whole sentence with its meaning and context. ` +
         `Close each turn promptly when they pause. `
       : `Speak ONLY the translation, in ${LANG_NAME[toLang]}. `) +
     `Never add explanations, greetings, or commentary. ` +
-    `Never speak in ${LANG_NAME[fromLang]}. ` +
-    `Transcribe what they said exactly as you heard it, each word in the script of the language it was spoken in — Hindi words in Devanagari, Telugu words in Telugu script, English words in Latin script, Gujarati words in Gujarati script. ` +
+    // Dec 3: the old line told the model to "transcribe what they
+    // said exactly as you heard it" — in the model's mouth that
+    // reads as "repeat their words", so under pressure it echoed
+    // the original (the Dec 3 call's "Hindi to Hindi") or talked
+    // about itself instead of translating. The server already
+    // transcribes the original; the model ONLY speaks the
+    // translation, never the original words.
+    `Never repeat their original words back, and never speak in ${LANG_NAME[fromLang]}. ` +
     `If a word is unclear, leave it out — never invent a word, and never drop a word because it was spoken in another language. ` +
     `If you hear silence or unclear speech, say nothing. ` +
     `Translate sentence by sentence, as the person speaks.`
@@ -542,6 +562,11 @@ export default function Home() {
   // translatedCaption / heardCaption for the 1:1 paths + suite.
   const [transcriptTurns, setTranscriptTurns] = useState<TranscriptTurn[]>([]);
   const transcriptTurnsRef = useRef<TranscriptTurn[]>([]);
+  // Engine attempts this call, in start order ("live" | "groq" |
+  // "webspeech") — the suite reads it to prove which engine is
+  // primary per mode (Dec 3: Text only starts Groq, the spoken
+  // modes start Live). Test-only read path; capped, no UI.
+  const engineAttemptsRef = useRef<string[]>([]);
   // Rolling translation feed (user, Dec 1): a sidebar of what was
   // said earlier — the per-peer rolling transcript as a feed,
   // newest at the bottom, each line labelled with who said it.
@@ -813,20 +838,8 @@ export default function Home() {
     isMe: boolean;
     isPrimary: boolean;
   };
-  /** One turn in the rolling transcript: a peer's words + their
-   * translation, updated in place while interim, kept once final.
-   * `final` flips only when the engine marks the turn final — a
-   * later chunk for the same peer starts a NEW entry, never
-   * rewrites a finished one. */
-  type TranscriptTurn = {
-    id: string;
-    peerId: string;
-    fromLang: Lang | null;
-    heard: string;
-    translated: string;
-    final: boolean;
-    at: number;
-  };
+  // One turn in the rolling transcript — see lib/transcript-turns
+  // (the type lives there with the FIFO pairing rule).
   /** The transcript keeps the WHOLE session (Dec 2, user: the
    * feed was losing turns): every turn from call start until
    * the call ends, newest at the bottom. There used to be a
@@ -1710,6 +1723,10 @@ export default function Home() {
       translatorKinds: Object.fromEntries(
         [...peersRef.current.entries()].map(([id, r]) => [id, r.translatorKind]),
       ),
+      // Dec 3 translation fix: engine attempts this call, in
+      // start order — the suite reads it to prove Text only
+      // starts Groq first and the spoken modes start Live first.
+      engineAttempts: [...engineAttemptsRef.current],
       webSpeechActive: webSpeechActiveRef.current,
       // The floor in Moderated mode: "open" (nobody speaking),
       // "mine" (my turn), "theirs" (their turn — please wait).
@@ -1774,6 +1791,17 @@ export default function Home() {
       lastSpeakingSent: lastSpeakingSentRef.current,
       injectSpeaking: (from: string, speaking: boolean) =>
         applySpeakingMessageRef.current(from, speaking, Date.now()),
+      // Test-only (Dec 3 translation fix): drive one transcript
+      // turn through the same updateTranscriptTurn the engines
+      // use — the VM has no real speech, so a lagged heard /
+      // translated sequence cannot be produced by a real call
+      // here. The suite uses it to prove FIFO pairing (a
+      // heard-final landing while the previous translation is
+      // still open must not overwrite that turn's heard text).
+      injectTurn: (peerId: string, patch: TranscriptTurnPatch) => {
+        const fromLang = peersRef.current.get(peerId)?.lang ?? null;
+        updateTranscriptTurn(peerId, fromLang, patch);
+      },
       // Group calls (max 4, mesh): who is in the call, my id, the
       // host's id, the floor holder + take queue (Moderated), the
       // roster version, and per-peer media state (flow / stall /
@@ -3100,51 +3128,33 @@ export default function Home() {
   // list is capped (oldest drops) and mirrored into the
   // single-caption states for the 1:1 paths + suite.
   //
-  // ONLY the translated side closes a turn (translatedFinal).
-  // The heard side always precedes its translation in the same
-  // message, and the heard-final flag arrives first — closing
-  // on it split every turn in two (a heard-only turn, then a
-  // translated-only turn with no heard text), which blanked the
-  // heard caption and broke the per-peer history. A heard-final
-  // with no translation yet just means "still translating".
+  // Pairing is FIFO per peer (lib/transcript-turns, Dec 3
+  // translation fix): a heard-final landing while the previous
+  // turn's translation is still generating opens a NEW turn
+  // instead of overwriting the old turn's heard text, and a
+  // translation attaches to the OLDEST open turn still awaiting
+  // one. The old latest-open-turn rule paired every lagged turn
+  // with the next turn's original — the "jumbled" feed of the
+  // Dec 3 live call (40 of 44 turns lagged). The caption mirrors
+  // the turn THIS patch touched, not the latest turn — a lagged
+  // translation landing on an older turn used to blank the live
+  // caption with the latest turn's (still empty) text.
   const updateTranscriptTurn = useCallback(
-    (peerId: string, fromLang: Lang | null, patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean }) => {
-      const turns = [...transcriptTurnsRef.current];
-      let idx = -1;
-      for (let i = turns.length - 1; i >= 0; i--) {
-        if (turns[i].peerId === peerId) {
-          idx = i;
-          break;
-        }
-      }
-      const open = idx >= 0 && !turns[idx].final ? turns[idx] : null;
-      if (open) {
-        if (patch.heard !== undefined) open.heard = patch.heard;
-        if (patch.translated !== undefined) open.translated = patch.translated;
-        if (patch.translatedFinal === true) open.final = true;
-      } else {
-        turns.push({
-          id: `${peerId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-          peerId,
-          fromLang,
-          heard: patch.heard ?? "",
-          translated: patch.translated ?? "",
-          final: patch.translatedFinal === true,
-          at: Date.now(),
-        });
-        // No cap (Dec 2): the transcript keeps the whole
-        // session — the old 4-turn cap is gone.
-      }
+    (peerId: string, fromLang: Lang | null, patch: TranscriptTurnPatch) => {
+      const { turns, patched } = applyTranscriptTurnPatch(
+        transcriptTurnsRef.current,
+        peerId,
+        fromLang,
+        patch,
+        () => `${peerId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      );
       transcriptTurnsRef.current = turns;
       setTranscriptTurns(turns);
       // Mirror only the field this patch touched — a heard chunk
       // arriving before any translated chunk must not blank the
       // last translation on the legacy caption.
-      const latest = turns[turns.length - 1];
-      if (latest) {
-        if (patch.translated !== undefined) setTranslatedCaption(latest.translated);
-        if (patch.heard !== undefined) setHeardCaption(latest.heard);
-      }
+      if (patch.translated !== undefined) setTranslatedCaption(patched.translated);
+      if (patch.heard !== undefined) setHeardCaption(patched.heard);
     },
     [],
   );
@@ -3170,7 +3180,11 @@ export default function Home() {
         const res = await fetch("/api/groq-translate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: turn.heard, from, to }),
+          // "auto" (Dec 3): the pending turn may be in any
+          // language the peer actually spoke — never assume the
+          // declared one (the wrong pin returns an empty
+          // translation).
+          body: JSON.stringify({ text: turn.heard, from: "auto", to }),
         });
         if (!res.ok) continue;
         const data = (await res.json()) as { translated?: unknown };
@@ -3752,6 +3766,8 @@ export default function Home() {
       if (rec.live) return; // Live is back — no fallback needed
       if (rec.translatorKind === "webspeech") return;
       rec.translatorKind = "webspeech";
+      engineAttemptsRef.current.push("webspeech");
+      while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
       startWebSpeechFor();
     },
     [startWebSpeechFor],
@@ -3832,6 +3848,8 @@ export default function Home() {
       });
       rec.groq = session;
       rec.translatorKind = "groq";
+      engineAttemptsRef.current.push("groq");
+      while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
       rec.liveState = "connecting";
       aggregateLiveStateRef.current();
       void session.start();
@@ -3839,18 +3857,20 @@ export default function Home() {
     [advanceFallbackFor, updateTranscriptTurn],
   );
 
-  // One translation session per remote peer: each incoming stream
-  // feeds its own Gemini Live session (receiver-side translation,
-  // as in 1:1), so a group call is N independent pipelines.
-  // `liveState` is the aggregate: speaking if ANY session speaks,
-  // else listening if any listens, else connecting if any is
+  // One Live session per remote peer: each incoming stream feeds
+  // its own Gemini Live session (receiver-side translation, as in
+  // 1:1), so a group call is N independent pipelines. `liveState`
+  // is the aggregate: speaking if ANY session speaks, else
+  // listening if any listens, else connecting if any is
   // connecting. The primary peer's session is mirrored into
   // liveRef / remoteStreamRef / peerLangRef, so every 1:1 code
-  // path reads it exactly as before.
-  const maybeStartTranslatorFor = useCallback((peerId: string) => {
+  // path reads it exactly as before. This is the SPOKEN-mode
+  // engine; Text only goes through Groq (see
+  // maybeStartTranslatorFor below).
+  const startLiveFor = useCallback((peerId: string) => {
     // Call only: a plain voice call — no Live session at all, no
-    // text, no translation. Every call site funnels through here,
-    // so the mode check belongs here, not at each site.
+    // text, no translation. Every call site funnels through the
+    // dispatcher below, so the mode check belongs there, not here.
     if (voiceModeRef.current === "call") return;
     const rec = peersRef.current.get(peerId);
     if (!rec || rec.live) return;
@@ -4179,6 +4199,8 @@ export default function Home() {
     // anymore (this peer's kind just moved back to "live").
     endGroqFor(peerId);
     rec.translatorKind = "live";
+    engineAttemptsRef.current.push("live");
+    while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
     updateWebSpeechSession();
     rec.live = session;
     rec.liveState = "connecting";
@@ -4191,6 +4213,35 @@ export default function Home() {
       /* onFailure handles it */
     });
   }, [catchUpPendingTurns, endGroqFor, localSpeechActive, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
+
+  // Engine dispatch (Dec 3 translation fix) — WHICH engine
+  // translates a peer depends on the mode, because the engines
+  // have different shapes. Every call site funnels through here.
+  //
+  // Text only reads TEXT, and the product is the text itself. The
+  // Live model speaks its translation in real time (AUDIO is its
+  // only modality) and the text only finalises when the speech
+  // ends — in the Dec 3 live call that was p50 13 s, p95 32 s,
+  // 40 of 44 turns lagging, even though the session never failed.
+  // Text can never be instant through a voice that speaks in
+  // real time, and the audio is thrown away in Text only anyway.
+  // So Text only runs the Groq TEXT pipeline first (Whisper +
+  // gpt-oss: whole sentences in ~1 s), and falls back to Web
+  // Speech if Groq is down — never to Live-as-text. The spoken
+  // modes (Translated / Moderated) keep Live primary: the
+  // voice-over IS the product there, and Groq is the fallback
+  // when Live fails, exactly as before.
+  const maybeStartTranslatorFor = useCallback(
+    (peerId: string) => {
+      if (voiceModeRef.current === "call") return;
+      if (voiceModeRef.current === "text") {
+        startGroqFor(peerId);
+        return;
+      }
+      startLiveFor(peerId);
+    },
+    [startGroqFor, startLiveFor],
+  );
 
   const maybeStartTranslator = useCallback(() => {
     const pid = primaryPeerIdRef.current;
@@ -7598,9 +7649,19 @@ export default function Home() {
           const ids = [...peersRef.current.keys()];
           ids.forEach((id, i) => {
             const rec = peersRef.current.get(id);
-            if (!rec?.live) return;
-            const held = rec.live.takeHeldState();
-            if (held.queue.length > 0 || held.input.length > 0) {
+            // Dec 3: a Groq-primary peer (Text only) has no Live
+            // session, and a WebSpeech-fallback peer has neither
+            // Live nor Groq — skipping either here would leave
+            // the old engine running after a mode switch (a Groq
+            // session with speakTranslation=false in a spoken
+            // mode = no voice-over; a WebSpeech peer never
+            // re-tried on the new mode's primary engine at all —
+            // the 1b suite failure: switching back to Text only
+            // from Translated started no Groq attempt). Any live
+            // engine restarts.
+            if (!rec?.live && !rec?.groq && rec?.translatorKind !== "webspeech") return;
+            const held = rec.live?.takeHeldState();
+            if (held && (held.queue.length > 0 || held.input.length > 0)) {
               pendingHeldStateRef.current.set(id, held);
             }
             // Dec 3 missed-turn fix: translate the open heard
@@ -7608,6 +7669,13 @@ export default function Home() {
             // with it (the 7-turn burst in the Dec 3 test call).
             void catchUpPendingTurns(id);
             endLiveFor(id);
+            // A restarted WebSpeech peer leaves the shared
+            // speaker-side session with no consumer — end it
+            // when no peer needs it, so it does not linger
+            // recognising speech for nobody (the dispatcher
+            // below starts a fresh one if the fallback is
+            // reached again).
+            updateWebSpeechSession();
             rec.liveRetries = 0;
             if (i === 0) maybeStartTranslatorFor(id);
             else setTimeout(() => maybeStartTranslatorFor(id), i * 800);
@@ -7683,7 +7751,7 @@ export default function Home() {
       modeStampRef.current = at;
       sendMode(mode, at);
     },
-    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns],
+    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns, updateWebSpeechSession],
   );
 
   /**

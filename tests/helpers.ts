@@ -27,6 +27,10 @@ export type Hook = {
   translatedCaption: string;
   transcriptTurns: Array<{ peerId: string; heard?: string; translated?: string; final?: boolean }>;
   translatorKinds: Record<string, string | null>;
+  // Dec 3 translation fix: engine attempts in start order, and
+  // the injectTurn test seam (FIFO pairing probe).
+  engineAttempts: string[];
+  injectTurn: (peerId: string, patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean }) => void;
   modePending: boolean;
   injectSpeaking: (from: string, speaking: boolean) => void;
   injectMode: (mode: string) => void;
