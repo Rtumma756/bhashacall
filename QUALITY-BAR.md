@@ -30,6 +30,22 @@ Last updated: Dec 3, 2026.
    the room or the call. (Reported Dec 3; fix landed Dec 3, suite
    proves the auto-rejoin locally — the real minimize / WhatsApp
    round-trip on his phone is still the proof.)
+   **Dec 3 correction — no stray tab:** the first fix's "Share on
+   WhatsApp" opened wa.me in a new tab (`window.open`, `_blank`),
+   and on the phone the user came back to that blank wa.me tab,
+   not the call. Sharing must open NO new tab: native share sheet
+   first, same-tab wa.me navigation as the fallback. The suite
+   (1b/1c) fails if a popup opens.
+   **Disconnect rule (Dec 3, user-set):** the call disconnects ONLY
+   on an explicit end (End / Cancel) or when the app is closed —
+   NEVER on swipe-down, backgrounding, or a WhatsApp round-trip.
+   A teardown-on-unmount effect that cleared the saved session
+   (swipe-down cancelled the call outright) was removed; the
+   suite (1d/1e/1f) pins both halves: a destroyed page reopens
+   into the same room, an explicit End leaves nothing to restore,
+   and pagehide never cancels. Platform limit, stated plainly: a
+   web page cannot keep audio alive after its webview is
+   destroyed — the seamless rejoin is what "survives" means here.
 2. **Reload restore** — the call survives a reload. The suite skips
    this in the VM by design: the joiner's recovery re-dial needs a
    real media transport's death signal, which the VM's phantom

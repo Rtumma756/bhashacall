@@ -6835,21 +6835,27 @@ export default function Home() {
     }, 5000);
     return () => clearTimeout(t);
   }, [mediaIce, screen, callState]);
-  // Teardown on unmount. NOTE (round 5): there is deliberately NO
-  // bye on beforeunload. A tab reload fires beforeunload, and a bye
-  // would make the other side end the call at once — exactly the
-  // failure a reload-restore is supposed to survive. A graceful
-  // hangup still sends bye explicitly from the End button; a tab
-  // going away (close or reload) looks like a network flap to the
-  // other side, and the recovery grace decides: a rejoin within the
+  // Disconnect rule (Dec 3, user-set): the call ends ONLY on an
+  // explicit hangup (End / Cancel) or a setup failure — NEVER on
+  // an unmount, and never on beforeunload either (round 5): a tab
+  // reload fires beforeunload, and a bye would make the other
+  // side end the call at once — exactly the failure a
+  // reload-restore is supposed to survive. A graceful hangup
+  // still sends bye explicitly from the End button; a tab going
+  // away (close or reload) looks like a network flap to the other
+  // side, and the recovery grace decides: a rejoin within the
   // grace resumes the call, a tab that never comes back ends it
   // after 30 s with the honest "didn't come back" message.
-  useEffect(() => {
-    return () => {
-      teardown();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  // There WAS a teardown-on-unmount effect here; it cleared the
+  // saved session, so dismissing the in-app browser (swipe-down)
+  // cancelled the call outright instead of leaving it restorable
+  // — the Dec 3 "swipe down cancels the call" report. A real
+  // unload never runs React cleanups anyway, so the effect bought
+  // nothing on the unload path and only endangered a live unmount
+  // (e.g. an error-boundary reset). Backgrounding is signalled by
+  // pagehide (backgrounded) and the peer reconnects / rejoins on
+  // return; the session is what brings the call back, so nothing
+  // but an explicit end clears it.
 
   const getMic = useCallback(async (opts?: { silent?: boolean }): Promise<MediaStream | null> => {
     // Round 11 — initial acquisition with a Bluetooth mic already
@@ -7767,15 +7773,31 @@ export default function Home() {
     }
   }, [shareLink]);
 
-  // P1-7 (Dec 3): each share button does what its label says.
-  // "Share on WhatsApp" goes DIRECTLY to wa.me — the old version
-  // opened the native sheet first, so the label lied (and on iOS
-  // returning from WhatsApp could land on a stray blank tab).
-  // The native sheet has its own "Share…" button now.
+  // P1-7 (Dec 3), fixed Dec 3 (phone test): "Share on WhatsApp"
+  // must NOT open a new tab. The old window.open(wa.me, "_blank")
+  // left a blank wa.me tab on top — wa.me redirects to the
+  // WhatsApp app, so on return from WhatsApp the user saw that
+  // blank tab, not the call (the Dec 3 "blank page" report, after
+  // the minimize fix had supposedly covered this). The native
+  // sheet opens WhatsApp from the SAME page, so the waiting screen
+  // — and the call — is still underneath on return. No Web Share:
+  // same-tab wa.me navigation, never a popup — the saved session
+  // auto-rejoins on return (round 5/6). A cancelled sheet
+  // (AbortError) is not an error — the user just stays put.
   const shareWhatsApp = useCallback(() => {
     const link = shareLink();
     const text = `Join my JusTalk — we talk, each of us hears it in our own language. Room code ${roomCode.toUpperCase()}: ${link}`;
-    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank");
+    const nav = window.navigator as Navigator & {
+      share?: (data: ShareData) => Promise<void>;
+    };
+    if (typeof nav.share === "function") {
+      void nav.share({ text, url: link }).catch((e: unknown) => {
+        if (e instanceof Error && e.name === "AbortError") return;
+        window.location.href = `https://wa.me/?text=${encodeURIComponent(text)}`;
+      });
+      return;
+    }
+    window.location.href = `https://wa.me/?text=${encodeURIComponent(text)}`;
   }, [roomCode, shareLink]);
 
   // P1-7: the native share sheet, as its own button ("Share…").

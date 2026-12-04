@@ -23,32 +23,142 @@ test("1a. leaving must not kill the call — minimize (discarded tab) auto-rejoi
   expect(h.roomCode).toBe(code);
 });
 
-test("1b. leaving must not kill the call — WhatsApp share round-trip auto-rejoins", async ({
+test("1b. leaving must not kill the call — WhatsApp share opens no new tab", async ({
   page,
 }) => {
+  // The exact user flow, and the Dec 3 phone failure: tap Share on
+  // WhatsApp, it goes to WhatsApp, come back — and the user saw a
+  // BLANK page, not the call. The old window.open(wa.me, "_blank")
+  // left a blank wa.me tab on top (wa.me redirects to the WhatsApp
+  // app); on return from WhatsApp iOS shows that blank tab, not
+  // the JusTalk tab. The share must leave NO stray tab: the native
+  // sheet (WhatsApp picked there) keeps the waiting screen
+  // underneath, so the room holds with no rejoin at all.
+  // Headless Chromium has no Web Share; stub it the way the phone
+  // has it, recording the call. Installed before the first
+  // navigation so it is present from page load.
+  await page.addInitScript(() => {
+    (window as unknown as { __shareCalls?: unknown[] }).__shareCalls = [];
+    (navigator as unknown as { share?: unknown }).share = async (data: unknown) => {
+      (window as unknown as { __shareCalls: unknown[] }).__shareCalls.push(data);
+    };
+  });
   const code = await createRoom(page);
-  // The exact user flow: tap Share on WhatsApp, it goes to
-  // WhatsApp, come back. In the VM the wa.me popup stands in
-  // for WhatsApp; closing it + reloading stands in for the
-  // discarded tab on return. The VM's proxy cannot load wa.me
-  // itself, so stub the navigation: the popup still opens at
-  // the wa.me share URL (the app's intent, exactly), it just
-  // renders a stub page instead of erroring. Context-level
-  // routing: the popup is a new page, so a page-level route
-  // would not apply to it.
+  const pagesBefore = page.context().pages().length;
+  await page.getByTestId("whatsapp-share").click();
+  await page.waitForTimeout(1000); // let any window.open land
+  // No popup, no new page — the sheet is native UI, not a tab.
+  expect(page.context().pages().length).toBe(pagesBefore);
+  // The share went out with the code + link.
+  const shareCalls = await page.evaluate(
+    () => (window as unknown as { __shareCalls?: Array<{ text?: string; url?: string }> }).__shareCalls ?? [],
+  );
+  expect(shareCalls).toHaveLength(1);
+  expect(shareCalls[0]?.text ?? "").toContain(code.toUpperCase());
+  expect(shareCalls[0]?.url ?? "").toContain(code);
+  // And the room is still there, untouched — no rejoin needed.
+  await expect(page.getByTestId("room-code")).toHaveText(code.toUpperCase());
+  expect((await hook(page)).screen).toBe("waiting");
+});
+
+test("1c. WhatsApp share without Web Share — same tab, back returns to the same room", async ({
+  page,
+}) => {
+  // Fallback path (no navigator.share): the share must still open
+  // NO new tab — it navigates the SAME tab to wa.me, and coming
+  // back re-enters the same room via the saved session
+  // (auto-rejoin, round 5/6). A popup here is the same blank-tab
+  // failure as 1b, so the test fails if one opens.
+  const code = await createRoom(page);
+  await page.evaluate(() => {
+    try {
+      (navigator as unknown as { share?: unknown }).share = undefined;
+    } catch {
+      /* ignore */
+    }
+  });
   await page.context().route("**/wa.me/**", (route) =>
     route.fulfill({ status: 200, contentType: "text/html", body: "<html>wa stub</html>" }),
   );
-  const popupPromise = page.waitForEvent("popup", { timeout: 10_000 });
+  const pagesBefore = page.context().pages().length;
   await page.getByTestId("whatsapp-share").click();
-  const popup = await popupPromise;
-  expect(popup.url()).toContain("wa.me");
-  expect(popup.url()).toContain(code);
-  await popup.close();
-  await page.reload();
+  // Same-tab navigation to wa.me — the original page goes there.
+  await page.waitForURL("**/wa.me/**", { timeout: 10_000 });
+  expect(page.context().pages().length).toBe(pagesBefore);
+  // Coming back: the saved session auto-rejoins the same room.
+  await page.goBack();
   await expect(page.getByTestId("room-code")).toHaveText(code.toUpperCase(), { timeout: 20_000 });
   await expect(page.getByTestId("restore-call")).toHaveCount(0);
   expect((await hook(page)).roomCode).toBe(code);
+});
+
+test("1d. swipe-down dismiss — destroyed page reopens into the same room", async ({
+  page,
+}) => {
+  // Dec 3 phone report: swiping down (dismissing the in-app
+  // browser) cancelled the call instead of backgrounding it.
+  // Dismissing destroys the page — the call cannot stay live in
+  // a destroyed webview — so the return must be a seamless
+  // rejoin to the same live room, not a blank page and not the
+  // home screen. page.close() is the VM's faithful stand-in for
+  // the destroyed webview: the JS context is gone, the context
+  // (and its localStorage) survives, and a fresh page cold-starts
+  // at the bare homepage, exactly like re-tapping the Muse link.
+  const code = await createRoom(page);
+  const ctx = page.context();
+  await page.close();
+  const page2 = await ctx.newPage();
+  await page2.goto("/");
+  await expect(page2.getByTestId("room-code")).toHaveText(code.toUpperCase(), { timeout: 20_000 });
+  await expect(page2.getByTestId("restore-call")).toHaveCount(0);
+  expect((await hook(page2)).screen).toBe("waiting");
+  expect((await hook(page2)).roomCode).toBe(code);
+  await page2.close();
+});
+
+test("1e. explicit end disconnects — no restore after End", async ({ browser }) => {
+  // Disconnect rule (Dec 3, user-set): the call SHOULD disconnect
+  // on an explicit end. End sends bye, clears the saved session,
+  // and the ended screen shows; a reload after that is a fresh
+  // visit — home screen, no restore card, nothing to rejoin.
+  // (The other half of the rule — background/dismiss/round-trip
+  // must NOT disconnect — is 1a/1b/1c/1d.)
+  const [host, joiner] = await twoPageCall(browser);
+  const code = (await hook(host)).roomCode;
+  expect(code).not.toBe("");
+  await host.getByTestId("end-btn").click();
+  await waitForHook(host, (h) => h.screen === "ended", 15_000);
+  // The bye reaches the other side (media-bye path).
+  await waitForHook(joiner, (h) => h.screen === "ended", 15_000);
+  // The session is gone: reload is a fresh visit, not a restore.
+  const sessionAfterEnd = await host.evaluate(() => localStorage.getItem("bhashacall-session"));
+  expect(sessionAfterEnd).toBeNull();
+  await host.reload();
+  await waitForHook(host, (h) => h.screen === "home", 15_000);
+  await expect(host.getByTestId("restore-call")).toHaveCount(0);
+  // A fresh visit starts clean (the reloaded URL still carries
+  // ?room=…&hostLang=…, which shows the joiner question — the
+  // call itself is gone, which is what this test proves).
+  await host.goto("/");
+  await expect(host.getByTestId("create-btn")).toBeVisible();
+  await host.context().close();
+  await joiner.context().close();
+});
+
+test("1f. backgrounding (pagehide) does not cancel the call", async ({ page }) => {
+  // The other half of the disconnect rule: leaving the page —
+  // hide / pagehide, the signals a swipe-down or app-switch
+  // fires — must NOT tear the call down. pagehide only tells the
+  // peers the tab stepped away (3-minute grace) and finalises
+  // diagnostics; the saved session stays, the screen stays.
+  const code = await createRoom(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+  await page.waitForTimeout(500);
+  await expect(page.getByTestId("room-code")).toHaveText(code.toUpperCase());
+  expect((await hook(page)).screen).toBe("waiting");
+  const saved = await page.evaluate(() => localStorage.getItem("bhashacall-session"));
+  expect(saved).not.toBeNull();
+  expect(JSON.parse(saved as string).room).toBe(code);
 });
 
 // SKIPPED in the VM, by design: a reload-restore re-dial needs
