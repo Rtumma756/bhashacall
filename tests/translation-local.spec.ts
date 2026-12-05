@@ -698,6 +698,34 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   expect(page).not.toContain("<textarea");
   const textInputs = (page.match(/<input\n\s+type="text"/g) ?? []).length;
   expect(textInputs).toBe(1);
+
+  // Dec 5 follow-up #1 (re-test UAT): a tab close must not end
+  // the survivor's call with a relay error. PeerJS's typed
+  // error classifies the close — negotiation-failed only when
+  // ICE itself failed — and the pre-connect ICE effect yields
+  // to the lone-host watchdog when the peer went away.
+  expect(page).toContain('errType === "negotiation-failed"');
+  expect(page).toContain("negotiationFailedRef.current.add(id)");
+  expect(page).toContain("cleanCloseRef.current.add(id)");
+  expect(page).toContain("cleanCloseRef.current.has(primaryId)");
+  expect(page).toContain("if (peerGone && lastRosterAtRef.current !== 0) return;");
+  // …and the 1:1 never-connected error handler no longer ends
+  // the call on the spot.
+  expect(page).not.toContain('endCall("The call dropped. Try again.")');
+
+  // Dec 5 follow-up #3 (re-test UAT): modeAt 0 is a valid stamp
+  // — the host's persisted mode must reach a joiner even though
+  // teardown reset the stamp.
+  expect(page).toContain("msg.modeAt !== undefined && msg.modeAt !== null");
+
+  // Dec 5 follow-up #4 (re-test note): once a session is
+  // listening, the pill and the translation label name the live
+  // engine — Live, Groq, or Web Speech — from the peer records.
+  expect(page).toContain("Listening via ${activeEngine}");
+  expect(page).toContain("Translation live via ${activeEngine}");
+  expect(page).toContain("some((r) => r.live)");
+  expect(page).toContain("some((r) => r.groq)");
+  expect(page).toContain('r.translatorKind === "webspeech"');
 });
 
 test("1l. mic blocked on BOTH sides: the host still leaves Waiting and the call exists (Dec 5 UAT #1)", async ({
@@ -764,3 +792,86 @@ test("1m. closing the host tab ends the lone joiner's call instead of keeping a 
 });
 
 
+
+test("1n. mic blocked + host tab closes: the lone joiner gets 'didn't come back', never a relay error (Dec 5 re-test #1)", async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const denyMic = () => {
+    const md = window.navigator.mediaDevices;
+    if (md) {
+      md.getUserMedia = () =>
+        Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
+    }
+  };
+  await host.addInitScript(denyMic);
+  await joiner.addInitScript(denyMic);
+  const code = await createRoom(host);
+  await joiner.goto(`/?room=${code}&hostLang=te`);
+  await joiner.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await joiner.getByTestId("joiner-lang-en").click();
+  await waitForHook(joiner, (h) => h.screen === "calling", 30_000);
+  // Never-connected call, both sides mic-less (the re-test
+  // shape): the host admits the joiner and the call exists with
+  // no audio — and the joiner hears the host's rosters, so the
+  // lone-host watchdog is armed.
+  const settled = await waitForHook(
+    host,
+    (h) => h.screen === "calling" && h.peerCount >= 2,
+    30_000,
+  );
+  expect(settled.callState).toBe("connecting");
+
+  // Close the host tab outright — no End call, no bye. Before
+  // the fix the joiner's call ended within ~5 s with the relay
+  // error ("no relay answered"): the pc's "closed" state armed
+  // the pre-connect ICE effect and nothing told it the peer was
+  // gone. Now the clean close yields to the watchdog, and the
+  // lone joiner ends with the honest message instead.
+  await host.close();
+  const ended = await waitForHook(joiner, (h) => h.screen === "ended", 60_000);
+  expect(ended.participants).toHaveLength(0);
+  expect(ended.peerCount).toBe(0);
+  await expect(joiner.getByText(/didn't come back/i)).toBeVisible({ timeout: 15_000 });
+  await expect(joiner.getByText(/no relay answered/i)).toHaveCount(0);
+});
+
+test("1o. a persisted host mode (modeAt 0) reaches the joiner on the next room (Dec 5 re-test #3)", async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  const [host, joiner] = await twoPageCall(browser);
+  // Host switches to Take turns in room 1.
+  await host.getByTestId("voice-mode-moderated").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "moderated", 15_000);
+
+  // End room 1 from the host (bye) and start room 2 in the SAME
+  // tab — no reload, so the tab's mode persists: teardown resets
+  // the mode stamp to 0 while the mode itself stays "moderated".
+  // That is the exact shape the re-test hit.
+  await host.getByTestId("end-btn").click();
+  await waitForHook(host, (h) => h.screen === "ended", 15_000);
+  await host.getByTestId("new-call-btn").click();
+  await waitForHook(host, (h) => h.screen === "home", 15_000);
+  await host.getByTestId("create-btn").click();
+  await host.getByTestId("room-code").waitFor({ timeout: 15_000 });
+  const code2 = ((await host.getByTestId("room-code").textContent()) ?? "").trim().toLowerCase();
+  if (!code2) throw new Error("no room code on the waiting screen");
+  // The host's mode persisted across the teardown.
+  expect((await hook(host)).voiceMode).toBe("moderated");
+
+  // A fresh joiner joins room 2 on Original voice by default —
+  // it must converge on the host's Take turns, even though the
+  // host's stamp is 0 (it never switched in room 2).
+  const ctxB = await browser.newContext();
+  const joiner2 = await ctxB.newPage();
+  await joinRoom(joiner2, code2, "en");
+  const converged = await waitForHook(joiner2, (h) => h.voiceMode === "moderated", 30_000);
+  expect(converged.voiceMode).toBe("moderated");
+  expect((await hook(host)).voiceMode).toBe("moderated");
+});

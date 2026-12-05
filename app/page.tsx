@@ -1440,6 +1440,17 @@ export default function Home() {
    * back. Ref holds the timestamps; state drives the note. */
   const backgroundedPeersRef = useRef(new Map<string, number>());
   const [awayPeers, setAwayPeers] = useState<string[]>([]);
+  // Dec 5 follow-up: classify WHY a media connection went away,
+  // so the pre-connect ICE effect can tell a silent host from a
+  // genuine relay failure. PeerJS emits a typed error before it
+  // closes a connection — "negotiation-failed" only when ICE
+  // itself failed. A close with no preceding negotiation-failed
+  // for that peer means the far side went away (tab close /
+  // LEAVE), not that the transport broke; the lone-host
+  // watchdog owns the honest "didn't come back" ending for
+  // those. Both sets are per-peer and cleared on teardown.
+  const negotiationFailedRef = useRef(new Set<string>());
+  const cleanCloseRef = useRef(new Set<string>());
   // Dec 3 voice-pick fix: warm the speech-synthesis voice list
   // at app start (and again on the first gesture — see
   // createCall/joinCall), so a voice pick applies instantly
@@ -5332,7 +5343,14 @@ export default function Home() {
     // while the host is in another mode. After 30 s the usual
     // stamp comparison resumes. Silent: joining is not a
     // switch, so no "They switched" notice.
-    if (msg.mode && msg.modeAt) {
+    // Dec 5 follow-up: modeAt 0 is a VALID stamp — it means the
+    // host never switched in this tab (teardown resets the stamp
+    // while the mode itself persists across calls). The old
+    // truthiness check dropped it, so a joiner kept "call" while
+    // the host sat on a persisted "moderated". applyModeMessage's
+    // own dt < -1500 guard still protects a stamped local switch
+    // from a stamp-less roster, so accepting 0 cannot rewind one.
+    if (msg.mode && msg.modeAt !== undefined && msg.modeAt !== null) {
       const hostWinsFirst30s = Date.now() - joinedAtRef.current < 30000;
       if (hostWinsFirst30s || msg.modeAt > modeStampRef.current) {
         applyModeMessageRef.current(
@@ -6003,6 +6021,15 @@ export default function Home() {
         if (tearingDownRef.current) return;
         if (rec.mediaConn !== conn) return; // superseded by a re-call
         rec.dialing = false;
+        // Dec 5 follow-up: a close with no preceding
+        // negotiation-failed for this peer is a clean close — the
+        // far side went away (tab close / LEAVE), not a transport
+        // failure. PeerJS emits the error BEFORE it closes, so by
+        // the time this runs the flag is settled either way.
+        // Recorded before the early return below: the pre-connect
+        // ICE effect needs it even though the close itself ends
+        // nothing here.
+        if (!negotiationFailedRef.current.has(id)) cleanCloseRef.current.add(id);
         if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
         if (callStateRef.current !== "connected" && !everConnectedRef.current) return; // setup failure — the pre-connect ICE effect governs
         // The conn is gone: clear it, so rec.mediaConn means "a
@@ -6037,10 +6064,18 @@ export default function Home() {
           startRecoveryRef.current("media-close");
         }
       });
-      conn.on("error", () => {
+      conn.on("error", (err) => {
         if (tearingDownRef.current) return;
         if (rec.mediaConn !== conn) return; // superseded by a re-call
         rec.dialing = false;
+        // Dec 5 follow-up: PeerJS emits a typed error before it
+        // closes the connection — "negotiation-failed" only when
+        // ICE itself failed ("connection-closed" is the pc closing
+        // for any reason, including the far side going away). The
+        // close that follows classifies it; this flag is what the
+        // pre-connect ICE effect reads.
+        const errType = (err as { type?: string } | undefined)?.type;
+        if (errType === "negotiation-failed") negotiationFailedRef.current.add(id);
         if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
         // PeerJS emits an error (then closes the connection) when ICE
         // fails — that is the flap path, not a hangup. The close that
@@ -6062,9 +6097,17 @@ export default function Home() {
           }
         } else if (callStateRef.current === "connected" || everConnectedRef.current) {
           startRecoveryRef.current("media-error");
-        } else {
-          endCall("The call dropped. Try again.");
         }
+        // Else (1:1, never connected): no immediate end. The close
+        // that follows classifies the failure (clean close = the
+        // peer went away; negotiation-failed = the transport
+        // broke), and the pre-connect ICE effect owns the ending —
+        // so a departed peer gets the watchdog's honest "didn't
+        // come back" instead of an instant "The call dropped".
+        // (Was: an immediate endCall here with "The call dropped.
+        // Try again." — it pre-empted the watchdog on every tab
+        // close, and the ICE effect then raced it with the relay
+        // message.)
       });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -6952,6 +6995,11 @@ export default function Home() {
     setRemoteIsFake(false);
     setMediaIce(null);
     mediaIceRef.current = null;
+    // Dec 5 follow-up: the close-classification sets die with
+    // the call — a clean close from the last call must never
+    // suppress the relay message in the next one.
+    negotiationFailedRef.current.clear();
+    cleanCloseRef.current.clear();
     setDataReady(false);
     setDataDebug({ ice: null, dc: null });
     setMuted(false);
@@ -7423,6 +7471,24 @@ export default function Home() {
         callStateRef.current !== "connected" &&
         !everConnectedRef.current
       ) {
+        // Dec 5 follow-up: a peer that stepped away (backgrounded
+        // message) or whose connection closed clean — no
+        // negotiation-failed — is a silent host, not a relay
+        // failure. The lone-host watchdog owns the honest
+        // "didn't come back" ending; ending here would blame the
+        // network for a peer who simply left (the Dec 5 re-test:
+        // the joiner's call ended with "no relay answered"
+        // seconds after the host tab closed, because the pc's
+        // "closed" state armed this effect and nothing told it
+        // the peer was gone). Only yield when a roster was heard
+        // (the watchdog is armed) — otherwise the call would hang
+        // with no owner at all.
+        const primaryId = primaryPeerIdRef.current;
+        const peerGone =
+          primaryId !== null &&
+          (backgroundedPeersRef.current.has(primaryId) ||
+            cleanCloseRef.current.has(primaryId));
+        if (peerGone && lastRosterAtRef.current !== 0) return;
         endCallRef.current(
           `Couldn't connect the audio — ${audioBlockedAdvice(!icePairRef.current?.hasRelay)}`,
         );

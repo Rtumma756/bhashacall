@@ -294,6 +294,43 @@ Last updated: Dec 3, 2026.
     only text input is the 6-letter room-code join box. An empty
     feed in Read translation means no speech reached the
     engines (e.g. mic blocked), not a missing input.
+26. **A departed peer is a silent host, never a relay failure
+    (Dec 5 re-test)** — the pre-connect ICE effect ends a
+    never-connected call with the relay error ONLY for a genuine
+    transport failure. PeerJS's typed error classifies the close:
+    "negotiation-failed" means ICE itself failed; a close with no
+    preceding negotiation-failed means the far side went away
+    (tab close / LEAVE). When the primary peer stepped away
+    (backgrounded message) or closed clean — and a roster was
+    heard, so the lone-host watchdog is armed — the ICE effect
+    yields and the watchdog ends the lone joiner's call with the
+    honest "didn't come back" message. The 1:1 never-connected
+    media-error handler no longer ends the call on the spot (the
+    close that follows classifies it). The relay message still
+    fires for a genuine failure (peer present, ICE failed, no
+    pair). (Dec 5 re-test: host tab closed, joiner's call ended
+    with "no relay answered" instead of "didn't come back".)
+27. **The host's mode wins at join — even with a zero stamp
+    (Dec 5 re-test)** — the room's mode is shared, and a joiner
+    adopts the host's mode on join (P0-1). Teardown resets the
+    mode stamp to 0 while the mode itself persists across calls
+    in the tab, so a roster carrying modeAt 0 is a valid mode to
+    adopt, not an absent one. applyModeMessage's dt < -1500 guard
+    still protects a stamped local switch from a stamp-less
+    roster. (Dec 5 re-test: host tab opened room 2 with Take
+    turns already selected, joiner stayed on Original voice.)
+28. **The Listening pill names the live engine (Dec 5 re-test)**
+    — once a session is listening, the pill reads "Listening via
+    Live / Groq / Web Speech" (and the translation label
+    "Translation live via …"), derived from the peer records (a
+    live Live session wins, else Groq, else speaker-side Web
+    Speech). While no session is listening yet the pill honestly
+    reads "Starting translation…" with no engine name — that is
+    the connecting state, not a missing label. Behavioural proof
+    needs a keyed session with audio (a real phone); the suite
+    pins the branches in source. (Dec 5 re-test: pill read
+    "Starting translation…" with no engine name — consistent
+    with audio never connecting.)
 
 ## Process rule (user, Dec 3)
 
