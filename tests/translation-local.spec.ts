@@ -352,6 +352,36 @@ test("1e. lag rescue translates a stalled turn exactly once (first-wins claim)",
   expect(Array.isArray(lastBodyHolder.body?.context)).toBe(true);
 });
 
+test("1g. Groq translate falls back to OpenRouter ERNIE before giving up", async () => {
+  // Dec 5: the phase-2 verified base (ERNIE 5.5 Flash, 6/6 clean
+  // live) is the second layer of the text-translation chain —
+  // Groq first, ERNIE second, Web Speech last. The key is read
+  // from env, never hardcoded; the call needs max_tokens 1000
+  // and the output-only prompt (reasoning eats a 300-token
+  // budget). The chain module is pure, so the ordering itself is
+  // proven by tests/unit/translate-chain.test.mjs with stubbed
+  // fetch; this test pins the wiring in source.
+  const route = await readRepoFile("app/api/groq-translate/route.ts");
+  expect(route).toContain("OPENROUTER_API_KEY");
+  expect(route).toContain("translateWithFallback");
+  expect(route).not.toContain("sk-or-");
+  const chain = await readRepoFile("lib/translate-chain.ts");
+  expect(chain).toContain("baidu/ernie-5.5-flash-preview:free");
+  expect(chain).toContain("OPENROUTER_ERNIE_MODEL");
+  expect(chain).toContain("OPENROUTER_ERNIE_MAX_TOKENS = 1000");
+  expect(chain).toContain("max_tokens: OPENROUTER_ERNIE_MAX_TOKENS");
+  // Groq is tried before ERNIE: the Groq URL precedes the
+  // OpenRouter URL in the chain module.
+  expect(chain.indexOf("api.groq.com")).toBeGreaterThan(-1);
+  expect(chain.indexOf("openrouter.ai")).toBeGreaterThan(chain.indexOf("api.groq.com"));
+  // An empty ERNIE answer is a failure (reasoning starved),
+  // never a silent empty turn.
+  expect(chain).toContain("reasoning starved");
+  // Either layer rate-limited reports rate_limited, so the page
+  // advances to Web Speech instead of spinning on a throttled chain.
+  expect(chain).toContain('error: "rate_limited"');
+});
+
 test("1f. Dec 4 mechanisms are wired in source (lag watchdog, voice-over cap, mic mute)", async () => {
   const page = await readRepoFile("app/page.tsx");
 

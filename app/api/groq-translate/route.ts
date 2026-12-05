@@ -1,18 +1,30 @@
 import { NextResponse } from "next/server";
 import {
-  GROQ_BASE_URL,
   GROQ_LANGS,
   GROQ_LANG_NAME,
-  GROQ_TRANSLATE_MODEL,
   groqApiKey,
   groqNotConfigured,
   groqUnreachable,
   groqUpstreamError,
 } from "@/lib/groq-server";
+import { translateWithFallback } from "@/lib/translate-chain";
 
 /**
- * POST /api/groq-translate — Groq fallback translation (Dec 3, 2026).
- * gpt-oss-120b over the Whisper transcript.
+ * POST /api/groq-translate — JusTalk text translation (Dec 3, 2026).
+ *
+ * Chain (lib/translate-chain.ts — one fallback here covers both
+ * callers, the Groq session AND the lag rescue, since both hit
+ * this route):
+ *   1. Groq gpt-oss-120b over the Whisper transcript.
+ *   2. OpenRouter ERNIE 5.5 Flash (free, 1,000/day) — the Dec 5
+ *      phase-2 verified base: 6/6 clean meaning-based
+ *      Telugu/Hindi turns at max_tokens 1000. Engages only when
+ *      Groq fails AND OPENROUTER_API_KEY is set in the Vercel env
+ *      (read from env, never hardcoded, never logged); without
+ *      the key the Groq failure passes straight through, exactly
+ *      as before this change.
+ *   3. (Client) Web Speech — this route answers 429/502 and the
+ *      page advances the chain.
  *
  * Body (JSON): { text, from, to, context? } — from/to are one of
  * hi/te/gu/en, or from is "auto" (detect the spoken language —
@@ -20,7 +32,9 @@ import {
  * mix languages mid-sentence). context is an optional array of
  * recent turn summaries ("heard => translated") so a fragment
  * translates with the sentence and conversation behind it, not in
- * isolation. Returns { translated }.
+ * isolation. Returns { translated, via } — via is "groq" or
+ * "ernie", so the caller (and the live suite) can see which
+ * engine served the turn.
  *
  * The prompt is meaning-first (the same bar as the Live
  * instruction): preserve the meaning and essence, not
@@ -29,14 +43,18 @@ import {
  * unless the context resolves it; non-speech input returns an
  * empty string.
  *
- * No key -> 503 { error: "not_configured" }. Groq 429 -> 429
- * { error: "rate_limited" }. Any other upstream failure -> 502.
+ * No key -> 503 { error: "not_configured" }. Rate-limited
+ * (either layer) -> 429 { error: "rate_limited" }. Any other
+ * upstream failure -> 502.
  */
 export const dynamic = "force-dynamic";
 
 export async function POST(req: Request): Promise<NextResponse> {
   const apiKey = groqApiKey();
   if (!apiKey) return groqNotConfigured();
+  // The ERNIE layer is dormant until this is set on the project
+  // (Production + Preview). The key lives in the Vercel env only.
+  const openRouterKey = process.env.OPENROUTER_API_KEY ?? null;
 
   let body: unknown;
   try {
@@ -83,48 +101,29 @@ export async function POST(req: Request): Promise<NextResponse> {
     contextLines.length > 0
       ? `\nConversation so far (for context only — translate ONLY the new input below, never repeat these lines):\n${contextLines.join("\n")}`
       : "";
+  // Same-language echo: no engine runs, so no `via` — the
+  // caller gets its own text back, exactly as before.
   if (from === to) return NextResponse.json({ translated: text });
 
   const fromName = from === "auto" ? "whatever language was spoken (it may mix languages)" : GROQ_LANG_NAME[from];
   const toName = GROQ_LANG_NAME[to];
-  let upstream: Response;
+  const systemPrompt = `You translate spoken ${fromName} into ${toName} for a live phone call. Preserve the meaning and essence of what the speaker is saying — not word-for-word. Keep the speaker's tone and intent. Translate the whole sentence with its meaning — if the input is a fragment, use the conversation context to resolve what it refers to instead of guessing from the fragment alone. Output ONLY the translation: no explanation, no quotes, no preamble. If the input is not speech (noise, a filler sound), output an empty string.${contextBlock}`;
+
+  let result;
   try {
-    upstream = await fetch(`${GROQ_BASE_URL}/chat/completions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: GROQ_TRANSLATE_MODEL,
-        temperature: 0.2,
-        max_completion_tokens: 512,
-        messages: [
-          {
-            role: "system",
-            content: `You translate spoken ${fromName} into ${toName} for a live phone call. Preserve the meaning and essence of what the speaker is saying — not word-for-word. Keep the speaker's tone and intent. Translate the whole sentence with its meaning — if the input is a fragment, use the conversation context to resolve what it refers to instead of guessing from the fragment alone. Output ONLY the translation: no explanation, no quotes, no preamble. If the input is not speech (noise, a filler sound), output an empty string.${contextBlock}`,
-          },
-          { role: "user", content: text },
-        ],
-      }),
+    result = await translateWithFallback({
+      systemPrompt,
+      userText: text,
+      groqKey: apiKey,
+      openRouterKey,
+      fetchFn: fetch,
     });
   } catch {
     return groqUnreachable();
   }
-  if (!upstream.ok) return groqUpstreamError(upstream.status);
-  let data: unknown;
-  try {
-    data = await upstream.json();
-  } catch {
-    return NextResponse.json(
-      { error: "groq_unavailable", reason: "bad_upstream_response" },
-      { status: 502 },
-    );
+  if (!result.ok) {
+    if (result.error === "rate_limited") return groqUpstreamError(429);
+    return groqUpstreamError(502);
   }
-  const content =
-    data && typeof data === "object" && "choices" in data
-      ? (data as { choices?: Array<{ message?: { content?: unknown } }> }).choices?.[0]?.message
-          ?.content
-      : undefined;
-  return NextResponse.json({ translated: typeof content === "string" ? content.trim() : "" });
+  return NextResponse.json({ translated: result.translated, via: result.via });
 }

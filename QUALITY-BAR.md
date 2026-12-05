@@ -152,6 +152,19 @@ Last updated: Dec 3, 2026.
     Speech — never to Live-as-text. The spoken modes (Translated
     / Moderated) keep Live primary, Groq as the fallback. The
     suite (local 1b) proves which engine starts first per mode.
+    (Dec 5: the text route has a second layer inside it — when
+    Groq fails, OpenRouter ERNIE 5.5 Flash takes the turn
+    instead (lib/translate-chain.ts; phase-2 verified 6/6 clean
+    live, max_tokens 1000, output-only prompt). The chain is
+    Groq → ERNIE → Web Speech; the route answers { translated,
+    via } so the caller can see which engine served the turn.
+    The ERNIE layer is dormant until OPENROUTER_API_KEY is set
+    on the project — without it the Groq failure passes straight
+    through, exactly as before. Stubbed chain-order tests:
+    tests/unit/translate-chain.test.mjs; wiring pinned by local
+    1g; live test 10 asserts the deployed route reports `via`.
+    A live 429 after the single retry reports inconclusive,
+    never red.)
 12. **Stalled Live turns are rescued in-call (lag watchdog)** — a
     heard-final turn with no translation after 6 s is translated
     through Groq while the Live session is STILL UP: no teardown,
