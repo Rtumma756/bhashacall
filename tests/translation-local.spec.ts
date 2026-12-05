@@ -726,6 +726,48 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   expect(page).toContain("some((r) => r.live)");
   expect(page).toContain("some((r) => r.groq)");
   expect(page).toContain('r.translatorKind === "webspeech"');
+
+  // Dec 5 follow-up #2 (round 2): a peer whose audio never
+  // arrived is "waiting for audio", not "stepped away". The
+  // away state carries WHY (awayKind), the banner/badge read
+  // it, and a "returned" message clears the flag — the old
+  // code only cleared on a speaking signal.
+  expect(page).toContain('type: "returned"');
+  expect(page).toContain("isReturnedMessage");
+  expect(page).toContain("everVisibleRef");
+  expect(page).toContain("sendReturnedRef.current()");
+  expect(page).toContain('awayKind: isAway ? (hasAudio ? "away" : "no-audio") : null');
+  expect(page).toContain("waiting for audio…");
+  expect(page).toContain("getAudioTracks().some((t) => t.readyState === \"live\")");
+
+  // Dec 5 follow-up #2 (round 2): mode convergence is
+  // immediate on receipt — a host switch re-broadcasts the
+  // roster at once (not just on the 5 s beat), a host message
+  // applies even when its stamp looks older than mine (clock
+  // skew across phones), and a roster tie adopts the host.
+  expect(page).toContain("updateWebSpeechSession, broadcastRoster],");
+  expect(page).toContain("fromHost");
+  expect(page).toContain("msg.modeAt >= modeStampRef.current");
+
+  // Dec 5 follow-up #3 (fast close): a tab closing for real
+  // sends "leaving" on pagehide — visible tab only (a hidden
+  // tab being discarded keeps the backgrounded grace) and
+  // never from the back/forward cache — and the survivor ends
+  // the call after a 10 s return-grace, so a reload's hello
+  // can still cancel it. The wire send is best-effort (the
+  // tab may die before the flush), so the receiver logic is
+  // pinned here and proved behaviourally by 1r.
+  const peer = await readRepoFile("lib/peer.ts");
+  expect(peer).toContain("export type LeavingMessage = { type: \"leaving\"; at: number };");
+  expect(peer).toContain("isLeavingMessage");
+  expect(page).toContain("LEAVING_GRACE_MS = 10000");
+  expect(page).toContain("sendLeavingRef.current()");
+  expect(page).toContain('if (!e.persisted) sendLeavingRef.current();');
+  expect(page).toContain('if (document.visibilityState !== "visible") return;');
+  expect(page).toContain("handlePeerLeavingRef.current(id)");
+  expect(page).toContain("cancelLeavingGraceRef.current(id)");
+  expect(page).toContain("leavingPeersRef.current.has(primaryId)");
+  expect(page).toContain("leavingTimersRef.current.clear()");
 });
 
 test("1l. mic blocked on BOTH sides: the host still leaves Waiting and the call exists (Dec 5 UAT #1)", async ({
@@ -874,4 +916,232 @@ test("1o. a persisted host mode (modeAt 0) reaches the joiner on the next room (
   const converged = await waitForHook(joiner2, (h) => h.voiceMode === "moderated", 30_000);
   expect(converged.voiceMode).toBe("moderated");
   expect((await hook(host)).voiceMode).toBe("moderated");
+});
+
+test("1p. a backgrounded peer with no audio shows 'waiting for audio', not 'stepped away' — and 'returned' clears it (Dec 5 follow-up #2)", async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  // Part 1 — the UAT shape: mic blocked on BOTH sides, audio
+  // never connected. A backgrounded message for the host must
+  // NOT read "stepped away" on the joiner: no audio ever
+  // arrived from the host, so the honest state is "waiting for
+  // audio". Before the fix the note always read "stepped away".
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const denyMic = () => {
+    const md = window.navigator.mediaDevices;
+    if (md) {
+      md.getUserMedia = () =>
+        Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
+    }
+  };
+  await host.addInitScript(denyMic);
+  await joiner.addInitScript(denyMic);
+  const code = await createRoom(host);
+  await joiner.goto(`/?room=${code}&hostLang=te`);
+  await joiner.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await joiner.getByTestId("joiner-lang-en").click();
+  await waitForHook(joiner, (h) => h.screen === "calling", 30_000);
+  const settled = await waitForHook(
+    host,
+    (h) => h.screen === "calling" && h.peerCount >= 2,
+    30_000,
+  );
+  expect(settled.callState).toBe("connecting");
+  const hostId = (await hook(joiner)).hostId;
+  expect(hostId).not.toBeNull();
+  await joiner.evaluate(
+    (hid) =>
+      (
+        window as unknown as {
+          __BHASHACALL__?: { injectBackgrounded: (from: string) => void };
+        }
+      ).__BHASHACALL__?.injectBackgrounded(hid),
+    hostId as string,
+  );
+  await expect(joiner.getByTestId("away-note")).toContainText("waiting for audio", {
+    timeout: 15_000,
+  });
+  await expect(joiner.getByTestId("away-note")).not.toContainText("stepped away");
+  const noAudio = await waitForHook(
+    joiner,
+    (h) => (h.participants.find((p) => p.isHost)?.awayKind ?? null) === "no-audio",
+    15_000,
+  );
+  expect(noAudio.participants.find((p) => p.isHost)?.hasAudio).toBe(false);
+  // ...and the "returned" message clears the note at once —
+  // before the fix only a speaking signal cleared it, which
+  // never arrives while audio is blocked.
+  await joiner.evaluate(
+    (hid) =>
+      (
+        window as unknown as {
+          __BHASHACALL__?: { injectReturned: (from: string) => void };
+        }
+      ).__BHASHACALL__?.injectReturned(hid),
+    hostId as string,
+  );
+  await expect(joiner.getByTestId("away-note")).toHaveCount(0, { timeout: 15_000 });
+
+  // Part 2 — the genuine case must NOT change: a backgrounded
+  // peer WITH audio still reads "stepped away".
+  const [host2, joiner2] = await twoPageCall(browser);
+  const hostId2 = (await hook(joiner2)).hostId;
+  expect(hostId2).not.toBeNull();
+  await joiner2.evaluate(
+    (hid) =>
+      (
+        window as unknown as {
+          __BHASHACALL__?: { injectBackgrounded: (from: string) => void };
+        }
+      ).__BHASHACALL__?.injectBackgrounded(hid),
+    hostId2 as string,
+  );
+  await expect(joiner2.getByTestId("away-note")).toContainText("stepped away", {
+    timeout: 15_000,
+  });
+  const withAudio = await waitForHook(
+    joiner2,
+    (h) => (h.participants.find((p) => p.isHost)?.awayKind ?? null) === "away",
+    15_000,
+  );
+  expect(withAudio.participants.find((p) => p.isHost)?.hasAudio).toBe(true);
+  await joiner2.evaluate(
+    (hid) =>
+      (
+        window as unknown as {
+          __BHASHACALL__?: { injectReturned: (from: string) => void };
+        }
+      ).__BHASHACALL__?.injectReturned(hid),
+    hostId2 as string,
+  );
+  await expect(joiner2.getByTestId("away-note")).toHaveCount(0, { timeout: 15_000 });
+});
+
+test("1q. a host mode message with an old stamp still converges the joiner at once (Dec 5 follow-up #2)", async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  const [host, joiner] = await twoPageCall(browser);
+  // The joiner switches locally (stamps NOW) — then a host
+  // message stamped 5 s in the past arrives (the two phones'
+  // clocks differ, or the delivery was late). Before the fix
+  // the dt < -1500 stale-drop discarded it and the joiner
+  // waited for the roster heartbeat; now the host's word
+  // applies immediately.
+  await joiner.getByTestId("voice-mode-text").click();
+  await dismissEarphone(joiner);
+  await waitForHook(joiner, (h) => h.voiceMode === "text", 15_000);
+  await joiner.evaluate(() =>
+    (
+      window as unknown as {
+        __BHASHACALL__?: { injectHostMode: (m: string, at?: number) => void };
+      }
+    ).__BHASHACALL__?.injectHostMode("moderated", Date.now() - 5000),
+  );
+  const converged = await waitForHook(joiner, (h) => h.voiceMode === "moderated", 15_000);
+  expect(converged.voiceMode).toBe("moderated");
+  // Exactly one mode looks selected: Take turns green, the
+  // others outline — no window with two greens.
+  await expect(joiner.getByTestId("voice-mode-moderated")).toHaveClass(/btn-success/);
+  await expect(joiner.getByTestId("voice-mode-call")).toHaveClass(/btn-outline-secondary/);
+  await expect(joiner.getByTestId("voice-mode-text")).toHaveClass(/btn-outline-secondary/);
+  await expect(joiner.getByTestId("voice-mode-translated")).toHaveClass(
+    /btn-outline-secondary/,
+  );
+});
+
+test("1r. a 'leaving' peer ends the survivor's call in seconds — a backgrounded peer still does not (Dec 5 follow-up #3)", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  // Part 1 — the fast close: the host's tab closed outright
+  // (room F67W9W: the joiner's call ended with the honest
+  // message, but only after 121–151 s — the backgrounded
+  // message bought the 3-minute grace). A "leaving" message
+  // must end the lone joiner's call after the 10 s
+  // return-grace instead. The inject drives the receiver side
+  // (the wire send on pagehide is best-effort — the tab may
+  // die before the flush — and is pinned in 1k). The host tab
+  // stays alive here, so its roster heartbeat keeps arriving:
+  // the watchdog never fires, and the leaving timer is the
+  // ONLY end path — which is exactly what the elapsed bound
+  // proves. Before the fix there was no leaving path at all,
+  // so the joiner would sit on the call for the full grace.
+  const [host, joiner] = await twoPageCall(browser);
+  const hostId = (await hook(joiner)).hostId;
+  expect(hostId).not.toBeNull();
+  const t0 = Date.now();
+  await joiner.evaluate(
+    (hid) =>
+      (
+        window as unknown as {
+          __BHASHACALL__?: { injectLeaving: (from: string) => void };
+        }
+      ).__BHASHACALL__?.injectLeaving(hid),
+    hostId as string,
+  );
+  const ended = await waitForHook(joiner, (h) => h.screen === "ended", 30_000);
+  const elapsedMs = Date.now() - t0;
+  // Seconds, not minutes — and not instant either: the 10 s
+  // return-grace really elapsed (a reload's hello cancels
+  // inside it). The upper bound is 20 s, not 15 s: the 15 s
+  // no-message path cannot fire here (the host's roster
+  // heartbeat keeps arriving), so the bound's job is the
+  // "seconds vs the old 121–151 s" proof — and the 250 ms
+  // hook poll plus a loaded VM's scheduling jitter measured
+  // 14.1 s on one run for a 10 s timer. The ≥ 9 s lower bound
+  // is what pins the grace really elapsing.
+  expect(elapsedMs).toBeGreaterThanOrEqual(9_000);
+  expect(elapsedMs).toBeLessThan(20_000);
+  expect(ended.peerCount).toBe(0);
+  await expect(joiner.getByText(/didn't come back/i)).toBeVisible({ timeout: 15_000 });
+  await expect(joiner.getByText(/no relay answered/i)).toHaveCount(0);
+  await host.close();
+
+  // Part 2 — the minimise case must NOT change: a
+  // backgrounded peer keeps the 3-minute grace, so the call
+  // is still up 12 s later — and only a "leaving" ends it.
+  const [host2, joiner2] = await twoPageCall(browser);
+  const hostId2 = (await hook(joiner2)).hostId;
+  expect(hostId2).not.toBeNull();
+  await joiner2.evaluate(
+    (hid) =>
+      (
+        window as unknown as {
+          __BHASHACALL__?: { injectBackgrounded: (from: string) => void };
+        }
+      ).__BHASHACALL__?.injectBackgrounded(hid),
+    hostId2 as string,
+  );
+  // The away note still shows (with audio behind it this is
+  // genuinely "stepped away"), but the call does not end.
+  await expect(joiner2.getByTestId("away-note")).toContainText("stepped away", {
+    timeout: 15_000,
+  });
+  await joiner2.waitForTimeout(12_000);
+  const stillUp = await hook(joiner2);
+  expect(stillUp.screen).toBe("calling");
+  expect(stillUp.peerCount).toBe(2);
+  // ...and now the same peer leaving ends it in seconds.
+  const t1 = Date.now();
+  await joiner2.evaluate(
+    (hid) =>
+      (
+        window as unknown as {
+          __BHASHACALL__?: { injectLeaving: (from: string) => void };
+        }
+      ).__BHASHACALL__?.injectLeaving(hid),
+    hostId2 as string,
+  );
+  const ended2 = await waitForHook(joiner2, (h) => h.screen === "ended", 30_000);
+  const elapsedMs2 = Date.now() - t1;
+  expect(elapsedMs2).toBeGreaterThanOrEqual(9_000);
+  expect(elapsedMs2).toBeLessThan(20_000);
+  expect(ended2.peerCount).toBe(0);
+  await expect(joiner2.getByText(/didn't come back/i)).toBeVisible({ timeout: 15_000 });
+  await expect(joiner2.getByText(/no relay answered/i)).toHaveCount(0);
 });

@@ -315,10 +315,12 @@ Last updated: Dec 3, 2026.
     adopts the host's mode on join (P0-1). Teardown resets the
     mode stamp to 0 while the mode itself persists across calls
     in the tab, so a roster carrying modeAt 0 is a valid mode to
-    adopt, not an absent one. applyModeMessage's dt < -1500 guard
-    still protects a stamped local switch from a stamp-less
-    roster. (Dec 5 re-test: host tab opened room 2 with Take
-    turns already selected, joiner stayed on Original voice.)
+    adopt, not an absent one. A stamped local switch is still
+    protected from a stamp-less roster — the guard now lives in
+    the roster path itself (a roster only adopts when its stamp
+    is at least the local one), not in applyModeMessage. (Dec 5
+    re-test: host tab opened room 2 with Take turns already
+    selected, joiner stayed on Original voice.)
 28. **The Listening pill names the live engine (Dec 5 re-test)**
     — once a session is listening, the pill reads "Listening via
     Live / Groq / Web Speech" (and the translation label
@@ -331,6 +333,47 @@ Last updated: Dec 3, 2026.
     pins the branches in source. (Dec 5 re-test: pill read
     "Starting translation…" with no engine name — consistent
     with audio never connecting.)
+29. **A peer whose audio never arrived is "waiting for audio",
+    not "stepped away" (Dec 5 follow-up)** — the away state
+    carries WHY: a backgrounded peer WITH a live audio track
+    reads "stepped away"; a backgrounded peer with no audio at
+    all reads "waiting for audio…". The banner, the roster
+    badge and the avatar all read that state, so a peer who
+    never left is never shown as having left. A "returned"
+    message, a fresh hello, media arriving, or a speaking
+    signal clears the note at once — and a tab only ever sends
+    "backgrounded" after it has actually been visible, so a
+    background tab loading behind the current one never flags
+    its peer. (Dec 5 UAT: both tabs open, mic blocked, each
+    side showed the other as stepped away.)
+30. **A host mode switch converges on the joiner at once (Dec
+    5 follow-up)** — switching re-broadcasts the roster
+    immediately (not just on the 5 s heartbeat), and a mode
+    message from the room's host applies even when its stamp
+    looks older than the joiner's (the two phones' clocks can
+    differ by more than the 1.5 s stale window); the stale-drop
+    still guards non-host senders, and a roster tie adopts the
+    host's mode. Exactly one mode button ever looks selected.
+    (Dec 5 UAT: after the host switched to Take turns, the
+    joiner showed both Original voice and Take turns green for
+    ~10 s.)
+31. **A tab closed for real ends the survivor's call in
+    seconds, not minutes (Dec 5 follow-up)** — a visible tab
+    going away (close, navigation, reload) sends "leaving" on
+    pagehide, and the survivor ends the call after a 10 s
+    return-grace with the honest "didn't come back" message,
+    never a relay error. A reload's hello (or media, or
+    "returned") cancels the grace, so reload-restore survives;
+    a minimise/background sends "backgrounded", never
+    "leaving", and keeps the 3-minute grace; a hidden tab
+    being discarded by the OS, and a page entering the
+    back/forward cache, likewise send only "backgrounded". If
+    the "leaving" never arrives (crash, killed tab, dead
+    channel) the watchdog/grace still ends the call exactly as
+    before — 15 s with no signal, 3 minutes with a
+    backgrounded signal. (Dec 5 UAT, room F67W9W: host tab
+    closed, joiner's call ended honestly but only after
+    121–151 s.)
 
 ## Process rule (user, Dec 3)
 

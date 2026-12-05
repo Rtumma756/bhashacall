@@ -22,7 +22,7 @@ export type Hook = {
   hostId: string | null;
   myPeerId: string | null;
   iceServers: Array<{ urls?: string | string[] }>;
-  participants: Array<{ id: string; isMe: boolean; isHost: boolean; speaking: boolean; lang: string | null; isAway: boolean }>;
+  participants: Array<{ id: string; isMe: boolean; isHost: boolean; speaking: boolean; lang: string | null; isAway: boolean; hasAudio: boolean; awayKind: "away" | "no-audio" | null }>;
   peers: Array<{
     id: string;
     deviceId: string | null;
@@ -50,6 +50,10 @@ export type Hook = {
   modePending: boolean;
   injectSpeaking: (from: string, speaking: boolean) => void;
   injectMode: (mode: string) => void;
+  injectHostMode: (mode: string, at?: number) => void;
+  injectBackgrounded: (from: string) => void;
+  injectReturned: (from: string) => void;
+  injectLeaving: (from: string) => void;
   injectFull: () => void;
 };
 

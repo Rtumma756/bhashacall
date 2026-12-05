@@ -35,7 +35,9 @@ import {
   isFloorTakeMessage,
   isFullMessage,
   isHelloMessage,
+  isLeavingMessage,
   isModeMessage,
+  isReturnedMessage,
   isRosterMessage,
   isSpeakingMessage,
   isValidRoomCode,
@@ -144,6 +146,18 @@ const ICE_RECOVERY_GRACE_MS = 30000;
  * meanwhile. Without the backgrounded signal the 30 s grace
  * above still applies. */
 const BACKGROUNDED_GRACE_MS = 180000;
+/** Fast-close grace (Dec 5 follow-up #3): a peer whose tab
+ * genuinely closed sends "leaving" on pagehide — the survivor
+ * ends the call after this grace instead of waiting out the
+ * 3-minute backgrounded grace (the Dec 5 UAT: 121–151 s). The
+ * grace is what keeps a tab RELOAD alive: a reload fires
+ * pagehide too, and the reloaded tab rejoins within a few
+ * seconds — its hello (or media, or "returned") cancels the
+ * timer. 10 s is comfortably above a reload and far below the
+ * 15 s no-message path and the 3-minute grace. If the message
+ * never arrives (crash, killed tab, dead channel) the
+ * watchdog/grace still ends the call exactly as today. */
+const LEAVING_GRACE_MS = 10000;
 const ICE_RECOVERY_ATTEMPT_MS = 2500;
 const ICE_MAX_RECALLS_PER_CALL = 3;
 /** sessionStorage key for the live call — a tab reload (iOS
@@ -893,6 +907,15 @@ export default function Home() {
      * so the head count never reads as a phantom third person
      * with no visible difference. */
     isAway: boolean;
+    /** Dec 5 follow-up: whether any audio ever arrived from
+     * this participant (a LIVE audio track on their remote
+     * stream — a bare empty MediaStream does not count). */
+    hasAudio: boolean;
+    /** Dec 5 follow-up: WHY they are away — "away" (stepped
+     * away, media behind them) or "no-audio" (audio never
+     * arrived — shown as "waiting for audio", not "stepped
+     * away"); null when present. */
+    awayKind: "away" | "no-audio" | null;
   };
   // One turn in the rolling transcript — see lib/transcript-turns
   // (the type lives there with the FIFO pairing rule).
@@ -1233,12 +1256,54 @@ export default function Home() {
   // the current sender without re-subscribing.
   const sendBackgroundedRef = useRef(sendBackgrounded);
   sendBackgroundedRef.current = sendBackgrounded;
+  // Return from background (Dec 5 follow-up): tell the peer(s)
+  // I am back in the foreground, so a "stepped away" note left
+  // by my earlier hide clears at once. Best-effort, like the
+  // backgrounded signal — sent on return to visible. Without
+  // it the only clears were a speaking signal (and, per the
+  // comment on clearPeerBackgrounded, media/hello — which the
+  // code never actually did), none of which arrive while audio
+  // is blocked.
+  const sendReturned = useCallback(() => {
+    if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+    if (callStateRef.current !== "connected" && callStateRef.current !== "connecting") return;
+    sendToAllDataConnsRef.current({ type: "returned", at: Date.now() });
+    diagRef.current?.noteEngineEvent("backgrounded", "tab visible again — peers told");
+  }, []);
+  const sendReturnedRef = useRef(sendReturned);
+  sendReturnedRef.current = sendReturned;
+  // Fast close (Dec 5 follow-up #3): tell the peer(s) this tab
+  // is going away for real, so the survivor ends the call in
+  // seconds instead of waiting out the 3-minute grace. Sent on
+  // pagehide ONLY while this tab is visible — pagehide fires on
+  // close, navigation AND reload, and on a background tab being
+  // discarded by the OS. A visible tab going away is a real
+  // close (or a reload, which the 10 s return-grace absorbs); a
+  // hidden tab going away is a discard/minimise, and that peer
+  // keeps the 3-minute grace via "backgrounded" instead. The
+  // data channel may already be dead (best-effort — the
+  // watchdog is the fallback), so "backgrounded" is still sent
+  // right after this.
+  const sendLeaving = useCallback(() => {
+    if (document.visibilityState !== "visible") return;
+    if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+    if (callStateRef.current !== "connected" && callStateRef.current !== "connecting") return;
+    try {
+      sendToAllDataConnsRef.current({ type: "leaving", at: Date.now() });
+    } catch {
+      /* best-effort only */
+    }
+    diagRef.current?.noteEngineEvent("backgrounded", "tab closing — peers told (leaving)");
+  }, []);
+  const sendLeavingRef = useRef(sendLeaving);
+  sendLeavingRef.current = sendLeaving;
   // A peer told us they backgrounded the app: mark them away
   // (the "stepped away" note) and remember the timestamp — the
   // recovery grace for them is 3 minutes while the flag is set.
   const markPeerBackgrounded = useCallback((id: string) => {
     backgroundedPeersRef.current.set(id, Date.now());
     setAwayPeers((prev) => (prev.includes(id) ? prev : [...prev, id]));
+    syncParticipantsRef.current();
     diagRef.current?.noteEngineEvent("backgrounded", `peer ${shortPeerId(id)} stepped away`);
   }, []);
   // The peer is back: media, a speaking signal, or a fresh hello
@@ -1247,7 +1312,65 @@ export default function Home() {
     if (!backgroundedPeersRef.current.has(id)) return;
     backgroundedPeersRef.current.delete(id);
     setAwayPeers((prev) => prev.filter((p) => p !== id));
+    syncParticipantsRef.current();
   }, []);
+  // Fast close (Dec 5 follow-up #3): cancel the leaving timer —
+  // the peer came back (hello, media, or "returned" after a
+  // reload), so the "leaving" was a reload, not a close.
+  const cancelLeavingGrace = useCallback((id: string) => {
+    const t = leavingTimersRef.current.get(id);
+    if (t !== undefined) {
+      clearTimeout(t);
+      leavingTimersRef.current.delete(id);
+    }
+    leavingPeersRef.current.delete(id);
+  }, []);
+  // Fast close (Dec 5 follow-up #3): the peer's tab is going
+  // away (pagehide: close, navigation, reload) — NOT a
+  // minimise (that only fires visibilitychange, never pagehide,
+  // and sends "backgrounded" instead). End fast, but give a
+  // reload a chance to come back: the timer fires only if no
+  // hello, media or "returned" arrives from that peer inside
+  // the grace. A minimise/background must NOT end the call —
+  // that path never sends "leaving" and keeps the 3-minute
+  // grace. The ending is the honest "didn't come back" one,
+  // never a relay error — the peer is gone, the network is not
+  // to blame. Mirrors the bye branch's head count: the host
+  // leaving, or the last other peer leaving, ends the call; in
+  // a group the peer just drops from the roster after the
+  // grace. Only armed while a call is live and the peer is a
+  // known participant — a stranger closing a join tab must
+  // never end the host's waiting room.
+  const handlePeerLeaving = useCallback(
+    (id: string) => {
+      if (tearingDownRef.current) return;
+      if (screenRef.current !== "calling") return;
+      if (id !== hostIdRef.current && !rosterRef.current.some((p) => p.id === id)) return;
+      cancelLeavingGrace(id);
+      leavingPeersRef.current.add(id);
+      const grace =
+        (
+          window as unknown as {
+            __BHASHACALL_TEST__?: { leavingGraceMs?: number };
+          }
+        ).__BHASHACALL_TEST__?.leavingGraceMs ?? LEAVING_GRACE_MS;
+      const t = setTimeout(() => {
+        leavingTimersRef.current.delete(id);
+        leavingPeersRef.current.delete(id);
+        if (tearingDownRef.current) return;
+        if (screenRef.current !== "calling") return;
+        // A return (hello/media/"returned") cancels the timer,
+        // so reaching here means the peer really is gone.
+        if (id === hostIdRef.current || rosterRef.current.length <= 2) {
+          endCallRef.current("The call dropped — the connection didn't come back. Try again.");
+        } else {
+          removePeerRef.current(id, "left");
+        }
+      }, grace);
+      leavingTimersRef.current.set(id, t);
+    },
+    [cancelLeavingGrace],
+  );
   // Mode sync (user, Nov 30): a switch on either phone applies on
   // both. sendMode is best-effort over the data channel; when the
   // channel is not open the switch is remembered as pending and
@@ -1270,7 +1393,9 @@ export default function Home() {
     }
     pendingModeRef.current = mode;
   }, []);
-  const applyModeMessageRef = useRef<(m: ModeMessage, opts?: { silent?: boolean }) => void>(() => {});
+  const applyModeMessageRef = useRef<
+    (m: ModeMessage, opts?: { silent?: boolean; fromHost?: boolean }) => void
+  >(() => {});
   // Speaking indicator (Dec 1): the receiver for a peer's
   // speaking signal. A ref (like applyModeMessageRef) so the data
   // handler, defined before applySpeakingMessage, can call it,
@@ -1440,6 +1565,13 @@ export default function Home() {
    * back. Ref holds the timestamps; state drives the note. */
   const backgroundedPeersRef = useRef(new Map<string, number>());
   const [awayPeers, setAwayPeers] = useState<string[]>([]);
+  /** Peers who told us they are leaving (Dec 5 follow-up #3,
+   * fast close) — the set feeds the pre-connect ICE effect's
+   * peerGone check (a leaving peer is gone, not a relay
+   * failure) and the timer map below; both are cleared when
+   * the peer returns or the timer fires. */
+  const leavingPeersRef = useRef(new Set<string>());
+  const leavingTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   // Dec 5 follow-up: classify WHY a media connection went away,
   // so the pre-connect ICE effect can tell a silent host from a
   // genuine relay failure. PeerJS emits a typed error before it
@@ -1763,7 +1895,23 @@ export default function Home() {
     if (screen === "calling") diagRef.current?.noteMode(voiceMode);
   }, [screen, voiceMode]);
   useEffect(() => {
-    const onPageHide = () => {
+    const onPageHide = (e: PageTransitionEvent) => {
+      // Dec 5 follow-up #3: a visible tab going away is a real
+      // close (or a reload, which the 10 s return-grace
+      // absorbs) — tell the peer(s) at once so the survivor
+      // ends the call in seconds, not minutes. A hidden tab
+      // going away is a discard/minimise (persisted = the page
+      // is entering the back/forward cache, not dying) — that
+      // peer keeps the 3-minute grace via "backgrounded" only.
+      // Both sends are best-effort — the channel may already
+      // be dead — so "backgrounded" still goes out right after
+      // "leaving": if the leaving never arrives, the watchdog
+      // still ends the call exactly as today.
+      try {
+        if (!e.persisted) sendLeavingRef.current();
+      } catch {
+        /* best-effort only */
+      }
       // Dec 3 minimize fix: tell the peer(s) this tab is going
       // away (best-effort — the channel may already be dead), so
       // they extend the recovery grace instead of ending the call.
@@ -1917,6 +2065,24 @@ export default function Home() {
       // wire, including the stale-message and host-tie-break rules.
       injectMode: (mode: VoiceMode) =>
         applyModeMessageRef.current({ type: "mode", mode, at: Date.now() }),
+      // Test-only (Dec 5 follow-up): simulate receiving a mode
+      // message from the HOST, optionally with an old stamp
+      // (clock skew / late re-delivery). Goes through the same
+      // handler — the host's word applies even when the stamp
+      // looks older than my latest change.
+      injectHostMode: (mode: VoiceMode, at?: number) =>
+        applyModeMessageRef.current(
+          { type: "mode", mode, at: at ?? Date.now() },
+          { fromHost: true },
+        ),
+      // Test-only (Dec 5 follow-up): simulate receiving a
+      // backgrounded / returned message from a peer (the data
+      // channel never opens in the VM). Goes through the same
+      // mark/clear handlers as the wire, including the
+      // participants refresh.
+      injectBackgrounded: (from: string) => markPeerBackgroundedRef.current(from),
+      injectReturned: (from: string) => clearPeerBackgroundedRef.current(from),
+      injectLeaving: (from: string) => handlePeerLeavingRef.current(from),
       // Test-only: simulate receiving a floor message from the other
       // side (the data channel never opens in the VM, so the wire
       // itself is untestable here — the two-phone test must confirm
@@ -4797,6 +4963,22 @@ export default function Home() {
                   ? primaryId
                   : null
             : null;
+        // Dec 5 follow-up: WHY they are away. A peer whose
+        // audio never arrived is "waiting for audio", not
+        // "stepped away" — the banner must not claim they left
+        // when they were never heard. Only a peer with media
+        // behind them reads as stepped away. "Audio" means a
+        // LIVE audio track — a bare MediaStream object (the
+        // empty stream the mic-blocked path places) carries no
+        // audio and must not count. The flag itself (isAway) is
+        // unchanged, so the 3-minute grace and the watchdog keep
+        // working off it.
+        const isAway = backgroundedPeersRef.current.has(id);
+        const hasAudio =
+          id === myId
+            ? (localStreamRef.current?.getAudioTracks().some((t) => t.readyState === "live") ??
+              false)
+            : (rec?.stream?.getAudioTracks().some((t) => t.readyState === "live") ?? false);
         return {
           id,
           lang: entry?.lang ?? rec?.lang ?? (id === myId ? myLangRef.current : null),
@@ -4805,7 +4987,9 @@ export default function Home() {
           isHost: id === hostId,
           isMe: id === myId,
           isPrimary: id === primaryId,
-          isAway: backgroundedPeersRef.current.has(id),
+          isAway,
+          hasAudio,
+          awayKind: isAway ? (hasAudio ? "away" : "no-audio") : null,
         };
       });
     setParticipants(list);
@@ -4839,6 +5023,21 @@ export default function Home() {
   markPeerBackgroundedRef.current = markPeerBackgrounded;
   const clearPeerBackgroundedRef = useRef(clearPeerBackgrounded);
   clearPeerBackgroundedRef.current = clearPeerBackgrounded;
+  // Dec 5 follow-up #3: ref mirrors so the data handler (and
+  // removePeer / onRemoteStream, defined later) can arm/cancel
+  // the fast-close timer without dragging the callbacks into
+  // their dependency lists.
+  const cancelLeavingGraceRef = useRef(cancelLeavingGrace);
+  cancelLeavingGraceRef.current = cancelLeavingGrace;
+  const handlePeerLeavingRef = useRef(handlePeerLeaving);
+  handlePeerLeavingRef.current = handlePeerLeaving;
+  // Dec 5 follow-up: the away banner + badges now derive from
+  // the participants list, so marking/clearing must refresh it
+  // at once — the old banner read the awayPeers state directly,
+  // and nothing else re-ran syncParticipants on a backgrounded
+  // message (the next roster beat could lag it 5 s).
+  const syncParticipantsRef = useRef(syncParticipants);
+  syncParticipantsRef.current = syncParticipants;
 
   // Promote a peer to primary: every single-peer mirror (media
   // conn, pc, stream, lang, session, analyser) moves to them,
@@ -5166,6 +5365,9 @@ export default function Home() {
     if (backgroundedPeersRef.current.delete(id)) {
       setAwayPeers((prev) => (prev.includes(id) ? prev.filter((p) => p !== id) : prev));
     }
+    // Dec 5 follow-up #3: a removed peer is gone — no
+    // fast-close timer may linger for them.
+    cancelLeavingGraceRef.current(id);
     endLiveFor(id);
     try {
       rec.mediaConn?.close();
@@ -5349,13 +5551,19 @@ export default function Home() {
     // truthiness check dropped it, so a joiner kept "call" while
     // the host sat on a persisted "moderated". applyModeMessage's
     // own dt < -1500 guard still protects a stamped local switch
-    // from a stamp-less roster, so accepting 0 cannot rewind one.
+    // from a stamp-less roster from a NON-host sender; the roster
+    // itself is host-authored, so its guard is the comparison
+    // below. Dec 5 follow-up #2: a TIE (modeAt == my stamp —
+    // both 0 for a persisted host mode meeting a fresh joiner)
+    // adopts the host's mode — the host is the room's
+    // authority, and a tie means neither side has a newer
+    // switch to protect.
     if (msg.mode && msg.modeAt !== undefined && msg.modeAt !== null) {
       const hostWinsFirst30s = Date.now() - joinedAtRef.current < 30000;
-      if (hostWinsFirst30s || msg.modeAt > modeStampRef.current) {
+      if (hostWinsFirst30s || msg.modeAt >= modeStampRef.current) {
         applyModeMessageRef.current(
           { type: "mode", mode: msg.mode, at: msg.modeAt },
-          { silent: true },
+          { silent: true, fromHost: true },
         );
       } else {
         markModeSynced();
@@ -5602,6 +5810,16 @@ export default function Home() {
       rec.isFake = isFake;
       rec.dialing = false;
       rec.redialAttempts = 0; // they are back — the flap is over
+      // Dec 5 follow-up: media arriving from this peer proves
+      // they are back — clear the away flag. Same documented
+      // rule as the speaking signal; the code only did the
+      // speaking half, so a peer whose audio returned after a
+      // hide kept the "stepped away" note.
+      clearPeerBackgroundedRef.current(peerId);
+      // Dec 5 follow-up #3: media from this peer proves they
+      // did not leave after all — cancel any fast-close timer
+      // (a reload's media re-arrives inside the grace).
+      cancelLeavingGraceRef.current(peerId);
       if (isPrimary) {
         remoteStreamRef.current = stream;
         setRemoteIsFake(isFake);
@@ -6625,10 +6843,23 @@ export default function Home() {
           if (!isGroupCall()) applyFloorMessage(data.state);
         } else if (isModeMessage(data)) {
           // Mode sync: a switch on the other phone applies here
-          // too, with a "They switched to …" notice.
-          applyModeMessageRef.current(data);
+          // too, with a "They switched to …" notice. Dec 5
+          // follow-up: a message from the room's host is
+          // authoritative (see applyModeMessage's fromHost
+          // rule) — the two phones' clocks can differ by more
+          // than the 1.5 s stale window.
+          applyModeMessageRef.current(data, { fromHost: id === hostIdRef.current });
         } else if (isHelloMessage(data)) {
           // Per-peer language (the hello carries the sender's).
+          // Dec 5 follow-up: a fresh hello means they are back —
+          // clear the away flag. The comment on
+          // clearPeerBackgrounded claimed media/hello cleared it;
+          // only the speaking signal ever did.
+          clearPeerBackgroundedRef.current(id);
+          // Dec 5 follow-up #3: a fresh hello means they are
+          // back — a "leaving" from before a reload must not
+          // end the call after all.
+          cancelLeavingGraceRef.current(id);
           rec.lang = data.lang;
           // Dec 5: learn the peer's stable device id, and — on
           // the host — recognise a rejoin from the same device
@@ -6678,6 +6909,13 @@ export default function Home() {
           } else {
             removePeer(id, "bye");
           }
+        } else if (isLeavingMessage(data)) {
+          // Dec 5 follow-up #3: fast close — the peer's tab is
+          // going away (pagehide). Not a minimise: that sends
+          // "backgrounded" via visibilitychange and keeps the
+          // 3-minute grace. A reload also sends this, and its
+          // hello cancels the timer.
+          handlePeerLeavingRef.current(id);
         } else if (isRosterMessage(data)) {
           // Dec 3 host-drop convergence: two survivors can both
           // promote themselves from divergent rosters. A roster
@@ -6727,6 +6965,9 @@ export default function Home() {
           // lost "false" can never stick the badge on). A speaking
           // signal also means they are back from backgrounding.
           clearPeerBackgroundedRef.current(id);
+          // Dec 5 follow-up #3: they are speaking, so they did
+          // not leave after all — cancel any fast-close timer.
+          cancelLeavingGraceRef.current(id);
           applySpeakingMessageRef.current(id, data.speaking, data.at);
         } else if (isBackgroundedMessage(data)) {
           // Dec 3 minimize fix: the peer left the foreground —
@@ -6734,6 +6975,16 @@ export default function Home() {
           // them away and give them the 3-minute grace instead of
           // the 30 s one (see startRecovery).
           markPeerBackgroundedRef.current(id);
+        } else if (isReturnedMessage(data)) {
+          // Dec 5 follow-up: the peer is back in the foreground
+          // — clear the away note at once. The old code only
+          // cleared on a speaking signal, which never arrives
+          // while audio is blocked, so a transient hide left a
+          // permanent "stepped away" note.
+          clearPeerBackgroundedRef.current(id);
+          // Dec 5 follow-up #3: back in the foreground means
+          // the earlier "leaving" was a reload, not a close.
+          cancelLeavingGraceRef.current(id);
         } else if (isClarifyMessage(data)) {
           // Conversation repair (Dec 2): a peer asked me to repeat
           // that — a small notice only, never an interruption.
@@ -6799,6 +7050,12 @@ export default function Home() {
       clearTimeout(joinRetryTimerRef.current);
       joinRetryTimerRef.current = null;
     }
+    // Dec 5 follow-up #3: no fast-close timer may outlive the
+    // call — a stale one firing into a later call would end it
+    // for a peer who never left.
+    for (const t of leavingTimersRef.current.values()) clearTimeout(t);
+    leavingTimersRef.current.clear();
+    leavingPeersRef.current.clear();
     setJoinRetryBoth(0);
     setEchoSuggest(false);
     echoSuggestShownRef.current = false;
@@ -7356,6 +7613,14 @@ export default function Home() {
   // ICE consent stops. On return, re-register the peer id and run
   // recovery if the media path is down. A reload (pageshow from the
   // back/forward cache) restores via the saved session instead.
+  // Dec 5 follow-up: whether this tab has EVER been visible.
+  // pageshow fires on the initial load too, and a tab that
+  // loads in the background (a second tab in the same browser,
+  // a link opened behind the current tab) reports hidden before
+  // the user ever saw it — sending "backgrounded" then marks a
+  // peer "stepped away" for someone who never left. The hide
+  // branch below only sends once the tab has been visible.
+  const everVisibleRef = useRef(false);
   useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState === "hidden") {
@@ -7363,16 +7628,33 @@ export default function Home() {
         // leaving the foreground, so they extend the recovery
         // grace to 3 minutes instead of ending the call at 30 s.
         // Nothing ends locally — on return the handler below
-        // reconnects/resumes instead.
-        try {
-          sendBackgroundedRef.current();
-        } catch {
-          /* best-effort only */
+        // reconnects/resumes instead. Dec 5 follow-up: only
+        // when the tab was visible before — a fresh tab loading
+        // in the background never left anything, and the UAT
+        // showed both sides flagged "stepped away" while both
+        // tabs were still open, purely from tab-load/tab-switch
+        // hides with audio never connected.
+        if (everVisibleRef.current) {
+          try {
+            sendBackgroundedRef.current();
+          } catch {
+            /* best-effort only */
+          }
         }
         return;
       }
       if (document.visibilityState !== "visible") return;
       if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+      everVisibleRef.current = true;
+      // Dec 5 follow-up: I am back — tell the peers, so a
+      // "stepped away" note from my earlier hide clears at once
+      // instead of waiting for a speaking signal or media
+      // (neither arrives while audio is blocked).
+      try {
+        sendReturnedRef.current();
+      } catch {
+        /* best-effort only */
+      }
       const peer = peerRef.current;
       try {
         if (peer && !peer.destroyed && peer.disconnected) peer.reconnect();
@@ -7487,7 +7769,8 @@ export default function Home() {
         const peerGone =
           primaryId !== null &&
           (backgroundedPeersRef.current.has(primaryId) ||
-            cleanCloseRef.current.has(primaryId));
+            cleanCloseRef.current.has(primaryId) ||
+            leavingPeersRef.current.has(primaryId));
         if (peerGone && lastRosterAtRef.current !== 0) return;
         endCallRef.current(
           `Couldn't connect the audio — ${audioBlockedAdvice(!icePairRef.current?.hasRelay)}`,
@@ -7502,11 +7785,17 @@ export default function Home() {
   // reload fires beforeunload, and a bye would make the other
   // side end the call at once — exactly the failure a
   // reload-restore is supposed to survive. A graceful hangup
-  // still sends bye explicitly from the End button; a tab going
-  // away (close or reload) looks like a network flap to the other
-  // side, and the recovery grace decides: a rejoin within the
-  // grace resumes the call, a tab that never comes back ends it
-  // after 30 s with the honest "didn't come back" message.
+  // still sends bye explicitly from the End button. A tab going
+  // away (close or reload) sends "leaving" on pagehide instead
+  // (Dec 5 follow-up #3) — the survivor ends the call after a
+  // 10 s return-grace, and a reload's hello cancels it, so the
+  // restore survives; a hidden/discard close sends only
+  // "backgrounded" and keeps the 3-minute grace. If no signal
+  // ever arrives (crash, killed tab), the tab looks like a
+  // network flap to the other side, and the recovery grace
+  // decides: a rejoin within the grace resumes the call, a tab
+  // that never comes back ends it after 30 s with the honest
+  // "didn't come back" message.
   // There WAS a teardown-on-unmount effect here; it cleared the
   // saved session, so dismissing the in-app browser (swipe-down)
   // cancelled the call outright instead of leaving it restorable
@@ -8385,8 +8674,15 @@ export default function Home() {
       const at = Date.now();
       modeStampRef.current = at;
       sendMode(mode, at);
+      // Dec 5 follow-up: the roster is the convergence backstop
+      // (it carries the mode), and it only went out on the 5 s
+      // heartbeat — a switch could leave the other phone on the
+      // old mode for ~10 s while both buttons looked selected
+      // across the two phones. Push it at once, over both
+      // transports (broadcastRoster is host-only by itself).
+      broadcastRoster();
     },
-    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns, updateWebSpeechSession],
+    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns, updateWebSpeechSession, broadcastRoster],
   );
 
   /**
@@ -8394,6 +8690,13 @@ export default function Home() {
    * injectMode test hook — same handler). Rules, in order:
    * 1. Stale: a switch older than my latest change by >1.5 s is a
    *    late delivery — it must not rewind a newer switch.
+   *    EXCEPTION (Dec 5 follow-up): a message from the HOST is
+   *    the room's mode — it applies even when its stamp looks
+   *    older, because the two phones' clocks can differ by more
+   *    than the 1.5 s window (and a late re-delivery carries the
+   *    original stamp). My own newer switch already went to the
+   *    host, which re-asserts or adopts it, so no split results.
+   *    The stale-drop still guards messages from non-host peers.
    * 2. Already there: same mode — nothing to do, and no notice
    *    (a duplicate delivery must not re-show it).
    * 3. Near-simultaneous switches (within 1.5 s): the HOST's
@@ -8404,12 +8707,12 @@ export default function Home() {
    *    transient "They switched to …" notice for 5 s.
    */
   const applyModeMessage = useCallback(
-    (msg: ModeMessage, opts?: { silent?: boolean }) => {
+    (msg: ModeMessage, opts?: { silent?: boolean; fromHost?: boolean }) => {
       // Any mode message received means the room's mode is known
       // (P0-1): the joiner's "syncing" state clears here too.
       markModeSynced();
       const dt = msg.at - modeStampRef.current;
-      if (dt < -1500) return; // stale — my mode is newer
+      if (dt < -1500 && !(opts?.fromHost && roleRef.current !== "host")) return; // stale — my mode is newer
       if (msg.mode === voiceModeRef.current) return; // already there
       if (
         Math.abs(dt) <= 1500 &&
@@ -9552,8 +9855,14 @@ export default function Home() {
                       return (
                         <span
                           key={p.id}
-                          className={`participant-avatar${p.speaking ? " participant-avatar-speaking" : ""}${p.isAway ? " participant-avatar-away" : ""}`}
-                          title={p.isAway ? `${label} (stepped away)` : label}
+                          className={`participant-avatar${p.speaking ? " participant-avatar-speaking" : ""}${p.awayKind === "away" ? " participant-avatar-away" : ""}`}
+                          title={
+                            p.awayKind === "away"
+                              ? `${label} (stepped away)`
+                              : p.awayKind === "no-audio"
+                                ? `${label} (waiting for audio)`
+                                : label
+                          }
                           data-testid={`participant-avatar-${i}`}
                         >
                           {label.slice(0, 1)}
@@ -9600,10 +9909,18 @@ export default function Home() {
                           row — before this a stepped-away peer
                           looked identical to a joined one, and the
                           head count read as a phantom third
-                          person. */}
-                        {p.isAway && (
+                          person. Dec 5 follow-up: the badge names
+                          the state — a peer whose audio never
+                          arrived reads "Waiting for audio", not
+                          "Away". */}
+                        {p.awayKind === "away" && (
                           <span className="badge text-bg-secondary" data-testid={`participant-away-${i}`}>
                             Away
+                          </span>
+                        )}
+                        {p.awayKind === "no-audio" && (
+                          <span className="badge text-bg-secondary" data-testid={`participant-away-${i}`}>
+                            Waiting for audio
                           </span>
                         )}
                         {p.speaking ? (
@@ -9624,13 +9941,30 @@ export default function Home() {
                   app (minimize, WhatsApp share) is marked away
                   until they come back — their socket may be dead,
                   but the call is waiting for them (3-minute grace),
-                  not ended. */}
-                {awayPeers.length > 0 && (
-                  <div className="text-muted small mt-1" data-testid="away-note">
-                    {awayPeers.map((id) => peerLabel(id)).join(", ")} stepped away — waiting for
-                    them to come back…
-                  </div>
-                )}
+                  not ended. Dec 5 follow-up: the note names the
+                  state — a peer whose audio never arrived is
+                  "waiting for audio", not "stepped away". */}
+                {(() => {
+                  const stepped = participants
+                    .filter((p) => p.awayKind === "away")
+                    .map((p) => peerLabel(p.id));
+                  const waiting = participants
+                    .filter((p) => p.awayKind === "no-audio")
+                    .map((p) => peerLabel(p.id));
+                  if (stepped.length === 0 && waiting.length === 0) return null;
+                  return (
+                    <div className="text-muted small mt-1" data-testid="away-note">
+                      {stepped.length > 0 && (
+                        <div>
+                          {stepped.join(", ")} stepped away — waiting for them to come back…
+                        </div>
+                      )}
+                      {waiting.length > 0 && (
+                        <div>{waiting.join(", ")} — waiting for audio…</div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           )}

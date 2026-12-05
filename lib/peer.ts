@@ -587,6 +587,17 @@ export type HelloMessage = {
   deviceId?: string;
 };
 export type ByeMessage = { type: "bye" };
+/** Fast close (Dec 5 follow-up #3): a tab going away for real
+ * (pagehide while visible — a close, a navigation, or a reload)
+ * tells its peers it is leaving, so the survivor ends the call
+ * after a short return-grace instead of waiting out the 3-minute
+ * backgrounded grace (the Dec 5 UAT: 121–151 s). NOT a bye: a
+ * reload fires pagehide too, and the reloaded tab rejoins within
+ * seconds — its hello (or media, or "returned") cancels the
+ * grace. A minimise/background sends "backgrounded", never this,
+ * and keeps the 3-minute grace. `at` is the sender's wall-clock
+ * ms, for diagnostics only. */
+export type LeavingMessage = { type: "leaving"; at: number };
 // Moderated mode: the floor. "mine" = the sender holds the floor,
 // "yours" = the floor is handed to the receiver, "open" = nobody
 // holds it, "take" = the sender is TAKING the floor because the
@@ -659,6 +670,14 @@ export type SpeakingMessage = { type: "speaking"; speaking: boolean; at: number 
  * — sent on hide/pagehide; if it never arrives, the normal 30 s
  * grace still applies. `at` is the sender's wall-clock ms. */
 export type BackgroundedMessage = { type: "backgrounded"; at: number };
+/** Return from background (Dec 5 follow-up): a side tells its
+ * peers it is back in the foreground, so a "stepped away" note
+ * left by its earlier hide clears at once. The old code had no
+ * such signal — the only clears were a speaking signal and (in
+ * a comment only) media/hello, none of which arrive while audio
+ * is blocked, so a transient hide left a permanent note. `at`
+ * is the sender's wall-clock ms. */
+export type ReturnedMessage = { type: "returned"; at: number };
 /** Group Moderated mode — a waiting participant asks the HOST for
  * the floor (its translation of the holder's turn completed). The
  * host arbitrates and broadcasts the result. */
@@ -703,6 +722,8 @@ export type PeerMessage =
   | FloorStateMessage
   | ClarifyMessage
   | BackgroundedMessage
+  | ReturnedMessage
+  | LeavingMessage
   | WsTextMessage;
 
 export function isFloorMessage(m: unknown): m is FloorMessage {
@@ -737,6 +758,12 @@ export function isHelloMessage(m: unknown): m is HelloMessage {
 
 export function isByeMessage(m: unknown): m is ByeMessage {
   return !!m && typeof m === "object" && (m as { type?: unknown }).type === "bye";
+}
+
+export function isLeavingMessage(m: unknown): m is LeavingMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; at?: unknown };
+  return o.type === "leaving" && typeof o.at === "number";
 }
 
 export function isRosterMessage(m: unknown): m is RosterMessage {
@@ -774,6 +801,12 @@ export function isBackgroundedMessage(m: unknown): m is BackgroundedMessage {
   if (!m || typeof m !== "object") return false;
   const o = m as { type?: unknown; at?: unknown };
   return o.type === "backgrounded" && typeof o.at === "number";
+}
+
+export function isReturnedMessage(m: unknown): m is ReturnedMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; at?: unknown };
+  return o.type === "returned" && typeof o.at === "number";
 }
 
 export function isFloorTakeMessage(m: unknown): m is FloorTakeMessage {
