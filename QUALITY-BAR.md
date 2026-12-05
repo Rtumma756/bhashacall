@@ -217,6 +217,83 @@ Last updated: Dec 3, 2026.
     and the fallback chain still advances on a real failure.
     This is the durable pattern for every new build, not just
     JusTalk: a clean engine-switch that never drops turns.
+18. **A turn closes on turnComplete in EVERY mode (Dec 5)** —
+    turnComplete is the completion signal: the model finished
+    generating, so its full text is on screen. A turn whose
+    output transcription never carries `finished` must not sit
+    open forever with interim text — counted heard, never counted
+    translated, its voice-over still playing. (Dec 5 call: 5
+    heard / 2 translated / 4 played.) The close is guarded by
+    turnTextFinal so a turn already closed on its flag is never
+    double-closed.
+19. **The lag rescue finishes stale interim translations (Dec 5)**
+    — a turn whose translated side already carries interim text
+    is still rescuable; only a FINAL translation closes a turn.
+    The rescue re-checks the live turn BY ID after its fetch
+    returns (the turn may have closed via Live meanwhile), so the
+    result never lands on the NEXT open turn as a mis-pairing,
+    and the fetch is time-boxed to 8 s so a hung route releases
+    the claim for a later retry.
+20. **One device is one person (Dec 5)** — a stable per-browser
+    device id (localStorage, shared across tabs) identifies a
+    rejoin: the host replaces the stale roster entry instead of
+    counting a second person, whether the rejoin arrives on the
+    media-call metadata or the hello. A peer who backgrounded
+    the app and never comes back is pruned from the roster after
+    the 3-minute grace (the host's heartbeat sweep), and a
+    stepped-away peer is badged "Away" on their row with a dimmed
+    avatar — never indistinguishable from a joined peer. (Dec 5
+    call: 3 people in the roster in a 2-person call; 16
+    backgrounded events, 0 removals.)
+21. **A resume refused as "already connected" keeps its handle
+    (Dec 5)** — 1008 "session is already connected to an existing
+    client" is a transient collision (the server has not reaped
+    the dead socket yet), NOT a dead handle: the reconnect loop
+    retries the resume after its backoff. Only "not found /
+    expired" drops the handle and goes fresh. (Dec 5 call: 1006
+    → resume 1008 "already connected" → handle dropped.)
+22. **A dead chain says so in plain words (Dec 5)** — when every
+    input engine is dead (Groq failed 3x AND Web Speech refused),
+    the mode shows a visible card with the cause ("this browser's
+    speech service isn't available", "this browser has no speech
+    recognition", or "every translation service failed") and a
+    Retry that restarts the whole chain; the pill reads
+    "Translation off — tap Retry", and the Listening pill names
+    the engine in use ("Listening via Live / Groq / Web Speech").
+    A mode must never go silently dead. (Dec 5 call: both
+    Hear-only and Take-turns stopped picking up with nothing on
+    screen.) "service-not-allowed" fails fast as
+    "service-unavailable" instead of burning the 3-error budget
+    on a deterministic refusal.
+23. **A mic-less side can still join, and the host still leaves
+    "Waiting…" (Dec 5 UAT)** — PeerJS needs a stream object to
+    call, but an empty stream (no tracks) is enough: the joiner
+    always places its media call and the host always dials,
+    with the mic requested first and the mic-missing banner
+    shown on denial. The host leaves "Waiting…" the moment the
+    first peer is admitted to the roster — the screen flip is
+    not gated on the first media stream, which may never arrive
+    when both mics are blocked. The timer still starts on the
+    first stream (media proof), and the call state stays
+    "connecting" (never fake-connected) until audio flows.
+    (Dec 5 UAT: host stuck on "Waiting…" 10+ s in two rooms,
+    joiner at 00:00, no error anywhere.)
+24. **A vanished host ends the lone joiner's call — no ghost
+    roster (Dec 5 UAT)** — the roster heartbeat / silence
+    watchdog runs on the call screen in any call state (not
+    only "connected"), so a host that never connected still gets
+    watched. A 1:1 joiner whose host goes silent ends the call
+    with the honest "didn't come back" message instead of
+    keeping the closed host as "stepped away" forever. A
+    backgrounded host keeps its 3-minute grace before any
+    handover or end — a minimise must not kill the call at 15 s.
+    (Dec 5 UAT: host tab closed, joiner still 2/4 after 40+ s.)
+25. **"Read translation" IS the Text-only mode (Dec 5 UAT)** —
+    it renders SPOKEN words as text; typing was never a feature
+    and there is no chat/message input anywhere in the app. The
+    only text input is the 6-letter room-code join box. An empty
+    feed in Read translation means no speech reached the
+    engines (e.g. mic blocked), not a missing input.
 
 ## Process rule (user, Dec 3)
 

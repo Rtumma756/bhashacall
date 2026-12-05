@@ -40,6 +40,7 @@ import {
   isSpeakingMessage,
   isValidRoomCode,
   isWsTextMessage,
+  getOrCreateDeviceId,
   makeJoinerId,
   makeRoomCode,
   MAX_PARTICIPANTS,
@@ -568,6 +569,20 @@ export default function Home() {
   // pause"). Set by the primary session's onQueuedChange.
   const [translationQueued, setTranslationQueued] = useState(false);
   const [liveFailed, setLiveFailed] = useState<LiveFailureKind | null>(null);
+  /** Every input engine is dead (Dec 5 — the modes that went
+   * silently dead): the Groq chain failed 3x AND Web Speech
+   * refused (or was unsupported), so the mode has no ears and
+   * nothing will ever be translated until it is restarted.
+   * The reason is the plain-words cause: "service-unavailable"
+   * (the browser's speech service refused the session),
+   * "unsupported" (this browser has no speech recognition at
+   * all), or "exhausted" (every engine failed — usually a
+   * network/Groq outage). Drives the visible card + the pill
+   * ("Translation off — tap Retry") — the Dec 5 call showed
+   * these modes with NO indication at all that they had
+   * stopped listening. Cleared when any translator starts
+   * again, or by Retry. */
+  const [chainDead, setChainDead] = useState<"service-unavailable" | "unsupported" | "exhausted" | null>(null);
   const [translatedCaption, setTranslatedCaption] = useState("");
   const [heardCaption, setHeardCaption] = useState("");
   // Per-peer rolling transcript (Dec 1 group fix): one entry per
@@ -781,6 +796,14 @@ export default function Home() {
   type PeerRecord = {
     id: string;
     lang: Lang | null;
+    /** Stable per-browser-profile id (Dec 5 — the phantom
+     * third person): the same for every tab this person opens.
+     * Learned from the hello / media-call metadata; the host
+     * replaces a stale roster entry when a rejoin arrives with
+     * the same device id under a new peer id. Null until the
+     * peer's first hello/metadata arrives (old clients never
+     * send one). */
+    deviceId: string | null;
     mediaConn: MediaConnection | null;
     dataConn: DataConnection | null;
     pc: RTCPeerConnection | null;
@@ -864,6 +887,12 @@ export default function Home() {
     isHost: boolean;
     isMe: boolean;
     isPrimary: boolean;
+    /** Dec 5: this participant backgrounded the app and is
+     * inside the 3-minute grace — shown with an "Away" badge
+     * on their row, distinct from a joined-and-present peer,
+     * so the head count never reads as a phantom third person
+     * with no visible difference. */
+    isAway: boolean;
   };
   // One turn in the rolling transcript — see lib/transcript-turns
   // (the type lives there with the FIFO pairing rule).
@@ -1393,6 +1422,14 @@ export default function Home() {
   const peersRef = useRef(new Map<string, PeerRecord>());
   const primaryPeerIdRef = useRef<string | null>(null);
   const myPeerIdRef = useRef<string | null>(null);
+  /** Stable per-browser-profile id (Dec 5 — the phantom-third-
+   * person fix): the same for every tab this person opens, so
+   * the host recognises a rejoin from the same device and
+   * replaces the stale roster entry instead of counting a
+   * second person. Created once per browser profile
+   * (localStorage), never per tab. */
+  const deviceIdRef = useRef<string>("");
+  if (!deviceIdRef.current) deviceIdRef.current = getOrCreateDeviceId();
   const hostIdRef = useRef<string | null>(null);
   const rosterRef = useRef<RosterPeer[]>([]);
   const rosterVersionRef = useRef(0);
@@ -1741,6 +1778,15 @@ export default function Home() {
       // for the next pause — Repeat stays disabled while true.
       translationQueued,
       liveFailed,
+      // Dec 5: every input engine is dead (the chain-exhausted
+      // state) — the suite reads it to prove the modes say so in
+      // plain words instead of going silently dead. Null while
+      // any engine is up.
+      chainDead,
+      // Dec 5: this browser profile's stable device id — the
+      // suite reads it to prove two pages in one profile share
+      // the id (and the host dedupes them into one roster entry).
+      deviceId: deviceIdRef.current,
       roomCode,
       peerLang,
       myLang,
@@ -1912,6 +1958,11 @@ export default function Home() {
       peers: [...peersRef.current.values()].map((r) => ({
         id: r.id,
         lang: r.lang,
+        // Dec 5: the stable per-browser device id learned from
+        // the peer's hello / media-call metadata (null until it
+        // arrives) — the suite reads it to prove the phantom
+        // dedupe sees the same device on a rejoin.
+        deviceId: r.deviceId,
         mediaFlowing: r.mediaFlowing,
         rtpStalled: r.rtpStalled,
         rtpDelta: r.rtpDelta,
@@ -3327,7 +3378,15 @@ export default function Home() {
       const staleMs = opts?.onlyStaleMs;
       const pending = transcriptTurnsRef.current.filter((t) => {
         if (t.peerId !== peerId || t.final) return false;
-        if (!(t.heard ?? "").trim() || (t.translated ?? "").trim()) return false;
+        if (!(t.heard ?? "").trim()) return false;
+        // Dec 5: a turn whose TRANSLATED side already carries
+        // interim text is still rescuable — only a FINAL
+        // translation closes a turn. Before this, any non-empty
+        // translated text skipped the rescue, so a turn whose
+        // output transcription never carried `finished` sat
+        // forever with a stale interim translation (Dec 5 call:
+        // 5 heard / 2 translated) and the rescue could never
+        // finish it.
         // A rescue only ever translates a COMPLETE sentence: the
         // heard side must have finalised (a pause does not split
         // a sentence — the turn stays open until its meaning
@@ -3351,15 +3410,27 @@ export default function Home() {
         if (rescueClaimedRef.current.has(turn.id)) continue;
         rescueClaimedRef.current.add(turn.id);
         try {
-          const res = await fetch("/api/groq-translate", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            // "auto" (Dec 3): the pending turn may be in any
-            // language the peer actually spoke — never assume the
-            // declared one (the wrong pin returns an empty
-            // translation).
-            body: JSON.stringify({ text: turn.heard, from: "auto", to, context }),
-          });
+          // Dec 5: the fetch is time-boxed to 8 s (the Vercel
+          // function cap is 10 s) so a hung route releases the
+          // claim and the turn can be retried — a fetch that
+          // never settles must not hold the claim forever.
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 8000);
+          let res: Response;
+          try {
+            res = await fetch("/api/groq-translate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: ctrl.signal,
+              // "auto" (Dec 3): the pending turn may be in any
+              // language the peer actually spoke — never assume the
+              // declared one (the wrong pin returns an empty
+              // translation).
+              body: JSON.stringify({ text: turn.heard, from: "auto", to, context }),
+            });
+          } finally {
+            clearTimeout(timer);
+          }
           if (!res.ok) {
             rescueClaimedRef.current.delete(turn.id);
             continue;
@@ -3367,6 +3438,17 @@ export default function Home() {
           const data = (await res.json()) as { translated?: unknown };
           const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
           if (!translated) {
+            rescueClaimedRef.current.delete(turn.id);
+            continue;
+          }
+          // Dec 5: the turn may have closed via Live while the
+          // fetch was in flight (its own late final arrived) —
+          // re-check the live turn BY ID before writing, so the
+          // rescue result never lands on the NEXT open turn as a
+          // mis-pairing (FIFO pairing keys on the open turn, and
+          // the open turn is now a different sentence).
+          const liveTurn = transcriptTurnsRef.current.find((t) => t.id === turn.id);
+          if (!liveTurn || liveTurn.final) {
             rescueClaimedRef.current.delete(turn.id);
             continue;
           }
@@ -3966,18 +4048,34 @@ export default function Home() {
             }
           }
         },
-        onFailure: () => {
-          // The chain is exhausted: no engine is left. The
-          // Live retry timer (if any) keeps running, and the
-          // failure card already shows the Live failure.
+        onFailure: (kind) => {
+          // Dec 5: the chain is exhausted — no engine is left.
+          // Say so IN THE UI (chainDead), not only in a quiet
+          // diag note: before this the modes went silently dead
+          // (Dec 5 call: Groq 502 x3, then Web Speech
+          // "service-not-allowed", and nothing on screen said
+          // the modes had stopped listening). The kind is the
+          // plain-words cause: "service-unavailable" (the
+          // browser's speech service refused the session) or
+          // "unsupported" (no speech recognition in this
+          // browser) — "unavailable" (the 3-error budget) is
+          // just exhausted. The Live retry timer (if any) keeps
+          // running, but the Live card alone is NOT the signal:
+          // in Text only Live never runs, so no card shows.
           webSpeechRef.current = null;
           webSpeechActiveRef.current = false;
           for (const rec of peersRef.current.values()) {
             if (rec.translatorKind === "webspeech") rec.translatorKind = null;
           }
+          setChainDead(
+            kind === "service-unavailable" ? "service-unavailable" : kind === "unsupported" ? "unsupported" : "exhausted",
+          );
         },
-        onStateChange: () => {
-          /* the session is speaker-side — no peer pill to move */
+        onStateChange: (state) => {
+          /* the session is speaker-side — no peer pill to move.
+           * But a session that is LISTENING is a live engine
+           * again: clear the dead-chain banner (Dec 5). */
+          if (state === "listening") setChainDead(null);
         },
         onDiagEvent: (kind, detail) => {
           diagRef.current?.noteEngineEvent(kind, detail);
@@ -4062,7 +4160,10 @@ export default function Home() {
           onStateChange: (state) => {
             // Feed the shared pill: the aggregate reads
             // rec.liveState for any peer with a live OR groq
-            // session (see aggregateLiveState).
+            // session (see aggregateLiveState). A Groq session
+            // that is LISTENING is a live engine again — clear
+            // the dead-chain banner (Dec 5).
+            if (state === "listening") setChainDead(null);
             rec.liveState = state === "listening" ? "listening" : state === "connecting" ? "connecting" : "ended";
             aggregateLiveStateRef.current();
           },
@@ -4244,6 +4345,9 @@ export default function Home() {
             rec.liveRetries = 0;
             // P0-3: the retry banner clears — translation is back.
             if (isPrimary) setLiveRetryCount(0);
+            // Dec 5: a Live session that is LISTENING is a live
+            // engine again — clear the dead-chain banner.
+            setChainDead(null);
             if (!rec.liveStartedLogged) {
               rec.liveStartedLogged = true;
               diagRef.current?.noteSessionStart(shortPeerId(peerId), from, to);
@@ -4530,6 +4634,14 @@ export default function Home() {
       liveRef.current.end("user");
       liveRef.current = null;
     }
+    // Dec 5: a retry also restarts the dead chain — end the
+    // failed Web Speech session (it clears the stale
+    // "webspeech" translatorKind on every peer) and drop the
+    // chain-dead banner, so maybeStartTranslator can re-run the
+    // full chain (Groq first in Text only, Live first in the
+    // spoken modes) from a clean slate.
+    endWebSpeech();
+    setChainDead(null);
     setLiveFailed(null);
     setLiveState("connecting");
     setTranslationQueued(false);
@@ -4539,7 +4651,7 @@ export default function Home() {
     lastSpokeAtRef.current = 0;
     connectedAtRef.current = Date.now();
     maybeStartTranslator();
-  }, [maybeStartTranslator]);
+  }, [endWebSpeech, maybeStartTranslator]);
 
   // ------------------------------------------------------------------
   // Group calls (max 4, mesh). Forward refs for the media/data
@@ -4577,6 +4689,7 @@ export default function Home() {
       rec = {
         id,
         lang: lang ?? null,
+        deviceId: null,
         mediaConn: null,
         dataConn: null,
         pc: null,
@@ -4681,6 +4794,7 @@ export default function Home() {
           isHost: id === hostId,
           isMe: id === myId,
           isPrimary: id === primaryId,
+          isAway: backgroundedPeersRef.current.has(id),
         };
       });
     setParticipants(list);
@@ -4815,8 +4929,12 @@ export default function Home() {
     const msg = currentRosterMessage();
     sendToAllDataConns(msg);
     const peer = peerRef.current;
-    const liveStream = localStreamRef.current;
-    if (!peer || !liveStream) return;
+    // Dec 5: the return-call fallback must work with no mic too
+    // (empty stream — see dialPeer) — otherwise a data-down peer
+    // never gets roster refreshes from a mic-less host and its
+    // silence watchdog fires on a healthy call.
+    const liveStream = localStreamRef.current ?? new MediaStream();
+    if (!peer) return;
     for (const rec of peersRef.current.values()) {
       if (rec.dataConn?.open) continue;
       try {
@@ -4923,6 +5041,14 @@ export default function Home() {
     rosterRef.current = [...rosterRef.current, { id, lang: lang ?? null }];
     broadcastRoster();
     syncParticipants();
+    // Dec 5 UAT: the host leaves "Waiting…" the moment the first
+    // peer is admitted — not only when the first media stream
+    // arrives. With both mics blocked no track ever arrives, so
+    // the stream-gated flip left the host on "Waiting…" forever
+    // while the joiner was already on the call screen. The timer
+    // still starts on the first stream (media proof); the call
+    // screen shows the mic/audio state honestly until then.
+    if (screenRef.current === "waiting") setScreen("calling");
   }, [broadcastRoster, syncParticipants]);
 
   const removeFromRoster = useCallback((id: string) => {
@@ -4940,8 +5066,14 @@ export default function Home() {
   // live media conn to them already exists.
   const dialPeer = useCallback((id: string, lang?: Lang | null) => {
     const peer = peerRef.current;
-    const liveStream = localStreamRef.current;
-    if (!peer || !liveStream) return;
+    if (!peer) return;
+    // Dec 5 UAT: a mic-less side must still be diallable. PeerJS
+    // needs a stream object to call, but it only iterates its
+    // tracks (empty stream → no tracks, no throw) — so a host
+    // with no mic dials with an empty stream and the callee
+    // answers receive-only. Without this the host could never
+    // reach a mic-less joiner and the call never existed.
+    const liveStream = localStreamRef.current ?? new MediaStream();
     if (id === myPeerIdRef.current) return;
     const existing = peersRef.current.get(id);
     // A conn object exists ⟺ a call to this peer is live or still
@@ -4956,7 +5088,11 @@ export default function Home() {
     rec.dialing = true;
     try {
       const call = peer.call(id, liveStream, {
-        metadata: { lang: myLangRef.current, roster: currentRosterMessage() },
+        // The metadata carries this device's stable id (Dec 5):
+        // the host recognises a rejoin from the same browser
+        // profile and replaces the stale roster entry instead of
+        // counting a second person.
+        metadata: { lang: myLangRef.current, roster: currentRosterMessage(), deviceId: deviceIdRef.current },
       });
       wireMediaConnRef.current(call, id);
     } catch {
@@ -5011,6 +5147,14 @@ export default function Home() {
   const removePeer = useCallback((id: string, _reason: "bye" | "flap" | "left") => {
     const rec = peersRef.current.get(id);
     if (!rec) return;
+    // Dec 5: a removed peer is gone, not away — clear the
+    // backgrounded timestamp and the away note with them, so
+    // the "stepped away" note never lingers for someone who
+    // has already been pruned (and the prune sweep below does
+    // not have to re-find them).
+    if (backgroundedPeersRef.current.delete(id)) {
+      setAwayPeers((prev) => (prev.includes(id) ? prev.filter((p) => p !== id) : prev));
+    }
     endLiveFor(id);
     try {
       rec.mediaConn?.close();
@@ -5219,14 +5363,22 @@ export default function Home() {
   // and closed at once by the receiver, so the 5 s beat is one
   // short call per data-less peer. A joiner that heard a roster
   // and then hears nothing for 15 s, while another peer is still
-  // in the roster, runs the handover. A lone joiner (1:1) never
-  // triggers — with nobody to talk to, the call ends by the
-  // existing recovery path instead of electing a host of one.
+  // in the roster, runs the handover. Dec 5: a LONE joiner (1:1)
+  // ends the call instead of electing a host of one — before
+  // this it never triggered, so a closed host stayed on the
+  // roster as "stepped away" forever (UAT: still 2/4 after 40 s,
+  // and nothing would ever have cleared it). A backgrounded host
+  // gets its 3-minute grace before EITHER path fires — they only
+  // stepped away, and ending at 15 s would kill the call every
+  // time the host minimises. Dec 5: the tick runs on the call
+  // screen in any call state, not only "connected" — a host that
+  // never got a stream (both mics blocked) never broadcast or
+  // pruned, and a joiner stuck on "connecting" never watched.
   // The election is deterministic (same winner on every
   // survivor), so both sides converging independently is safe
   // even if the winner's broadcast arrives stale-versioned.
   useEffect(() => {
-    if (screen !== "calling" || callState !== "connected") return;
+    if (screen !== "calling") return;
     const id = setInterval(() => {
       const now = Date.now();
       if (tearingDownRef.current) return;
@@ -5235,15 +5387,45 @@ export default function Home() {
           lastHeartbeatAtRef.current = now;
           broadcastRoster();
         }
+        // Dec 5: prune peers who backgrounded and never came
+        // back. A peer who told us they stepped away gets the
+        // 3-minute grace — then they are removed from the roster
+        // (and the participant list) instead of sitting there
+        // forever. Before this NOTHING ever pruned a backgrounded
+        // peer (Dec 5 call: 16 backgrounded events, 0 removals —
+        // the roster only ever grew). The grace is measured from
+        // their backgrounded timestamp; a peer whose media or
+        // speech returns clears the flag (markPeerBackgrounded /
+        // the speech path) and is never pruned. The host prunes;
+        // joiners apply the roster the host broadcasts.
+        for (const [pid, at] of backgroundedPeersRef.current) {
+          if (now - at > BACKGROUNDED_GRACE_MS) {
+            removePeerRef.current(pid, "left");
+          }
+        }
         return;
       }
       const hostId = hostIdRef.current;
       if (!hostId || lastRosterAtRef.current === 0) return;
       if (now - lastRosterAtRef.current < HOST_SILENCE_MS) return;
+      // Dec 5: a backgrounded host is known-alive-but-away — its
+      // heartbeat stopped because the tab is suspended, not
+      // because it is gone. Give it the full 3-minute grace
+      // before a handover or an end; a host that went silent
+      // WITHOUT the backgrounded message (crash, or a close
+      // whose message never arrived) is presumed gone at 15 s.
+      const bgAt = backgroundedPeersRef.current.get(hostId);
+      if (bgAt !== undefined && now - bgAt <= BACKGROUNDED_GRACE_MS) return;
       const others = rosterRef.current.filter(
         (p) => p.id !== myPeerIdRef.current && p.id !== hostId,
       );
-      if (others.length === 0) return;
+      if (others.length === 0) {
+        // Lone joiner (1:1): nobody to elect — the call ends
+        // with the honest message instead of keeping a ghost
+        // host on the roster forever.
+        endCallRef.current("The call dropped — the connection didn't come back. Try again.");
+        return;
+      }
       handleHostLossRef.current(hostId);
     }, 2000);
     return () => clearInterval(id);
@@ -5916,11 +6098,22 @@ export default function Home() {
             bye?: unknown;
             wsText?: unknown;
             wsTextMsg?: unknown;
+            /** Stable per-browser-profile id (Dec 5): the same
+             * for every tab this person opens. */
+            deviceId?: unknown;
           }
         | undefined;
       const metaLang = meta?.lang;
       const validMetaLang =
         metaLang === "hi" || metaLang === "te" || metaLang === "gu" || metaLang === "en" ? metaLang : null;
+      // Dec 5: the caller's stable per-browser device id (same
+      // for every tab they open). Read once here — every branch
+      // below that touches the peer record learns it, because
+      // the record is usually created BEFORE the media call
+      // arrives (the data connection is wired first, in
+      // placeInitialCall) and the re-call branch below would
+      // otherwise never see it.
+      const metaDeviceId = typeof meta?.deviceId === "string" ? meta.deviceId : null;
       const fromId = incoming.peer;
       // Round 11: answer with the CURRENT mic — a Bluetooth swap
       // before connect (devicechange while waiting) replaces
@@ -6060,6 +6253,33 @@ export default function Home() {
       // null). Learn it here, once, at the top.
       const rec = peersRef.current.get(fromId);
       if (rec) {
+        // Dec 5: learn the peer's stable device id from the
+        // media-call metadata — the record was usually created
+        // by the data connection before this call arrived, so
+        // this branch (not step 4) is where the id is first
+        // seen. Without it the host never knows the device, and
+        // a later rejoin under a new id can never be matched.
+        if (metaDeviceId) rec.deviceId = metaDeviceId;
+        // Dec 5: same-device dedupe, ALSO on this known-peer
+        // path — and BEFORE the cap check below. A new peer's
+        // record is usually created by its data connection
+        // BEFORE its media call arrives, so a rejoin under a
+        // new id lands HERE, not in step 3 — and without this
+        // check the host admitted it as a second person
+        // (debug-1i: both roster entries carried the same
+        // device id). If another peer shares this device id,
+        // the stale entry is replaced now, so admitAndReply
+        // below never grows the roster, and a rejoin at a full
+        // table is not wrongly turned away as "full". The
+        // guard skips my own id.
+        if (metaDeviceId && metaDeviceId !== deviceIdRef.current) {
+          for (const [otherId, otherRec] of peersRef.current) {
+            if (otherId !== fromId && otherRec.deviceId && otherRec.deviceId === metaDeviceId) {
+              replacePeerId(otherId, fromId, validMetaLang);
+              break;
+            }
+          }
+        }
         if (validMetaLang && !rec.lang) {
           rec.lang = validMetaLang;
           if (fromId === primaryPeerIdRef.current) {
@@ -6179,11 +6399,34 @@ export default function Home() {
         return;
       }
 
-      // 3. Unknown peer: a rejoin with a new id (recallFrom = old
-      // id) replaces the stale roster entry instead of counting as
-      // a new person — otherwise a rejoin at a full table would
-      // wrongly hear "call is full".
-      if (
+      // 3. Unknown peer: a rejoin with a new id replaces the stale
+      // roster entry instead of counting as a new person —
+      // otherwise a rejoin at a full table would wrongly hear
+      // "call is full". Two signals, in order:
+      // (a) recallFrom = old id (the explicit recall, round 5);
+      // (b) deviceId (Dec 5): the same person rejoining from a
+      // second tab — or after a flap that minted a new PeerJS id
+      // without a recall flag — carries the same stable
+      // per-browser id as their stale roster entry. The hello
+      // handler is the second chance for the same dedupe.
+      // (metaDeviceId is read at the top of this handler.)
+      let deviceMatchId: string | null = null;
+      if (metaDeviceId && metaDeviceId !== deviceIdRef.current) {
+        for (const [otherId, otherRec] of peersRef.current) {
+          if (otherId !== fromId && otherRec.deviceId && otherRec.deviceId === metaDeviceId) {
+            deviceMatchId = otherId;
+            break;
+          }
+        }
+      }
+      if (deviceMatchId) {
+        const held = pendingHeldStateRef.current.get(deviceMatchId);
+        if (held) {
+          pendingHeldStateRef.current.delete(deviceMatchId);
+          pendingHeldStateRef.current.set(fromId, held);
+        }
+        replacePeerId(deviceMatchId, fromId, validMetaLang);
+      } else if (
         meta?.recall === true &&
         typeof meta.recallFrom === "string" &&
         peersRef.current.has(meta.recallFrom)
@@ -6208,7 +6451,11 @@ export default function Home() {
       // 4. New participant: answer + wire. The host adds them to
       // the roster (which broadcasts it), and a return call carries
       // the roster so the joiner can mesh with the other peers.
-      ensurePeerRecord(fromId, validMetaLang);
+      // Record their device id now (Dec 5) — the hello fills it
+      // again, but a fast second rejoin must not miss the match
+      // while the hello is still in flight.
+      const newRec = ensurePeerRecord(fromId, validMetaLang);
+      if (metaDeviceId) newRec.deviceId = metaDeviceId;
       incoming.answer(liveStream);
       wireMediaConn(incoming, fromId);
       admitAndReply(fromId);
@@ -6288,8 +6535,12 @@ export default function Home() {
         }
         // Both sides announce their language on open (symmetric —
         // each side learns the other's, on every link of the mesh).
+        // The hello also carries this device's stable id (Dec 5):
+        // the host recognises a rejoin from the same browser
+        // profile and replaces the stale roster entry instead of
+        // counting a second person.
         try {
-          conn.send({ type: "hello", lang: myLangRef.current });
+          conn.send({ type: "hello", lang: myLangRef.current, deviceId: deviceIdRef.current });
         } catch {
           /* conn closing */
         }
@@ -6336,6 +6587,25 @@ export default function Home() {
         } else if (isHelloMessage(data)) {
           // Per-peer language (the hello carries the sender's).
           rec.lang = data.lang;
+          // Dec 5: learn the peer's stable device id, and — on
+          // the host — recognise a rejoin from the same device
+          // under a NEW peer id (second tab, or a fresh PeerJS
+          // id after a flap): replace the stale roster entry
+          // instead of adding a second person. The hello is the
+          // second chance (the media-call metadata is the first);
+          // whichever arrives first wins, and replacePeerId is
+          // idempotent on a stale id.
+          if (data.deviceId) {
+            rec.deviceId = data.deviceId;
+            if (roleRef.current === "host" && data.deviceId !== deviceIdRef.current) {
+              for (const [otherId, otherRec] of peersRef.current) {
+                if (otherId !== id && otherRec.deviceId && otherRec.deviceId === data.deviceId) {
+                  replacePeerId(otherId, id, data.lang);
+                  break;
+                }
+              }
+            }
+          }
           if (id === primaryPeerIdRef.current) {
             setPeerLang(data.lang);
             peerLangRef.current = data.lang;
@@ -6461,7 +6731,8 @@ export default function Home() {
       if (isPrimary && testHook?.failDataConn) {
         setTimeout(() => {
           try {
-            if (!conn.open) conn.send({ type: "hello", lang: myLangRef.current });
+            if (!conn.open)
+              conn.send({ type: "hello", lang: myLangRef.current, deviceId: deviceIdRef.current });
           } catch {
             /* send on a closing connection */
           }
@@ -6472,7 +6743,7 @@ export default function Home() {
     // P0-2: scheduleHostDial is intentionally absent — it is
     // defined below (after getMic) and is only ever invoked from
     // a data event, long after the component has rendered.
-    [maybeStartTranslatorFor, applyRoster, enqueueFloorTake, applyFloorHolder, removePeer, handleFull, ensurePeerRecord, isGroupCall, currentRosterMessage, syncParticipants],
+    [maybeStartTranslatorFor, applyRoster, enqueueFloorTake, applyFloorHolder, removePeer, handleFull, ensurePeerRecord, isGroupCall, currentRosterMessage, syncParticipants, replacePeerId],
   );
 
   wireDataConnRef.current = wireDataConn;
@@ -6850,8 +7121,11 @@ export default function Home() {
       try {
         // recall:true flags the re-call as the same peer (round 5):
         // the far side accepts it as a replacement even if the peer
-        // id changed since the call started.
-        const rec2 = p.call(t, s, { metadata: { lang: myLangRef.current, recall: true } });
+        // id changed since the call started. The device id rides
+        // along (Dec 5) so the host (re-)learns it on a re-call.
+        const rec2 = p.call(t, s, {
+          metadata: { lang: myLangRef.current, recall: true, deviceId: deviceIdRef.current },
+        });
         wireMediaConn(rec2);
       } catch {
         /* the grace timer governs the end */
@@ -7432,7 +7706,9 @@ export default function Home() {
     expectReplacementRef.current = true;
     try {
       const rec = peer.call(target, stream, {
-        metadata: { lang: myLangRef.current, recall: true },
+        // The device id rides along (Dec 5) so the far side
+        // (re-)learns it on a re-dial after the mic returns.
+        metadata: { lang: myLangRef.current, recall: true, deviceId: deviceIdRef.current },
       });
       wireMediaConn(rec);
     } catch {
@@ -7456,25 +7732,31 @@ export default function Home() {
   // wait 2.5 s for their own call first (the normal path — the
   // joiner's call lands within ~1 s of the hello), then dial if
   // they still have no media connection. Admit them to the roster
-  // first, so the dial is a roster member's call. A host with no
-  // mic of its own cannot dial (dialPeer needs a stream) — then
-  // both sides wait on their mic banners.
+  // first, so the dial is a roster member's call. Dec 5 UAT: a
+  // host with no mic of its own dials anyway — the mic is
+  // requested first (the prompt; a denial sets the mic-missing
+  // banner), and dialPeer calls with an empty stream when there
+  // is still none. Before this the gate below returned early
+  // and BOTH sides waited on their mic banners forever: the host
+  // never left "Waiting…" and no call ever existed.
   const hostDialTimersRef = useRef<Set<string>>(new Set());
   const scheduleHostDial = useCallback((id: string) => {
     if (roleRef.current !== "host") return;
     if (hostDialTimersRef.current.has(id)) return;
     hostDialTimersRef.current.add(id);
     setTimeout(() => {
-      hostDialTimersRef.current.delete(id);
-      if (tearingDownRef.current) return;
-      if (roleRef.current !== "host") return;
-      if (!localStreamRef.current) return;
-      const rec = peersRef.current.get(id);
-      if (!rec || rec.mediaConn) return;
-      if (!rosterRef.current.some((p) => p.id === id)) {
-        addToRoster(id, rec.lang ?? null);
-      }
-      dialPeerRef.current(id, rec.lang ?? null);
+      void (async () => {
+        hostDialTimersRef.current.delete(id);
+        if (tearingDownRef.current) return;
+        if (roleRef.current !== "host") return;
+        await ensureMicRef.current();
+        const rec = peersRef.current.get(id);
+        if (!rec || rec.mediaConn) return;
+        if (!rosterRef.current.some((p) => p.id === id)) {
+          addToRoster(id, rec.lang ?? null);
+        }
+        dialPeerRef.current(id, rec.lang ?? null);
+      })();
     }, 2500);
   }, [addToRoster]);
 
@@ -7739,14 +8021,20 @@ export default function Home() {
         // call the host can replace the stale roster entry instead of
         // counting the rejoiner as a 5th person.
         // P0-2: no mic, no outbound call — PeerJS refuses to call
-        // without a stream. The data connection above is still
-        // placed, and the host dials this side on the hello
-        // (scheduleHostDial); the incoming call is answered
-        // receive-only and the mic banner offers a retry.
-        if (stream) {
-          const call = peer.call(hostId, stream, {
+        // without a stream. Dec 5 UAT: that left a mic-less
+        // joiner with no media call at all, so when the host
+        // could not dial either (no mic of its own) no call ever
+        // existed. An empty stream is enough — PeerJS only
+        // iterates its tracks — so the call is always placed; the
+        // host answers with its stream or receive-only, and the
+        // mic banner offers a retry. The data connection above is
+        // still placed, and the host dials this side on the hello
+        // (scheduleHostDial) as a backup.
+        {
+          const call = peer.call(hostId, stream ?? new MediaStream(), {
             metadata: {
               lang: myLangRef.current,
+              deviceId: deviceIdRef.current,
               ...(peerIdOverride ? { recall: true, recallFrom: peerIdOverride } : {}),
             },
           });
@@ -7768,10 +8056,11 @@ export default function Home() {
           dataConnErrorsRef.current++;
           if (reconnectingRef.current) return;
           if (mediaConnRef.current) return;
-          // P0-2: with no mic this side placed no media call —
-          // the host dials on the hello instead. A data error
-          // then is not conclusive (the media pc is separate
-          // and may still land); the audio-stuck path governs.
+          // P0-2: with no mic this side's media call carries an
+          // empty stream (Dec 5) — the host dials on the hello as
+          // well. A data error then is not conclusive (the media
+          // pc is separate and may still land); the audio-stuck
+          // path governs.
           if (micMissingRef.current) return;
           setError("Could not reach that room — check the code and try again.");
           teardown();
@@ -8385,26 +8674,44 @@ export default function Home() {
       (t) => t.heardFinal && !t.final && !(t.translated ?? "").trim() && (t.heard ?? "").trim(),
     );
 
+  // Dec 5: which engine is actually translating right now, for
+  // the pill + the diagnostics line — the Dec 5 call's modes went
+  // dead with nothing on screen saying which input was in use.
+  // Derived from the peer records at render (the 1 s tick
+  // re-renders, so this refreshes as the chain moves): a live
+  // Live session wins, else a Groq session, else the speaker-side
+  // Web Speech session, else nothing.
+  const activeEngine: "Live" | "Groq" | "Web Speech" | null =
+    [...peersRef.current.values()].some((r) => r.live)
+      ? "Live"
+      : [...peersRef.current.values()].some((r) => r.groq)
+        ? "Groq"
+        : [...peersRef.current.values()].some((r) => r.translatorKind === "webspeech")
+          ? "Web Speech"
+          : null;
+
   const livePill =
     voiceMode === "call"
       ? { label: "Original voice", cls: "bg-secondary" }
       : translationPending
         ? { label: "Translating — please wait…", cls: "bg-warning text-dark" }
-        : liveState === "connecting"
-          ? { label: "Starting translation…", cls: "bg-warning text-dark" }
-          : reconnecting
-            ? { label: "Reconnecting…", cls: "bg-warning text-dark" }
-            : liveFailed
-              ? { label: "Translation paused", cls: "bg-danger" }
-              : translationQueued
-                ? { label: "Translation queued — speaks at the next pause", cls: "bg-warning text-dark" }
-                : liveState === "speaking"
-                  ? { label: "Speaking", cls: "bg-success" }
-                  : liveTurn && !liveTurn.final
-                    ? { label: `Translating (${translatingSecs}s)`, cls: "bg-success" }
-                    : liveState === "listening"
-                      ? { label: "Listening", cls: "bg-success" }
-                      : { label: "Translation off", cls: "bg-secondary" };
+        : chainDead
+          ? { label: "Translation off — tap Retry", cls: "bg-danger" }
+          : liveState === "connecting"
+            ? { label: "Starting translation…", cls: "bg-warning text-dark" }
+            : reconnecting
+              ? { label: "Reconnecting…", cls: "bg-warning text-dark" }
+              : liveFailed
+                ? { label: "Translation paused", cls: "bg-danger" }
+                : translationQueued
+                  ? { label: "Translation queued — speaks at the next pause", cls: "bg-warning text-dark" }
+                  : liveState === "speaking"
+                    ? { label: "Speaking", cls: "bg-success" }
+                    : liveTurn && !liveTurn.final
+                      ? { label: `Translating (${translatingSecs}s)`, cls: "bg-success" }
+                      : liveState === "listening"
+                        ? { label: activeEngine ? `Listening via ${activeEngine}` : "Listening", cls: "bg-success" }
+                        : { label: "Translation off", cls: "bg-secondary" };
 
   // Diagnostics line (plain words, small text under the timer): how
   // the call connected, how the audio is flowing, whether translation
@@ -8464,20 +8771,26 @@ export default function Home() {
   const translationLabel =
     voiceMode === "call"
       ? "No translation"
-      : liveFailed
-        ? "Translation paused"
-        : liveState === "speaking"
-          ? "Translation speaking"
-          : liveState === "listening"
-            ? "Translation live"
-            : "Starting translation…";
+      : chainDead
+        ? "Translation off — tap Retry"
+        : liveFailed
+          ? "Translation paused"
+          : liveState === "speaking"
+            ? "Translation speaking"
+            : liveState === "listening"
+              ? activeEngine
+                ? `Translation live via ${activeEngine}`
+                : "Translation live"
+              : "Starting translation…";
   // Bug 4: the sound label must describe what is AUDIBLE, not
   // just the remote stream. In Translated-only / Moderated the raw
   // is muted by design, so when translation is dead there is no
   // voice-over either — "Hearing sound" would be a lie even while
   // the peer's stream carries audio.
   const translationAudible =
-    voiceMode !== "translated" && voiceMode !== "moderated" ? true : liveFailed === null;
+    voiceMode !== "translated" && voiceMode !== "moderated"
+      ? true
+      : liveFailed === null && chainDead === null;
   const soundLabel =
     remoteSound === null
       ? "Sound: …"
@@ -9173,8 +9486,8 @@ export default function Home() {
                       return (
                         <span
                           key={p.id}
-                          className={`participant-avatar${p.speaking ? " participant-avatar-speaking" : ""}`}
-                          title={label}
+                          className={`participant-avatar${p.speaking ? " participant-avatar-speaking" : ""}${p.isAway ? " participant-avatar-away" : ""}`}
+                          title={p.isAway ? `${label} (stepped away)` : label}
                           data-testid={`participant-avatar-${i}`}
                         >
                           {label.slice(0, 1)}
@@ -9215,6 +9528,16 @@ export default function Home() {
                         {voiceMode === "moderated" && p.hasFloor && (
                           <span className="badge text-bg-warning" data-testid={`participant-floor-${i}`}>
                             Has the floor
+                          </span>
+                        )}
+                        {/* Dec 5: an away peer is badged on their
+                          row — before this a stepped-away peer
+                          looked identical to a joined one, and the
+                          head count read as a phantom third
+                          person. */}
+                        {p.isAway && (
+                          <span className="badge text-bg-secondary" data-testid={`participant-away-${i}`}>
+                            Away
                           </span>
                         )}
                         {p.speaking ? (
@@ -9604,6 +9927,33 @@ export default function Home() {
           {liveRetryCount > 0 && liveFailed && voiceMode !== "call" && (
             <div className="alert alert-info" role="status" data-testid="live-retrying-note">
               Translation paused — retrying ({liveRetryCount}/3)
+            </div>
+          )}
+
+          {/* Dec 5: every input engine is dead — say so in plain
+            words, with the cause and a Retry. Before this the
+            modes went silently dead (Dec 5 call: Groq 502 x3,
+            then Web Speech "service-not-allowed", and nothing on
+            screen said the modes had stopped listening). The
+            Live card above only shows when liveFailed is set —
+            in Text only Live never runs, so no card showed at
+            all. Retry restarts the whole chain (Groq first in
+            Text only, Live first in the spoken modes). */}
+          {chainDead && voiceMode !== "call" && (
+            <div className="alert alert-danger" role="alert" data-testid="chain-dead-note">
+              {chainDead === "service-unavailable"
+                ? "Translation stopped — this browser's speech service isn't available right now, and the backup couldn't reach the translation service either. The call itself still works."
+                : chainDead === "unsupported"
+                  ? "Translation stopped — this browser has no speech recognition, and the backup couldn't reach the translation service either. The call itself still works."
+                  : "Translation stopped — every translation service failed. The call itself still works."}{" "}
+              <button
+                type="button"
+                data-testid="retry-translation-chain"
+                className="btn btn-sm btn-danger ms-1"
+                onClick={retryTranslation}
+              >
+                Retry translation
+              </button>
             </div>
           )}
 

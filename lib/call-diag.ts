@@ -75,6 +75,14 @@ export type DiagEventKind =
   // ("resume") or the connect was already fresh ("fresh"), so
   // triage can tell a dead handle from an upstream refusal.
   | "session-expired"
+  // Dec 5: a resume was refused with 1008 "session is already
+  // connected to an existing client" — the server still has the
+  // old connection attached after a client-side 1006 drop, so
+  // the handle is NOT dead: the reconnect loop retries the
+  // resume (and only drops the handle when the server says the
+  // session is gone). Distinct from session-expired so triage
+  // can tell a transient collision from a dead handle.
+  | "session-busy"
   // Dec 2 round 2: the Live socket's own close code/reason
   // (1011 server internal vs 1006 network vs 1000 clean) — the
   // close code was never captured, so the outage log could not
@@ -236,6 +244,14 @@ export type DiagEngineEventKind =
   // ("resume") or the connect was already fresh ("fresh"), so
   // triage can tell a dead handle from an upstream refusal.
   | "session-expired"
+  // Dec 5: a resume was refused with 1008 "session is already
+  // connected to an existing client" — the server still has the
+  // old connection attached after a client-side 1006 drop, so
+  // the handle is NOT dead: the reconnect loop retries the
+  // resume (and only drops the handle when the server says the
+  // session is gone). Distinct from session-expired so triage
+  // can tell a transient collision from a dead handle.
+  | "session-busy"
   // Dec 3: the host dropped and the survivors elected a new
   // host (lowest peer id among the survivors) instead of
   // ending the call. The detail names the new host id.

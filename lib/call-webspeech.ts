@@ -48,7 +48,14 @@ import type { DiagEngineEventKind } from "./call-diag";
 import { pickVoiceForLang } from "./voice-warmup";
 
 export type WebSpeechState = "connecting" | "listening" | "failed" | "ended";
-export type WebSpeechFailureKind = "rate-limited" | "unavailable" | "unsupported";
+/** "service-unavailable" (Dec 5): the recognition SERVICE
+ * refused the session ("service-not-allowed") — the browser's
+ * speech service is not available in this context at all. That
+ * is a deterministic refusal, not a transient error: burning
+ * the 3-error budget on it first only delayed the honest
+ * answer, and the page showed nothing while the modes sat
+ * dead. It fails at once, and the page says so in plain words. */
+export type WebSpeechFailureKind = "rate-limited" | "unavailable" | "unsupported" | "service-unavailable";
 
 export interface WebSpeechCallbacks {
   /** My speech, translated into a peer's language (or the
@@ -332,6 +339,17 @@ export class CallWebSpeechSession {
       // Mic blocked OR (iOS) start outside a gesture — the
       // gesture retry is the correct response, not a failure.
       this.armGestureRetry();
+      return;
+    }
+    if (error === "service-not-allowed") {
+      // Dec 5: the recognition SERVICE refused the session —
+      // the browser's speech service is not available in this
+      // context (Dec 5 call: both phones hit this after Groq
+      // died, and the modes went silently dead). Deterministic:
+      // fail at once with a distinct kind so the page can say
+      // so in plain words, instead of burning the 3-error
+      // budget on a refusal that will not clear.
+      this.fail("service-unavailable", "recognition service not allowed in this browser");
       return;
     }
     // "network" (the recogniser's cloud backend unreachable) and

@@ -6,6 +6,11 @@ export type Hook = {
   callState: string;
   liveState: string;
   liveFailed: string | null;
+  // Dec 5: every input engine is dead (chain-exhausted) — null
+  // while any engine is up.
+  chainDead: "service-unavailable" | "unsupported" | "exhausted" | null;
+  // Dec 5: this browser profile's stable device id.
+  deviceId: string;
   voiceMode: string;
   role: string | null;
   roomCode: string;
@@ -17,9 +22,10 @@ export type Hook = {
   hostId: string | null;
   myPeerId: string | null;
   iceServers: Array<{ urls?: string | string[] }>;
-  participants: Array<{ id: string; isMe: boolean; isHost: boolean; speaking: boolean; lang: string | null }>;
+  participants: Array<{ id: string; isMe: boolean; isHost: boolean; speaking: boolean; lang: string | null; isAway: boolean }>;
   peers: Array<{
     id: string;
+    deviceId: string | null;
     maxQueueWaitMs: number | null;
     queuedTurnsMax: number;
     liveState: string;

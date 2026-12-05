@@ -360,6 +360,20 @@ function isRateLimitError(e: unknown): boolean {
   return /429|RESOURCE_EXHAUSTED|quota|exceeded/i.test(msg);
 }
 
+/** Dec 5: the server refused a resume because the session is
+ * still attached to the old client — "BidiGenerateContent
+ * session is already connected to an existing client" (1008).
+ * Transient: the old socket died client-side (1006) and the
+ * server has not reaped it yet. Unlike a dead handle, this
+ * must NOT drop the resumption handle — the retry presents it
+ * again after the backoff. Checked BEFORE isSessionExpiredError
+ * (the message carries the "1008" code, so the expired test
+ * would match it too). */
+function isAlreadyConnectedError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e ?? "");
+  return /already connected/i.test(msg);
+}
+
 /** Dec 2 round 2 (call mu6tvh): the server refused a session as
  * expired — "Live connection closed before setup completed
  * (code 1008): BidiGenerateContent session not found or
@@ -1515,6 +1529,25 @@ export class CallLiveSession {
         // that itself 1008s is counted (see freshSetupFailures)
         // and the second consecutive one fails visibly.
         let freshExpired = false;
+        // Dec 5: a resume refused with 1008 "already connected"
+        // is NOT a dead handle — the server still has the old
+        // connection attached (a 1006 is a client-side
+        // observation; the server may not have noticed the dead
+        // socket yet). Keep the handle and rethrow: the
+        // reconnect loop retries the resume after its backoff,
+        // by which time the server reaps the zombie. Dropping
+        // the handle here (the old behaviour — every 1008
+        // looked expired) forced a fresh session and lost the
+        // turn context for a transient collision (Dec 5 call:
+        // 1006 -> resume 1008 "already connected" -> handle
+        // dropped).
+        if (isAlreadyConnectedError(err)) {
+          this.diagEvent(
+            "session-busy",
+            `resume: ${String(err instanceof Error ? err.message : err).slice(0, 300)}`,
+          );
+          throw err;
+        }
         if (isSessionExpiredError(err)) {
           this.diagEvent(
             "session-expired",
@@ -1687,19 +1720,26 @@ export class CallLiveSession {
     }
     if (content?.turnComplete) {
       this.turnCompleteSeen = true;
-      // Sessions whose audio is never played (Text only):
-      // the turn's text arrived as output transcription with
-      // no finished flag — turnComplete IS the final signal,
-      // so close the turn on the caption now (otherwise the
-      // last turn would sit as an unfinished "…" forever). But
+      // The translated side closes on turnComplete in EVERY mode
+      // (Dec 5): turnComplete IS the final signal — the model
+      // finished generating, so its full text is on screen — and
+      // the finished flag is not guaranteed. Before this, the
+      // close ran only when the audio was never played (Text
+      // only), so in the spoken modes a turn whose output
+      // transcription never carried `finished` stayed open
+      // forever with interim text: counted heard, never counted
+      // translated, its voice-over still played, and the lag
+      // rescue skipped it because it already carried translated
+      // text (Dec 5 call: 5 heard / 2 translated / 4 played).
       // ONLY if the turn is not already final: a stubbed or
       // real turn can also carry an output transcription
       // marked finished, which closed the turn already —
       // closing it again would open a SECOND turn with the
       // same text and no heard line, and the caption would
-      // show the empty-heard copy. Spoken sessions never
-      // double-close (this branch is text-reading only).
-      if (!this.speakTranslation && this.translatedTranscript.trim() && !this.turnTextFinal) {
+      // show the empty-heard copy. The flag, when it arrives,
+      // precedes turnComplete, so spoken sessions never
+      // double-close either.
+      if (this.translatedTranscript.trim() && !this.turnTextFinal) {
         this.turnTextFinal = true;
         this.opts.callbacks.onTranslatedText(this.translatedTranscript, true);
       }

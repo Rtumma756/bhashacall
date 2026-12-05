@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { createRoom, dismissEarphone, hook, joinRoom, readRepoFile, waitForHook } from "./helpers";
+import { createRoom, dismissEarphone, hook, joinRoom, readRepoFile, twoPageCall, waitForHook } from "./helpers";
 
 /** Dec 3 translation fix — local-project tests (dev server).
  * These prove the two regressions of the Dec 3 live call without
@@ -428,3 +428,339 @@ test("1f. Dec 4 mechanisms are wired in source (lag watchdog, voice-over cap, mi
   // not the end of the sentence.
   expect(page).toContain("a short pause mid-sentence is a breather");
 });
+
+test("1h. lag rescue finishes a turn whose translation is a stale interim (Dec 5)", async ({
+  browser,
+}) => {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+  const pid = (await hook(host)).peers[0].id;
+  expect(pid).toBeTruthy();
+
+  // The Groq route has no key in dev — intercept it with a canned
+  // translation so the rescue path itself is what is proven.
+  let translateCalls = 0;
+  await host.route("**/api/groq-translate", async (route) => {
+    translateCalls += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ translated: "Light", via: "groq" }),
+    });
+  });
+
+  // The Dec 5 live call, reproduced: the turn's heard side
+  // finalised, but its translation never carried `finished` — the
+  // turn sat open with a stale interim translation, counted
+  // heard, never counted translated (5 heard / 2 translated),
+  // and the old rescue skipped it because translated was
+  // non-empty.
+  await injectTurn(host, pid, { heard: "వెలుగు", heardFinal: true });
+  await injectTurn(host, pid, { translated: "Ligh", translatedFinal: false });
+  await waitForHook(
+    host,
+    (h) =>
+      h.transcriptTurns.length === 1 &&
+      h.transcriptTurns[0].heardFinal === true &&
+      h.transcriptTurns[0].translated === "Ligh" &&
+      h.transcriptTurns[0].final === false,
+    15_000,
+  );
+
+  // The rescue (the same shared path the 1 s watchdog and the
+  // session-end catch-up call) must finish it — exactly once.
+  await host.evaluate(([id]) => {
+    const h = (
+      window as unknown as {
+        __BHASHACALL__?: { rescueTurns: (peerId: string) => Promise<void> };
+      }
+    ).__BHASHACALL__;
+    return h?.rescueTurns(id);
+  }, [pid] as const);
+  const state = await waitForHook(
+    host,
+    (h) => h.transcriptTurns[0].translated === "Light" && h.transcriptTurns[0].final === true,
+    15_000,
+  );
+  expect(state.transcriptTurns).toHaveLength(1);
+  expect(translateCalls).toBe(1);
+});
+
+test("1i. same device rejoining is one roster entry, not a phantom third person (Dec 5)", async ({
+  browser,
+}) => {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner1 = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner1, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+  const hostDevice = (await hook(host)).deviceId;
+  const joiner1Device = (await hook(joiner1)).deviceId;
+  const joiner1Id = (await hook(joiner1)).myPeerId;
+  expect(hostDevice).toBeTruthy();
+  expect(joiner1Device).toBeTruthy();
+  expect(joiner1Device).not.toBe(hostDevice);
+
+  // The same person opens the room link in a SECOND tab of the
+  // same browser profile (same localStorage, so the same stable
+  // device id — the Dec 5 call's three-peer roster in a 2-person
+  // call). A second tab normally RESTORES the first tab's live
+  // session from the localStorage snapshot instead of joining
+  // fresh — the dedupe exists for the rejoin that does NOT
+  // restore (snapshot gone: the first tab ended, crashed, or
+  // the snapshot aged out while the host still lists the stale
+  // entry). So this tab strips just the session snapshot before
+  // load — the device-id key is a different key and survives —
+  // and joins fresh with a NEW peer id but the SAME device id.
+  const joiner2 = await ctxB.newPage();
+  await joiner2.addInitScript(() => {
+    try {
+      window.localStorage.removeItem("bhashacall-session");
+    } catch {
+      /* ignore */
+    }
+  });
+  await joinRoom(joiner2, code, "en");
+  const joiner2Device = (await hook(joiner2)).deviceId;
+  expect(joiner2Device).toBe(joiner1Device);
+  const joiner2Id = (await hook(joiner2)).myPeerId;
+  expect(joiner2Id).toBeTruthy();
+  expect(joiner2Id).not.toBe(joiner1Id);
+
+  // Close the stale tab (the user closes the duplicate) and the
+  // roster must settle at exactly two people — the host and the
+  // second tab's id, never the first tab's.
+  await joiner1.close();
+  const settled = await waitForHook(
+    host,
+    (h) =>
+      h.participants.length === 2 &&
+      h.participants.some((p) => p.id === joiner2Id) &&
+      !h.participants.some((p) => p.id === joiner1Id),
+    30_000,
+  );
+  expect(settled.participants).toHaveLength(2);
+  await host.waitForTimeout(2000);
+  const again = await hook(host);
+  expect(again.participants).toHaveLength(2);
+  expect(again.participants.map((p) => p.id)).toContain(joiner2Id);
+});
+
+test("1j. dead chain says so in plain words, with Retry (Dec 5)", async ({ browser }) => {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  // Headless Chromium's SpeechRecognition starts and then sits
+  // "listening" forever without ever erroring (a stub service) —
+  // the real phones in the Dec 5 call DID error
+  // ("service-not-allowed"), which is what the fast-fail covers.
+  // So this test simulates the other real cause — a browser with
+  // no speech recognition at all — by removing the constructors
+  // before load: Web Speech then fails at once with
+  // "unsupported", and the mode must say so visibly.
+  await host.addInitScript(() => {
+    Object.defineProperty(window, "SpeechRecognition", { value: undefined, configurable: true });
+    Object.defineProperty(window, "webkitSpeechRecognition", {
+      value: undefined,
+      configurable: true,
+    });
+  });
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+
+  // The Dec 5 call, reproduced: Groq transcribe fails transiently
+  // (502 — the route itself is fine, the upstream is down), the
+  // 3x budget exhausts, and Web Speech refuses in this browser.
+  // The GET key-check is stubbed configured so the session reaches
+  // the turn-failure path instead of failing fast on no-key.
+  await host.route("**/api/groq-transcribe", async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true }),
+      });
+      return;
+    }
+    await route.fulfill({ status: 502, contentType: "application/json", body: "{}" });
+  });
+  await host.route("**/api/groq-translate", async (route) => {
+    await route.fulfill({ status: 502, contentType: "application/json", body: "{}" });
+  });
+
+  // Text only runs Groq first — the chain starts there, fails 3x,
+  // advances to Web Speech, and that fails too.
+  await host.getByTestId("voice-mode-text").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "text", 15_000);
+  await waitForHook(host, (h) => h.engineAttempts.includes("groq"), 15_000);
+
+  // The mode must SAY it is dead — a visible card with the plain
+  // cause and a Retry — never a silent dead mode, and never the
+  // misleading "Starting translation…" while nothing listens.
+  // (With the constructors removed, Web Speech fails at once with
+  // "unsupported" — the card's no-recognition wording.)
+  const card = host.getByTestId("chain-dead-note");
+  await expect(card).toBeVisible({ timeout: 30_000 });
+  await expect(card).toContainText("Translation stopped");
+  await expect(card).toContainText("no speech recognition");
+  const dead = await waitForHook(host, (h) => h.chainDead !== null, 30_000);
+  expect(dead.chainDead).toBe("unsupported");
+  await expect(host.getByTestId("live-pill")).toHaveText("Translation off — tap Retry", {
+    timeout: 15_000,
+  });
+
+  // Retry clears the dead state (the chain restarts from a clean
+  // slate — it will fail again against the stubbed 502s, but the
+  // Retry button itself must not be a no-op).
+  await host.getByTestId("retry-translation-chain").click();
+  await expect(card).toBeHidden({ timeout: 15_000 });
+  const cleared = await hook(host);
+  expect(cleared.chainDead).toBeNull();
+});
+
+test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
+  // Two of the Dec 5 fixes cannot be driven by the VM suite: the
+  // turnComplete close needs a real Live session (no mock
+  // transport exists in the suite yet), and the resume-1008 retry
+  // needs a real server refusal. These source assertions pin
+  // them; the real-session proof is the live-browser UAT + the
+  // phone test. The other three fixes have behavioural tests
+  // above (1h rescue, 1i dedupe, 1j chain-dead).
+  const live = await readRepoFile("lib/call-live.ts");
+  const page = await readRepoFile("app/page.tsx");
+  const webspeech = await readRepoFile("lib/call-webspeech.ts");
+
+  // B1a: turnComplete closes the translated side in EVERY mode —
+  // the close is no longer gated on Text only, and the
+  // turnTextFinal guard (no double-close) is still there.
+  expect(live).toContain("if (this.translatedTranscript.trim() && !this.turnTextFinal) {");
+  expect(live).not.toContain("if (!this.speakTranslation && this.translatedTranscript.trim()");
+
+  // B2d: a resume refused as "already connected" keeps its
+  // handle — the check runs BEFORE the expired check, and it
+  // rethrows without dropping the handle.
+  expect(live).toContain("isAlreadyConnectedError");
+  expect(live).toContain("/already connected/i");
+  const alreadyIdx = live.indexOf("if (isAlreadyConnectedError(err))");
+  const expiredIdx = live.indexOf("if (isSessionExpiredError(err))");
+  expect(alreadyIdx).toBeGreaterThan(-1);
+  expect(expiredIdx).toBeGreaterThan(alreadyIdx);
+  expect(live).toContain('"session-busy"');
+
+  // B2a: the device id rides the hello and the media-call
+  // metadata, and the host replaces on a match.
+  expect(page).toContain("getOrCreateDeviceId");
+  expect(page).toContain('conn.send({ type: "hello", lang: myLangRef.current, deviceId: deviceIdRef.current })');
+  expect(page).toContain("deviceId: deviceIdRef.current");
+  expect(page).toContain("replacePeerId(deviceMatchId, fromId, validMetaLang)");
+
+  // B2b: the host prunes backgrounded peers after the grace.
+  expect(page).toContain("removePeerRef.current(pid, \"left\")");
+  expect(page).toContain("now - at > BACKGROUNDED_GRACE_MS");
+
+  // B3b: "service-not-allowed" fails fast with a distinct kind.
+  expect(webspeech).toContain('"service-unavailable"');
+  expect(webspeech).toContain('if (error === "service-not-allowed")');
+
+  // B3c: the chain-dead card + Retry exist in the page.
+  expect(page).toContain('data-testid="chain-dead-note"');
+  expect(page).toContain('data-testid="retry-translation-chain"');
+  expect(page).toContain("Translation off — tap Retry");
+
+  // Dec 5 UAT #1: a mic-less side is still diallable — the
+  // empty-stream call, the host-dial without a mic, and the
+  // host leaving "waiting" on the first admission.
+  expect(page).toContain("localStreamRef.current ?? new MediaStream()");
+  expect(page).toContain('if (screenRef.current === "waiting") setScreen("calling");');
+
+  // Dec 5 UAT #2: the lone joiner ends the call when the host
+  // goes silent, and a backgrounded host keeps its grace before
+  // any handover or end.
+  expect(page).toContain('endCallRef.current("The call dropped — the connection didn\'t come back. Try again.");');
+  expect(page).toContain("if (bgAt !== undefined && now - bgAt <= BACKGROUNDED_GRACE_MS) return;");
+
+  // Dec 5 UAT #3: typing was never a feature — "Read
+  // translation" IS the Text-only mode (spoken words rendered
+  // as text), and the only text input in the app is the
+  // 6-letter room-code join box. There is no chat/message
+  // input anywhere.
+  expect(page).toContain('text: "Read translation"');
+  expect(page).not.toContain("<textarea");
+  const textInputs = (page.match(/<input\n\s+type="text"/g) ?? []).length;
+  expect(textInputs).toBe(1);
+});
+
+test("1l. mic blocked on BOTH sides: the host still leaves Waiting and the call exists (Dec 5 UAT #1)", async ({
+  browser,
+}) => {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  // The cloud browser in the UAT blocked the mic for the site —
+  // both tabs. Stub getUserMedia to reject on both pages before
+  // load (the fake-media launch flags give a mic; the stub
+  // overrides the JS API, so the app sees a denial).
+  const denyMic = () => {
+    const md = window.navigator.mediaDevices;
+    if (md) {
+      md.getUserMedia = () =>
+        Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
+    }
+  };
+  await host.addInitScript(denyMic);
+  await joiner.addInitScript(denyMic);
+  const code = await createRoom(host);
+  await joiner.goto(`/?room=${code}&hostLang=te`);
+  await joiner.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await joiner.getByTestId("joiner-lang-en").click();
+  // The joiner reaches the call screen at once (as in the UAT).
+  await waitForHook(joiner, (h) => h.screen === "calling", 30_000);
+
+  // Before the fix the host sat on "Waiting…" forever: the
+  // joiner placed no media call (no mic) and the host could not
+  // dial (no mic of its own). Now the host admits the joiner
+  // and leaves "waiting" — the call exists, with no audio.
+  const settled = await waitForHook(
+    host,
+    (h) => h.screen === "calling" && h.peerCount >= 2,
+    30_000,
+  );
+  expect(settled.participants).toHaveLength(2);
+  // Honest state: no stream anywhere, so the call is
+  // "connecting" (not fake-connected) and the mic banner shows.
+  expect(settled.callState).toBe("connecting");
+  await expect(host.getByTestId("mic-missing-note")).toBeVisible({ timeout: 15_000 });
+});
+
+test("1m. closing the host tab ends the lone joiner's call instead of keeping a ghost (Dec 5 UAT #2)", async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  const [host, joiner] = await twoPageCall(browser);
+  await waitForHook(joiner, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+
+  // Close the host tab outright — no End call, no bye. The
+  // joiner must not keep the closed host on its roster forever:
+  // the host goes silent, and after the 15 s silence threshold
+  // (no backgrounded message arrived — the data channel never
+  // opens in the VM) the lone joiner ends the call. endCall
+  // lands on the "ended" screen with the roster cleared.
+  await host.close();
+  const ended = await waitForHook(joiner, (h) => h.screen === "ended", 40_000);
+  expect(ended.screen).toBe("ended");
+  expect(ended.participants).toHaveLength(0);
+  expect(ended.peerCount).toBe(0);
+});
+
+

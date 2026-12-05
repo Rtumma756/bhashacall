@@ -431,3 +431,10 @@ body {
   border-color: #198754;
   animation: speakingPulse 0.7s ease-out infinite;
 }
+
+/* Dec 5: a stepped-away peer's avatar is dimmed, so the strip
+   shows at a glance who is actually in the call and who is
+   inside the 3-minute grace. */
+.participant-avatar-away {
+  opacity: 0.45;
+}

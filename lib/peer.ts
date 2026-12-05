@@ -142,6 +142,40 @@ export function makeJoinerId(): string {
   return `bc-j-${rand}`;
 }
 
+/**
+ * Stable identity for THIS browser profile (Dec 5, 2026 — the
+ * phantom-third-person fix). A peer id is random per page load,
+ * and sessionStorage (the restore path) is per-tab, so the same
+ * person opening the room link in a second tab joined as a
+ * brand-new person and the roster showed 3 people in a 2-person
+ * call. localStorage IS shared across tabs of one browser
+ * profile, so a device id stored there is the same for every
+ * tab the person opens — the host recognises a rejoin by it and
+ * replaces the stale roster entry instead of adding a second
+ * one. It is a random opaque id, not a fingerprint: no account,
+ * no personal data, and two different people on two devices
+ * never collide. Two people sharing one browser profile would
+ * share the id — acceptable: they are the same seat at the
+ * same screen.
+ */
+const DEVICE_ID_KEY = "bhashacall-device-id";
+
+export function getOrCreateDeviceId(): string {
+  if (typeof window === "undefined" || !window.localStorage) return "";
+  try {
+    const existing = window.localStorage.getItem(DEVICE_ID_KEY);
+    if (existing && /^[a-z0-9]{12}$/.test(existing)) return existing;
+    let id = "";
+    for (let i = 0; i < 12; i++) {
+      id += RAND_ALPHABET[Math.floor(Math.random() * RAND_ALPHABET.length)];
+    }
+    window.localStorage.setItem(DEVICE_ID_KEY, id);
+    return id;
+  } catch {
+    return "";
+  }
+}
+
 /** The host's peer id for a room code. */
 export function hostPeerId(code: string): string {
   return `bc-${code.toLowerCase().trim()}`;
@@ -543,7 +577,15 @@ export async function getPeerConfig(): Promise<PeerConfig> {
   return cachedConfig;
 }
 
-export type HelloMessage = { type: "hello"; lang: Lang };
+export type HelloMessage = {
+  type: "hello";
+  lang: Lang;
+  /** Stable per-browser-profile id (Dec 5): the host recognises
+   * a rejoin from the same device and replaces the stale roster
+   * entry instead of counting a second person. Absent from old
+   * clients — dedupe then falls back to the recallFrom path. */
+  deviceId?: string;
+};
 export type ByeMessage = { type: "bye" };
 // Moderated mode: the floor. "mine" = the sender holds the floor,
 // "yours" = the floor is handed to the receiver, "open" = nobody
@@ -687,7 +729,9 @@ export function isHelloMessage(m: unknown): m is HelloMessage {
     !!m &&
     typeof m === "object" &&
     (m as { type?: unknown }).type === "hello" &&
-    ["hi", "te", "gu", "en"].includes((m as { lang?: unknown }).lang as string)
+    ["hi", "te", "gu", "en"].includes((m as { lang?: unknown }).lang as string) &&
+    ((m as { deviceId?: unknown }).deviceId === undefined ||
+      typeof (m as { deviceId?: unknown }).deviceId === "string")
   );
 }
 
