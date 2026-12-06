@@ -789,6 +789,20 @@ export default function Home() {
   // (Dec 1 missed-speech fix, drop point 7.)
   const playedTurnsTotalRef = useRef(0);
   const playedTurnTextsRef = useRef<string[]>([]);
+  // Dec 6 dedup fix: the last translated-final delivered per peer
+  // (normalised text + when). A final matching it within the
+  // window is a re-delivery from the mode-flip restart — the new
+  // session re-hears the tail of a sentence the old session
+  // already translated — and is dropped outright, so it is neither
+  // shown twice nor spoken twice. A genuine repeat after the
+  // window, or different text, still goes through.
+  const lastTranslatedFinalRef = useRef<Map<string, { norm: string; at: number }>>(new Map());
+  // Dec 6 dedup fix: the last translated-final DROPPED as a
+  // duplicate (normalised text + when). The Live engine asks about
+  // it before voicing a turn — its own played record cannot see
+  // across a session restart, and a Text-only session never played
+  // anything, so the page answers.
+  const droppedDuplicateRef = useRef<{ norm: string; at: number } | null>(null);
   // Silent call diagnostics (Dec 1): invisible per-call capture
   // for Muse triage — nothing in the UI (see lib/call-diag.ts).
   // Started when the call screen opens, finalised in endCall.
@@ -2743,6 +2757,17 @@ export default function Home() {
   }, []);
   aggregateLiveStateRef.current = aggregateLiveState;
 
+  // Dec 6 dedup fix: a translated-final matching the previous
+  // final from the same peer within this long is a re-delivery,
+  // not a new turn — the mode-flip restart re-hears the tail of
+  // a sentence the old session already translated. A genuine
+  // repeat after the window still goes through.
+  const DUPLICATE_FINAL_WINDOW_MS = 10_000;
+  /** Normalise text for duplicate comparison: case, spacing and
+   * surrounding whitespace must not hide the same translation
+   * arriving twice. */
+  const normTurnText = (s: string): string => s.trim().toLowerCase().replace(/\s+/g, " ");
+
   // Rolling transcript (Dec 1 group fix): update one peer's open
   // turn in place (interim chunks grow it smoothly — the text
   // stream never flickers or shrinks), or start a new entry when
@@ -2751,6 +2776,11 @@ export default function Home() {
   // list is capped (oldest drops) and mirrored into the
   // single-caption states for the 1:1 paths + suite.
   //
+  // Dec 6 dedup fix: a translated-final whose text matches the
+  // previous final from the same peer within the dedup window is
+  // a re-delivery (mode-flip restart) — it is dropped outright,
+  // so it is neither shown twice nor spoken twice. The heard half
+  // of a mixed patch still applies.
   // ONLY the translated side closes a turn (translatedFinal).
   // The heard side always precedes its translation in the same
   // message, and the heard-final flag arrives first — closing
@@ -2760,6 +2790,21 @@ export default function Home() {
   // with no translation yet just means "still translating".
   const updateTranscriptTurn = useCallback(
     (peerId: string, fromLang: Lang | null, patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean }) => {
+      // Dec 6 dedup fix: a translated-FINAL matching the previous
+      // final from the same peer within the window is a re-delivery
+      // — drop it (and tell the engine, so its voice-over is
+      // skipped too). A mixed patch keeps its heard half.
+      let effectivePatch = patch;
+      const patchTranslated = patch.translated ?? "";
+      if (patch.translatedFinal === true && patchTranslated.trim()) {
+        const norm = normTurnText(patchTranslated);
+        const prev = lastTranslatedFinalRef.current.get(peerId);
+        if (prev && prev.norm === norm && Date.now() - prev.at < DUPLICATE_FINAL_WINDOW_MS) {
+          droppedDuplicateRef.current = { norm, at: Date.now() };
+          if (patch.heard === undefined) return;
+          effectivePatch = { ...patch, translated: undefined, translatedFinal: undefined };
+        }
+      }
       const turns = [...transcriptTurnsRef.current];
       let idx = -1;
       for (let i = turns.length - 1; i >= 0; i--) {
@@ -2770,21 +2815,29 @@ export default function Home() {
       }
       const open = idx >= 0 && !turns[idx].final ? turns[idx] : null;
       if (open) {
-        if (patch.heard !== undefined) open.heard = patch.heard;
-        if (patch.translated !== undefined) open.translated = patch.translated;
-        if (patch.translatedFinal === true) open.final = true;
+        if (effectivePatch.heard !== undefined) open.heard = effectivePatch.heard;
+        if (effectivePatch.translated !== undefined) open.translated = effectivePatch.translated;
+        if (effectivePatch.translatedFinal === true) open.final = true;
       } else {
         turns.push({
           id: `${peerId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
           peerId,
           fromLang,
-          heard: patch.heard ?? "",
-          translated: patch.translated ?? "",
-          final: patch.translatedFinal === true,
+          heard: effectivePatch.heard ?? "",
+          translated: effectivePatch.translated ?? "",
+          final: effectivePatch.translatedFinal === true,
           at: Date.now(),
         });
         // No cap (Dec 2): the transcript keeps the whole
         // session — the old 4-turn cap is gone.
+      }
+      // Record a newly delivered final for the dedup check above.
+      const effectiveTranslated = effectivePatch.translated ?? "";
+      if (effectivePatch.translatedFinal === true && effectiveTranslated.trim()) {
+        lastTranslatedFinalRef.current.set(peerId, {
+          norm: normTurnText(effectiveTranslated),
+          at: Date.now(),
+        });
       }
       transcriptTurnsRef.current = turns;
       setTranscriptTurns(turns);
@@ -2793,8 +2846,8 @@ export default function Home() {
       // last translation on the legacy caption.
       const latest = turns[turns.length - 1];
       if (latest) {
-        if (patch.translated !== undefined) setTranslatedCaption(latest.translated);
-        if (patch.heard !== undefined) setHeardCaption(latest.heard);
+        if (effectivePatch.translated !== undefined) setTranslatedCaption(latest.translated);
+        if (effectivePatch.heard !== undefined) setHeardCaption(latest.heard);
       }
     },
     [],
@@ -3237,6 +3290,16 @@ export default function Home() {
       // WHICH peer's pipeline dropped something.
       onDiagEvent: (kind, detail) =>
         diagRef.current?.noteEngineEvent(kind, detail, shortPeerId(peerId)),
+      // Dec 6 dedup fix: the engine asks before voicing a turn
+      // whether its text was just dropped here as a duplicate
+      // final — the engine's own played record cannot see across
+      // a session restart. Best-effort; the engine never throws
+      // on it.
+      isDuplicateVoiceOver: (text) => {
+        const d = droppedDuplicateRef.current;
+        if (!d) return false;
+        return normTurnText(text) === d.norm && Date.now() - d.at < DUPLICATE_FINAL_WINDOW_MS;
+      },
       callbacks: {
         onState: (s) => {
           // Moderated handover signal: a turn's voice-over just
