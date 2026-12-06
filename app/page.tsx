@@ -37,6 +37,7 @@ import {
   isHelloMessage,
   isLeavingMessage,
   isModeMessage,
+  isReplacedMessage,
   isReturnedMessage,
   isRosterMessage,
   isSpeakingMessage,
@@ -1079,6 +1080,20 @@ export default function Home() {
   const lastModeSentRef = useRef<VoiceMode | null>(null);
   const pendingModeRef = useRef<VoiceMode | null>(null);
   const modeStampRef = useRef(0);
+  // Dec 5 round 3 — which side authored my current mode. A
+  // roster is a snapshot: it can lag a mode message that already
+  // landed, and the first-30-s host-wins rule would then let an
+  // older roster rewind a newer host switch (the joiner showed
+  // two green buttons for ~8 s). lastHostModeAt is the stamp of
+  // the most recent HOST-authored mode applied here; modeFromHost
+  // says the current mode came from the host. The roster guard
+  // (applyRoster) only lets a roster move a host-authored mode
+  // when its stamp is at least that new — a same-or-newer roster
+  // confirms, an older one is the switch's own echo arriving
+  // late. A locally-tapped mode keeps the old first-30-s +
+  // stamp-comparison rules exactly.
+  const lastHostModeAtRef = useRef(0);
+  const modeFromHostRef = useRef(false);
   // P0-1 (Dec 3): the room's mode converges on the HOST's mode.
   // joinedAtRef marks when this side entered the call; for the
   // first 30 s the host's mode wins outright — a roster carrying
@@ -1371,6 +1386,17 @@ export default function Home() {
     },
     [cancelLeavingGrace],
   );
+  // Dec 5 round 3 — replaced by another tab: the host moved my
+  // roster slot to a rejoin from the same browser profile and
+  // told me so just before closing my connections. End QUIETLY:
+  // no bye (a bye would end the host's 1:1 call — the slot is
+  // still live, just under the new tab now), no recovery and no
+  // re-dial (tearingDown suppresses both, and the 400 ms
+  // teardown beats the 1.5 s redial timer). The ended screen
+  // says plainly what happened instead of a network error.
+  const handleReplaced = useCallback(() => {
+    endCallRef.current("This call moved to another tab.", { quiet: true });
+  }, []);
   // Mode sync (user, Nov 30): a switch on either phone applies on
   // both. sendMode is best-effort over the data channel; when the
   // channel is not open the switch is remembered as pending and
@@ -2058,6 +2084,9 @@ export default function Home() {
       injectClarify: (from: string) => applyClarifyMessageRef.current(from),
       lastModeSent: lastModeSentRef.current,
       modePending: pendingModeRef.current !== null,
+      // Dec 5 round 3: whether the current mode came from the
+      // host (the roster guard's second source of truth).
+      modeFromHost: modeFromHostRef.current,
       // Test-only: simulate receiving a mode message from the other
       // side (the data channel never opens in the VM, so the wire
       // itself is untestable here — the two-phone test must confirm
@@ -2083,6 +2112,11 @@ export default function Home() {
       injectBackgrounded: (from: string) => markPeerBackgroundedRef.current(from),
       injectReturned: (from: string) => clearPeerBackgroundedRef.current(from),
       injectLeaving: (from: string) => handlePeerLeavingRef.current(from),
+      // Test-only (Dec 5 round 3): simulate receiving a
+      // "replaced" message from the host (the data channel never
+      // opens in the VM). Goes through the same quiet-end handler
+      // as the wire — no bye, no recovery.
+      injectReplaced: () => handleReplacedRef.current(),
       // Test-only: simulate receiving a floor message from the other
       // side (the data channel never opens in the VM, so the wire
       // itself is untestable here — the two-phone test must confirm
@@ -5031,6 +5065,8 @@ export default function Home() {
   cancelLeavingGraceRef.current = cancelLeavingGrace;
   const handlePeerLeavingRef = useRef(handlePeerLeaving);
   handlePeerLeavingRef.current = handlePeerLeaving;
+  const handleReplacedRef = useRef(handleReplaced);
+  handleReplacedRef.current = handleReplaced;
   // Dec 5 follow-up: the away banner + badges now derive from
   // the participants list, so marking/clearing must refresh it
   // at once — the old banner read the awayPeers state directly,
@@ -5330,6 +5366,10 @@ export default function Home() {
     if (redialTimersRef.current.has(id)) return;
     const t = setTimeout(() => {
       redialTimersRef.current.delete(id);
+      // Dec 5 round 3: a stale timer must never re-dial after the
+      // call ended (a replaced tab's timer would otherwise fight
+      // the tab that took over its slot).
+      if (tearingDownRef.current) return;
       if (!rosterRef.current.some((p) => p.id === id)) return;
       const rec = peersRef.current.get(id);
       if (rec?.mediaConn) return; // a conn is live or establishing — do not duplicate it
@@ -5431,6 +5471,49 @@ export default function Home() {
   const replacePeerId = useCallback((oldId: string, newId: string, lang?: Lang | null) => {
     const oldRec = peersRef.current.get(oldId);
     if (!oldRec) return;
+    // Dec 5 round 3: tell the replaced peer FIRST — its tab is
+    // still alive, and without this it recovers and re-dials,
+    // swapping the slot back (the two tabs fight until the
+    // recall/redial budgets run out). The message goes out on
+    // the old data connection while it is still open; if the
+    // channel is down the send fails silently and the budgets
+    // bound the fight instead.
+    try {
+      if (oldRec.dataConn?.open) oldRec.dataConn.send({ type: "replaced", at: Date.now() });
+    } catch {
+      /* channel already dead — the budgets bound the fight */
+    }
+    // Dec 5 round 3: the same signal on the media path — a short
+    // return call carrying {replaced:true}. The data channel is
+    // the flakiest part of WebRTC and never opens at all in the
+    // VM; a "replaced" that only rides it never reaches a
+    // data-down peer, which then recovers and re-dials, swapping
+    // the slot back. The receiver's return-call branch ends
+    // quietly on it, exactly like the data-channel message. Safe
+    // for a flap recall too: the old peer object was destroyed
+    // when the tab re-registered (unavailable-id retry), so the
+    // call can only land on a genuinely separate live tab.
+    if (!oldRec.dataConn?.open) {
+      try {
+        const peer = peerRef.current;
+        const liveStream = localStreamRef.current ?? new MediaStream();
+        if (peer) {
+          const back = peer.call(oldId, liveStream, {
+            metadata: { replaced: true },
+          });
+          back.on("error", () => {});
+          setTimeout(() => {
+            try {
+              back.close();
+            } catch {
+              /* already closed */
+            }
+          }, 10000);
+        }
+      } catch {
+        /* peer unreachable — the budgets bound the fight */
+      }
+    }
     try {
       oldRec.mediaConn?.close();
     } catch {
@@ -5560,7 +5643,21 @@ export default function Home() {
     // switch to protect.
     if (msg.mode && msg.modeAt !== undefined && msg.modeAt !== null) {
       const hostWinsFirst30s = Date.now() - joinedAtRef.current < 30000;
-      if (hostWinsFirst30s || msg.modeAt >= modeStampRef.current) {
+      // Dec 5 round 3: a roster is a snapshot — it can lag a mode
+      // message that already landed (data channel vs media path
+      // race). When my mode came from the host, only a roster at
+      // least as new as that host mode may move me: a same-or-newer
+      // roster confirms the switch, an older one is the switch's
+      // own echo arriving late, and applying it rewinds the
+      // switch — the joiner showed two green buttons for ~8 s.
+      // When my mode is my own tap, the first-30-s host-wins rule
+      // and the stamp comparison apply exactly as before (a
+      // guest's default can never stick while the host is in
+      // another mode; after 30 s a newer local switch stands).
+      const rosterWins = modeFromHostRef.current
+        ? msg.modeAt >= lastHostModeAtRef.current
+        : hostWinsFirst30s || msg.modeAt >= modeStampRef.current;
+      if (rosterWins) {
         applyModeMessageRef.current(
           { type: "mode", mode: msg.mode, at: msg.modeAt },
           { silent: true, fromHost: true },
@@ -6017,12 +6114,17 @@ export default function Home() {
   // short return call carrying our language + the roster (the
   // callee reads both and closes it at once — no audio flows on
   // it). This is the language handshake the other way + the mesh
-  // roster delivery.
+  // roster delivery. Dec 5 round 3: the reply MUST NOT wait on a
+  // mic — it was gated on a live stream, so a mic-less host
+  // never sent it and a joiner sat unsynced ("Original voice" +
+  // "Syncing the room's mode…") until the 5 s heartbeat. An
+  // empty stream is enough (PeerJS only iterates its tracks),
+  // the same fallback broadcastRoster and dialPeer already use.
   const replyWithRoster = useCallback((id: string) => {
     try {
       const peer = peerRef.current;
-      const liveStream = localStreamRef.current;
-      if (peer && liveStream) {
+      const liveStream = localStreamRef.current ?? new MediaStream();
+      if (peer) {
         const back = peer.call(id, liveStream, {
           metadata: {
             lang: myLangRef.current,
@@ -6352,6 +6454,7 @@ export default function Home() {
             lang?: unknown;
             returnCall?: unknown;
             rosterPush?: unknown;
+            replaced?: unknown;
             roster?: unknown;
             recall?: unknown;
             recallFrom?: unknown;
@@ -6465,6 +6568,21 @@ export default function Home() {
         return;
       }
 
+      // Dec 5 round 3: the "replaced" signal on the media path —
+      // the same fallback the roster uses. A data-down peer never
+      // sees the data-channel message, so without this it recovers
+      // and re-dials, swapping the slot back. The receiver ends
+      // quietly, exactly like the data-channel message.
+      if (meta?.replaced === true) {
+        handleReplacedRef.current();
+        try {
+          incoming.close();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+
       // 1. Return call / roster push: metadata only, never media.
       // Read the language + roster, then close at once.
       if (meta?.returnCall === true || meta?.rosterPush === true) {
@@ -6531,9 +6649,16 @@ export default function Home() {
         // device id). If another peer shares this device id,
         // the stale entry is replaced now, so admitAndReply
         // below never grows the roster, and a rejoin at a full
-        // table is not wrongly turned away as "full". The
-        // guard skips my own id.
-        if (metaDeviceId && metaDeviceId !== deviceIdRef.current) {
+        // table is not wrongly turned away as "full". Dec 5
+        // round 3: NO self-id guard — peersRef never holds my
+        // own id, so a device-id match is always a remote
+        // peer. The old `!== deviceIdRef.current` guard
+        // disabled the dedupe exactly when tabs share one
+        // browser profile (all tabs share one device id): a
+        // second tab auto-rejoining landed as an extra guest
+        // (Dec 5 UAT: roster 2→3) instead of replacing the
+        // stale entry.
+        if (metaDeviceId) {
           for (const [otherId, otherRec] of peersRef.current) {
             if (otherId !== fromId && otherRec.deviceId && otherRec.deviceId === metaDeviceId) {
               replacePeerId(otherId, fromId, validMetaLang);
@@ -6672,7 +6797,10 @@ export default function Home() {
       // handler is the second chance for the same dedupe.
       // (metaDeviceId is read at the top of this handler.)
       let deviceMatchId: string | null = null;
-      if (metaDeviceId && metaDeviceId !== deviceIdRef.current) {
+      // Dec 5 round 3: no self-id guard here either (see step 2)
+      // — peersRef never holds my own id, so a match is always a
+      // remote peer sharing this browser profile.
+      if (metaDeviceId) {
         for (const [otherId, otherRec] of peersRef.current) {
           if (otherId !== fromId && otherRec.deviceId && otherRec.deviceId === metaDeviceId) {
             deviceMatchId = otherId;
@@ -6871,7 +6999,10 @@ export default function Home() {
           // idempotent on a stale id.
           if (data.deviceId) {
             rec.deviceId = data.deviceId;
-            if (roleRef.current === "host" && data.deviceId !== deviceIdRef.current) {
+            // Dec 5 round 3: no self-id guard (see step 2) — a
+            // match in peersRef is always a remote peer, and
+            // tabs sharing one profile share the device id.
+            if (roleRef.current === "host") {
               for (const [otherId, otherRec] of peersRef.current) {
                 if (otherId !== id && otherRec.deviceId && otherRec.deviceId === data.deviceId) {
                   replacePeerId(otherId, id, data.lang);
@@ -6916,6 +7047,10 @@ export default function Home() {
           // 3-minute grace. A reload also sends this, and its
           // hello cancels the timer.
           handlePeerLeavingRef.current(id);
+        } else if (isReplacedMessage(data)) {
+          // Dec 5 round 3: the host moved my slot to another tab
+          // of mine — end quietly (no bye, no recovery).
+          handleReplacedRef.current();
         } else if (isRosterMessage(data)) {
           // Dec 3 host-drop convergence: two survivors can both
           // promote themselves from divergent rosters. A roster
@@ -7302,7 +7437,7 @@ export default function Home() {
   }, [endLive, releaseRecordAudioSession, stopTimer]);
 
   const endCall = useCallback(
-    (reason: string) => {
+    (reason: string, opts?: { quiet?: boolean }) => {
       // Idempotent: the first end wins (teardown is scheduled once).
       if (tearingDownRef.current) return;
       tearingDownRef.current = true;
@@ -7315,7 +7450,11 @@ export default function Home() {
       diagRef.current = null;
       // Bye to every peer (the host ending the call ends it for
       // everyone; a joiner leaving tells all peers to drop them).
-      sendToAllDataConns({ type: "bye" });
+      // Skipped when quiet (Dec 5 round 3): a replaced tab's bye
+      // would end the host's 1:1 call — the slot is still live,
+      // just under the new tab now.
+      if (!opts?.quiet) {
+        sendToAllDataConns({ type: "bye" });
       // Media-bye: a short return call to each peer carrying
       // {bye:true} (see handleIncomingCall step 0b). The data bye
       // is primary, but the data channel is the flakiest part of
@@ -7348,6 +7487,7 @@ export default function Home() {
             /* peer unreachable — the data bye already went out */
           }
         }
+      }
       }
       setEndReason(reason);
       setTimeout(() => {
@@ -8250,7 +8390,13 @@ export default function Home() {
   }, [getMic, handleIncomingCall, prefetchLiveToken, teardown, unlockAudio, wireDataConn, syncParticipants]);
 
   const joinCall = useCallback(
-    async (codeOverride?: string, peerIdOverride?: string, attempt = 0, joinRetryAttempt = 0) => {
+    async (
+      codeOverride?: string,
+      peerIdOverride?: string,
+      attempt = 0,
+      joinRetryAttempt = 0,
+      recallFromOverride?: string,
+    ) => {
       // Same stale-peer rule as createCall (round 7 follow-up): a
       // double-tap on a language card must not leave two live
       // joiner peers — the first one's continuation stalls harmlessly
@@ -8390,7 +8536,17 @@ export default function Home() {
             metadata: {
               lang: myLangRef.current,
               deviceId: deviceIdRef.current,
-              ...(peerIdOverride ? { recall: true, recallFrom: peerIdOverride } : {}),
+              // The recall identity is the OLD id, not necessarily
+              // the id this attempt registers as: the
+              // unavailable-id retry mints a FRESH id (the old
+              // registration is still live) but must still carry
+              // recallFrom:<old id> so the host recognises it as
+              // the same peer. recallFromOverride carries it on a
+              // retry; otherwise the override id itself is the
+              // recall identity (a same-id rejoin).
+              ...(recallFromOverride ?? peerIdOverride
+                ? { recall: true, recallFrom: recallFromOverride ?? peerIdOverride }
+                : {}),
             },
           });
           wireMediaConn(call, hostId);
@@ -8428,9 +8584,22 @@ export default function Home() {
         const type = (err as { type?: string })?.type ?? "";
         if (type === "unavailable-id") {
           // Rejoining with a peer id whose old registration has not
-          // expired on the server yet — retry once with a fresh id
-          // (round 5). The re-call still carries recall:true, so the
-          // host accepts it as the same peer.
+          // expired on the server yet — retry once with a FRESH id
+          // (round 5: the old id is still held by the live tab, so
+          // re-registering under it would fail again). The retry
+          // keeps the recall identity: the 5th argument carries
+          // recallFrom:<old id> (placeInitialCall attaches it),
+          // so the host accepts the fresh-id re-call as the same
+          // peer. Dec 5 round 3 correction: an earlier version of
+          // this fix passed peerIdOverride as the 2nd argument,
+          // which kept the recall flag but REUSED the taken id —
+          // the retry then failed outright in production (and in
+          // the VM it "succeeded" only because the old tab's
+          // registration had dropped, leaving both tabs on one
+          // peer id). The old code passed undefined here, dropping
+          // the recall flag — the rejoin then depended entirely
+          // on the device-id dedupe, which misses when the stale
+          // record's id was never learned.
           if (peerIdOverride && attempt === 0) {
             try {
               peer.destroy();
@@ -8438,7 +8607,7 @@ export default function Home() {
               /* ignore */
             }
             peerRef.current = null;
-            setTimeout(() => void joinCall(codeOverride, undefined, 1), 2500);
+            setTimeout(() => void joinCall(codeOverride, undefined, 1, 0, peerIdOverride), 2500);
             return;
           }
           setError("Could not reach that room — check the code and try again.");
@@ -8530,6 +8699,12 @@ export default function Home() {
       const prev = voiceModeRef.current;
       voiceModeRef.current = mode;
       setVoiceModeState(mode);
+      // Dec 5 round 3: a mode set here is mine (local tap) or a
+      // peer's (a switch arriving over the wire) — never the
+      // host's. applyModeMessage sets modeFromHost true again
+      // right after this call when the switch IS the host's, so
+      // the roster guard can tell the two apart.
+      modeFromHostRef.current = false;
       // My own switch defines the mode (P0-1): the room is
       // synced by definition once I choose.
       markModeSynced();
@@ -8680,6 +8855,17 @@ export default function Home() {
       // old mode for ~10 s while both buttons looked selected
       // across the two phones. Push it at once, over both
       // transports (broadcastRoster is host-only by itself).
+      // Dec 5 round 3: a mode change IS a new roster snapshot —
+      // bump the version, or the broadcast carries the same
+      // version as the admission roster and the receiver's
+      // version guard drops it as stale. That defeated the
+      // backstop entirely for a data-down peer: the mode message
+      // stayed pending, the 5 s heartbeat carried the same stale
+      // version, and the peer never learned the switch (1t).
+      // Host-only: a joiner applying a host switch returns early
+      // above (broadcast: false), and a joiner's own tap needs no
+      // bump (broadcastRoster is a host-only no-op for it).
+      if (roleRef.current === "host") rosterVersionRef.current += 1;
       broadcastRoster();
     },
     [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns, updateWebSpeechSession, broadcastRoster],
@@ -8713,7 +8899,16 @@ export default function Home() {
       markModeSynced();
       const dt = msg.at - modeStampRef.current;
       if (dt < -1500 && !(opts?.fromHost && roleRef.current !== "host")) return; // stale — my mode is newer
-      if (msg.mode === voiceModeRef.current) return; // already there
+      if (msg.mode === voiceModeRef.current) {
+        // Already there — but a host message still proves the
+        // room's mode at this stamp, so a later stale roster
+        // must not rewind it either (Dec 5 round 3).
+        if (opts?.fromHost) {
+          modeFromHostRef.current = true;
+          lastHostModeAtRef.current = Math.max(lastHostModeAtRef.current, msg.at);
+        }
+        return;
+      }
       if (
         Math.abs(dt) <= 1500 &&
         roleRef.current === "host" &&
@@ -8728,6 +8923,13 @@ export default function Home() {
       }
       modeStampRef.current = Math.max(modeStampRef.current, msg.at);
       setVoiceMode(msg.mode, { broadcast: false });
+      // Dec 5 round 3: this mode came from the host — record
+      // its stamp so the roster guard (applyRoster) can refuse
+      // an older roster that would rewind it.
+      if (opts?.fromHost) {
+        modeFromHostRef.current = true;
+        lastHostModeAtRef.current = Math.max(lastHostModeAtRef.current, msg.at);
+      }
       // Silent applies (roster convergence on join) show no
       // "They switched" notice — nobody switched, the guest is
       // just adopting the room's mode.

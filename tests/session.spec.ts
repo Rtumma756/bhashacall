@@ -347,14 +347,23 @@ test("3. mode sync — the host mode wins, guests adopt it", async ({ browser })
   // The first entry into a translation mode opens the one-time
   // earphone modal — dismiss it, or it blocks the next click.
   await dismissEarphone(host);
-  // Receive half: the guest gets the host's message through the
-  // real receive handler (freshness + host-tie-break rules) and
-  // adopts it, showing the switch notice.
+  // Receive half: the guest adopts the host's mode from the
+  // roster — the host's switch bumps the roster version and
+  // pushes it at once (Dec 5 round 3), so the guest converges
+  // within seconds even with the data channel down. Roster
+  // applies are silent: no switch notice (a notice is the mode
+  // message's job — proved next via injectMode).
+  await waitForHook(joiner, (h) => h.voiceMode === "translated", 15_000);
+  await expect(joiner.getByTestId("mode-switch-notice")).toHaveCount(0);
+  // The notice itself is proven through the real receive handler
+  // with a mode the guest is NOT on yet: a mode message (the
+  // data-channel path, simulated here because the channel never
+  // opens in the VM) applies with the "They switched" notice.
   await joiner.evaluate(() => {
     (window as unknown as { __BHASHACALL__?: { injectMode: (m: string) => void } })
-      .__BHASHACALL__?.injectMode("translated");
+      .__BHASHACALL__?.injectMode("moderated");
   });
-  await waitForHook(joiner, (h) => h.voiceMode === "translated", 10_000);
+  await waitForHook(joiner, (h) => h.voiceMode === "moderated", 10_000);
   await expect(joiner.getByTestId("mode-switch-notice")).toBeVisible({ timeout: 5_000 });
   // The joiner's entry into a translation mode opens the modal
   // on their side too — dismiss it before their switch back,

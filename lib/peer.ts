@@ -678,6 +678,17 @@ export type BackgroundedMessage = { type: "backgrounded"; at: number };
  * is blocked, so a transient hide left a permanent note. `at`
  * is the sender's wall-clock ms. */
 export type ReturnedMessage = { type: "returned"; at: number };
+/** Same-device replacement (Dec 5 round 3): the host tells a peer
+ * its roster slot was taken by a rejoin from the same browser
+ * profile (another tab) — the peer must end QUIETLY (no bye:
+ * a bye would end the host's 1:1 call) and must not recover or
+ * re-dial, or the two tabs swap the slot back and forth
+ * forever. Sent on the old peer's data connection just before
+ * the host closes it; best-effort — if the channel is down the
+ * peer's recovery re-dial is still deduped by the host, and the
+ * recall/redial budgets bound the fight. `at` is the sender's
+ * wall-clock ms. */
+export type ReplacedMessage = { type: "replaced"; at: number };
 /** Group Moderated mode — a waiting participant asks the HOST for
  * the floor (its translation of the holder's turn completed). The
  * host arbitrates and broadcasts the result. */
@@ -723,6 +734,7 @@ export type PeerMessage =
   | ClarifyMessage
   | BackgroundedMessage
   | ReturnedMessage
+  | ReplacedMessage
   | LeavingMessage
   | WsTextMessage;
 
@@ -807,6 +819,12 @@ export function isReturnedMessage(m: unknown): m is ReturnedMessage {
   if (!m || typeof m !== "object") return false;
   const o = m as { type?: unknown; at?: unknown };
   return o.type === "returned" && typeof o.at === "number";
+}
+
+export function isReplacedMessage(m: unknown): m is ReplacedMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; at?: unknown };
+  return o.type === "replaced" && typeof o.at === "number";
 }
 
 export function isFloorTakeMessage(m: unknown): m is FloorTakeMessage {

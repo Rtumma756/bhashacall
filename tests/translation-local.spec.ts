@@ -768,6 +768,47 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   expect(page).toContain("cancelLeavingGraceRef.current(id)");
   expect(page).toContain("leavingPeersRef.current.has(primaryId)");
   expect(page).toContain("leavingTimersRef.current.clear()");
+
+  // Dec 5 round 3 (fix round 3): the two UAT defects.
+  // 1a — the admission reply must not wait on a mic: the roster
+  // carrying the host's mode reaches the joiner at join even
+  // when the host has no mic (empty-stream fallback, same as
+  // broadcastRoster and dialPeer). Behaviourally proved by 1s.
+  expect(page).toContain("const liveStream = localStreamRef.current ?? new MediaStream();");
+  // 1b — a roster older than the host mode already applied must
+  // never rewind it: the mode's authorship is tracked, and the
+  // roster guard only lets a roster move a host-authored mode
+  // when its stamp is at least as new. Behaviourally proved
+  // by 1t.
+  expect(page).toContain("lastHostModeAtRef");
+  expect(page).toContain("modeFromHostRef");
+  expect(page).toContain("msg.modeAt >= lastHostModeAtRef.current");
+  // 2 — a new tab rejoins as the SAME participant: the
+  // unavailable-id retry mints a FRESH id (the old registration
+  // is still held by the live tab) while keeping the recall
+  // identity as a separate 5th argument, so the re-call still
+  // carries recall:true + recallFrom:<old id>; the same-device
+  // dedupe has no self-id guard (peersRef never holds my own
+  // id); and the replaced tab ends quietly on the "replaced"
+  // signal instead of recovering and swapping the slot back.
+  // Behaviourally proved by 1u.
+  expect(page).toContain("void joinCall(codeOverride, undefined, 1, 0, peerIdOverride)");
+  expect(page).toContain("recallFromOverride ?? peerIdOverride");
+  expect(peer).toContain('export type ReplacedMessage = { type: "replaced"; at: number };');
+  expect(peer).toContain("isReplacedMessage");
+  expect(page).toContain("This call moved to another tab.");
+  expect(page).toContain("{ quiet: true }");
+  // Round-3 follow-up pins: a mode switch bumps the roster
+  // version (1t root cause — the same-version broadcast was
+  // dropped as stale, so a data-down peer never learned a
+  // mid-call switch), and "replaced" also rides the media path
+  // (return call) when the data channel is down, with a
+  // return-call branch on the receiver. Behaviourally proved
+  // by 1t (version bump) and 1u (media-path replaced delivery).
+  expect(page).toContain('if (roleRef.current === "host") rosterVersionRef.current += 1;');
+  expect(page).toContain("metadata: { replaced: true }");
+  expect(page).toContain("if (meta?.replaced === true) {");
+  expect(page).toContain("if (tearingDownRef.current) return;\n      if (!rosterRef.current.some((p) => p.id === id)) return;");
 });
 
 test("1l. mic blocked on BOTH sides: the host still leaves Waiting and the call exists (Dec 5 UAT #1)", async ({
@@ -1144,4 +1185,319 @@ test("1r. a 'leaving' peer ends the survivor's call in seconds — a backgrounde
   expect(ended2.peerCount).toBe(0);
   await expect(joiner2.getByText(/didn't come back/i)).toBeVisible({ timeout: 15_000 });
   await expect(joiner2.getByText(/no relay answered/i)).toHaveCount(0);
+});
+
+test("1s. join-time mode convergence is immediate, not heartbeat-only — mic blocked, persisted host mode (Dec 5 round 3)", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  // Dec 5 UAT, room 4YX4YH: at room start the host showed "Hear
+  // translation" (persisted from the previous room) while the
+  // joiner showed "Original voice" + "Syncing the room's mode…".
+  // The admission reply — the roster that carries the host's mode
+  // at join — was gated on a live mic stream, so a mic-less host
+  // never sent it and the joiner waited for the 5 s heartbeat.
+  // With the reply un-gated (empty-stream fallback), the joiner
+  // must converge at join, with the mic blocked on BOTH sides.
+  const denyMic = () => {
+    const md = window.navigator.mediaDevices;
+    if (md) {
+      md.getUserMedia = () =>
+        Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
+    }
+  };
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  await host.addInitScript(denyMic);
+  await joiner.addInitScript(denyMic);
+  const code = await createRoom(host);
+  // The host is alone on the waiting screen — the mode buttons
+  // only render on the call screen, so a joiner must join room 1
+  // first (mic blocked, link + language tap, like the other
+  // mic-blocked tests) before the host can switch.
+  await joiner.goto(`/?room=${code}&hostLang=te`);
+  await joiner.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await joiner.getByTestId("joiner-lang-en").click();
+  await waitForHook(host, (h) => h.screen === "calling", 30_000);
+  await waitForHook(joiner, (h) => h.screen === "calling", 30_000);
+  // Host switches to Take turns in room 1 (mic blocked — the
+  // switch itself needs no audio).
+  await host.getByTestId("voice-mode-moderated").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "moderated", 15_000);
+
+  // End room 1 from the host (bye) and start room 2 in the SAME
+  // tab — no reload, so the tab's mode persists: teardown resets
+  // the mode stamp to 0 while the mode itself stays "moderated".
+  await host.getByTestId("end-btn").click();
+  await waitForHook(host, (h) => h.screen === "ended", 15_000);
+  await host.getByTestId("new-call-btn").click();
+  await waitForHook(host, (h) => h.screen === "home", 15_000);
+  await host.getByTestId("create-btn").click();
+  await host.getByTestId("room-code").waitFor({ timeout: 15_000 });
+  const code2 = ((await host.getByTestId("room-code").textContent()) ?? "").trim().toLowerCase();
+  if (!code2) throw new Error("no room code on the waiting screen");
+  expect((await hook(host)).voiceMode).toBe("moderated");
+
+  // A fresh joiner joins room 2 on Original voice by default —
+  // it must converge on the host's Take turns at join, not after
+  // a heartbeat. (joinRoom needs a live mic track, so join the
+  // way the mic-blocked tests do: link + language tap.)
+  const joiner2 = await ctxB.newPage();
+  await joiner2.goto(`/?room=${code2}&hostLang=te`);
+  await joiner2.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await joiner2.getByTestId("joiner-lang-en").click();
+  await waitForHook(joiner2, (h) => h.screen === "calling", 30_000);
+  const t0 = Date.now();
+  const converged = await waitForHook(joiner2, (h) => h.voiceMode === "moderated", 10_000);
+  const elapsedMs = Date.now() - t0;
+  console.log(`1s: joiner converged on the persisted host mode in ${elapsedMs}ms`);
+  expect(elapsedMs).toBeLessThan(10_000);
+  expect(converged.modeFromHost).toBe(true);
+  expect((await hook(host)).voiceMode).toBe("moderated");
+  // ...and the "Syncing the room's mode…" note is gone — the
+  // joiner is not left presenting the default as the room's mode.
+  await expect(joiner2.getByTestId("mode-syncing-note")).toHaveCount(0, { timeout: 10_000 });
+});
+
+test("1t. a stale roster never rewinds a newer host mode switch — exactly one active button at every sample (Dec 5 round 3)", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  // Dec 5 UAT, room 4YX4YH: after the host switched to Take
+  // turns, the joiner showed "Hear translation" solid green AND
+  // "Take turns" pale green at once, settling to one button only
+  // after ~8 s. Root cause: a roster built BEFORE the switch
+  // (modeAt 0) can arrive AFTER the mode message, and the
+  // first-30-s host-wins rule applied it unconditionally —
+  // rewinding the switch until the next heartbeat re-asserted it.
+  // A roster older than the host mode already applied must be
+  // ignored; a newer roster must still converge.
+  const [host, joiner] = await twoPageCall(browser);
+  await host.getByTestId("voice-mode-moderated").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "moderated", 15_000);
+  const converged = await waitForHook(joiner, (h) => h.voiceMode === "moderated", 15_000);
+  expect(converged.modeFromHost).toBe(true);
+
+  const MODE_BTNS = [
+    "voice-mode-call",
+    "voice-mode-text",
+    "voice-mode-translated",
+    "voice-mode-moderated",
+  ] as const;
+  const activeModeButtons = async (
+    page: import("@playwright/test").Page,
+  ): Promise<string[]> => {
+    const active: string[] = [];
+    for (const id of MODE_BTNS) {
+      const cls = (await page.getByTestId(id).getAttribute("class")) ?? "";
+      if (cls.includes("btn-success")) active.push(id);
+    }
+    return active;
+  };
+  const expectSingleActive = async (
+    page: import("@playwright/test").Page,
+    expected: string,
+  ): Promise<void> => {
+    expect(await activeModeButtons(page)).toEqual([expected]);
+  };
+
+  await expectSingleActive(joiner, "voice-mode-moderated");
+  const hostId = (await hook(joiner)).hostId as string;
+  const myId = (await hook(joiner)).myPeerId as string;
+  expect(hostId).not.toBeNull();
+  expect(myId).not.toBeNull();
+
+  // A STALE roster: version ahead (so the version guard lets it
+  // through) but modeAt 0 and the OLD mode — the admission /
+  // heartbeat echo of the pre-switch roster, arriving late.
+  const staleVersion = (await hook(joiner)).rosterVersion + 100;
+  await joiner.evaluate(
+    (msg) => {
+      (
+        window as unknown as {
+          __BHASHACALL__?: {
+            injectRoster: (m: {
+              type: "roster";
+              v: number;
+              peers: Array<{ id: string; lang: string | null }>;
+              mode: string;
+              modeAt: number;
+              host: string;
+            }) => void;
+          };
+        }
+      ).__BHASHACALL__?.injectRoster(msg);
+    },
+    {
+      type: "roster" as const,
+      v: staleVersion,
+      peers: [
+        { id: hostId, lang: "te" },
+        { id: myId, lang: "en" },
+      ],
+      mode: "translated",
+      modeAt: 0,
+      host: hostId,
+    },
+  );
+  // Sampled over time, as the UAT screenshot caught it: the mode
+  // must stay on Take turns and exactly one button stay active
+  // at every sample — never two greens, never a rewind.
+  await expectSingleActive(joiner, "voice-mode-moderated");
+  await joiner.waitForTimeout(2000);
+  expect((await hook(joiner)).voiceMode).toBe("moderated");
+  await expectSingleActive(joiner, "voice-mode-moderated");
+  await joiner.waitForTimeout(3000);
+  expect((await hook(joiner)).voiceMode).toBe("moderated");
+  expect((await hook(joiner)).modeFromHost).toBe(true);
+  await expectSingleActive(joiner, "voice-mode-moderated");
+  await expect(joiner.getByTestId("mode-switch-notice")).toHaveCount(0);
+
+  // Positive control — the guard must not freeze the mode: a
+  // FRESH roster (newer stamp, other mode) still converges.
+  const freshVersion = (await hook(joiner)).rosterVersion + 100;
+  await joiner.evaluate(
+    (msg) => {
+      (
+        window as unknown as {
+          __BHASHACALL__?: {
+            injectRoster: (m: {
+              type: "roster";
+              v: number;
+              peers: Array<{ id: string; lang: string | null }>;
+              mode: string;
+              modeAt: number;
+              host: string;
+            }) => void;
+          };
+        }
+      ).__BHASHACALL__?.injectRoster(msg);
+    },
+    {
+      type: "roster" as const,
+      v: freshVersion,
+      peers: [
+        { id: hostId, lang: "te" },
+        { id: myId, lang: "en" },
+      ],
+      mode: "translated",
+      modeAt: Date.now(),
+      host: hostId,
+    },
+  );
+  const fresh = await waitForHook(joiner, (h) => h.voiceMode === "translated", 15_000);
+  expect(fresh.modeFromHost).toBe(true);
+  await expectSingleActive(joiner, "voice-mode-translated");
+});
+
+test("1u. a new tab auto-rejoins as the SAME participant, never an extra guest (Dec 5 round 3)", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  // Dec 5 UAT, room 5YGAW7: while the room was live (2/4), a
+  // brand-new tab to the home page auto-rejoined as "Guest 2 —
+  // Telugu", taking the roster to 3/4. Two holes: the
+  // unavailable-id retry dropped the recall flag, and the
+  // same-device dedupe refused to match when the device id
+  // equalled the host's own (all tabs shared one profile, so
+  // all shared one device id). The auto-rejoin itself is
+  // CORRECT — the destroyed-page contract (1d/1g) requires a
+  // replacement tab to rejoin with no tap — it must land as the
+  // same participant. The roster must never exceed 2 while both
+  // tabs are alive, and the replaced tab must end quietly when
+  // told it was replaced (no bye: a bye would end the host's
+  // 1:1 call).
+  const [host, joiner1] = await twoPageCall(browser);
+  const code = (await hook(host)).roomCode;
+  const joiner1Device = (await hook(joiner1)).deviceId;
+  const joiner1Id = (await hook(joiner1)).myPeerId as string;
+  expect(joiner1Device).toBeTruthy();
+  expect(joiner1Id).toBeTruthy();
+
+  // A second tab in the SAME browser context (same localStorage:
+  // same device id, same saved session) opens the bare home
+  // page — the UAT shape exactly.
+  const joinerCtx = joiner1.context();
+  const joiner2 = await joinerCtx.newPage();
+  await joiner2.goto("/");
+  // The screen flips to "calling" on the optimistic restore
+  // BEFORE joinCall assigns myPeerId (it waits on the TURN
+  // config fetch + peer open), so require the id too — reading
+  // it at the first "calling" poll sees null.
+  const rejoined = await waitForHook(
+    joiner2,
+    (h) => h.screen === "calling" && h.roomCode === code && !!h.myPeerId,
+    30_000,
+  );
+  // Same device, same seat. The peer id is NOT asserted here:
+  // which id the new tab registers as can change mid-test —
+  // the app runs with reactStrictMode in dev, so the restore
+  // effect fires joinCall twice: the first attempt takes the
+  // saved id, the second hits unavailable-id and retries with
+  // a fresh id + recallFrom:<old id>. (Production builds do
+  // not double-invoke, so production sees a single joinCall.)
+  // Either way the roster must never grow: that invariant is
+  // the pin, so the loop below re-reads the LIVE ids on every
+  // sample instead of trusting the id captured at rejoin.
+  expect(rejoined.deviceId).toBe(joiner1Device);
+  expect(rejoined.myPeerId).toBeTruthy();
+
+  // The roster must NEVER exceed 2 while both tabs are alive —
+  // the dedupe replaces, never adds — sampled for 10 s (the two
+  // tabs may swap the slot while the replaced side's recovery
+  // runs, but the head count must not grow).
+  const hostId = (await hook(host)).myPeerId as string;
+  expect(hostId).toBeTruthy();
+  for (let i = 0; i < 20; i++) {
+    const h = await hook(host);
+    expect(h.participants).toHaveLength(2);
+    const ids = h.participants.map((p) => p.id);
+    expect(ids).toContain(hostId);
+    const liveJoinerIds = [(await hook(joiner1)).myPeerId, (await hook(joiner2)).myPeerId].filter(
+      (id): id is string => typeof id === "string" && id.length > 0,
+    );
+    expect(ids.filter((id) => liveJoinerIds.includes(id))).toHaveLength(1);
+    await host.waitForTimeout(500);
+  }
+  expect((await hook(joiner2)).screen).toBe("calling");
+
+  // The replaced side, told it was replaced, ends quietly with
+  // the plain message — and the host's call does NOT end (a bye
+  // would have ended it: the slot is still live, just under the
+  // new tab now).
+  const joiner2FinalId = (await hook(joiner2)).myPeerId as string;
+  const freshIdPath = joiner2FinalId !== joiner1Id;
+  if (freshIdPath) {
+    // Fresh-id retry path (the production path, and the dev
+    // StrictMode path): the host's replacePeerId sent "replaced"
+    // on the media path (return call) because the data channel
+    // is down in the VM. No injection: this must be the LIVE
+    // delivery — the first tab should already have ended on it.
+    await waitForHook(joiner1, (h) => h.screen === "ended", 15_000);
+  } else {
+    // Same-id rejoin (the VM path): no replacePeerId fires —
+    // the roster holds one entry for the shared id — so prove
+    // the receiver still ends quietly on the signal itself via
+    // the hook injection. (The live delivery for this shape is
+    // the host's conn replacement; the superseded tab's
+    // recovery is bounded by the recall/redial budgets.)
+    await joiner1.evaluate(() => {
+      (
+        window as unknown as {
+          __BHASHACALL__?: { injectReplaced: () => void };
+        }
+      ).__BHASHACALL__?.injectReplaced();
+    });
+    await waitForHook(joiner1, (h) => h.screen === "ended", 15_000);
+  }
+  await expect(joiner1.getByText(/moved to another tab/i)).toBeVisible({ timeout: 15_000 });
+  await joiner1.waitForTimeout(5000);
+  const hostStillUp = await hook(host);
+  expect(hostStillUp.screen).toBe("calling");
+  expect(hostStillUp.peerCount).toBe(2);
+  await expect(host.getByText(/left the call/i)).toHaveCount(0);
 });

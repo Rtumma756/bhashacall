@@ -121,14 +121,39 @@ test("5. host-drop resilience — survivors keep going, new host elected", async
   // The survivors keep the call and elect a new host.
   // (Heartbeat every 5 s + 15 s silence watchdog, so allow 45 s
   // on this VM — the 2 s tick stretches under load and 30 s
-  // flaked once on the first attempt.)
-  const survivor = await waitForHook(
-    j1,
-    (h) => h.screen === "calling" && h.callState === "connected" && h.role === "host",
-    45_000,
+  // flaked once on the first attempt.) The winner is the lowest
+  // peer id among the survivors, so WHICH survivor wins is
+  // random — assert the outcome, not the winner: exactly one
+  // survivor is host, the other retargets hostId at it, and the
+  // call stays up on both. (Dec 5 round 3: this test asserted
+  // j1 wins, which is a coin flip on the random peer ids — it
+  // passed before by luck and failed twice in one full run.)
+  let winner: "j1" | "j2" | null = null;
+  for (let i = 0; i < 90; i++) {
+    const r1 = await hook(j1);
+    const r2 = await hook(j2);
+    if (r1.role === "host") {
+      winner = "j1";
+      break;
+    }
+    if (r2.role === "host") {
+      winner = "j2";
+      break;
+    }
+    await j1.waitForTimeout(500);
+  }
+  expect(winner).not.toBeNull();
+  const winnerPage = winner === "j1" ? j1 : j2;
+  const loserPage = winner === "j1" ? j2 : j1;
+  const winnerId = (await hook(winnerPage)).myPeerId as string;
+  const winnerState = await waitForHook(
+    winnerPage,
+    (h) => h.screen === "calling" && h.peerCount >= 2,
+    15_000,
   );
-  expect(survivor.peerCount).toBeGreaterThanOrEqual(2);
-  expect((await hook(j2)).screen).toBe("calling");
+  expect(winnerState.role).toBe("host");
+  expect((await hook(loserPage)).screen).toBe("calling");
+  await waitForHook(loserPage, (h) => h.hostId === winnerId, 15_000);
   await ctxB.close();
   await ctxC.close();
 });

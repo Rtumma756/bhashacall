@@ -30,6 +30,8 @@ export type Hook = {
     queuedTurnsMax: number;
     liveState: string;
   }>;
+  // Dec 3: the roster version the last applied roster carried.
+  rosterVersion: number;
   translatedCaption: string;
   transcriptTurns: Array<{ peerId: string; heard?: string; heardFinal?: boolean; translated?: string; final?: boolean }>;
   // Dec 4 swipe-down fix: whether a restore card is showing, for
@@ -48,12 +50,16 @@ export type Hook = {
   // watchdog and session-end catch-up use the same path).
   rescueTurns: (peerId: string) => Promise<void>;
   modePending: boolean;
+  // Dec 5 round 3: whether the current mode came from the host.
+  modeFromHost: boolean;
   injectSpeaking: (from: string, speaking: boolean) => void;
   injectMode: (mode: string) => void;
   injectHostMode: (mode: string, at?: number) => void;
   injectBackgrounded: (from: string) => void;
   injectReturned: (from: string) => void;
   injectLeaving: (from: string) => void;
+  // Dec 5 round 3: simulate the host's "replaced" message.
+  injectReplaced: () => void;
   injectFull: () => void;
 };
 

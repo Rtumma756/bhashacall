@@ -374,6 +374,68 @@ Last updated: Dec 3, 2026.
     backgrounded signal. (Dec 5 UAT, room F67W9W: host tab
     closed, joiner's call ended honestly but only after
     121–151 s.)
+32. **Join-time mode convergence is immediate, not
+    heartbeat-only (Dec 5 round 3)** — the admission reply (a
+    return call carrying the roster + the host's mode) is no
+    longer gated on a live mic stream: it uses the empty-stream
+    fallback, so a joiner adopts the host's mode at join even
+    with the mic blocked on both sides, and the "Syncing the
+    room's mode…" note clears at once instead of lingering
+    until the 5 s heartbeat. (Dec 5 UAT, room 4YX4YH: the room
+    started with the host on Hear translation and the joiner on
+    Original voice.)
+33. **A stale roster never rewinds a newer host mode switch
+    (Dec 5 round 3)** — the mode's authorship is tracked
+    (host-authored vs local tap): when the current mode came
+    from the host, only a roster at least as new as that host
+    mode may move it, so exactly one mode button ever looks
+    selected at every sampled moment; a newer roster still
+    converges, and a locally-tapped mode keeps the old
+    first-30-s host-wins rule and stamp comparison. A mode
+    switch is also a new roster snapshot: the host bumps the
+    roster version on a switch, or the broadcast carries the
+    same version as the admission roster and the receiver's
+    version guard drops it as stale — which defeated the
+    roster backstop entirely for a data-down peer (the mode
+    message stayed pending and the 5 s heartbeat carried the
+    same stale version, so the peer never learned the switch).
+    (Dec 5 UAT, room 4YX4YH: after the host switched to Take
+    turns, the joiner showed two green buttons for ~8 s.)
+34. **A new tab rejoins as the SAME participant, never an
+    extra guest (Dec 5 round 3)** — the unavailable-id retry
+    mints a FRESH id (the old registration is still held by
+    the live tab) while keeping the original peer id as the
+    recall identity (recallFrom, a separate argument), so the
+    re-call still carries recall:true, and the same-device
+    dedupe has no self-id guard: peersRef never holds my own
+    id, so a device-id match is always a remote peer, and tabs
+    sharing one browser profile share one device id. (An
+    earlier version of this fix passed the old id through as
+    the new id — that kept the recall flag but reused the
+    taken id, so the retry failed outright in production; the
+    VM run only "passed" it because the old registration had
+    dropped, leaving both tabs on one peer id.) The
+    auto-rejoin itself is unchanged — the destroyed-page
+    contract (items 1d/1g) requires a replacement tab to
+    rejoin with no tap, so the fix is dedupe, not suppression.
+    (Dec 5 UAT, room 5YGAW7: a new tab auto-rejoined as
+    "Guest 2 — Telugu", roster 2→3.)
+35. **A replaced tab ends quietly (Dec 5 round 3)** — when the
+    host moves a roster slot to a same-profile rejoin, it first
+    sends "replaced" on the old data connection; the replaced
+    tab ends with "This call moved to another tab.", sends no
+    bye (a bye would end the host's 1:1 call — the slot is
+    still live, just under the new tab now), and does not
+    recover or re-dial. If the channel is down, the signal
+    also rides the media path (a short return call carrying
+    {replaced:true}); the receiver's return-call branch ends
+    quietly on it, exactly like the data-channel message.
+    Safe for a flap recall: the old peer object was destroyed
+    when the tab re-registered, so the return call can only
+    land on a genuinely separate live tab. If neither path
+    lands, the recall/redial budgets bound the swap fight and
+    the roster never grows. (Dec 5 UAT: same class as the Dec 5
+    "3 people shown when only 2 joined".)
 
 ## Process rule (user, Dec 3)
 
