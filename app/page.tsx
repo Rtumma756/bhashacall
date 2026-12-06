@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { CallLiveSession, GROUP_MAX_QUEUE_WAIT_MS, type CallLiveState, type HeldState } from "@/lib/call-live";
 import { CallDiag } from "@/lib/call-diag";
+import DiagOverlay, { type DiagOverlayData } from "@/components/DiagOverlay";
 import {
   LANGS,
   LANG_NAME,
@@ -1230,6 +1231,13 @@ export default function Home() {
   liveFailedRef.current = liveFailed;
   mutedRef.current = muted;
   rawFallbackRef.current = rawFallback;
+
+  // TEST-VARIANT ONLY diagnostics overlay (user, Dec 6): wall time of
+  // the last Live state change, for the on-screen panel. Display-only.
+  const lastLiveStateAtRef = useRef(0);
+  useEffect(() => {
+    lastLiveStateAtRef.current = Date.now();
+  }, [liveState]);
 
   // Deep link: ?room=XXXXXX prefills the join code.
   useEffect(() => {
@@ -6700,6 +6708,113 @@ export default function Home() {
         ? "Hearing sound"
         : "No sound arriving";
 
+  // TEST-VARIANT ONLY diagnostics overlay (user, Dec 6): assemble the
+  // on-screen snapshot from existing state/refs. Display-only — reads
+  // only, no network calls, no behaviour change. "n/a" where the state
+  // does not exist in this variant; never invent a value.
+  const readDiagOverlay = useCallback((): DiagOverlayData => {
+    const snap = diagRef.current?.snapshot() ?? null;
+    const s = snap?.summary ?? null;
+    const startedAt = snap?.startedAt ?? 0;
+    const wall = (at: number) => (startedAt > 0 ? startedAt + at : 0);
+    const errEvents = (snap?.events ?? [])
+      .filter((e) =>
+        ["live-failed", "live-close", "session-expired", "session-busy", "groq-failed"].includes(
+          e.kind,
+        ),
+      )
+      .slice(-3)
+      .map((e) => ({ code: e.detail ? `${e.kind} ${e.detail}` : e.kind, atMs: wall(e.at) }));
+    const lines = snap?.lines ?? [];
+    let lastHeardMs: number | null = null;
+    let lastTranslatedMs: number | null = null;
+    for (const l of lines) {
+      if (l.kind === "heard") lastHeardMs = wall(l.at);
+      if (l.kind === "translated") lastTranslatedMs = wall(l.at);
+    }
+    const latArr = s?.translationLatenciesMs ?? [];
+    const latSorted = [...latArr].sort((a, b) => a - b);
+    const startedTotal = Object.values(s?.peerStats ?? {}).reduce((n, p) => n + p.started, 0);
+    const failed = liveFailedRef.current;
+    const token =
+      failed === "no-key"
+        ? "failed: no-key"
+        : failed === "rate-limited"
+          ? "failed: rate-limited"
+          : failed === "unavailable" || failed === "session-unavailable"
+            ? "failed: unavailable"
+            : startedTotal > 0
+              ? "ok (session started)"
+              : "n/a (not started)";
+    const st = liveStateRef.current;
+    const session = failed
+      ? `failed: ${failed}`
+      : reconnecting
+        ? "reconnecting"
+        : st === "ended"
+          ? "ended"
+          : st === "connecting"
+            ? "connecting"
+            : "connected";
+    let loadMs: number | null = null;
+    try {
+      const nav = performance.getEntriesByType("navigation")[0] as
+        | PerformanceNavigationTiming
+        | undefined;
+      if (nav) loadMs = Math.round(nav.responseEnd);
+    } catch {
+      loadMs = null;
+    }
+    const modeLabel =
+      voiceModeRef.current === "call"
+        ? "Call only"
+        : voiceModeRef.current === "text"
+          ? "Text only"
+          : voiceModeRef.current === "translated"
+            ? "Translated only"
+            : "Moderated";
+    return {
+      variant: "V1 · Gemini Live original",
+      commit: "b47c364",
+      deployHost: typeof window !== "undefined" ? window.location.host : "n/a",
+      room: roomCode,
+      modeLabel,
+      myLang,
+      peerLang: peerLang ?? "",
+      session,
+      liveState: st,
+      pill: livePill.label,
+      elapsedSec: elapsed,
+      sessionAgeSec:
+        connectedAtRef.current > 0 ? Math.floor((Date.now() - connectedAtRef.current) / 1000) : null,
+      lastStateChangeMs: lastLiveStateAtRef.current > 0 ? lastLiveStateAtRef.current : null,
+      errors: errEvents,
+      heard: s?.turnsHeard ?? 0,
+      played: s?.turnsPlayed ?? 0,
+      translated: s?.turnsTranslated ?? 0,
+      missed: s?.turnsMissed ?? 0,
+      lags: s?.translationLags ?? 0,
+      lastHeardMs,
+      lastTranslatedMs,
+      lastLatencyMs: latArr.length ? latArr[latArr.length - 1] : null,
+      p50LatencyMs: latSorted.length ? latSorted[Math.floor(latSorted.length / 2)] : null,
+      resumptions: s?.resumptions ?? 0,
+      reconnects: s?.reconnects ?? 0,
+      retries: s?.retries ?? 0,
+      sessionExpired: s?.sessionExpired ?? 0,
+      legs: "Live only · gemini-3.8-live",
+      legDetail: `sessions ${startedTotal} · failures ${s?.failures?.length ? s.failures.join(", ") : "none"}`,
+      mic: mediaDiag.micLabel ? `${mediaDiag.mic} (${mediaDiag.micLabel})` : mediaDiag.mic,
+      micRms: mediaDiag.localRms,
+      rtp: `${mediaDiag.rtpBytes.toLocaleString()} (+${mediaDiag.rtpDelta.toLocaleString()}${mediaDiag.rtpStalled ? " stalled" : ""})`,
+      rxTrack: mediaDiag.rxTrack,
+      play: mediaDiag.playMuted ? `${mediaDiag.play} (muted)` : mediaDiag.play,
+      muted: mutedRef.current,
+      token,
+      loadMs,
+    };
+  }, [roomCode, myLang, peerLang, elapsed, mediaDiag, livePill, reconnecting]);
+
   // Test-only: force a render crash to prove the error boundary
   // renders a message + reload button instead of a white page.
   if (
@@ -7182,6 +7297,11 @@ export default function Home() {
               {participants.length > 1 ? ` • Peers: ${participants.length}/4` : ""}
             </span>
           </div>
+
+          {/* TEST-VARIANT ONLY diagnostics overlay (user, Dec 6): visible
+            by default so a screenshot carries everything triage needs.
+            Display-only; never on main/production. */}
+          <DiagOverlay read={readDiagOverlay} />
 
           {reconnecting && (
             <div className="alert alert-warning" role="status" data-testid="reconnecting-note">
