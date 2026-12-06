@@ -6749,6 +6749,12 @@ export default function Home() {
         <div>
           <h1 className="h4 mb-0 fw-bold">JusTalk</h1>
           <div className="text-muted small">Talk. Each hears their own language.</div>
+          {/* V1 variant marker: this build is the Dec 2/3 Gemini Live original (a906a26) — no
+            Groq, no ERNIE/OpenRouter, no Web Speech fallback, no REST legs. */}
+          <span className="badge bg-primary mt-1" data-testid="variant-badge">
+            V1 · Gemini Live original
+          </span>{" "}
+          <span className="text-muted small" data-testid="variant-version">a906a26</span>
         </div>
         <span className="badge bg-success fs-6" data-testid="free-badge">Free</span>
       </header>
