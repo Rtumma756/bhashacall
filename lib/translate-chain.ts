@@ -1,8 +1,9 @@
 /**
- * translate-chain.ts — Groq -> OpenRouter ERNIE text-translation
- * fallback (Dec 5, 2026). Pure: no Next.js, no env reads, no DOM —
- * the route passes keys + a fetch, so this is unit-testable with
- * stubbed fetch (tests/unit/translate-chain.test.mjs).
+ * translate-chain.ts — Groq -> OpenRouter ERNIE -> Gemini Flash
+ * text-translation fallback (Dec 5, 2026; Gemini leg Dec 6).
+ * Pure: no Next.js, no env reads, no DOM — the route passes
+ * keys + a fetch, so this is unit-testable with stubbed fetch
+ * (tests/unit/translate-chain.test.mjs).
  *
  * Chain (JusTalk text translation — the same route serves the
  * Groq-session translate path AND the lag-rescue path, so one
@@ -11,8 +12,25 @@
  *   2. OpenRouter ERNIE 5.5 Flash (free, 1,000/day) — the phase-2
  *      verified base: 6/6 clean meaning-based Telugu/Hindi turns
  *      live at max_tokens 1000, 1.2-3.3 s/turn.
- *   3. (Client) Web Speech — the route reports rate_limited /
+ *   3. Gemini 3.8 Flash (lib/gemini-client.ts) — the Dec 6 leg.
+ *      A genuinely separate provider (Google) with its own rate
+ *      limits, so one provider going down no longer kills
+ *      translation. Free of charge on the Gemini API free tier
+ *      (no billing); reported limits ~5 RPM / 20 RPD, so it sits
+ *      LAST and only fires when both earlier legs fail.
+ *   4. (Client) Web Speech — the route reports rate_limited /
  *      unavailable and the page advances the chain.
+ *
+ * Each leg is skipped when its key is absent (never called with
+ * an empty key): the route 503s only when NO leg has a key, so
+ * a missing Groq key no longer kills the ERNIE/Gemini legs.
+ *
+ * forceGemini (UAT only): TRANSLATE_FORCE_GEMINI=1 on the
+ * route skips Groq + ERNIE so a live turn can be proven via
+ * Gemini without waiting for the earlier legs to fail. Off by
+ * default; never set it in production outside a UAT window —
+ * it burns the thin Gemini free quota (20 req/day reported)
+ * on every turn.
  *
  * ERNIE is a reasoning model: it needs max_tokens 1000 and the
  * same strict output-only prompt, or the reasoning budget eats the
@@ -23,11 +41,28 @@
  * likely starvation than non-speech (non-speech is answered
  * empty by Groq at layer 1 and never reaches ERNIE).
  *
- * Rate-limit rule: if EITHER layer was rate-limited, the result
+ * Rate-limit rule: if ANY layer was rate-limited, the result
  * is rate_limited — the client advances to Web Speech instead of
  * spinning on a throttled chain. A throttled model is reported
  * inconclusive by the live suite, never red.
+ *
+ * Per-leg timeout (Dec 6): each leg gets LEG_TIMEOUT_MS (4 s)
+ * — a leg that hasn't answered is abandoned and the chain
+ * falls through to the next leg, instead of a slow leg
+ * stalling the whole turn. The Dec 6 live baseline (parent
+ * probes, 00:58–1:00 a.m.) was 6/6 correct but 3.9–10.7 s per
+ * turn via Groq, against the proven ~0.5–1 s/turn bar — the
+ * two ~10 s turns would trip the 6 s in-call lag watchdog,
+ * and the rescue calls the same route, so without a timeout
+ * the rescue stalls on the same slow leg. Groq's bar is
+ * ~0.5–1 s and ERNIE proved 1.2–3.3 s, so 4 s is generous
+ * for every leg and bounds the worst case (3 legs x 4 s).
+ * A timeout is a plain failure (never rate_limited): the
+ * next leg is tried, and only when all three time out does
+ * the chain report unavailable.
  */
+
+import { geminiTranslateText } from "./gemini-client";
 
 export const GROQ_TRANSLATE_URL = "https://api.groq.com/openai/v1/chat/completions";
 export const GROQ_TRANSLATE_MODEL = "openai/gpt-oss-120b";
@@ -35,8 +70,37 @@ export const OPENROUTER_TRANSLATE_URL = "https://openrouter.ai/api/v1/chat/compl
 export const OPENROUTER_ERNIE_MODEL = "baidu/ernie-5.5-flash-preview:free";
 /** ERNIE's total token budget (reasoning + answer share it). */
 export const OPENROUTER_ERNIE_MAX_TOKENS = 1000;
+/** A leg that hasn't answered in this long is abandoned and
+ * the chain falls through to the next leg (see header). */
+export const LEG_TIMEOUT_MS = 4000;
 
-export type TranslateVia = "groq" | "ernie";
+/**
+ * Run one leg with the hard timeout: the fetch is aborted at
+ * the deadline AND the race resolves even when the fetch
+ * ignores the signal (a stubbed fetch in tests never
+ * settles) — so a leg can never stall the turn past the
+ * timeout. Returns null on timeout.
+ */
+async function runWithTimeout<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+): Promise<T | null> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([run(controller.signal), timeout]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
+export type TranslateVia = "groq" | "ernie" | "gemini";
 
 export type TranslateResult =
   | { ok: true; translated: string; via: TranslateVia }
@@ -48,6 +112,13 @@ export interface TranslateChainOpts {
   userText: string;
   groqKey: string | null;
   openRouterKey: string | null;
+  /** The Gemini leg's key (the Live session's GEMINI_API_KEY) —
+   * null skips the leg, exactly like the other legs. */
+  geminiKey?: string | null;
+  /** UAT only: skip Groq + ERNIE so a turn proves via Gemini. */
+  forceGemini?: boolean;
+  /** Tests only — per-leg timeout override (default LEG_TIMEOUT_MS). */
+  legTimeoutMs?: number;
   /** Tests only — defaults to the global fetch. */
   fetchFn?: typeof fetch;
 }
@@ -70,6 +141,7 @@ async function callChatCompletions(
   apiKey: string,
   body: Record<string, unknown>,
   fetchFn: typeof fetch,
+  signal?: AbortSignal,
 ): Promise<{ status: number; data: unknown } | { thrown: true }> {
   let res: Response;
   try {
@@ -80,6 +152,7 @@ async function callChatCompletions(
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
+      signal,
     });
   } catch {
     return { thrown: true };
@@ -98,21 +171,28 @@ async function tryGroq(
   userText: string,
   groqKey: string,
   fetchFn: typeof fetch,
+  timeoutMs: number,
 ): Promise<LayerOutcome> {
-  const r = await callChatCompletions(
-    GROQ_TRANSLATE_URL,
-    groqKey,
-    {
-      model: GROQ_TRANSLATE_MODEL,
-      temperature: 0.2,
-      max_completion_tokens: 512,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userText },
-      ],
-    },
-    fetchFn,
+  const r = await runWithTimeout(
+    (signal) =>
+      callChatCompletions(
+        GROQ_TRANSLATE_URL,
+        groqKey,
+        {
+          model: GROQ_TRANSLATE_MODEL,
+          temperature: 0.2,
+          max_completion_tokens: 512,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userText },
+          ],
+        },
+        fetchFn,
+        signal,
+      ),
+    timeoutMs,
   );
+  if (r === null) return { ok: false, rateLimited: false };
   if ("thrown" in r) return { ok: false, rateLimited: false };
   if (r.status !== 200) return { ok: false, rateLimited: r.status === 429 };
   // A 200 with empty content is the route's existing contract
@@ -127,21 +207,28 @@ async function tryErnie(
   userText: string,
   openRouterKey: string,
   fetchFn: typeof fetch,
+  timeoutMs: number,
 ): Promise<LayerOutcome> {
-  const r = await callChatCompletions(
-    OPENROUTER_TRANSLATE_URL,
-    openRouterKey,
-    {
-      model: OPENROUTER_ERNIE_MODEL,
-      temperature: 0.2,
-      max_tokens: OPENROUTER_ERNIE_MAX_TOKENS,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userText },
-      ],
-    },
-    fetchFn,
+  const r = await runWithTimeout(
+    (signal) =>
+      callChatCompletions(
+        OPENROUTER_TRANSLATE_URL,
+        openRouterKey,
+        {
+          model: OPENROUTER_ERNIE_MODEL,
+          temperature: 0.2,
+          max_tokens: OPENROUTER_ERNIE_MAX_TOKENS,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userText },
+          ],
+        },
+        fetchFn,
+        signal,
+      ),
+    timeoutMs,
   );
+  if (r === null) return { ok: false, rateLimited: false };
   if ("thrown" in r) return { ok: false, rateLimited: false };
   if (r.status !== 200) return { ok: false, rateLimited: r.status === 429 };
   const translated = parseContent(r.data);
@@ -154,24 +241,55 @@ async function tryErnie(
 }
 
 /**
- * translateWithFallback — Groq first, ERNIE second. The Groq key
- * is required (the route 503s without it before calling here);
- * the OpenRouter key is optional — without it the Groq failure
- * passes straight through, exactly as before this change.
+ * translateWithFallback — Groq first, ERNIE second, Gemini
+ * third. A leg with no key is skipped, never called with an
+ * empty key; the route 503s only when no leg has a key at all.
  */
 export async function translateWithFallback(opts: TranslateChainOpts): Promise<TranslateResult> {
   const fetchFn = opts.fetchFn ?? fetch;
-  const groq = await tryGroq(opts.systemPrompt, opts.userText, opts.groqKey ?? "", fetchFn);
-  if (groq.ok) return { ok: true, translated: groq.translated, via: "groq" };
-  let sawRateLimit = groq.rateLimited;
-  if (opts.openRouterKey) {
-    const ernie = await tryErnie(opts.systemPrompt, opts.userText, opts.openRouterKey, fetchFn);
+  const timeoutMs = opts.legTimeoutMs ?? LEG_TIMEOUT_MS;
+  let sawRateLimit = false;
+  if (!opts.forceGemini && opts.groqKey) {
+    const groq = await tryGroq(opts.systemPrompt, opts.userText, opts.groqKey, fetchFn, timeoutMs);
+    if (groq.ok) return { ok: true, translated: groq.translated, via: "groq" };
+    sawRateLimit = groq.rateLimited;
+  }
+  if (!opts.forceGemini && opts.openRouterKey) {
+    const ernie = await tryErnie(opts.systemPrompt, opts.userText, opts.openRouterKey, fetchFn, timeoutMs);
     if (ernie.ok) return { ok: true, translated: ernie.translated, via: "ernie" };
     sawRateLimit = sawRateLimit || ernie.rateLimited;
+  }
+  if (opts.geminiKey) {
+    const gemini = await tryGemini(opts.systemPrompt, opts.userText, opts.geminiKey, fetchFn, timeoutMs);
+    if (gemini.ok) return { ok: true, translated: gemini.translated, via: "gemini" };
+    sawRateLimit = sawRateLimit || gemini.rateLimited;
   }
   return {
     ok: false,
     error: sawRateLimit ? "rate_limited" : "unavailable",
     status: sawRateLimit ? 429 : 502,
   };
+}
+
+async function tryGemini(
+  systemPrompt: string,
+  userText: string,
+  geminiKey: string,
+  fetchFn: typeof fetch,
+  timeoutMs: number,
+): Promise<LayerOutcome> {
+  const r = await runWithTimeout(
+    (signal) =>
+      geminiTranslateText({ apiKey: geminiKey, systemPrompt, userText, fetchFn, signal }),
+    timeoutMs,
+  );
+  if (r === null) return { ok: false, rateLimited: false };
+  if (!r.ok) return { ok: false, rateLimited: r.rateLimited };
+  // An empty Gemini answer on real input is a failure (same
+  // reasoning as ERNIE): Gemini only runs when Groq + ERNIE
+  // already failed, so empty here is starvation, not
+  // non-speech (non-speech is answered empty by Groq at
+  // layer 1 and never reaches Gemini).
+  if (!r.text.trim()) return { ok: false, rateLimited: false };
+  return { ok: true, translated: r.text };
 }

@@ -8,7 +8,7 @@
     "dev": "next dev",
     "start": "next start",
     "test": "playwright test",
-    "test:unit": "node tests/unit/voice-warmup.test.mjs && node tests/unit/translate-chain.test.mjs"
+    "test:unit": "node tests/unit/voice-warmup.test.mjs && node tests/unit/translate-chain.test.mjs && node tests/unit/gemini-client.test.mjs"
   },
   "keywords": [],
   "author": "",

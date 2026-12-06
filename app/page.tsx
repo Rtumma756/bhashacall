@@ -1161,6 +1161,39 @@ export default function Home() {
   // mode switch), cleared after 5 s.
   const [modeNotice, setModeNotice] = useState<string | null>(null);
   const modeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Dec 6: the transient fallback-leg notice — a cloud leg
+  // failed and a later leg is serving the turn ("Groq was
+  // unavailable — translating via Gemini"). Plain words, gone
+  // after 8 s, cleared at once when the primary leg serves
+  // again. The Dec 6 outage showed nothing on screen while
+  // the chain silently died leg by leg.
+  const [legNotice, setLegNotice] = useState<string | null>(null);
+  const legNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showLegNotice = useCallback(
+    (step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini") => {
+      if (leg === "groq") {
+        if (legNoticeTimerRef.current) {
+          clearTimeout(legNoticeTimerRef.current);
+          legNoticeTimerRef.current = null;
+        }
+        setLegNotice(null);
+        return;
+      }
+      const text =
+        step === "transcribe"
+          ? "Groq transcription was unavailable — transcribing this call via Gemini."
+          : leg === "ernie"
+            ? "Groq translation was unavailable — translating via ERNIE."
+            : "Groq and ERNIE translation was unavailable — translating via Gemini.";
+      setLegNotice(text);
+      if (legNoticeTimerRef.current) clearTimeout(legNoticeTimerRef.current);
+      legNoticeTimerRef.current = setTimeout(() => {
+        legNoticeTimerRef.current = null;
+        setLegNotice(null);
+      }, 8000);
+    },
+    [],
+  );
   // Conversation repair (Dec 2): the transient "asked you to
   // repeat that" notice — a peer asked THIS phone's user to
   // clarify a turn. Small and non-interrupting, gone after 6 s.
@@ -1572,6 +1605,20 @@ export default function Home() {
   const [joinRetry, setJoinRetry] = useState(0);
   const joinRetryRef = useRef(0);
   const joinRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Dec 5 round 5: the join-budget watchdog. The retry loop ends
+  // on the 4th peer-unavailable — but the server does not always
+  // send one: the VM probe showed the first three re-dials each
+  // got peer-unavailable while the fourth dial's connections were
+  // created and then hung (no error, no close, no EXPIRE), so the
+  // join sat on "Still finding the room…" past the whole budget.
+  // The watchdog bounds the retry loop from the app side: armed
+  // on the first peer-unavailable, it ends the join with the same
+  // honest outcome 12 s later if the loop never closed it (the
+  // normal loop finishes in ~9 s, so 12 s is backstop, not the
+  // path — and the host-registering race the backoff covers is a
+  // ~1–2 s window, long over by then). Cleared on teardown and
+  // when a data channel opens.
+  const joinBudgetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const setJoinRetryBoth = useCallback((v: number) => {
     joinRetryRef.current = v;
     setJoinRetry(v);
@@ -1768,6 +1815,9 @@ export default function Home() {
   // itself (rendered state can lag a drain by a render).
   const prevLiveStateRef = useRef<CallLiveState>("connecting");
   const liveFailedRef = useRef<LiveFailureKind | null>(null);
+  // Dec 6: chainDead mirrored for the raw-audio fail-open (the
+  // duck callback reads refs, not state).
+  const chainDeadRef = useRef<"service-unavailable" | "unsupported" | "exhausted" | null>(null);
   // Round 5 mirrors (read inside event handlers, where React state
   // may lag a render behind the real ICE/socket state).
   const reconnectingRef = useRef(false);
@@ -1835,6 +1885,7 @@ export default function Home() {
   callStateRef.current = callState;
   liveStateRef.current = liveState;
   liveFailedRef.current = liveFailed;
+  chainDeadRef.current = chainDead;
   mutedRef.current = muted;
   rawFallbackRef.current = rawFallback;
 
@@ -2164,6 +2215,7 @@ export default function Home() {
       // mode actually sent, and whether a switch is still waiting
       // for the data channel to open (the fallback — see sendMode).
       modeNotice,
+      legNotice,
       // Conversation repair (Dec 2): the clarify notice on this
       // phone, the last clarify request this phone sent, and the
       // turns whose original is hidden. injectClarify simulates
@@ -2571,7 +2623,16 @@ export default function Home() {
     // ducking dance, no bleed under the voice-over. The elements
     // are muted AND at volume 0; the remote streams themselves
     // are untouched and still feed the translation engines.
-    if (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") {
+    // Dec 6 exception: every engine is dead (chainDead) — there
+    // is no translated voice coming, so muting the raw would
+    // leave the user in silence (the Dec 6 outage: "voice was
+    // not going through"). Fail open to the original voice
+    // until translation recovers; the duck re-mutes when the
+    // chain clears.
+    if (
+      (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") &&
+      chainDeadRef.current === null
+    ) {
       if (remoteVolumeTimerRef.current) {
         clearInterval(remoteVolumeTimerRef.current);
         remoteVolumeTimerRef.current = null;
@@ -2636,9 +2697,11 @@ export default function Home() {
   }, []);
 
   // Keep the raw-audio duck in step with the translation state.
+  // chainDead is a dep: the Dec 6 fail-open un-mutes the raw
+  // the moment the chain dies, and re-mutes when it recovers.
   useEffect(() => {
     syncRemoteAudioDuck();
-  }, [liveState, liveFailed, syncRemoteAudioDuck]);
+  }, [liveState, liveFailed, chainDead, syncRemoteAudioDuck]);
 
   // Group calls: the ref callback for a per-peer hidden <audio>
   // element (stable identity — an inline arrow would re-fire on
@@ -3739,8 +3802,13 @@ export default function Home() {
             rescueClaimedRef.current.delete(turn.id);
             continue;
           }
-          const data = (await res.json()) as { translated?: unknown };
+          const data = (await res.json()) as { translated?: unknown; via?: string };
           const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
+          // Dec 6: the route reports which leg served the rescue
+          // — a fallback leg is said plainly, like everywhere else.
+          if (data.via === "groq" || data.via === "ernie" || data.via === "gemini") {
+            showLegNotice("translate", data.via);
+          }
           if (!translated) {
             rescueClaimedRef.current.delete(turn.id);
             continue;
@@ -3771,7 +3839,7 @@ export default function Home() {
         }
       }
     },
-    [updateTranscriptTurn],
+    [showLegNotice, updateTranscriptTurn],
   );
 
   // Missed-turn catch-up (Dec 3): when a Live session ends — a
@@ -4384,12 +4452,17 @@ export default function Home() {
         onDiagEvent: (kind, detail) => {
           diagRef.current?.noteEngineEvent(kind, detail);
         },
+        // Dec 6: a fallback leg served a translation — say so
+        // plainly (the outage died silently leg by leg).
+        onLegUsed: (step, leg) => {
+          showLegNotice(step, leg);
+        },
       },
     });
     webSpeechRef.current = session;
     webSpeechActiveRef.current = true;
     session.start();
-  }, [sendWsText]);
+  }, [sendWsText, showLegNotice]);
 
   // Advance one peer's chain past Groq: mark it "webspeech" and
   // make sure the speaker-side session is running. Called when
@@ -4474,6 +4547,11 @@ export default function Home() {
           onDiagEvent: (kind, detail) => {
             diagRef.current?.noteEngineEvent(kind, detail, shortPeerId(peerId));
           },
+          // Dec 6: a fallback leg served a turn — say so plainly
+          // (the outage died silently leg by leg).
+          onLegUsed: (step, leg) => {
+            showLegNotice(step, leg);
+          },
           onTurnPlayed: (text) => {
             try {
               window.speechSynthesis?.cancel();
@@ -4498,7 +4576,7 @@ export default function Home() {
       aggregateLiveStateRef.current();
       void session.start();
     },
-    [advanceFallbackFor, setVoiceOverSource, updateTranscriptTurn],
+    [advanceFallbackFor, setVoiceOverSource, showLegNotice, updateTranscriptTurn],
   );
 
   // One Live session per remote peer: each incoming stream feeds
@@ -5680,7 +5758,103 @@ export default function Home() {
     // refreshes liveness for the watchdog.
     lastRosterAtRef.current = Date.now();
     if (roleRef.current === "host") return; // the host owns the roster
-    if (msg.v <= lastRosterVersionRef.current) return; // stale
+    // Dec 5 round 5: the FIRST roster a joiner hears is v=0 —
+    // the host's version starts at 0 and the joiner's
+    // lastRosterVersion starts at 0 — so `<=` dropped the
+    // admission roster as "stale" and the joiner only converged
+    // when a LATER roster carried a bumped version (the media
+    // return call after admission: a second, serial ICE setup in
+    // production — the "many seconds" of the Dec 5 UAT, vs
+    // <2 s in the loopback harness). Strictly-older versions
+    // are still dropped; a same-version delivery is a harmless
+    // re-apply (applyRoster is idempotent for one version).
+    // Dec 5 round 5 follow-up: this guard MUST stay ahead of
+    // the mode block below. The mode block moved before the
+    // membership guard (the pre-admission roster does not list
+    // the joiner yet), but a STALE roster must never move the
+    // mode — a delayed v=0 roster carrying the host's old mode
+    // rewound a host-adopted mode with a newer stamp (1q: the
+    // joiner went back to "call" after adopting the host's
+    // "moderated"). The round-3 anti-rewind rule stands: only
+    // a roster at least as new as the last one heard may move
+    // the mode.
+    if (msg.v < lastRosterVersionRef.current) return; // stale
+    // Dec 5 round 5: the host's mode rides in EVERY roster —
+    // including the pre-admission v=0 one, which does not list
+    // this joiner yet — so the mode is applied BEFORE the
+    // membership guard below (but AFTER the version guard
+    // above). Applying a mode never
+    // meshes anything (no dialing), so a not-yet-member may
+    // still learn the room's mode from it; the guards still
+    // gate the roster adoption, dialing and pruning. The
+    // rosterWins comparison is the anti-rewind protection (a
+    // stale roster's older stamp cannot move a mode that came
+    // from the host). P0-1: for the first 30 s after joining,
+    // the host's mode wins outright — the roster is applied even
+    // if this side switched mode more recently (its stamp is
+    // newer), so a guest's default "Hear translation" can never
+    // stick while the host is in another mode. After 30 s the
+    // usual stamp comparison resumes. Silent: joining is not a
+    // switch, so no "They switched" notice.
+    // Dec 5 round 5 follow-up: the mode applies ONLY from a
+    // roster that is NEWER than the last one heard, or from the
+    // FIRST roster (v=0, last=0 — the admission roster). A
+    // same-version re-broadcast (the 5 s heartbeat, v == last >
+    // 0) carries no new mode information — but the `<=` → `<`
+    // change let it reach this block, and re-applying it on
+    // every beat rewound a local tap within 5 s (1q: the joiner
+    // tapped "text" and the heartbeat put it back on "call"
+    // before the test could even assert it — the first-30-s
+    // host-wins rule made every beat win). A mode change always
+    // bumps the version (round 3), so a same-version roster
+    // can only ever repeat a mode this side already heard.
+    // Dec 5 follow-up: modeAt 0 is a VALID stamp — it means the
+    // host never switched in this tab (teardown resets the stamp
+    // while the mode itself persists across calls). The old
+    // truthiness check dropped it, so a joiner kept "call" while
+    // the host sat on a persisted "moderated". applyModeMessage's
+    // own dt < -1500 guard still protects a stamped local switch
+    // from a stamp-less roster from a NON-host sender; the roster
+    // itself is host-authored, so its guard is the comparison
+    // below. Dec 5 follow-up #2: a TIE (modeAt == my stamp —
+    // both 0 for a persisted host mode meeting a fresh joiner)
+    // adopts the host's mode — the host is the room's
+    // authority, and a tie means neither side has a newer
+    // switch to protect.
+    // Dec 5 follow-up #3 (re-test UAT): modeAt 0 is a valid
+    // stamp — the host's persisted mode must reach a joiner even
+    // though teardown reset the stamp. (1k pins this exact
+    // condition text — keep it on one line.)
+    const modeIsNew =
+      msg.v > lastRosterVersionRef.current ||
+      (msg.v === 0 && lastRosterVersionRef.current === 0);
+    if (msg.mode && msg.modeAt !== undefined && msg.modeAt !== null && modeIsNew) {
+      const hostWinsFirst30s = Date.now() - joinedAtRef.current < 30000;
+      // Dec 5 round 3: a roster is a snapshot — it can lag a mode
+      // message that already landed (data channel vs media path
+      // race). When my mode came from the host, only a roster at
+      // least as new as that host mode may move me: a same-or-newer
+      // roster confirms the switch, an older one is the switch's
+      // own echo arriving late, and applying it rewinds the
+      // switch — the joiner showed two green buttons for ~8 s.
+      // When my mode is my own tap, the first-30-s host-wins rule
+      // and the stamp comparison apply exactly as before (a
+      // guest's default can never stick while the host is in
+      // another mode; after 30 s a newer local switch stands).
+      const rosterWins = modeFromHostRef.current
+        ? msg.modeAt >= lastHostModeAtRef.current
+        : hostWinsFirst30s || msg.modeAt >= modeStampRef.current;
+      if (rosterWins) {
+        applyModeMessageRef.current(
+          { type: "mode", mode: msg.mode, at: msg.modeAt },
+          { silent: true, fromHost: true },
+        );
+      } else {
+        markModeSynced();
+      }
+    } else {
+      markModeSynced();
+    }
     // Membership guard: a roster that does not list me is not
     // mine — a rejected (full) joiner who receives one anyway
     // must not dial into the mesh. A legitimate joiner is always
@@ -5711,55 +5885,6 @@ export default function Home() {
         maybeStartTranslatorFor(p.id);
       }
       if (!rec || !rec.mediaConn) dialPeerRef.current(p.id, p.lang ?? null);
-    }
-    // The host's mode rides in the roster — a late joiner (or a
-    // peer whose data channel was down during a switch) converges
-    // on it. P0-1: for the first 30 s after joining, the host's
-    // mode wins outright — the roster is applied even if this
-    // side switched mode more recently (its stamp is newer),
-    // so a guest's default "Hear translation" can never stick
-    // while the host is in another mode. After 30 s the usual
-    // stamp comparison resumes. Silent: joining is not a
-    // switch, so no "They switched" notice.
-    // Dec 5 follow-up: modeAt 0 is a VALID stamp — it means the
-    // host never switched in this tab (teardown resets the stamp
-    // while the mode itself persists across calls). The old
-    // truthiness check dropped it, so a joiner kept "call" while
-    // the host sat on a persisted "moderated". applyModeMessage's
-    // own dt < -1500 guard still protects a stamped local switch
-    // from a stamp-less roster from a NON-host sender; the roster
-    // itself is host-authored, so its guard is the comparison
-    // below. Dec 5 follow-up #2: a TIE (modeAt == my stamp —
-    // both 0 for a persisted host mode meeting a fresh joiner)
-    // adopts the host's mode — the host is the room's
-    // authority, and a tie means neither side has a newer
-    // switch to protect.
-    if (msg.mode && msg.modeAt !== undefined && msg.modeAt !== null) {
-      const hostWinsFirst30s = Date.now() - joinedAtRef.current < 30000;
-      // Dec 5 round 3: a roster is a snapshot — it can lag a mode
-      // message that already landed (data channel vs media path
-      // race). When my mode came from the host, only a roster at
-      // least as new as that host mode may move me: a same-or-newer
-      // roster confirms the switch, an older one is the switch's
-      // own echo arriving late, and applying it rewinds the
-      // switch — the joiner showed two green buttons for ~8 s.
-      // When my mode is my own tap, the first-30-s host-wins rule
-      // and the stamp comparison apply exactly as before (a
-      // guest's default can never stick while the host is in
-      // another mode; after 30 s a newer local switch stands).
-      const rosterWins = modeFromHostRef.current
-        ? msg.modeAt >= lastHostModeAtRef.current
-        : hostWinsFirst30s || msg.modeAt >= modeStampRef.current;
-      if (rosterWins) {
-        applyModeMessageRef.current(
-          { type: "mode", mode: msg.mode, at: msg.modeAt },
-          { silent: true, fromHost: true },
-        );
-      } else {
-        markModeSynced();
-      }
-    } else {
-      markModeSynced();
     }
     for (const id of [...peersRef.current.keys()]) {
       if (!msg.peers.some((p) => p.id === id)) removePeerRef.current(id, "left");
@@ -6721,6 +6846,20 @@ export default function Home() {
         return;
       }
 
+      // 1b. Dec 5 round 5: the roster rides in EVERY outbound
+      // call's metadata (dialPeer) — a host dial to this side
+      // carries the room's mode. Read it on a regular call too,
+      // not only on return calls: a data-down joiner converges
+      // when the host's dial lands instead of waiting for the
+      // return-call chain. Host-only: a joiner's roster is its
+      // own seed/mirror, never authority — only the host's call
+      // may move this side's mode. (The return-call branch
+      // above already reads it; this is the same applyRoster,
+      // with the same guards.)
+      if (meta?.roster && isRosterMessage(meta.roster) && fromId === hostIdRef.current) {
+        applyRoster(meta.roster);
+      }
+
       // P0-2: mic at JOIN, not create. A real call is the moment
       // the mic is requested: await it (the permission prompt)
       // before answering, so the answer carries a live track when
@@ -7006,6 +7145,11 @@ export default function Home() {
         // P0-3: a data channel opened — the other side IS there,
         // so the join retry (if any) is over.
         setJoinRetryBoth(0);
+        // Dec 5 round 5: the join-budget watchdog is over too.
+        if (joinBudgetTimerRef.current) {
+          clearTimeout(joinBudgetTimerRef.current);
+          joinBudgetTimerRef.current = null;
+        }
         trackIce();
         if (isPrimary) {
           dataConnOpenCountRef.current += 1;
@@ -7296,6 +7440,14 @@ export default function Home() {
       clearTimeout(joinRetryTimerRef.current);
       joinRetryTimerRef.current = null;
     }
+    // Dec 5 round 5: the join-budget watchdog must not outlive
+    // the join either — a stale one firing into a later call
+    // would end it with "Nobody is waiting" for a room that is
+    // live.
+    if (joinBudgetTimerRef.current) {
+      clearTimeout(joinBudgetTimerRef.current);
+      joinBudgetTimerRef.current = null;
+    }
     // Dec 5 follow-up #3: no fast-close timer may outlive the
     // call — a stale one firing into a later call would end it
     // for a peer who never left.
@@ -7374,6 +7526,13 @@ export default function Home() {
     rosterRef.current = [];
     rosterVersionRef.current = 0;
     lastRosterVersionRef.current = 0;
+    // Dec 5 round 5: no roster has been heard in the (new) call
+    // either — without this a rejoin inherited the previous
+    // call's last-roster timestamp, so "never reached the host"
+    // could never be true again (the prune in the join
+    // peer-unavailable path reads it) and the silence watchdog
+    // started armed for a host it had never heard.
+    lastRosterAtRef.current = 0;
     setParticipants([]);
     dataOpenCountRef.current = 0;
     floorHolderRef.current = null;
@@ -8721,28 +8880,25 @@ export default function Home() {
       // later (the Dec 3 slow-link-join symptom). So the placement
       // runs immediately when the peer is already open, guarded to
       // run once either way.
-      let initialDialPlaced = false;
-      const placeInitialCall = () => {
-        if (initialDialPlaced) return;
-        initialDialPlaced = true;
-        // Dec 5 round 4: registration succeeded — a rejoin in
-        // flight is past the failure point, so the
-        // interrupted-call card is done (the dial below is what
-        // brings the call back).
-        pendingRejoinRef.current = null;
-        setRestoreSession(null);
-        setRejoining(false);
-        // A reconnect re-firing "open" mid-call must not place a second
-        // media call — the recovery re-call (attemptRecall) owns that.
-        // Only place the call when there is no live one yet.
-        if (
-          mediaConnRef.current &&
-          (callStateRef.current === "connected" || reconnectingRef.current)
-        ) {
-          return;
-        }
-        const conn = peer.connect(hostId, { reliable: true });
-        wireDataConn(conn, hostId);
+      // Dec 5 round 5: the dial itself — data conn + media call
+      // to the host — factored out of placeInitialCall so a join
+      // retry can re-dial on the SAME live peer instead of
+      // destroying it and re-registering. A peer-unavailable is a
+      // per-dial error; the peer stays registered and usable, and
+      // each re-registration costs ~5 s on the free PeerJS cloud
+      // (the VM probe: four destroy/recreate cycles turned the
+      // ~6 s backoff into ~33 s for an empty room). The re-dial
+      // uses the live refs (the peer/stream may have been
+      // replaced since this joinCall ran) with the closure values
+      // as fallback. Returns false when the peer is gone — the
+      // caller falls back to a full rejoin.
+      const dialHostNow = () => {
+        const peerNow = peerRef.current ?? peer;
+        if (!peerNow || peerNow.destroyed) return false;
+        const hostIdNow = hostIdRef.current || hostId;
+        const streamNow = localStreamRef.current ?? stream ?? new MediaStream();
+        const conn = peerNow.connect(hostIdNow, { reliable: true });
+        wireDataConn(conn, hostIdNow);
         // Place the media call immediately, in parallel with the data
         // channel — the call must not wait for the data channel to open.
         // The language handshake rides on the call metadata both ways;
@@ -8763,7 +8919,7 @@ export default function Home() {
         // still placed, and the host dials this side on the hello
         // (scheduleHostDial) as a backup.
         {
-          const call = peer.call(hostId, stream ?? new MediaStream(), {
+          const call = peerNow.call(hostIdNow, streamNow, {
             metadata: {
               lang: myLangRef.current,
               deviceId: deviceIdRef.current,
@@ -8780,7 +8936,7 @@ export default function Home() {
                 : {}),
             },
           });
-          wireMediaConn(call, hostId);
+          wireMediaConn(call, hostIdNow);
         }
         conn.on("error", () => {
           // A data-connection error is NOT a room failure (round 7):
@@ -8808,6 +8964,29 @@ export default function Home() {
           teardown();
           setScreen("home");
         });
+        return true;
+      };
+      let initialDialPlaced = false;
+      const placeInitialCall = () => {
+        if (initialDialPlaced) return;
+        initialDialPlaced = true;
+        // Dec 5 round 4: registration succeeded — a rejoin in
+        // flight is past the failure point, so the
+        // interrupted-call card is done (the dial below is what
+        // brings the call back).
+        pendingRejoinRef.current = null;
+        setRestoreSession(null);
+        setRejoining(false);
+        // A reconnect re-firing "open" mid-call must not place a second
+        // media call — the recovery re-call (attemptRecall) owns that.
+        // Only place the call when there is no live one yet.
+        if (
+          mediaConnRef.current &&
+          (callStateRef.current === "connected" || reconnectingRef.current)
+        ) {
+          return;
+        }
+        dialHostNow();
       };
       peer.on("open", placeInitialCall);
       if (peer.open) placeInitialCall();
@@ -8868,28 +9047,84 @@ export default function Home() {
         // after the third failure is it an honest "nobody is
         // waiting". A peer-unavailable AFTER a connection is not
         // a join — it is a gone peer, and the grace governs it.
+        // Dec 5 round 5: the backoff was [2500, 5000, 10000] —
+        // ~17.5 s of "Still finding the room…" for a room with
+        // nobody in it (Dec 5 UAT). The race it covers — the
+        // host registering a beat after the link is opened, or a
+        // host mid-reload re-registering — is a few seconds at
+        // most, and a failed REJOIN is not a dead end anyway (the
+        // card comes back for one tap to try again). [1000, 2000,
+        // 3000] fails an empty room in ~6 s of backoff. But the
+        // backoff was only half the wait: each retry destroyed
+        // the peer and re-registered it (~5 s on the free PeerJS
+        // cloud — the VM probe measured ~33 s end to end), and
+        // re-seeded the roster, undoing the prune above. So the
+        // retry now RE-DIALS on the same live peer (a
+        // peer-unavailable is a per-dial error; the peer stays
+        // registered and usable) — no destroy, no re-register,
+        // no re-seed, so the prune stands across retries. The
+        // counter is joinRetryRef, not the joinCall parameter:
+        // the same error handler fires for every re-dial, so the
+        // parameter would stay 0 and the retries would never end.
         if (!everConnectedRef.current && callStateRef.current !== "connected") {
-          if (joinRetryAttempt < 3) {
-            const next = joinRetryAttempt + 1;
-            setJoinRetryBoth(next);
-            const backoff = [2500, 5000, 10000][joinRetryAttempt] ?? 10000;
-            try {
-              peer.destroy();
-            } catch {
-              /* ignore */
+          // Dec 5 round 5: the host is not registered right now
+          // — the joiner's seeded roster ([host, me]) is a guess,
+          // and it must stop listing them as a participant while
+          // the retries run. A host who ended their call left a
+          // stale "Host — …" row on the rejoined side until the
+          // retries gave up (Dec 5 UAT). Prune the host here,
+          // but ONLY when they were never reached — no roster
+          // ever heard, so a live host is never dropped. The
+          // host's own roster restores the entry the moment
+          // contact resumes.
+          if (lastRosterAtRef.current === 0) {
+            const hostId = hostIdRef.current;
+            if (hostId && rosterRef.current.some((p) => p.id === hostId)) {
+              rosterRef.current = rosterRef.current.filter((p) => p.id !== hostId);
+              syncParticipants();
             }
-            peerRef.current = null;
-            // Dec 5 round 4: the retry's teardown clears the saved
-            // session — re-save the pending rejoin so a reload
-            // mid-retry still offers the card.
-            const pending = pendingRejoinRef.current;
-            if (pending) saveSession(pending);
+          }
+          const attemptNow = joinRetryRef.current;
+          if (attemptNow < 3) {
+            const next = attemptNow + 1;
+            setJoinRetryBoth(next);
+            const backoff = [1000, 2000, 3000][attemptNow] ?? 3000;
             if (joinRetryTimerRef.current) clearTimeout(joinRetryTimerRef.current);
             joinRetryTimerRef.current = setTimeout(() => {
               joinRetryTimerRef.current = null;
               if (tearingDownRef.current) return;
-              void joinCall(codeOverride, myId, 0, next);
+              // Same live peer, fresh dial. Only if the peer died
+              // under us do we fall back to a full rejoin (which
+              // re-registers and re-seeds).
+              if (!dialHostNow()) {
+                void joinCall(codeOverride, myId, 0, next);
+              }
             }, backoff);
+            // Dec 5 round 5: arm the join-budget watchdog on the
+            // first failure (once). The retry loop ends on the
+            // 4th peer-unavailable, but the server does not always
+            // send one — the 4th re-dial can hang with no error —
+            // so the watchdog ends the join with the same honest
+            // outcome 12 s later if the loop never closed it.
+            // The normal loop finishes in ~9 s, so this is a
+            // backstop, not the path; a rejoin gets the card, a
+            // fresh join gets "Nobody is waiting".
+            if (attemptNow === 0 && !joinBudgetTimerRef.current) {
+              joinBudgetTimerRef.current = setTimeout(() => {
+                joinBudgetTimerRef.current = null;
+                if (tearingDownRef.current) return;
+                if (callStateRef.current === "connected" || everConnectedRef.current) return;
+                if (pendingRejoinRef.current) {
+                  failRejoin(
+                    "Couldn't get back into that room — the other side hasn't come back yet. Tap Rejoin to try again.",
+                  );
+                  return;
+                }
+                setError("Nobody is waiting in that room yet — check the code with the other person.");
+                teardown();
+                setScreen("home");
+              }, 12000);
+            }
             return;
           }
         }
@@ -9528,6 +9763,27 @@ export default function Home() {
           ? "Web Speech"
           : null;
 
+  // Dec 5 round 5: "Starting translation…" is only honest while
+  // a translation session is actually starting. With no session
+  // at all (mic blocked, no remote stream yet) liveState sits at
+  // its "connecting" idle value forever — the aggregate reports
+  // "connecting" when there are no sessions — and the pill
+  // claimed a start that never began, surviving every mode
+  // switch (Dec 5 UAT: the banner stayed after switching to
+  // Take turns). A session object in connecting state is a real
+  // start; so is a live remote stream (the session starts from
+  // it the moment the peer's language is known). A call with
+  // neither — both mics blocked, no stream, no session — falls
+  // through to "Translation off". (A callState gate does NOT
+  // work here: with both mics blocked callState never leaves
+  // "connecting", so it would keep the banner stuck — test 1l.)
+  const anyTranslatorSession = [...peersRef.current.values()].some((r) => r.live || r.groq);
+  const anyRemoteStream = [...peersRef.current.values()].some(
+    (r) => (r.stream?.getAudioTracks().length ?? 0) > 0,
+  );
+  const translationStarting =
+    liveState === "connecting" && (anyTranslatorSession || anyRemoteStream);
+
   const livePill =
     voiceMode === "call"
       ? { label: "Original voice", cls: "bg-secondary" }
@@ -9535,7 +9791,7 @@ export default function Home() {
         ? { label: "Translating — please wait…", cls: "bg-warning text-dark" }
         : chainDead
           ? { label: "Translation off — tap Retry", cls: "bg-danger" }
-          : liveState === "connecting"
+          : translationStarting
             ? { label: "Starting translation…", cls: "bg-warning text-dark" }
             : reconnecting
               ? { label: "Reconnecting…", cls: "bg-warning text-dark" }
@@ -9619,7 +9875,9 @@ export default function Home() {
               ? activeEngine
                 ? `Translation live via ${activeEngine}`
                 : "Translation live"
-              : "Starting translation…";
+              : translationStarting
+                ? "Starting translation…"
+                : "Translation off";
   // Bug 4: the sound label must describe what is AUDIBLE, not
   // just the remote stream. In Translated-only / Moderated the raw
   // is muted by design, so when translation is dead there is no
@@ -10768,6 +11026,31 @@ export default function Home() {
             </div>
           )}
 
+          {/* Dec 6: a cloud leg failed and a later leg is serving
+            the turn — said plainly, gone after 8 s. The outage
+            died silently leg by leg with nothing on screen. */}
+          {legNotice && (
+            <div
+              className="alert alert-info d-flex justify-content-between align-items-center"
+              role="status"
+              data-testid="fallback-leg-note"
+            >
+              <span className="fw-semibold">{legNotice}</span>
+              <button
+                type="button"
+                className="btn-close"
+                aria-label="Dismiss"
+                onClick={() => {
+                  if (legNoticeTimerRef.current) {
+                    clearTimeout(legNoticeTimerRef.current);
+                    legNoticeTimerRef.current = null;
+                  }
+                  setLegNotice(null);
+                }}
+              />
+            </div>
+          )}
+
           {/* Conversation repair (Dec 2): a peer asked me to
             repeat a turn — a small notice only, gone after 6 s.
             It interrupts nothing: no mute, no replay, no mic
@@ -10822,10 +11105,10 @@ export default function Home() {
           {chainDead && voiceMode !== "call" && (
             <div className="alert alert-danger" role="alert" data-testid="chain-dead-note">
               {chainDead === "service-unavailable"
-                ? "Translation stopped — this browser's speech service isn't available right now, and the backup couldn't reach the translation service either. The call itself still works."
+                ? "Translation stopped — this browser's speech service isn't available right now, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
                 : chainDead === "unsupported"
-                  ? "Translation stopped — this browser has no speech recognition, and the backup couldn't reach the translation service either. The call itself still works."
-                  : "Translation stopped — every translation service failed. The call itself still works."}{" "}
+                  ? "Translation stopped — this browser has no speech recognition, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
+                  : "Translation stopped — Groq, ERNIE and Gemini all failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."}{" "}
               <button
                 type="button"
                 data-testid="retry-translation-chain"

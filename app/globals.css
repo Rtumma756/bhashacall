@@ -416,8 +416,15 @@ body {
    previous mode still looks green for a frame (or more under
    load) while aria-pressed already names the new mode. No
    transition on these buttons: fill and pressed agree in every
-   render, and exactly one button ever looks selected. */
-.voice-mode-toggle .btn {
+   render, and exactly one button ever looks selected.
+   Dec 5 round 5: the round-4 selector below was
+   `.voice-mode-toggle .btn` — but no element carries a
+   `voice-mode-toggle` CLASS (the container has that string only
+   as a data-testid), so the rule matched nothing and the fill
+   still lagged live while the harness test passed (its sample
+   landed after the 150 ms transition, masked by the hook-poll
+   latency). The selector now targets the real attribute. */
+[data-testid="voice-mode-toggle"] .btn {
   transition: none;
 }
 

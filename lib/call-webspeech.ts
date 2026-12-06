@@ -67,6 +67,10 @@ export interface WebSpeechCallbacks {
   onFailure(kind: WebSpeechFailureKind): void;
   onStateChange(state: WebSpeechState): void;
   onDiagEvent?(kind: DiagEngineEventKind, detail: string): void;
+  /** Dec 6: which provider served a translation (the shared
+   * route reports "groq" | "ernie" | "gemini") — the page shows
+   * a fallback leg plainly. */
+  onLegUsed?(step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini"): void;
 }
 
 export interface CallWebSpeechSessionOpts {
@@ -429,8 +433,13 @@ export class CallWebSpeechSession {
         body: JSON.stringify({ text, from: "auto", to: target }),
       });
       if (res.ok) {
-        const data = (await res.json()) as { translated?: unknown };
+        const data = (await res.json()) as { translated?: unknown; via?: string };
         const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
+        // Dec 6: the route reports which leg served the turn —
+        // the page shows a fallback leg plainly.
+        if (data.via === "groq" || data.via === "ernie" || data.via === "gemini") {
+          this.callbacks.onLegUsed?.("translate", data.via);
+        }
         if (translated) return translated;
       }
     } catch {

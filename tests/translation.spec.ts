@@ -399,14 +399,14 @@ test("9. a fragment translates with the conversation behind it, not in isolation
 
 test("10. the deployed route reports which engine served the translation", async () => {
   // Dec 5: the route answers { translated, via } — via is
-  // "groq" or "ernie", so a run can see which layer of the
-  // fallback chain served the turn. This test proves the
-  // deployed build carries the new chain code: an old build
+  // "groq", "ernie" or (Dec 6) "gemini", so a run can see which
+  // layer of the fallback chain served the turn. This test proves
+  // the deployed build carries the new chain code: an old build
   // answers without `via` and fails here. It does not force a
   // Groq failure (that would burn the fallback on purpose), so
-  // a "groq" answer is the normal outcome and an "ernie"
-  // answer is equally valid — either way the translation must
-  // be real. Throttled is inconclusive, never red.
+  // a "groq" answer is the normal outcome and an "ernie" or
+  // "gemini" answer is equally valid — either way the translation
+  // must be real. Throttled is inconclusive, never red.
   const res = await groqTranslateRaw({
     text: "Good morning, how are you?",
     from: "en",
@@ -416,6 +416,38 @@ test("10. the deployed route reports which engine served the translation", async
   const data = (await res.json()) as { translated?: string; via?: string };
   expect(typeof data.translated).toBe("string");
   expect(data.translated!.trim().length).toBeGreaterThan(0);
-  expect(["groq", "ernie"]).toContain(data.via);
+  expect(["groq", "ernie", "gemini"]).toContain(data.via);
+});
+
+test("11. Gemini transcribe leg answers live — the Dec 6 fallback (real key + real gemini-3.8-flash)", async () => {
+  // Dec 6: the outage was Groq Whisper 502ing, and transcribe is
+  // a single point of failure — when Whisper dies, the translate
+  // chain never runs. This test proves the Gemini transcribe
+  // route (/api/gemini-transcribe) works on the live deployment
+  // with the real key and the real model: a 1 s tone has no
+  // speech, so the text comes back empty — the assertion is a
+  // 200 with a text field, i.e. the route + key + model all
+  // answer. A 503 here means the Gemini key is missing on the
+  // deployment (the leg is dead) and fails. Throttled is
+  // inconclusive, never red.
+  const { readFile } = await import("node:fs/promises");
+  const audio = await readFile(join(process.cwd(), "tests/fixtures/probe-tone.wav"));
+  const form = new FormData();
+  form.append("file", new Blob([audio], { type: "audio/wav" }), "probe-tone.wav");
+  form.append("language", "auto");
+  let res = await fetch(`${BASE}/api/gemini-transcribe`, { method: "POST", body: form });
+  if (!res.ok && res.status !== 503) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const form2 = new FormData();
+    form2.append("file", new Blob([audio], { type: "audio/wav" }), "probe-tone.wav");
+    form2.append("language", "auto");
+    res = await fetch(`${BASE}/api/gemini-transcribe`, { method: "POST", body: form2 });
+  }
+  if (!res.ok && res.status === 429) {
+    test.skip(true, "Gemini free tier throttled (429) — inconclusive, not a failure");
+  }
+  expect(res.ok).toBe(true);
+  const data = (await res.json()) as { text?: unknown };
+  expect(typeof data.text).toBe("string");
 });
 

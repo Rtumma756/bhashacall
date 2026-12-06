@@ -20,10 +20,14 @@ import { translateWithFallback } from "@/lib/translate-chain";
  *      phase-2 verified base: 6/6 clean meaning-based
  *      Telugu/Hindi turns at max_tokens 1000. Engages only when
  *      Groq fails AND OPENROUTER_API_KEY is set in the Vercel env
- *      (read from env, never hardcoded, never logged); without
- *      the key the Groq failure passes straight through, exactly
- *      as before this change.
- *   3. (Client) Web Speech — this route answers 429/502 and the
+ *      (read from env, never hardcoded, never logged).
+ *   3. Gemini 3.8 Flash (Dec 6) — the separate-provider leg, on
+ *      the Live session's GEMINI_API_KEY (same key, no new key).
+ *      Free of charge on the Gemini API free tier; reported
+ *      limits ~5 RPM / 20 RPD, so it sits last and only fires
+ *      when Groq + ERNIE fail. TRANSLATE_FORCE_GEMINI=1 skips
+ *      legs 1–2 (UAT only) so a live turn proves via Gemini.
+ *   4. (Client) Web Speech — this route answers 429/502 and the
  *      page advances the chain.
  *
  * Body (JSON): { text, from, to, context? } — from/to are one of
@@ -43,18 +47,30 @@ import { translateWithFallback } from "@/lib/translate-chain";
  * unless the context resolves it; non-speech input returns an
  * empty string.
  *
- * No key -> 503 { error: "not_configured" }. Rate-limited
- * (either layer) -> 429 { error: "rate_limited" }. Any other
+ * No leg has a key -> 503 { error: "not_configured" }. Rate-limited
+ * (any layer) -> 429 { error: "rate_limited" }. Any other
  * upstream failure -> 502.
  */
 export const dynamic = "force-dynamic";
 
 export async function POST(req: Request): Promise<NextResponse> {
   const apiKey = groqApiKey();
-  if (!apiKey) return groqNotConfigured();
   // The ERNIE layer is dormant until this is set on the project
   // (Production + Preview). The key lives in the Vercel env only.
   const openRouterKey = process.env.OPENROUTER_API_KEY ?? null;
+  // The Gemini leg (Dec 6) reuses the Live session's key — the
+  // same GEMINI_API_KEY the /api/live-token route already reads.
+  // No new key, no user action. A leg with no key is skipped
+  // inside the chain, never called with an empty key.
+  const geminiKey = process.env.GEMINI_API_KEY ?? null;
+  // UAT only: TRANSLATE_FORCE_GEMINI=1 skips Groq + ERNIE so a
+  // live turn proves via Gemini without waiting for the earlier
+  // legs to fail. Off by default; never leave it on outside a
+  // UAT window — it burns the thin Gemini free quota
+  // (~20 req/day reported) on every turn.
+  const forceGemini = process.env.TRANSLATE_FORCE_GEMINI === "1";
+  // No leg has a key at all — nothing can serve the turn.
+  if (!apiKey && !openRouterKey && !geminiKey) return groqNotConfigured();
 
   let body: unknown;
   try {
@@ -116,6 +132,8 @@ export async function POST(req: Request): Promise<NextResponse> {
       userText: text,
       groqKey: apiKey,
       openRouterKey,
+      geminiKey,
+      forceGemini,
       fetchFn: fetch,
     });
   } catch {

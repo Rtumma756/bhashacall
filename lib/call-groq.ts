@@ -8,7 +8,9 @@
  * Pipeline (all server-side, behind /api/groq-* so the key never
  * reaches the browser):
  *   remote audio -> MediaRecorder chunks -> Whisper-large-v3-turbo
- *   (STT) -> gpt-oss-120b (translation) -> Orpheus TTS for
+ *   (STT, with a Gemini 3.8 Flash transcribe fallback on the same
+ *   audio when Whisper fails — Dec 6) -> gpt-oss-120b (translation,
+ *   via the Groq -> ERNIE -> Gemini chain) -> Orpheus TTS for
  *   English voice-over, speechSynthesis for te/hi/gu (Groq's TTS
  *   is English/Arabic only — Orpheus has no Telugu/Hindi/Gujarati
  *   voices).
@@ -28,11 +30,15 @@
  * req/day, 200k tokens/day. A turn is ~1 Whisper + 1 LLM
  * request, so a busy hour of turns is ~700 of each — the
  * fallback is bounded by Live being down, not by a timer.
+ * Gemini 3.8 Flash (Dec 6, free tier, reported ~5 RPM /
+ * 20 RPD) only fires when Groq fails, so it stays a reserve.
  *
- * Requires GROQ_API_KEY in the Vercel env (same key as FusionAI).
- * Without it the routes answer 503 "not-configured" and this
- * engine fails "no-key" at once, so the page's chain advances to
- * the Web Speech fallback instead of retrying a missing key.
+ * Requires GROQ_API_KEY in the Vercel env (same key as FusionAI)
+ * for the Groq legs, and GEMINI_API_KEY (the Live session's key)
+ * for the Gemini legs. Without EITHER transcriber configured
+ * the routes answer 503 "not-configured" and this engine fails
+ * "no-key" at once, so the page's chain advances to the Web
+ * Speech fallback instead of retrying a missing key.
  */
 
 import { LANG_BCP47, type Lang } from "./peer";
@@ -57,6 +63,12 @@ export interface GroqSessionCallbacks {
    * app's own TTS is never picked up and translated again. */
   onVoiceOverPlaying?(playing: boolean): void;
   onDiagEvent?(kind: DiagEngineEventKind, detail: string): void;
+  /** Dec 6: which provider served a turn's step — the page
+   * shows plainly what failed and what it fell back to
+   * ("Groq was unavailable — translating via Gemini"). Fires
+   * for every served turn (the page only surfaces the
+   * fallback legs, not the primary). */
+  onLegUsed?(step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini"): void;
 }
 
 export interface CallGroqSessionOpts {
@@ -156,6 +168,11 @@ export class CallGroqSession {
   private processChain: Promise<void> = Promise.resolve();
   private processedTurns = 0;
   private consecutiveTurnFailures = 0;
+  /** Dec 6: which provider served the last turn's steps — the
+   * page's fallback notice reads these (via onLegUsed), and
+   * debug() exposes them to the suite. */
+  private lastTranscribeLeg: "groq" | "gemini" | null = null;
+  private lastTranslateLeg: "groq" | "ernie" | "gemini" | null = null;
   /** Last completed turns ("heard => translated") — sent with
    * each translate call so a fragment translates with the
    * sentence and conversation behind it, not in isolation
@@ -188,17 +205,19 @@ export class CallGroqSession {
     // Fail fast on a missing key: the configured check is one
     // cheap GET, and a session that waits for its first turn
     // before discovering Groq is not configured wastes the
-    // speaker's first sentence. A failed check (network) does
-    // NOT fail the session — the transcribe call surfaces the
-    // real error instead.
+    // speaker's first sentence. Dec 6: BOTH transcribers are
+    // checked (Groq Whisper + Gemini Flash) — the session only
+    // fails "no-key" when NEITHER is configured. A failed check
+    // (network) does NOT fail the session — the transcribe call
+    // surfaces the real error instead.
     try {
-      const res = await this.fetchFn("/api/groq-transcribe", { method: "GET" });
-      if (res.ok) {
-        const data = (await res.json()) as { configured?: boolean };
-        if (data.configured === false) {
-          this.fail("no-key", "GROQ_API_KEY not configured");
-          return;
-        }
+      const [groqCfg, geminiCfg] = await Promise.all([
+        configuredCheck(this.fetchFn, "/api/groq-transcribe"),
+        configuredCheck(this.fetchFn, "/api/gemini-transcribe"),
+      ]);
+      if (groqCfg === false && geminiCfg === false) {
+        this.fail("no-key", "no transcriber configured (groq + gemini)");
+        return;
       }
     } catch {
       /* proceed — transcribe surfaces the real error */
@@ -262,6 +281,8 @@ export class CallGroqSession {
       silentMs: this.silentMs,
       processedTurns: this.processedTurns,
       consecutiveTurnFailures: this.consecutiveTurnFailures,
+      lastTranscribeLeg: this.lastTranscribeLeg,
+      lastTranslateLeg: this.lastTranslateLeg,
       bcp47: LANG_BCP47[this.sourceLang],
     };
   }
@@ -404,6 +425,13 @@ export class CallGroqSession {
   }
 
   private async transcribe(audio: Blob): Promise<string | null> {
+    // Leg 1: Groq Whisper. Leg 2 (Dec 6): Gemini Flash on the
+    // same turn audio — a separate provider, so a Groq outage
+    // (the Dec 6 502s) no longer kills the turn. A fresh
+    // FormData per leg: the first fetch consumes its body.
+    // Both legs failing counts as ONE consecutive failure for
+    // the turn (not two) — the budget is per turn, not per leg.
+    let groqStatus: number | "network" | null = null;
     try {
       const form = new FormData();
       form.append("file", audio, "turn.webm");
@@ -414,14 +442,61 @@ export class CallGroqSession {
       // Whisper detects the spoken language itself.
       form.append("language", "auto");
       const res = await this.fetchFn("/api/groq-transcribe", { method: "POST", body: form });
-      if (!res.ok) {
-        return this.handleTurnHttpError(res.status, "transcribe");
+      if (res.ok) {
+        const data = (await res.json()) as { text?: string };
+        this.lastTranscribeLeg = "groq";
+        this.callbacks.onLegUsed?.("transcribe", "groq");
+        return typeof data.text === "string" ? data.text : "";
       }
-      const data = (await res.json()) as { text?: string };
-      return typeof data.text === "string" ? data.text : "";
+      groqStatus = res.status;
     } catch {
-      return this.handleTurnError("transcribe");
+      groqStatus = "network";
     }
+    let geminiStatus: number | "network" | null = null;
+    try {
+      const form2 = new FormData();
+      form2.append("file", audio, "turn.webm");
+      form2.append("language", "auto");
+      const res = await this.fetchFn("/api/gemini-transcribe", { method: "POST", body: form2 });
+      if (res.ok) {
+        const data = (await res.json()) as { text?: string };
+        this.lastTranscribeLeg = "gemini";
+        this.callbacks.onLegUsed?.("transcribe", "gemini");
+        return typeof data.text === "string" ? data.text : "";
+      }
+      geminiStatus = res.status;
+    } catch {
+      geminiStatus = "network";
+    }
+    return this.handleTranscribeBothFailed(groqStatus, geminiStatus);
+  }
+
+  /** Both transcribers failed on one turn: name BOTH legs in the
+   * diag (tonight's outage logged a bare "HTTP 502" that hid
+   * which provider failed). No-key only when both are
+   * unconfigured; rate-limited when any leg was throttled;
+   * anything else counts once toward the 3-failure budget. */
+  private handleTranscribeBothFailed(
+    groq: number | "network" | null,
+    gemini: number | "network" | null,
+  ): null {
+    const label = (s: number | "network" | null): string =>
+      s === "network" ? "network error" : `HTTP ${s}`;
+    const detail = `groq transcribe ${label(groq)}; gemini transcribe ${label(gemini)}`;
+    if (groq === 503 && gemini === 503) {
+      this.fail("no-key", detail);
+      return null;
+    }
+    if (groq === 429 || gemini === 429) {
+      this.fail("rate-limited", detail);
+      return null;
+    }
+    this.consecutiveTurnFailures++;
+    this.callbacks.onDiagEvent?.("quiet-note", detail);
+    if (this.consecutiveTurnFailures >= GROQ_MAX_CONSECUTIVE_TURN_FAILURES) {
+      this.fail("unavailable", `transcribe failed ${this.consecutiveTurnFailures}x (groq + gemini)`);
+    }
+    return null;
   }
 
   private async translate(text: string): Promise<string | null> {
@@ -438,28 +513,37 @@ export class CallGroqSession {
       if (!res.ok) {
         return this.handleTurnHttpError(res.status, "translate");
       }
-      const data = (await res.json()) as { translated?: string };
+      const data = (await res.json()) as { translated?: string; via?: string };
+      // Dec 6: the route reports which leg served the turn
+      // ("groq" | "ernie" | "gemini") — the page shows a
+      // fallback leg plainly instead of silently switching.
+      if (data.via === "groq" || data.via === "ernie" || data.via === "gemini") {
+        this.lastTranslateLeg = data.via;
+        this.callbacks.onLegUsed?.("translate", data.via);
+      }
       return typeof data.translated === "string" ? data.translated : "";
     } catch {
       return this.handleTurnError("translate");
     }
   }
 
-  /** A turn-level HTTP failure: no-key / rate-limited fail the
-   * session at once (the page advances the chain); anything else
-   * counts toward the consecutive-failure budget and only fails
-   * the session after 3 in a row. Returns null (the turn is
-   * dropped either way). */
+  /** A turn-level HTTP failure on the translate chain: no-key /
+   * rate-limited fail the session at once (the page advances
+   * the chain); anything else counts toward the
+   * consecutive-failure budget and only fails the session after
+   * 3 in a row. Returns null (the turn is dropped either way).
+   * The route's 502 now means the WHOLE chain failed
+   * (Groq + ERNIE + Gemini), not just Groq — the diag says so. */
   private handleTurnHttpError(status: number, step: string): null {
     const kind = mapGroqHttpToFailure(status);
     if (kind === "no-key" || kind === "rate-limited") {
-      this.fail(kind, `groq ${step} HTTP ${status}`);
+      this.fail(kind, `translate chain HTTP ${status}`);
       return null;
     }
     this.consecutiveTurnFailures++;
-    this.callbacks.onDiagEvent?.("quiet-note", `groq ${step} HTTP ${status}`);
+    this.callbacks.onDiagEvent?.("quiet-note", `translate chain HTTP ${status}`);
     if (this.consecutiveTurnFailures >= GROQ_MAX_CONSECUTIVE_TURN_FAILURES) {
-      this.fail("unavailable", `groq ${step} failed ${this.consecutiveTurnFailures}x`);
+      this.fail("unavailable", `translate chain failed ${this.consecutiveTurnFailures}x`);
     }
     return null;
   }
@@ -601,6 +685,24 @@ export class CallGroqSession {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** One route's configured flag: true (key set), false (route
+ * says no key), or null (the check itself failed / non-ok —
+ * unknown, not a verdict). Only an explicit false counts
+ * against the session. */
+async function configuredCheck(
+  fetchFn: typeof fetch,
+  url: string,
+): Promise<boolean | null> {
+  try {
+    const res = await fetchFn(url, { method: "GET" });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { configured?: boolean };
+    return data.configured === false ? false : true;
+  } catch {
+    return null;
+  }
 }
 
 /** Split text into <=maxChars pieces on sentence boundaries (a

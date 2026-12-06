@@ -1,0 +1,169 @@
+/**
+ * gemini-client.ts — Gemini Flash calls for the JusTalk
+ * translation chain (Dec 6, 2026). Pure: no Next.js, no env
+ * reads, no DOM — callers pass the key + a fetch, so this is
+ * unit-testable with stubbed fetch
+ * (tests/unit/gemini-client.test.mjs).
+ *
+ * Why Gemini exists here: the Dec 6, ~12:23 a.m. outage was the
+ * Groq Whisper leg 502ing (three clusters of three 502s in the
+ * on-device diag, each ending "groq transcribe failed 3x", with
+ * Web Speech refusing on iOS) — and transcribe is a single point
+ * of failure: when Whisper dies, no text is ever produced, so
+ * the Groq → ERNIE translate chain never runs. Gemini is a
+ * genuinely separate provider (Google) with its own rate limits,
+ * so one provider going down no longer kills translation. It
+ * covers BOTH steps: audio → text (transcribe, when Whisper
+ * fails) and text → text (translate, when Groq + ERNIE fail).
+ *
+ * Model: gemini-3.8-flash — stable, free of charge on the Gemini
+ * API free tier (no billing account, no card; the paid rate is
+ * $0.75 / $3.75 per 1M tokens through Dec 31, 2026, then $1.50 /
+ * $7.50 — this leg stays on the free tier regardless, so it
+ * costs $0). Google does NOT publish per-model free-tier
+ * numbers; developers report ~5 RPM / 250K TPM / 20 RPD for
+ * 3.8 Flash (Oct 2026) — the live limits for this project's key
+ * are shown in Google AI Studio. 20 requests/day is thin, so
+ * Gemini sits LAST in the chain (Groq → ERNIE → Gemini) and
+ * only fires when both earlier legs fail; a 429 is reported as
+ * rate-limited so the chain advances to Web Speech instead of
+ * spinning on a throttled model. An empty answer on real input
+ * is a failure (never a silent empty turn).
+ */
+
+export const GEMINI_TRANSLATE_MODEL = "gemini-3.8-flash";
+export const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+
+export function geminiModelUrl(model: string): string {
+  return `${GEMINI_API_BASE}/${model}:generateContent`;
+}
+
+export type GeminiResult =
+  | { ok: true; text: string }
+  | { ok: false; rateLimited: boolean };
+
+function parseGeminiText(data: unknown): string | null {
+  if (!data || typeof data !== "object" || !("candidates" in data)) return null;
+  const candidates = (data as { candidates?: unknown }).candidates;
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const parts = (candidates[0] as { content?: { parts?: Array<{ text?: unknown }> } }).content
+    ?.parts;
+  if (!Array.isArray(parts)) return null;
+  const text = parts
+    .map((p) => (typeof p.text === "string" ? p.text : ""))
+    .join("")
+    .trim();
+  return text || null;
+}
+
+async function callGemini(
+  apiKey: string,
+  body: Record<string, unknown>,
+  fetchFn: typeof fetch,
+  signal?: AbortSignal,
+): Promise<{ status: number; data: unknown } | { thrown: true }> {
+  let res: Response;
+  try {
+    res = await fetchFn(geminiModelUrl(GEMINI_TRANSLATE_MODEL), {
+      method: "POST",
+      headers: {
+        "x-goog-api-key": apiKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch {
+    return { thrown: true };
+  }
+  let data: unknown = null;
+  try {
+    data = await res.json();
+  } catch {
+    /* a non-JSON upstream body is a failure, not a translation */
+  }
+  return { status: res.status, data };
+}
+
+/**
+ * Text → text through Gemini (the translate chain's third leg).
+ * Same meaning-first, output-only prompt contract as Groq/ERNIE.
+ */
+export async function geminiTranslateText(opts: {
+  apiKey: string;
+  systemPrompt: string;
+  userText: string;
+  fetchFn?: typeof fetch;
+  /** The chain's per-leg timeout aborts a stalled Gemini call. */
+  signal?: AbortSignal;
+}): Promise<GeminiResult> {
+  const fetchFn = opts.fetchFn ?? fetch;
+  const r = await callGemini(
+    opts.apiKey,
+    {
+      systemInstruction: { parts: [{ text: opts.systemPrompt }] },
+      contents: [{ parts: [{ text: opts.userText }] }],
+      generationConfig: { temperature: 0.2, maxOutputTokens: 512 },
+    },
+    fetchFn,
+    opts.signal,
+  );
+  if ("thrown" in r) return { ok: false, rateLimited: false };
+  if (r.status !== 200) return { ok: false, rateLimited: r.status === 429 };
+  const text = parseGeminiText(r.data);
+  if (!text) return { ok: false, rateLimited: false };
+  return { ok: true, text };
+}
+
+/**
+ * Audio → text through Gemini (the transcribe fallback when
+ * Whisper fails). The prompt mirrors the Whisper contract:
+ * non-speech answers empty — but an empty answer on a real
+ * turn is a failure, so the caller treats "" as a failure
+ * here (Whisper's own empty is the non-speech answer; Gemini
+ * only runs when Whisper already failed, so empty on a real
+ * sentence is far more likely a model failure than silence).
+ * audioBase64 is the raw turn audio (webm from Chrome, mp4
+ * from iOS Safari — Gemini accepts both), mimeType rides
+ * along so the model decodes it correctly.
+ */
+export async function geminiTranscribeAudio(opts: {
+  apiKey: string;
+  audioBase64: string;
+  mimeType: string;
+  fetchFn?: typeof fetch;
+}): Promise<GeminiResult> {
+  const fetchFn = opts.fetchFn ?? fetch;
+  const r = await callGemini(
+    opts.apiKey,
+    {
+      systemInstruction: {
+        parts: [
+          {
+            text: "Transcribe the speech in this audio clip. Output ONLY the transcription: no explanation, no quotes, no preamble. If there is no speech (silence, noise, a filler sound), output an empty string.",
+          },
+        ],
+      },
+      contents: [
+        {
+          parts: [
+            {
+              inlineData: {
+                mimeType: opts.mimeType || "audio/webm",
+                data: opts.audioBase64,
+              },
+            },
+          ],
+        },
+      ],
+      generationConfig: { temperature: 0, maxOutputTokens: 1024 },
+    },
+    fetchFn,
+  );
+  if ("thrown" in r) return { ok: false, rateLimited: false };
+  if (r.status !== 200) return { ok: false, rateLimited: r.status === 429 };
+  const text = parseGeminiText(r.data);
+  // Empty = no speech in the clip (the prompt's contract) —
+  // returned as an empty success, exactly like Whisper's "".
+  return { ok: true, text: text ?? "" };
+}

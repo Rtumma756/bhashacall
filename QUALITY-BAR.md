@@ -4,7 +4,7 @@ This file is the permanent record of what is good about JusTalk and must
 never be lost to a new fix. The items are grouped the way the user gave
 them: call quality, session, translation. Every item is covered by the
 regression suite, and no fix or update ships unless the suite is green.
-Last updated: Dec 3, 2026.
+Last updated: Dec 6, 2026.
 
 ## Call quality (never drop)
 
@@ -326,13 +326,22 @@ Last updated: Dec 3, 2026.
     Live / Groq / Web Speech" (and the translation label
     "Translation live via …"), derived from the peer records (a
     live Live session wins, else Groq, else speaker-side Web
-    Speech). While no session is listening yet the pill honestly
-    reads "Starting translation…" with no engine name — that is
-    the connecting state, not a missing label. Behavioural proof
-    needs a keyed session with audio (a real phone); the suite
-    pins the branches in source. (Dec 5 re-test: pill read
-    "Starting translation…" with no engine name — consistent
-    with audio never connecting.)
+    Speech). **Dec 5 round 5 correction — "Starting
+    translation…" is only honest while a session is actually
+    starting:** a session object exists in connecting state, or
+    a live remote stream exists for one to start from. A call
+    with neither — both mics blocked, no stream, no session —
+    reads "Translation off", not "Starting translation…". The
+    old rule (liveState "connecting" ⇒ "Starting…") lied: the
+    aggregate reports "connecting" when there are no sessions at
+    all, so the pill claimed a start that never began and
+    survived every mode switch. A callState gate does NOT fix
+    it — with both mics blocked callState never leaves
+    "connecting" either. Behavioural proof needs a keyed session
+    with audio (a real phone); the suite pins the branches in
+    source. (Dec 5 re-test: pill read "Starting translation…"
+    with no engine name — consistent with audio never
+    connecting.)
 29. **A peer whose audio never arrived is "waiting for audio",
     not "stepped away" (Dec 5 follow-up)** — the away state
     carries WHY: a backgrounded peer WITH a live audio track
@@ -467,13 +476,159 @@ Last updated: Dec 3, 2026.
     within ~5–10 s; one reload also showed "That room code is
     busy" and the card vanished.)
 38. **The mode-button fill follows the pressed state in the
-    same frame (Dec 5 round 4)** — no transition on the mode
-    toggle buttons, so the computed fill flips in the same
-    style recalc as the class change: exactly one button is
-    pressed and exactly one is green at every sampled moment.
-    (Dec 5 UAT: after a remote mode switch the fill briefly
-    showed the previous mode while the pressed state, banner
-    and description already showed the new one.)
+    same frame (Dec 5 round 4, corrected round 5)** — no
+    transition on the mode toggle buttons, so the computed fill
+    flips in the same style recalc as the class change: exactly
+    one button is pressed and exactly one is green at every
+    sampled moment. **Round 4's fix was a no-op in production:**
+    its selector `.voice-mode-toggle .btn` matched nothing (that
+    string is only a data-testid; the container class is
+    `voice-mode-sticky`), so the rule never applied — and the
+    round-4 test passed only because `waitForHook` poll latency
+    exceeded the 150 ms Bootstrap transition. Round 5 fixed the
+    selector to `[data-testid="voice-mode-toggle"].btn` and
+    rewrote the test (1w) with a MutationObserver true-instant
+    sample over the real wire. (Dec 5 UAT: after a remote mode
+    switch the fill briefly showed the previous mode while the
+    pressed state, banner and description already showed the new
+    one.)
+39. **The first roster (v=0) converges the joiner at once (Dec
+    5 round 5)** — the version guard is `<`, not `<=`: the
+    admission roster is v=0 and the joiner's last version is
+    also 0, so `<=` dropped it as "stale" and the joiner waited
+    for a later, version-bumped roster (the media return call: a
+    second, serial ICE setup — the "many seconds" of the Dec 5
+    UAT, vs <2 s in the harness). And the mode block runs BEFORE
+    the membership guard: the pre-admission roster does not list
+    the joiner yet, so a mode behind the membership guard never
+    moved it. `handleIncomingCall` also reads `meta.roster`
+    from any call from the host (dialPeer puts it in every
+    call's metadata), host-caller only. **Round 5 follow-up:**
+    the version guard stays AHEAD of the mode block, and the
+    mode applies only from a NEWER roster or the FIRST roster
+    (v=0, last=0) — never from a same-version re-broadcast (the
+    5 s heartbeat). The first version of this fix let
+    same-version heartbeats re-apply their mode on every beat,
+    which rewound a local tap within 5 s (1q: the joiner tapped
+    "text" and the heartbeat put it back on "call" — the
+    first-30-s host-wins rule made every beat win). A mode
+    change always bumps the version, so a same-version roster
+    can only repeat a mode already heard.
+    (Dec 5 UAT: a fresh joiner sat on "Original voice" +
+    "Syncing the room's mode…" for many seconds before adopting
+    the host's Take turns.)
+40. **An unreached host is pruned from the roster (Dec 5 round
+    5)** — on peer-unavailable before ever connecting, the host
+    is dropped from the joiner's roster when no roster was ever
+    heard (the seeded [host, me] roster is a guess, and the
+    host's registration is gone). Teardown resets lastRosterAt
+    to 0 — it never was reset, so a rejoin inherited the old
+    timestamp and the prune could never fire. The host's own
+    roster restores the entry the moment contact resumes; a
+    host that was actually reached is never pruned this way.
+    (Dec 5 UAT: after the joiner left and rejoined, the
+    rejoined joiner's roster still listed the host even though
+    the host was on the "Call ended" screen.)
+41. **An empty-room join fails fast (Dec 5 round 5)** — the
+    backoff is [1000, 2000, 3000] (~6 s, was [2500, 5000,
+    10000] ≈ 17.5 s), the retries RE-DIAL on the same live
+    peer instead of destroying and re-registering it (each
+    registration costs ~5 s on the free PeerJS cloud — the VM
+    probe measured ~33 s end to end with destroy/recreate),
+    the roster is not re-seeded per retry (so a prune stands),
+    and a 12 s join-budget watchdog ends the join with the same
+    honest outcome when the server never sends the 4th
+    peer-unavailable (the probe: the 4th re-dial's connections
+    are created and then hang — no error, no close, no EXPIRE).
+    The retry counter is a ref, not the joinCall parameter —
+    the same error handler fires for every re-dial, so the
+    parameter would stay 0 and the retries would never end.
+    VM: ~19–20 s alone, ~25 s under full-suite load; phone
+    (fast registration): ~8 s on the normal loop. The 35 s
+    suite bound proves boundedness under load, not a phone
+    time. (Dec 5 UAT: rejoining an empty room sat on
+    "Still finding the room… (attempt 3 of 3)" for ~15 s.)
+42. **Gemini transcribe fallback (Dec 6)** — when Groq Whisper
+    fails, the SAME audio is transcribed via Gemini 3.8 Flash
+    (`/api/gemini-transcribe`, same contract as
+    `/api/groq-transcribe`); both legs failing counts as ONE
+    consecutive failure for the turn, with both legs named in
+    the diag. Transcribe was a single point of failure: when
+    Whisper died, no text was ever produced, so the Groq →
+    ERNIE translate chain never ran — a translate-only Gemini
+    leg would have been decoration at the end of a dead chain.
+    (Dec 6, ~12:23 a.m. outage: Whisper HTTP 502 x9 in three
+    clusters, each ending "groq transcribe failed 3x"; Web
+    Speech then refused on iOS. Proven by test 1ac + live
+    suite test 11.)
+43. **Gemini translate leg (Dec 6)** — the chain is Groq →
+    ERNIE → Gemini Flash → Web Speech. Gemini is a genuinely
+    separate provider (Google) with rate limits separate from
+    the Gemini Live call's, so one provider going down no
+    longer kills translation. Free tier only: gemini-3.8-flash
+    is free of charge on the Gemini API free tier (no billing,
+    no card; reported limits ~5 RPM / 250K TPM / 20 RPD, thin
+    — so Gemini sits LAST and only fires when both earlier
+    legs fail). The key is the Live session's existing
+    GEMINI_API_KEY — no new key. A leg with no key is skipped,
+    never called with an empty key; the route 503s only when
+    NO leg has a key. TRANSLATE_FORCE_GEMINI=1 (UAT only)
+    skips Groq + ERNIE so a turn proves via Gemini — off by
+    default, never left on outside a UAT window (it burns the
+    thin Gemini quota on every turn).
+44. **A slow leg times out at 4 s (Dec 6)** — each leg gets
+    LEG_TIMEOUT_MS (4 s): a leg that hasn't answered is
+    aborted and the chain falls through to the next leg, so a
+    slow leg can never stall the whole turn; worst case is
+    bounded at 3 legs x 4 s. Groq's proven bar is ~0.5–1 s
+    and ERNIE proved 1.2–3.3 s, so 4 s is generous for every
+    leg. (Dec 6 live baseline, parent probes 00:58–1:00 a.m.:
+    6/6 correct but 3.9–10.7 s per turn via Groq — the two
+    ~10 s turns would trip the 6 s lag watchdog, and the
+    rescue calls the same route, so without a timeout the
+    rescue stalls on the same slow leg. Same-input re-probe
+    01:10 a.m.: 0.74–0.96 s, all via Groq — the slowness is
+    transient upstream variance, not constant code slowness.
+    The timeout bounds it instead of chasing it.)
+45. **Raw audio fails open when translation dies (Dec 6)** —
+    in Translated-only / Moderated modes the raw voice was
+    muted entirely at all times (volume 0 + muted) — one
+    clean translated voice by design. When translation died
+    there was no voice-over AND the raw was muted: silence.
+    Now, when the chain is dead, the raw is unmuted until
+    translation recovers ("You're hearing their original
+    voice now."). (Dec 6 outage: "translation service not
+    available" AND "voice was not going through" — the
+    silence was the ducking rule meeting a dead chain, not a
+    Live-session failure: the Live session recorded no
+    failure in the diag.)
+46. **The fallback is said plainly on screen (Dec 6)** — when
+    a leg fails, a notice names what failed and what carries
+    the turn ("Groq transcription was unavailable —
+    transcribing this call via Gemini.",
+    "Groq translation was unavailable — translating via
+    ERNIE.", "Groq and ERNIE translation was unavailable —
+    translating via Gemini."), 8 s, cleared when a Groq leg
+    serves again. No more dead "translation service not
+    available" with no recovery path. (data-testid
+    fallback-leg-note; proven by test 1ac.)
+47. **Dec 6 outage, root cause on record** — 12:23 a.m., user
+    on Wi-Fi: Groq Whisper HTTP 502 (three clusters of
+    three, across two calls) → "groq transcribe failed 3x"
+    → Web Speech refused on iOS ("recognition service not
+    allowed in this browser") → no text, no translation,
+    and the muted-raw rule silenced the voice. Wi-Fi ruled
+    out as the cause: a Wi-Fi drop logs a network error
+    (fetch throw); the log shows HTTP 502 (fetch resolved
+    with a 502 response) and diag POSTs reached Vercel
+    throughout. Unresolved: Vercel's runtime logs show NO
+    /api/groq-transcribe or /api/groq-translate invocations
+    in the outage windows (or in the 00:58–1:00 a.m. probe
+    window, where only 2 of 6 probes appear) — either the
+    502 was generated at Vercel's edge without invoking the
+    function, or the log pipeline drops entries. The Gemini
+    leg + the fail-open + the timeout make the call survive
+    the next upstream outage either way.
 
 ## Process rule (user, Dec 3)
 

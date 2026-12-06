@@ -43,6 +43,25 @@ async function injectTurn(
   );
 }
 
+// Drive one roster through the page's own applyRoster (the seam
+// the data channel + media-path return calls use). Runs inside
+// the page so the hook's function survives.
+async function injectRoster(
+  page: import("@playwright/test").Page,
+  msg: {
+    type: "roster";
+    v: number;
+    peers: Array<{ id: string; lang: string | null }>;
+    mode?: string;
+    modeAt?: number;
+    host?: string;
+  },
+): Promise<void> {
+  await page.evaluate((m) => {
+    (window as unknown as { __BHASHACALL__?: { injectRoster: (msg: unknown) => void } }).__BHASHACALL__?.injectRoster(m);
+  }, msg);
+}
+
 test("1a. lagged translation pairs with ITS OWN turn, not the next one", async ({ browser }) => {
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
@@ -1564,9 +1583,19 @@ test("1w. the mode-button fill and the pressed state agree in the same frame —
   // the fill lags the class change. Fix: no transition on the
   // mode buttons — the computed fill flips in the same style
   // recalc as the class change.
-  // The fill is a computed style, so this samples it directly
-  // (aria-pressed + backgroundColor of all four buttons in one
-  // evaluate, at the moment the switch lands and 250 ms later).
+  // Dec 5 round 5: the round-4 proof was harness-only and WRONG
+  // live — the round-4 CSS selector (`.voice-mode-toggle .btn`)
+  // matched no element (that string is a data-testid, not a
+  // class), so the transition was never disabled; the old test
+  // sampled AFTER waitForHook's poll latency, by which time the
+  // 150 ms transition had finished. This version samples at the
+  // TRUE instant: a MutationObserver on the joiner records
+  // pressed + computed background the moment the pressed button
+  // changes (the observer callback runs as a microtask after
+  // React commits the class change — before any transition could
+  // finish), over the REAL wire (the host clicks Take turns; the
+  // switch reaches the joiner on the roster return call, the
+  // data channel never opening in the VM).
   const readButtons = async (page: Page) =>
     page.evaluate(() => {
       const ids = ["voice-mode-call", "voice-mode-text", "voice-mode-translated", "voice-mode-moderated"];
@@ -1590,21 +1619,377 @@ test("1w. the mode-button fill and the pressed state agree in the same frame —
   // Baseline: Original voice is the pressed + green one.
   assertOneGreen(await readButtons(host), "voice-mode-call");
   assertOneGreen(await readButtons(joiner), "voice-mode-call");
-  // The data channel never opens in the VM, so the wire itself
-  // is untestable here (same as 1q/1t) — inject a host mode
-  // message and check the joiner's buttons in the same frame.
+  // Arm the instant recorder on the joiner BEFORE the switch.
   await joiner.evaluate(() => {
-    (
-      window as unknown as {
-        __BHASHACALL__?: { injectHostMode: (mode: string, at?: number) => void };
+    const ids = ["voice-mode-call", "voice-mode-text", "voice-mode-translated", "voice-mode-moderated"];
+    const read = () =>
+      ids.map((id) => {
+        const el = document.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+        return el
+          ? { id, pressed: el.getAttribute("aria-pressed"), bg: getComputedStyle(el).backgroundColor }
+          : { id, pressed: null as string | null, bg: null as string | null };
+      });
+    const rec = ((window as unknown as { __FILL_REC__?: unknown }).__FILL_REC__ = {
+      instant: null as ReturnType<typeof read> | null,
+      later: null as ReturnType<typeof read> | null,
+    });
+    const obs = new MutationObserver(() => {
+      const rows = read();
+      const pressed = rows.filter((r) => r.pressed === "true");
+      if (pressed.length === 1 && pressed[0].id === "voice-mode-moderated" && !rec.instant) {
+        rec.instant = rows;
+        setTimeout(() => {
+          rec.later = read();
+        }, 250);
       }
-    ).__BHASHACALL__?.injectHostMode("translated");
+    });
+    for (const id of ids) {
+      const el = document.querySelector(`[data-testid="${id}"]`);
+      if (el) obs.observe(el, { attributes: true, attributeFilter: ["aria-pressed", "class"] });
+    }
   });
-  await waitForHook(joiner, (h) => h.voiceMode === "translated", 15_000);
-  // Sampled the instant the switch lands, then again 250 ms
-  // later: fill and pressed must agree in every sample.
-  assertOneGreen(await readButtons(joiner), "voice-mode-translated");
-  await joiner.waitForTimeout(250);
-  assertOneGreen(await readButtons(joiner), "voice-mode-translated");
+  // The host switches for real (not an injection).
+  await host.getByTestId("voice-mode-moderated").click();
+  await dismissEarphone(host);
+  await waitForHook(joiner, (h) => h.voiceMode === "moderated", 15_000);
+  // The instant sample (recorded by the observer the moment the
+  // pressed button changed) must already agree — fill and pressed
+  // in the same frame — and so must the +250 ms sample.
+  const rec = await joiner.evaluate(
+    () =>
+      (window as unknown as { __FILL_REC__?: { instant: unknown; later: unknown } }).__FILL_REC__,
+  );
+  expect(rec?.instant).not.toBeNull();
+  assertOneGreen(
+    rec?.instant as { id: string; pressed: string | null; bg: string | null }[],
+    "voice-mode-moderated",
+  );
+  await joiner.waitForTimeout(300);
+  const recLater = await joiner.evaluate(
+    () => (window as unknown as { __FILL_REC__?: { later: unknown } }).__FILL_REC__?.later,
+  );
+  expect(recLater).not.toBeNull();
+  assertOneGreen(
+    recLater as { id: string; pressed: string | null; bg: string | null }[],
+    "voice-mode-moderated",
+  );
   await dismissEarphone(joiner);
+});
+
+test("1y. the first roster (v=0) converges the joiner — the mode applies before the version / membership guards (Dec 5 round 5)", async ({ browser }) => {
+  test.setTimeout(180_000);
+  // Dec 5 UAT, commit b557641: a fresh joiner sat on "Original
+  // voice" + "Syncing the room's mode…" for MANY seconds before
+  // adopting the host's Take turns (the harness measured <2 s).
+  // Root causes, both in applyRoster: (a) the version guard was
+  // `<=`, and the first roster is v=0 while the joiner's last
+  // version is also 0 — the admission roster was dropped as
+  // "stale", so the joiner waited for a later, version-bumped
+  // roster (the media return call: a second, serial ICE setup in
+  // production); (b) the mode block sat BEHIND the membership
+  // guard, and the pre-admission roster does not list the
+  // joiner yet — so even a delivered roster never moved the
+  // mode. Fix: `<` for the version guard, and the mode applies
+  // before both guards.
+  // Proof is in two parts. Part 1 is deterministic: the roster
+  // is INJECTED into a joiner on a dead room, where no wire
+  // roster can ever arrive — so the state after the injection
+  // is the injection's own doing, and it persists. (The first
+  // version of this test injected into a live room and required
+  // observing rosterVersion === 0, but the wire's v=1 return-call
+  // roster lands within one 250 ms poll — the assertion was a
+  // race, not a proof.)
+  const denyMic = () => {
+    const md = window.navigator.mediaDevices;
+    if (md) {
+      md.getUserMedia = () =>
+        Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
+    }
+  };
+  const ctxDead = await browser.newContext();
+  const dead = await ctxDead.newPage();
+  await dead.goto("/?room=zzzzzz&hostLang=te");
+  await dead.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await dead.getByTestId("joiner-lang-en").click();
+  const hDead = await waitForHook(dead, (h) => h.myPeerId !== null, 15_000);
+  const deadHostId = hDead.hostId ?? "";
+  const deadMyId = hDead.myPeerId ?? "";
+  expect(deadHostId).not.toBe("");
+  expect(deadMyId).not.toBe("");
+  await injectRoster(dead, {
+    type: "roster",
+    v: 0,
+    peers: [
+      { id: deadHostId, lang: "te" },
+      { id: deadMyId, lang: "en" },
+    ],
+    mode: "moderated",
+    modeAt: 0,
+    host: deadHostId,
+  });
+  const converged = await waitForHook(
+    dead,
+    (h) => h.voiceMode === "moderated" && h.rosterVersion === 0,
+    10_000,
+  );
+  expect(converged.modeFromHost).toBe(true);
+  await expect(dead.getByTestId("mode-syncing-note")).toHaveCount(0);
+  // The v=0 state persists — no wire roster can bump it.
+  await dead.waitForTimeout(2000);
+  expect((await hook(dead)).voiceMode).toBe("moderated");
+  expect((await hook(dead)).rosterVersion).toBe(0);
+  // Case A: a v=0 roster that does NOT list me still moves the
+  // mode — the mode block runs before the membership guard —
+  // but the roster itself is NOT adopted: I stay on the roster
+  // (the guard returns before rosterRef/syncParticipants) and
+  // the version stays 0.
+  await injectRoster(dead, {
+    type: "roster",
+    v: 0,
+    peers: [{ id: deadHostId, lang: "te" }],
+    mode: "translated",
+    modeAt: 0,
+    host: deadHostId,
+  });
+  await waitForHook(dead, (h) => h.voiceMode === "translated", 10_000);
+  expect((await hook(dead)).modeFromHost).toBe(true);
+  const afterA = await hook(dead);
+  expect(afterA.rosterVersion).toBe(0);
+  expect(afterA.participants.length).toBe(2);
+  expect(afterA.participants.some((p) => p.isMe)).toBe(true);
+  await dismissEarphone(dead);
+
+  // Part 2: the real room converges promptly. The host's mode
+  // persists as Take turns into room 2 (same as 1s), so the
+  // injected rosters above and the wire agree — no heartbeat
+  // can flip the mode back mid-test. A fresh joiner joins room
+  // 2 with no injection and adopts the host's mode at join.
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  await host.addInitScript(denyMic);
+  await joiner.addInitScript(denyMic);
+  const code = await createRoom(host);
+  await joiner.goto(`/?room=${code}&hostLang=te`);
+  await joiner.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await joiner.getByTestId("joiner-lang-en").click();
+  await waitForHook(host, (h) => h.screen === "calling", 30_000);
+  await waitForHook(joiner, (h) => h.screen === "calling", 30_000);
+  await host.getByTestId("voice-mode-moderated").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "moderated", 15_000);
+  await host.getByTestId("end-btn").click();
+  await waitForHook(host, (h) => h.screen === "ended", 15_000);
+  await host.getByTestId("new-call-btn").click();
+  await waitForHook(host, (h) => h.screen === "home", 15_000);
+  await host.getByTestId("create-btn").click();
+  await host.getByTestId("room-code").waitFor({ timeout: 15_000 });
+  const code2 = ((await host.getByTestId("room-code").textContent()) ?? "").trim().toLowerCase();
+  if (!code2) throw new Error("no room code on the waiting screen");
+  expect((await hook(host)).voiceMode).toBe("moderated");
+  const joiner2 = await ctxB.newPage();
+  await joiner2.addInitScript(denyMic);
+  await joiner2.goto(`/?room=${code2}&hostLang=te`);
+  await joiner2.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await joiner2.getByTestId("joiner-lang-en").click();
+  const live = await waitForHook(
+    joiner2,
+    (h) => h.voiceMode === "moderated" && h.modeFromHost === true,
+    15_000,
+  );
+  expect(live.rosterVersion).toBeGreaterThanOrEqual(0);
+  await expect(joiner2.getByTestId("mode-syncing-note")).toHaveCount(0);
+  await dismissEarphone(joiner2);
+});
+
+test("1z. a join to an ended room stops listing the host — the unreached host is pruned from the roster (Dec 5 round 5)", async ({ browser }) => {
+  test.setTimeout(120_000);
+  // Dec 5 UAT, commit b557641: after the joiner left and
+  // rejoined, the rejoined joiner's roster still listed the host
+  // ("Host — Hindi (Host)") even though the host was on the
+  // "Call ended" screen. Root cause: the joiner's seeded roster
+  // ([host, me]) is a guess, and nothing pruned it while the
+  // retries ran — the host's registration was gone
+  // (peer-unavailable), so no roster ever arrived to correct it.
+  // Fix: on peer-unavailable before ever connecting, prune the
+  // host from the local roster when no roster was ever heard;
+  // the host's own roster restores the entry the moment contact
+  // resumes.
+  // Deterministic stand-in: a room that never existed (no host
+  // registration at all) — the joiner cannot distinguish it
+  // from an ended room, and the code path is the same.
+  const ctx = await browser.newContext();
+  const joiner = await ctx.newPage();
+  await joiner.goto("/?room=zzzzzz&hostLang=te");
+  await joiner.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await joiner.getByTestId("joiner-lang-en").click();
+  // While the join retries ("Still finding the room…"), the
+  // roster must already have dropped the unreached host — only
+  // me is listed.
+  await waitForHook(
+    joiner,
+    (h) => h.screen === "calling" && h.participants.length === 1 && h.participants[0]?.isMe === true,
+    15_000,
+  );
+  // ...and the join still ends honestly once the budget is spent.
+  // The retries re-dial on the same peer (Dec 5 round 5: no
+  // destroy/re-register per retry), so the whole budget is one
+  // peer registration + the [1000, 2000, 3000] backoff — ~13 s
+  // in the VM, not the ~33 s the destroy/recreate cycles took.
+  await waitForHook(joiner, (h) => (h.error ?? "").includes("Nobody is waiting"), 25_000);
+  expect((await hook(joiner)).screen).toBe("home");
+});
+
+test("1aa. 'Starting translation…' clears after a mode switch when no translation session exists (Dec 5 round 5)", async ({ browser }) => {
+  test.setTimeout(120_000);
+  // Dec 5 UAT, commit b557641: the "Starting translation…"
+  // pill stayed visible on host and joiner even after switching
+  // to Take turns. Root cause: liveState's idle value is
+  // "connecting" (the aggregate reports "connecting" when there
+  // are no sessions at all), so with both mics blocked — no
+  // remote stream, no session ever starts — the pill claimed a
+  // start that never began, across every mode switch. Fix: the
+  // pill only says "Starting translation…" while a session is
+  // actually starting (a session object exists) or a live remote
+  // stream exists for one to start from; a call with neither
+  // says "Translation off".
+  const denyMic = () => {
+    const md = window.navigator.mediaDevices;
+    if (md) {
+      md.getUserMedia = () =>
+        Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
+    }
+  };
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  await host.addInitScript(denyMic);
+  await joiner.addInitScript(denyMic);
+  const code = await createRoom(host);
+  await joiner.goto(`/?room=${code}&hostLang=te`);
+  await joiner.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await joiner.getByTestId("joiner-lang-en").click();
+  await waitForHook(joiner, (h) => h.screen === "calling", 30_000);
+  await waitForHook(host, (h) => h.screen === "calling" && h.peerCount >= 2, 30_000);
+  // The host switches to Take turns (mic blocked — the switch
+  // itself needs no audio). No session can start on either side.
+  await host.getByTestId("voice-mode-moderated").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "moderated", 15_000);
+  await waitForHook(joiner, (h) => h.voiceMode === "moderated", 15_000);
+  // Neither side may still claim a start: the pill says
+  // "Translation off", not "Starting translation…".
+  await expect(host.getByTestId("live-pill")).toHaveText("Translation off", { timeout: 15_000 });
+  await expect(joiner.getByTestId("live-pill")).toHaveText("Translation off", { timeout: 15_000 });
+  await dismissEarphone(joiner);
+});
+
+test("1ab. a join to an empty room fails fast — 'Nobody is waiting' in seconds, not ~17 s (Dec 5 round 5)", async ({ browser }) => {
+  test.setTimeout(120_000);
+  // Dec 5 UAT, commit b557641: rejoining an empty room sat on
+  // "Still finding the room… (attempt 3 of 3)" for ~15 s before
+  // the honest "Nobody is waiting" state. Two causes: the backoff
+  // was [2500, 5000, 10000] (~17.5 s), AND every retry destroyed
+  // the peer and re-registered it (~5 s on the free PeerJS cloud
+  // — the VM probe measured ~33 s end to end). New backoff [1000,
+  // 2000, 3000] (~6 s) plus re-dialing on the same live peer:
+  // one registration, three fast re-dials. And the loop no longer
+  // depends on the server sending a 4th peer-unavailable — the
+  // probe showed the 4th re-dial hangs with no error at all, so a
+  // 12 s join-budget watchdog ends the join with the same honest
+  // outcome. Worst case in the VM: one ~5 s registration + the
+  // first dial + the 12 s watchdog ≈ 18 s alone, ~25 s under
+  // full-suite parallel load (peer registration slows when the
+  // shared PeerJS cloud is hammered); on a phone (fast
+  // registration) the normal loop ends it in ~8 s. The 35 s
+  // bound proves boundedness, not a phone time — the old code
+  // measured ~33 s alone and would be slower still under load
+  // (four re-registrations + a 17.5 s backoff).
+  const ctx = await browser.newContext();
+  const joiner = await ctx.newPage();
+  await joiner.goto("/?room=zzzzzz&hostLang=te");
+  await joiner.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  const t0 = Date.now();
+  await joiner.getByTestId("joiner-lang-en").click();
+  const done = await waitForHook(joiner, (h) => (h.error ?? "").includes("Nobody is waiting"), 40_000);
+  const elapsedMs = Date.now() - t0;
+  console.log(`1ab: empty-room join failed fast in ${elapsedMs}ms`);
+  expect(elapsedMs).toBeLessThan(35_000);
+  expect(done.screen).toBe("home");
+});
+
+test("1ac. Groq transcribe 502s → Gemini transcribe rescues the turn (Dec 6 Gemini leg)", async ({
+  browser,
+}) => {
+  // Dec 6 outage reproduction: Groq Whisper 502s, so the turn
+  // must complete via the Gemini transcribe fallback — the
+  // session must NOT fail 3x, the heard caption must appear,
+  // and the fallback notice must name Gemini. The routes are
+  // stubbed (the dev server has no keys): groq-transcribe 502
+  // (tonight's failure), gemini-transcribe 200 with canned
+  // Telugu text, groq-translate 200 with a canned translation
+  // via gemini (so the notice persists). The real Gemini route
+  // is proven by the live suite (test 11) + live probes.
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+
+  // Fast turns: the fake mic is a continuous tone (no silence),
+  // so the turn flushes on the max-turn cap — shrink it.
+  await host.evaluate(() => {
+    (window as unknown as { __BHASHACALL_TEST__?: unknown }).__BHASHACALL_TEST__ = {
+      groqMaxTurnMs: 3000,
+      groqMinTurnMs: 500,
+      groqSilenceMs: 500,
+    };
+  });
+
+  await host.route("**/api/groq-transcribe", (route) =>
+    route.fulfill({
+      status: 502,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "groq_unavailable" }),
+    }),
+  );
+  await host.route("**/api/gemini-transcribe", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ text: "నమస్కారం, ఎలా ఉన్నారు?" }),
+    }),
+  );
+  await host.route("**/api/groq-translate", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ translated: "Hello, how are you?", via: "gemini" }),
+    }),
+  );
+
+  // Text only: the Groq engine transcribes the joiner's audio.
+  await host.getByTestId("voice-mode-text").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "text", 15_000);
+
+  // The turn flushes (~3 s), transcribes via the Gemini stub,
+  // translates via the stub — the heard caption appears and the
+  // session stays alive (no 3x failure, no chain-dead).
+  const state = await waitForHook(
+    host,
+    (h) => h.transcriptTurns.some((t) => (t.heard ?? "").includes("నమస్కారం")),
+    30_000,
+  );
+  expect(state.chainDead).toBeNull();
+  const turn = state.transcriptTurns.find((t) => (t.heard ?? "").includes("నమస్కారం"));
+  expect(turn?.translated).toBe("Hello, how are you?");
+  // The fallback is said plainly on screen.
+  await expect(host.getByTestId("fallback-leg-note")).toContainText("via Gemini", {
+    timeout: 10_000,
+  });
 });

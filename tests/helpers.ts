@@ -56,9 +56,20 @@ export type Hook = {
   modePending: boolean;
   // Dec 5 round 3: whether the current mode came from the host.
   modeFromHost: boolean;
+  // Dec 6: the transient fallback-leg notice ("…via Gemini").
+  legNotice: string | null;
   injectSpeaking: (from: string, speaking: boolean) => void;
   injectMode: (mode: string) => void;
   injectHostMode: (mode: string, at?: number) => void;
+  // Dec 5 round 5: simulate receiving a roster from the host.
+  injectRoster: (msg: {
+    type: "roster";
+    v: number;
+    peers: Array<{ id: string; lang: string | null }>;
+    mode?: string;
+    modeAt?: number;
+    host?: string;
+  }) => void;
   injectBackgrounded: (from: string) => void;
   injectReturned: (from: string) => void;
   injectLeaving: (from: string) => void;
