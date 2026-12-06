@@ -476,3 +476,43 @@ test("6. batch 2 UX — mode names, toggle, pill, share, offline", async ({ brow
   await host.context().setOffline(false);
   await host.context().close();
 });
+
+test("1x. a rejoin that cannot register brings the interrupted-call card back — never 'room code is busy' (Dec 5 round 4)", async ({ browser }) => {
+  test.setTimeout(180_000);
+  // Dec 5 UAT, commit b20fc7a: a reloaded host tab showed "That
+  // room code is busy — tap Create again for a new one." and the
+  // restore card vanished. Root cause: the rejoin's single
+  // registration retry died on the lingering "unavailable-id"
+  // and the give-up path tore down to home with the session
+  // already cleared. A rejoin of your own live room must retry
+  // on the backoff and, only after the budget is spent, bring
+  // the card back for one tap to try again.
+  // Deterministic stand-in for the lingering registration: a
+  // second tab in the SAME context (same localStorage, so the
+  // same saved host session) opens the room link while the first
+  // tab still holds bc-<code> — every registration attempt
+  // fails unavailable-id, so the loop must exhaust and the card
+  // must come back.
+  const [host, joiner] = await twoPageCall(browser);
+  const code = (await hook(host)).roomCode;
+  const hostCtx = host.context();
+  const second = await hostCtx.newPage();
+  await second.goto(`/?room=${code}&host=1`);
+  // During the retries the waiting screen says it is rejoining.
+  await expect(second.getByTestId("rejoining-note")).toBeVisible({ timeout: 15_000 });
+  // After the backoff budget is spent the card comes back with
+  // the plain-words reason — on the home screen, not the lobby.
+  await expect(second.getByTestId("restore-call")).toBeVisible({ timeout: 60_000 });
+  await expect(second.getByTestId("restore-call")).toContainText(code.toUpperCase());
+  expect((await hook(second)).screen).toBe("home");
+  await expect(second.getByTestId("error")).toContainText("Couldn't rejoin your room");
+  // "That room code is busy" must never appear for your own room.
+  const bodyText = await second.evaluate(() => document.body.innerText);
+  expect(bodyText).not.toContain("room code is busy");
+  // The original call is undisturbed: host + joiner still in-call,
+  // roster still 2, no "left the call" notice on the host.
+  expect((await hook(host)).screen).toBe("calling");
+  expect((await hook(joiner)).screen).toBe("calling");
+  expect((await hook(host)).peerCount).toBe(2);
+  await expect(host.getByText(/left the call/i)).toHaveCount(0);
+});

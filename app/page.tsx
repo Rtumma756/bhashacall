@@ -159,6 +159,16 @@ const BACKGROUNDED_GRACE_MS = 180000;
  * never arrives (crash, killed tab, dead channel) the
  * watchdog/grace still ends the call exactly as today. */
 const LEAVING_GRACE_MS = 10000;
+/** Rejoin registration retries (Dec 5 round 4): a reloaded tab
+ * re-registers its peer id, but the old registration can still
+ * be held by the server for a few seconds — the first attempt
+ * then fails "unavailable-id" even though the room is live and
+ * the code is ours. A rejoin retries on this backoff (3
+ * attempts, ~12 s total) instead of giving up at once; the
+ * give-up path restores the interrupted-call card (see
+ * failRejoin), never the "room code is busy" dead end. */
+const REJOIN_MAX_ATTEMPTS = 3;
+const REJOIN_BACKOFF_MS = [2500, 5000, 5000];
 const ICE_RECOVERY_ATTEMPT_MS = 2500;
 const ICE_MAX_RECALLS_PER_CALL = 3;
 /** sessionStorage key for the live call — a tab reload (iOS
@@ -478,6 +488,22 @@ type SavedSession = {
   peerId: string | null;
   /** Unix ms when the session was saved (localStorage expiry). */
   savedAt?: number;
+  /** The room's voice mode + its switch stamp (Dec 5 round 4):
+   * the mode is the room's shared state — a host reload must
+   * carry it back into the room, or the host reverts to Call
+   * only and the joiner converges on the wrong mode. Saved on
+   * every switch while in a call (see the save effect below);
+   * absent in older sessions, which read as Call only. */
+  mode?: VoiceMode;
+  modeAt?: number;
+  /** The peer ids of the OTHER participants at save time (Dec 5
+   * round 4): a rejoining host dials them back — the joiner
+   * cannot re-dial, because its media conn may not have closed
+   * yet (ICE takes seconds to notice a dead remote) and the
+   * 10 s leaving grace fires first. Absent in older sessions,
+   * which read as no peers (the old behaviour: wait for the
+   * joiner to re-dial). */
+  peers?: string[];
   /** Where this restore came from — session storage, the
    * localStorage mirror (round 6), or the URL itself (Dec 4 Move
    * to Safari: a Safari tab has a different localStorage from
@@ -496,6 +522,9 @@ function saveSession(s: SavedSession): void {
       peerLang: s.peerLang,
       peerId: s.peerId,
       savedAt: Date.now(),
+      mode: s.mode ?? "call",
+      modeAt: s.modeAt ?? 0,
+      peers: s.peers ?? [],
     });
     sessionStorage.setItem(SESSION_KEY, stored);
     // Round 6: mirror to localStorage so a FRESH tab on this device
@@ -543,6 +572,23 @@ function parseSaved(raw: string | null, source: "session" | "local"): SavedSessi
         peerLang: d.peerLang === "hi" || d.peerLang === "te" || d.peerLang === "gu" || d.peerLang === "en" ? d.peerLang : null,
         peerId: typeof d.peerId === "string" && d.peerId.length > 0 ? d.peerId : null,
         savedAt: typeof d.savedAt === "number" ? d.savedAt : undefined,
+        // Dec 5 round 4: the saved mode rides back into the room
+        // on reload. modeAt 0 is valid — a mode that never
+        // switched in the tab — so it is checked for number, not
+        // truthiness (the same trap as the Dec 5 modeAt fix).
+        mode:
+          d.mode === "call" || d.mode === "text" || d.mode === "translated" || d.mode === "moderated"
+            ? d.mode
+            : "call",
+        modeAt: typeof d.modeAt === "number" && d.modeAt >= 0 ? d.modeAt : 0,
+        // Dec 5 round 4: the saved peers ride back into the
+        // room on reload (host dials them). Capped — a room
+        // holds 4 at most.
+        peers: Array.isArray(d.peers)
+          ? d.peers
+              .filter((p): p is string => typeof p === "string" && p.length > 0)
+              .slice(0, 8)
+          : [],
         source,
       };
     }
@@ -1537,6 +1583,17 @@ export default function Home() {
   // A call was live in this tab when the page went away (reload,
   // discarded background tab) — offer to rejoin it.
   const [restoreSession, setRestoreSession] = useState<SavedSession | null>(null);
+  // Dec 5 round 4: the saved session a rejoin is in flight for.
+  // rejoinCall sets it and only clears it once the peer has
+  // registered (the rejoin is past the failure point) — a failed
+  // rejoin must NOT strand the user: the card comes back from
+  // this ref (see failRejoin), instead of vanishing with the
+  // "room code is busy" dead end.
+  const pendingRejoinRef = useRef<SavedSession | null>(null);
+  // Dec 5 round 4: a rejoin is retrying its peer registration
+  // (the old registration has not expired on the server yet) —
+  // the waiting screen says so instead of going quiet.
+  const [rejoining, setRejoining] = useState(false);
   // Dec 4 — Move to Safari (joiner): ?peer= from the move link,
   // so the Safari tab re-registers as the SAME peer id (recall)
   // instead of a duplicate. Captured at mount; the joiner-question
@@ -1842,6 +1899,24 @@ export default function Home() {
         setPeerLang(saved.peerLang);
         peerLangRef.current = saved.peerLang;
       }
+      // Dec 5 round 4: the saved mode rides back into the room.
+      // The host re-enters with the mode it had (and the rejoin
+      // carries it in the admission roster, so the joiner
+      // converges on it at join); a joiner starts from its last
+      // mode until the host's roster corrects it. Applied as
+      // plain state here — no engine work: no peers exist yet,
+      // and createCall/joinCall drive the engines from this
+      // mode when the call resumes. A host restore is
+      // host-authored by definition, so the roster guard treats
+      // its stamp as the host's own.
+      const savedMode = saved.mode ?? "call";
+      voiceModeRef.current = savedMode;
+      setVoiceModeState(savedMode);
+      modeStampRef.current = saved.modeAt ?? 0;
+      if (saved.role === "host") {
+        modeFromHostRef.current = true;
+        lastHostModeAtRef.current = saved.modeAt ?? 0;
+      }
       setInviteHostLang(null);
     } else if (isUrlHostRestore) {
       // Card only (source "url" — the auto-rejoin effect skips
@@ -1890,7 +1965,16 @@ export default function Home() {
 
   // Persist the live call (round 5): a tab reload or a discarded
   // background tab restores it instead of losing the room. Saved on
-  // every change while in a call; cleared by teardown.
+  // every change while in a call; cleared by teardown. Dec 5 round
+  // 4: the mode (+ its stamp) rides along, so a reload restores
+  // the room's mode too — the voiceMode dep re-saves on every
+  // switch while in a call. The peer ids ride along as well, so a
+  // rejoining host can dial them back (see createCall) — the
+  // participantIds dep re-saves on membership change only, not on
+  // every speaking tick (syncParticipants builds a fresh array
+  // each time, so the raw participants dep would re-save
+  // constantly).
+  const participantIds = participants.map((p) => p.id).sort().join(",");
   useEffect(() => {
     if ((screen === "waiting" || screen === "calling") && roomCode && roleRef.current) {
       saveSession({
@@ -1899,9 +1983,12 @@ export default function Home() {
         myLang,
         peerLang,
         peerId: peerRef.current?.id ?? null,
+        mode: voiceModeRef.current,
+        modeAt: modeStampRef.current,
+        peers: rosterRef.current.filter((p) => p.id !== myPeerIdRef.current).map((p) => p.id),
       });
     }
-  }, [screen, roomCode, myLang, peerLang]);
+  }, [screen, roomCode, myLang, peerLang, voiceMode, participantIds]);
 
   // Silent call diagnostics (Dec 1): invisible capture for Muse
   // triage — nothing in the UI. Starts when the call screen opens
@@ -2028,6 +2115,10 @@ export default function Home() {
       // Translation mode for this phone (Call only / Text only /
       // Translated only / Moderated). Default "call".
       voiceMode,
+      // Dec 5 round 4: the mode's switch stamp — the suite reads
+      // it to prove a reloaded host carries its mode (and stamp)
+      // back into the room.
+      modeStamp: modeStampRef.current,
       // Dec 3 host-drop resilience: my current role (a promoted
       // survivor after a handover). The suite reads this to prove
       // the call survives a host drop and elects a new host.
@@ -2240,6 +2331,8 @@ export default function Home() {
       // Round 6 — where the restore came from (session storage or
       // the localStorage mirror). The URL alone never restores.
       restoreSource: restoreSession?.source ?? null,
+      // Dec 5 round 4: a rejoin is retrying its peer registration.
+      rejoining,
       recoveryRecalls: totalRecallsRef.current,
       recoveryActive: recoveryRef.current?.episodeActive ?? false,
       // Raw-audio ducking (round 4): current + target volume of the
@@ -6382,6 +6475,24 @@ export default function Home() {
           }
         } else {
           startRecoveryRef.current("media-close");
+          // Dec 5 round 4: re-dial on the 1.5 s redial loop too.
+          // The recovery's single recall is too fragile for a
+          // reload: it fires once, likely before the reloaded tab
+          // has re-registered, and a failed recall is never
+          // retried — so a host reload ended the guest's call
+          // while the host was still coming back. The loop keeps
+          // dialing until the peer returns or the grace ends the
+          // call; dialPeer uses the empty-stream fallback and
+          // opens the data connection, so the returning peer's
+          // hello cancels the leaving grace in time. It is NOT
+          // gated on the "leaving" message arriving — the data
+          // channel is the flakiest part and may never deliver
+          // it (in the VM it often does not), and the loop is
+          // harmless for a genuine close: dialing a dead id
+          // fails fast, and the grace still ends the call on
+          // time. The roster check inside scheduleRedial means a
+          // peer who already left the roster is never re-dialed.
+          scheduleRedial(id);
         }
       });
       conn.on("error", (err) => {
@@ -7503,6 +7614,26 @@ export default function Home() {
 
   teardownRef.current = teardown;
 
+  /** A rejoin that could not register (Dec 5 round 4): the room
+   * is live and the code is ours, so the user must never be
+   * stranded on a dead-end error ("room code is busy" / "could
+   * not reach that room"). The interrupted-call card comes back
+   * — re-saved to storage too, so a later reload still offers
+   * it — with a plain-words reason and one tap to retry. No
+   * teardown here: it would clear the session just re-saved,
+   * and nothing is live yet (peer registration failed). */
+  const failRejoin = useCallback((message: string) => {
+    const pending = pendingRejoinRef.current;
+    pendingRejoinRef.current = null;
+    setRejoining(false);
+    if (pending) {
+      saveSession(pending);
+      setRestoreSession(pending);
+    }
+    setError(message);
+    setScreen("home");
+  }, []);
+
   // ICE-flap recovery (round 5). The old code ended the call 5 s
   // after ICE "disconnected" — but consent freshness expires after
   // ~15 s (RFC 8445), so a frozen tab (user switched apps to share
@@ -7543,8 +7674,14 @@ export default function Home() {
     if (rec.recalls >= ICE_MAX_RECALLS_PER_CALL) return;
     const peer = peerRef.current;
     const target = mediaConnRef.current?.peer;
-    const stream = localStreamRef.current;
-    if (!peer || peer.destroyed || !target || !stream) return;
+    // Dec 5 round 4: a mic-less side must still be able to
+    // recall — PeerJS only iterates the stream's tracks, so an
+    // empty stream places the call (the same fallback dialPeer
+    // uses). Without this a blocked mic left the guest with no
+    // re-dial at all after a host reload, and the 10 s leaving
+    // grace fired while the host was still coming back.
+    const stream = localStreamRef.current ?? new MediaStream();
+    if (!peer || peer.destroyed || !target) return;
     if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
     rec.recalls++;
     totalRecallsRef.current++;
@@ -7560,7 +7697,7 @@ export default function Home() {
       if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
       const p = peerRef.current;
       const t = mediaConnRef.current?.peer;
-      const s = localStreamRef.current;
+      const s = localStreamRef.current ?? new MediaStream();
       if (!p || p.destroyed || !t || !s) return;
       expectReplacementRef.current = true;
       try {
@@ -8263,7 +8400,25 @@ export default function Home() {
     // moved on — the host's screen can then show a stale pair while
     // the live joiner never completes. Tear it down first; the fresh
     // call re-saves its own session when the screen changes.
-    teardown();
+    // Dec 5 round 4: NOT on a rejoin retry (attempt > 0) — the
+    // previous attempt was already torn down by the error handler
+    // (peer destroyed, mic stopped), and a full teardown here
+    // would clear the saved session the restore card needs, so a
+    // failed rejoin would strand the user with no way back.
+    if (attempt === 0) {
+      teardown();
+      // Dec 5 round 4: the teardown zeroes the mode stamp (a new
+      // call starts fresh) — but a rejoin is the SAME call coming
+      // back, so its stamp survives: the roster must carry the
+      // restored stamp, or the peer's roster guard (which
+      // remembers the pre-reload stamp) rejects the rejoin's
+      // roster as stale.
+      if (pendingRejoinRef.current) {
+        modeStampRef.current = pendingRejoinRef.current.modeAt ?? 0;
+      }
+    } else {
+      tearingDownRef.current = false;
+    }
     unlockAudio(); // gesture-time unlock for iOS Safari
     tearingDownRef.current = false;
     setError("");
@@ -8329,12 +8484,47 @@ export default function Home() {
     rosterVersionRef.current = 0;
     lastRosterVersionRef.current = 0;
     syncParticipants();
+    // Dec 5 round 4: a rejoining host dials the peers it had.
+    // The joiner cannot re-dial: its media conn may not have
+    // closed yet (ICE takes seconds to notice a dead remote)
+    // and the 10 s leaving grace fires first — the Dec 5 UAT
+    // showed exactly that (guest "didn't come back" in 5–10 s
+    // while the host sat on "waiting"). Media arriving cancels
+    // the grace, so the host's dial is what brings the call
+    // back. scheduleHostDial waits 2.5 s (the joiner's own
+    // re-dial, if any, wins the race) and skips a peer with a
+    // live conn; a peer who really left is dropped by the
+    // redial budget (~15 s), so no phantom lingers.
+    const dialSavedPeers = (pending: SavedSession | null) => {
+      if (!pending || pending.role !== "host") return;
+      for (const pid of pending.peers ?? []) {
+        if (pid === hostPeerId(code)) continue;
+        ensurePeerRecord(pid);
+        scheduleHostDial(pid);
+      }
+    };
     peer.on("open", () => {
+      // Dec 5 round 4: registration succeeded — a rejoin in
+      // flight is past the failure point, so the interrupted-call
+      // card is done (the room is live again; a reconnect
+      // re-firing "open" mid-call clears nothing that matters).
+      const pending = pendingRejoinRef.current;
+      pendingRejoinRef.current = null;
+      setRestoreSession(null);
+      setRejoining(false);
+      dialSavedPeers(pending);
       // A reconnect re-firing "open" mid-call must not knock the
       // call back to "connecting".
       if (callStateRef.current === "connected") return;
       setCallState("connecting");
     });
+    if (peer.open) {
+      const pending = pendingRejoinRef.current;
+      pendingRejoinRef.current = null;
+      setRestoreSession(null);
+      setRejoining(false);
+      dialSavedPeers(pending);
+    }
     peer.on("connection", (conn) => {
       wireDataConn(conn, conn.peer);
     });
@@ -8345,10 +8535,18 @@ export default function Home() {
     peer.on("error", (err: unknown) => {
       const type = (err as { type?: string })?.type ?? "";
       if (type === "unavailable-id") {
-        // Rejoining a room whose old registration has not expired
-        // on the server yet — retry once with the same code before
-        // giving up (round 5).
-        if (codeOverride && attempt === 0) {
+        // Dec 5 round 4: rejoining a room whose old registration
+        // has not expired on the server yet. The room is LIVE and
+        // the code is ours, so "busy" is never the right answer
+        // for a rejoin — retry on the backoff, staying on the
+        // waiting screen, and only after the budget is spent does
+        // the interrupted-call card come back (failRejoin) for one
+        // tap to try again. The saved session is re-saved across
+        // the retry gap, so a reload mid-retry still offers the
+        // card. A FRESH create (no codeOverride) keeps the old
+        // "busy" path — a generated code colliding is a real
+        // conflict, not a rejoin.
+        if (codeOverride && attempt < REJOIN_MAX_ATTEMPTS) {
           try {
             peer.destroy();
           } catch {
@@ -8365,7 +8563,19 @@ export default function Home() {
             }
             localStreamRef.current = null;
           }
-          setTimeout(() => void createCall(codeOverride, 1), 2500);
+          const pending = pendingRejoinRef.current;
+          if (pending) saveSession(pending);
+          setRejoining(true);
+          setTimeout(
+            () => void createCall(codeOverride, attempt + 1),
+            REJOIN_BACKOFF_MS[attempt] ?? 5000,
+          );
+          return;
+        }
+        if (codeOverride) {
+          failRejoin(
+            "Couldn't rejoin your room — the call server still holds the old connection. Tap Rejoin to try again.",
+          );
           return;
         }
         setError("That room code is busy — tap Create again for a new one.");
@@ -8387,7 +8597,7 @@ export default function Home() {
         setScreen("home");
       }
     });
-  }, [getMic, handleIncomingCall, prefetchLiveToken, teardown, unlockAudio, wireDataConn, syncParticipants]);
+  }, [getMic, handleIncomingCall, prefetchLiveToken, teardown, unlockAudio, wireDataConn, syncParticipants, failRejoin, ensurePeerRecord, scheduleHostDial]);
 
   const joinCall = useCallback(
     async (
@@ -8401,7 +8611,21 @@ export default function Home() {
       // double-tap on a language card must not leave two live
       // joiner peers — the first one's continuation stalls harmlessly
       // (a destroyed peer never opens) and the second owns the call.
-      teardown();
+      // Dec 5 round 4: NOT on an unavailable-id retry (attempt >
+      // 0) — the previous attempt was already torn down by the
+      // error handler, and a full teardown here would clear the
+      // saved session the restore card needs.
+      if (attempt === 0) {
+        teardown();
+        // Dec 5 round 4: the teardown zeroes the mode stamp — a
+        // rejoin is the SAME call coming back, so its stamp
+        // survives (see createCall).
+        if (pendingRejoinRef.current) {
+          modeStampRef.current = pendingRejoinRef.current.modeAt ?? 0;
+        }
+      } else {
+        tearingDownRef.current = false;
+      }
       unlockAudio(); // gesture-time unlock for iOS Safari
       tearingDownRef.current = false;
       // P0-3: teardown() above resets the join-retry display —
@@ -8501,6 +8725,13 @@ export default function Home() {
       const placeInitialCall = () => {
         if (initialDialPlaced) return;
         initialDialPlaced = true;
+        // Dec 5 round 4: registration succeeded — a rejoin in
+        // flight is past the failure point, so the
+        // interrupted-call card is done (the dial below is what
+        // brings the call back).
+        pendingRejoinRef.current = null;
+        setRestoreSession(null);
+        setRejoining(false);
         // A reconnect re-firing "open" mid-call must not place a second
         // media call — the recovery re-call (attemptRecall) owns that.
         // Only place the call when there is no live one yet.
@@ -8610,6 +8841,17 @@ export default function Home() {
             setTimeout(() => void joinCall(codeOverride, undefined, 1, 0, peerIdOverride), 2500);
             return;
           }
+          // Dec 5 round 4: a rejoin that could not register must
+          // not die on "Could not reach that room" — the room is
+          // live and this device was in it. The interrupted-call
+          // card comes back (failRejoin) for one tap to try
+          // again. A fresh join keeps the old dead end.
+          if (peerIdOverride) {
+            failRejoin(
+              "Couldn't rejoin that room — the call server still holds the old connection. Tap Rejoin to try again.",
+            );
+            return;
+          }
           setError("Could not reach that room — check the code and try again.");
           teardown();
           setScreen("home");
@@ -8637,6 +8879,11 @@ export default function Home() {
               /* ignore */
             }
             peerRef.current = null;
+            // Dec 5 round 4: the retry's teardown clears the saved
+            // session — re-save the pending rejoin so a reload
+            // mid-retry still offers the card.
+            const pending = pendingRejoinRef.current;
+            if (pending) saveSession(pending);
             if (joinRetryTimerRef.current) clearTimeout(joinRetryTimerRef.current);
             joinRetryTimerRef.current = setTimeout(() => {
               joinRetryTimerRef.current = null;
@@ -8645,6 +8892,15 @@ export default function Home() {
             }, backoff);
             return;
           }
+        }
+        // Dec 5 round 4: a rejoin whose host never came back is
+        // not a wrong code — the card comes back (failRejoin)
+        // instead of the dead-end "Nobody is waiting" error.
+        if (pendingRejoinRef.current) {
+          failRejoin(
+            "Couldn't get back into that room — the other side hasn't come back yet. Tap Rejoin to try again.",
+          );
+          return;
         }
         setError("Nobody is waiting in that room yet — check the code with the other person.");
         teardown();
@@ -8663,7 +8919,7 @@ export default function Home() {
         setScreen("home");
       }
     });
-  }, [getMic, handleIncomingCall, joinCode, prefetchLiveToken, teardown, unlockAudio, wireDataConn, wireMediaConn, syncParticipants, inviteHostLang]);
+  }, [getMic, handleIncomingCall, joinCode, prefetchLiveToken, teardown, unlockAudio, wireDataConn, wireMediaConn, syncParticipants, inviteHostLang, failRejoin]);
 
   const toggleMute = useCallback(() => {
     const stream = localStreamRef.current;
@@ -9124,6 +9380,10 @@ export default function Home() {
     const code = joinCode.trim().toLowerCase();
     const saved = readSession();
     if (saved && saved.role === "host" && saved.room === code) {
+      // Dec 5 round 4: this is a rejoin of my own live room, so
+      // a failed registration must bring the card back
+      // (failRejoin), not the "busy" dead end.
+      pendingRejoinRef.current = saved;
       await createCall(code);
       return;
     }
@@ -9133,6 +9393,8 @@ export default function Home() {
   const newCall = useCallback(() => {
     teardown();
     tearingDownRef.current = false;
+    pendingRejoinRef.current = null;
+    setRejoining(false);
     setRestoreSession(null);
     setScreen("home");
     setRoomCode("");
@@ -9153,7 +9415,12 @@ export default function Home() {
   const rejoinCall = useCallback(async () => {
     const saved = restoreSession ?? readSession();
     if (!saved) return;
-    setRestoreSession(null);
+    // Dec 5 round 4: the card stays up until the peer has
+    // registered (createCall/joinCall clear it on "open") — a
+    // failed rejoin must leave the card in place for another
+    // tap instead of stranding the user on home with a dead-end
+    // error.
+    pendingRejoinRef.current = saved;
     if (saved.role === "host") {
       await createCall(saved.room);
     } else {
@@ -9449,6 +9716,8 @@ export default function Home() {
                 className="btn btn-outline-secondary"
                 onClick={() => {
                   clearSession();
+                  pendingRejoinRef.current = null;
+                  setRejoining(false);
                   setRestoreSession(null);
                 }}
               >
@@ -9836,6 +10105,15 @@ export default function Home() {
           )}
           <div className="spinner-border text-success mb-2" role="status" aria-label="Waiting" />
           <p className="fw-semibold">Waiting for the other person…</p>
+          {/* Dec 5 round 4: a rejoin retrying its peer registration
+            (the old registration has not expired on the server
+            yet) says so — the wait is the server catching up,
+            not a dead room. */}
+          {rejoining && (
+            <p className="text-warning fw-semibold" data-testid="rejoining-note">
+              Rejoining your room — the call server still holds the old connection…
+            </p>
+          )}
           {reconnecting && (
             <p className="text-warning fw-semibold" data-testid="reconnecting-note">
               Connection wobbled — reconnecting…

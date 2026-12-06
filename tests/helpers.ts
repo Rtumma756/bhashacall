@@ -41,6 +41,10 @@ export type Hook = {
   restoreRoom: string | null;
   restoreRole: string | null;
   restoreSource: string | null;
+  // Dec 5 round 4: the mode's switch stamp, and whether a rejoin
+  // is retrying its peer registration.
+  modeStamp: number;
+  rejoining: boolean;
   translatorKinds: Record<string, string | null>;
   // Dec 3 translation fix: engine attempts in start order, and
   // the injectTurn test seam (FIFO pairing probe).

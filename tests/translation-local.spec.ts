@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { createRoom, dismissEarphone, hook, joinRoom, readRepoFile, twoPageCall, waitForHook } from "./helpers";
 
 /** Dec 3 translation fix — local-project tests (dev server).
@@ -1500,4 +1500,111 @@ test("1u. a new tab auto-rejoins as the SAME participant, never an extra guest (
   expect(hostStillUp.screen).toBe("calling");
   expect(hostStillUp.peerCount).toBe(2);
   await expect(host.getByText(/left the call/i)).toHaveCount(0);
+});
+
+test("1v. a host reload mid-call keeps the mode and restores in-call — the guest's call holds (Dec 5 round 4)", async ({ browser }) => {
+  test.setTimeout(180_000);
+  // Dec 5 UAT, commit b20fc7a: host set "Hear translation"
+  // in-call, reloaded, and reverted to "Original voice"; the
+  // joiner at join showed "Original voice" + "Syncing the
+  // room's mode…" and never adopted "Hear translation". Round
+  // 3's test 1s never reloaded the tab — it tore down into a
+  // new room. The same reload also dropped the host to the
+  // lobby while the guest got "didn't come back" within ~5–10 s.
+  // Root causes: the saved session carried no mode (and
+  // teardown zeroed the stamp), and the rejoin's single
+  // registration retry died on the lingering "unavailable-id"
+  // with the card already cleared.
+  const [host, joiner] = await twoPageCall(browser);
+  const code = (await hook(host)).roomCode;
+  // Host switches to Hear translation.
+  await host.getByTestId("voice-mode-translated").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "translated", 15_000);
+  await waitForHook(joiner, (h) => h.voiceMode === "translated", 15_000);
+  const stampBefore = (await hook(host)).modeStamp;
+  expect(stampBefore).toBeGreaterThan(0);
+
+  // The host tab reloads mid-call — the real path, not a teardown.
+  await host.reload();
+  // The reloaded host auto-rejoins (fresh session < 5 min) and
+  // must land back IN the call, not the lobby, with its mode
+  // intact — the stamp survives the rejoin's teardown — and the
+  // guest's call must hold the whole time.
+  const hostBack = await waitForHook(
+    host,
+    (h) => h.screen === "calling" && h.callState === "connected" && h.voiceMode === "translated",
+    60_000,
+  );
+  expect(hostBack.roomCode).toBe(code);
+  expect(hostBack.modeStamp).toBe(stampBefore);
+  // The joiner never left the call and never saw the end screen.
+  const joinerHeld = await hook(joiner);
+  expect(joinerHeld.screen).toBe("calling");
+  expect(joinerHeld.voiceMode).toBe("translated");
+  expect(joinerHeld.error ?? "").not.toContain("didn't come back");
+  // Roster stays 2 on both sides — the reloaded host is the same
+  // participant, not an extra guest.
+  await waitForHook(host, (h) => h.participants.length === 2, 30_000);
+  await waitForHook(joiner, (h) => h.participants.length === 2, 30_000);
+  expect((await hook(host)).peerCount).toBe(2);
+  expect((await hook(joiner)).peerCount).toBe(2);
+  // No restore card on the rejoined host, no "busy" error.
+  await expect(host.getByTestId("restore-call")).toHaveCount(0);
+  expect((await hook(host)).error ?? "").not.toContain("busy");
+});
+
+test("1w. the mode-button fill and the pressed state agree in the same frame — exactly one green button (Dec 5 round 4)", async ({ browser }) => {
+  test.setTimeout(120_000);
+  // Dec 5 UAT, commit b20fc7a: after a remote mode switch the
+  // green fill briefly showed the PREVIOUS mode while the pressed
+  // state, banner and description already showed the new one
+  // (settled within ~2 s; two buttons were never green at once).
+  // Root cause: Bootstrap's .btn animates background-color, so
+  // the fill lags the class change. Fix: no transition on the
+  // mode buttons — the computed fill flips in the same style
+  // recalc as the class change.
+  // The fill is a computed style, so this samples it directly
+  // (aria-pressed + backgroundColor of all four buttons in one
+  // evaluate, at the moment the switch lands and 250 ms later).
+  const readButtons = async (page: Page) =>
+    page.evaluate(() => {
+      const ids = ["voice-mode-call", "voice-mode-text", "voice-mode-translated", "voice-mode-moderated"];
+      return ids.map((id) => {
+        const el = document.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+        if (!el) return { id, pressed: null as string | null, bg: null as string | null };
+        return { id, pressed: el.getAttribute("aria-pressed"), bg: getComputedStyle(el).backgroundColor };
+      });
+    });
+  // Bootstrap .btn-success fill.
+  const GREEN = "rgb(25, 135, 84)";
+  const assertOneGreen = (rows: { id: string; pressed: string | null; bg: string | null }[], want: string) => {
+    const pressed = rows.filter((r) => r.pressed === "true");
+    const green = rows.filter((r) => r.bg === GREEN);
+    expect(pressed).toHaveLength(1);
+    expect(green).toHaveLength(1);
+    expect(pressed[0].id).toBe(want);
+    expect(green[0].id).toBe(want);
+  };
+  const [host, joiner] = await twoPageCall(browser);
+  // Baseline: Original voice is the pressed + green one.
+  assertOneGreen(await readButtons(host), "voice-mode-call");
+  assertOneGreen(await readButtons(joiner), "voice-mode-call");
+  // The data channel never opens in the VM, so the wire itself
+  // is untestable here (same as 1q/1t) — inject a host mode
+  // message and check the joiner's buttons in the same frame.
+  await joiner.evaluate(() => {
+    (
+      window as unknown as {
+        __BHASHACALL__?: { injectHostMode: (mode: string, at?: number) => void };
+      }
+    ).__BHASHACALL__?.injectHostMode("translated");
+  });
+  await waitForHook(joiner, (h) => h.voiceMode === "translated", 15_000);
+  // Sampled the instant the switch lands, then again 250 ms
+  // later: fill and pressed must agree in every sample.
+  assertOneGreen(await readButtons(joiner), "voice-mode-translated");
+  await joiner.waitForTimeout(250);
+  assertOneGreen(await readButtons(joiner), "voice-mode-translated");
+  await dismissEarphone(joiner);
 });

@@ -436,6 +436,44 @@ Last updated: Dec 3, 2026.
     lands, the recall/redial budgets bound the swap fight and
     the roster never grows. (Dec 5 UAT: same class as the Dec 5
     "3 people shown when only 2 joined".)
+36. **Mode persists across a host reload (Dec 5 round 4)** —
+    the mode + modeAt are saved to storage on every switch
+    while in a call and restored on load; the peer ids ride
+    along too (re-saved on membership change), so a rejoining
+    host can dial them back; a rejoining host carries its
+    persisted mode into the room via the admission roster (the
+    stamp survives the rejoin's own teardown, which otherwise
+    zeroes it), and the joiner adopts it at join. (Dec 5 UAT,
+    room TFBKE7: host set Hear translation in-call, reloaded,
+    and reverted to Original voice; the joiner showed Original
+    voice + "Syncing the room's mode…" and never adopted Hear
+    translation.)
+37. **A reload-restore rejoins in-call and the card never
+    strands the user (Dec 5 round 4)** — a rejoin's peer
+    registration retries on the backoff (~12 s) instead of one
+    2.5 s retry; "That room code is busy" never fires for a
+    rejoin of your own live room; the interrupted-call card
+    persists — re-saved across retries, restored on give-up
+    with the plain-words reason — for one tap to try again;
+    the rejoining host dials its saved peers back (the joiner
+    cannot re-dial: its media conn may not have closed yet —
+    ICE takes seconds to notice a dead remote — and the 10 s
+    leaving grace fires first), and media arriving cancels the
+    grace, so the call is back inside the grace; the guest
+    also re-dials on the 1.5 s redial loop while the grace is
+    armed, and the recall works mic-less (empty-stream
+    fallback). (Dec 5 UAT, room TFBKE7: the reloaded host
+    landed in the lobby while the guest got "didn't come back"
+    within ~5–10 s; one reload also showed "That room code is
+    busy" and the card vanished.)
+38. **The mode-button fill follows the pressed state in the
+    same frame (Dec 5 round 4)** — no transition on the mode
+    toggle buttons, so the computed fill flips in the same
+    style recalc as the class change: exactly one button is
+    pressed and exactly one is green at every sampled moment.
+    (Dec 5 UAT: after a remote mode switch the fill briefly
+    showed the previous mode while the pressed state, banner
+    and description already showed the new one.)
 
 ## Process rule (user, Dec 3)
 
