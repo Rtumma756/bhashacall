@@ -104,6 +104,20 @@ export const VOICE_OVER_MAX_WAIT_ABSOLUTE_MS = 10000;
 export const PAUSE_GATE_MS = 900;
 /** How often the pause check runs while a translation is queued. */
 export const PAUSE_CHECK_MS = 250;
+/** Duplicate voice-over window (Dec 6 dedup fix): a voice-over
+ * whose text matches the last played voice-over — or a turn the
+ * page just dropped as a duplicate final — within this long is a
+ * re-delivery, not a new turn. The mode-flip restart re-hears the
+ * tail of a sentence the old session already translated, so the
+ * same translation arrives twice and would speak twice. A genuine
+ * repeat after the window still plays. */
+export const VOICE_OVER_DUP_WINDOW_MS = 10_000;
+/** Normalise text for duplicate comparison — the same rule as the
+ * feed dedup (lib/transcript-turns.ts): case, spacing and
+ * surrounding whitespace must not hide the same translation. */
+function normVoiceOverText(s: string): string {
+  return s.trim().toLowerCase().replace(/\s+/g, " ");
+}
 /** RMS above this counts as the remote person speaking (pause gate).
  * Above the echo residue of the translation coming back through the
  * peer's mic, below normal close-mic speech. */
@@ -523,6 +537,16 @@ export interface CallLiveOptions {
    * per-call log (lib/call-diag.ts). Never throws into the engine.
    */
   onDiagEvent?: (kind: DiagEngineEventKind, detail?: string) => void;
+  /**
+   * Duplicate voice-over guard (Dec 6 dedup fix): the page says
+   * whether this text was just dropped as a duplicate final.
+   * The engine's own played record cannot see across a session
+   * restart — a fresh session reads empty, and a Text-only
+   * session never played anything — so the page, which owns the
+   * delivered-finals record across restarts, answers. Best-effort
+   * only; the engine never throws on it.
+   */
+  isDuplicateVoiceOver?: (text: string) => boolean;
 }
 
 export class CallLiveSession {
@@ -641,6 +665,11 @@ export class CallLiveSession {
   /** Texts of the turns actually spoken, most recent last (suite
    * + diagnostics — proves the queue plays in order). Capped. */
   private playedTexts: string[] = [];
+  /** Last voice-over played, normalised + when (Dec 6 dedup
+   * fix): a turn whose text matches this within
+   * VOICE_OVER_DUP_WINDOW_MS is a re-delivery — the model's late
+   * chunk after turnComplete, or a re-heard sentence. */
+  private lastPlayedVoiceOver: { norm: string; at: number } | null = null;
   /** Remote frames that arrived while the input gate was closed
    * for playback (voice-over speaking / draining) or while no
    * session was live (reconnecting). HELD, not dropped — the
@@ -1850,6 +1879,18 @@ export class CallLiveSession {
     // Belt and braces: the mode can flip while audio is buffered —
     // a turn that arrives after the switch stays text-only.
     if (!this.speakTranslation) return;
+    // Dec 6 dedup fix: the same translation arriving twice — the
+    // mode-flip restart re-hears a sentence the old session
+    // already translated, or a late chunk re-completes a turn
+    // already voiced. Its text is already on screen, so drop the
+    // audio rather than speaking it twice. Checked against this
+    // session's last played voice-over AND the page's
+    // dropped-duplicate record (the page sees across restarts).
+    const text = (this.translatedTranscript ?? "").trim();
+    if (text && this.isDuplicateVoiceOverText(text)) {
+      this.diagEvent("voiceover-dup", text.slice(0, 80));
+      return;
+    }
     if (this.isPaused()) {
       this.playedTurnCount++;
       this.notePlayedText(this.translatedTranscript);
@@ -1865,6 +1906,16 @@ export class CallLiveSession {
    * already on screen). The max-wait clock starts when the queue
    * goes from empty to non-empty. */
   private enqueueSpeech(chunks: string[], text: string) {
+    // Dec 6 dedup fix: the same turn queued twice (a late chunk
+    // re-completing a turn already queued, or a restart seeding a
+    // turn the new session then re-hears) speaks twice — drop the
+    // second copy; its text is already on screen and its voice is
+    // already queued.
+    const norm = normVoiceOverText(text);
+    if (norm && this.queuedSpeech.some((t) => normVoiceOverText(t.text) === norm)) {
+      this.diagEvent("voiceover-dup", text.slice(0, 80));
+      return;
+    }
     if (this.queuedSpeech.length === 0) this.queueSince = Date.now();
     this.queuedSpeech.push({ audio: chunks, text });
     while (this.queuedSpeech.length > this.queuedTurnsMax) {
@@ -1883,6 +1934,8 @@ export class CallLiveSession {
   private notePlayedText(text: string) {
     const t = (text ?? "").trim();
     if (!t) return;
+    const norm = normVoiceOverText(t);
+    if (norm) this.lastPlayedVoiceOver = { norm, at: Date.now() };
     this.playedTexts.push(t);
     while (this.playedTexts.length > 10) this.playedTexts.shift();
     try {
@@ -1890,6 +1943,25 @@ export class CallLiveSession {
     } catch {
       /* counter only — never break playback */
     }
+  }
+
+  /** True when this turn's text is a re-delivery of a voice-over
+   * already played (this session's last played voice-over) or of
+   * a final the page just dropped as a duplicate (across a
+   * restart — the mode-flip case, where this session's own
+   * record reads empty). The page predicate is best-effort and
+   * never throws into the engine. */
+  private isDuplicateVoiceOverText(text: string): boolean {
+    const norm = normVoiceOverText(text);
+    if (!norm) return false;
+    const last = this.lastPlayedVoiceOver;
+    if (last && last.norm === norm && Date.now() - last.at < VOICE_OVER_DUP_WINDOW_MS) return true;
+    try {
+      if (this.opts.isDuplicateVoiceOver?.(text)) return true;
+    } catch {
+      /* predicate is best-effort only */
+    }
+    return false;
   }
 
   /** Watch for a pause while translations are queued; speak them

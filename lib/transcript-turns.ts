@@ -58,21 +58,29 @@ export interface TranscriptTurnPatch {
 
 /** Normalise text for duplicate comparison: case, spacing and
  * surrounding whitespace must not hide the same translation
- * arriving twice. */
-function normText(s: string): string {
+ * arriving twice. Exported for the page's duplicate voice-over
+ * guard (Dec 6 dedup fix). */
+export function normText(s: string): string {
   return s.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
 /** Delivered finals, shared by every engine (the page passes its
  * map in): normalised translated text -> the heard text it was
- * delivered for, and when. A final arriving for DIFFERENT heard
- * text with the same translation is a late re-delivery of an
- * already-closed turn, not a new translation. */
-export type DeliveredFinals = Map<string, { heard: string; at: number }>;
+ * delivered for, which peer, and when. A final arriving for
+ * DIFFERENT heard text with the same translation is a late
+ * re-delivery of an already-closed turn, not a new translation. */
+export type DeliveredFinals = Map<string, { heard: string; peerId: string; at: number }>;
 /** A delivered final stops counting as a duplicate after this
  * long — the same sentence said again much later is a genuine
  * repeat, not a re-delivery. */
 export const DELIVERED_FINAL_TTL_MS = 120_000;
+/** A final whose text matches the previous final from the SAME
+ * peer within this long is a re-delivery, not a new turn (Dec 6
+ * dedup fix): the mode-flip restart re-hears the tail of a
+ * sentence the old session already translated, so the same
+ * translation finalises twice — shown twice and spoken twice.
+ * A genuine repeat after the window still goes through. */
+export const DUPLICATE_FINAL_WINDOW_MS = 10_000;
 
 export function applyTranscriptTurnPatch(
   turns: TranscriptTurn[],
@@ -173,6 +181,30 @@ export function applyTranscriptTurnPatch(
     if (patch.translatedFinal === true && delivered) {
       const norm = normText(patch.translated);
       const prior = norm ? delivered.get(norm) : undefined;
+      // Dec 6 dedup fix: the same translation finalised for the
+      // SAME peer within the window is a re-delivery — drop it
+      // outright (shown twice + spoken twice). The rule below
+      // only drops when the heard text DIFFERS, so a re-heard
+      // sentence with identical text slipped through.
+      if (prior && prior.peerId === peerId && now - prior.at < DUPLICATE_FINAL_WINDOW_MS) {
+        // Close the target when it IS the duplicate turn — its
+        // heard text is the re-heard sentence (equal to, or a
+        // tail of, the previous final's heard text). A dangling
+        // open turn would steal the NEXT translation via FIFO and
+        // mis-pair it onto the tail fragment. Otherwise the
+        // target is some other pending turn — leave it open for
+        // its own translation.
+        const targetHeard = normText(target.heard);
+        if (
+          targetHeard &&
+          (targetHeard === prior.heard ||
+            prior.heard.includes(targetHeard) ||
+            targetHeard.includes(prior.heard))
+        ) {
+          target.final = true;
+        }
+        return { turns: next, patched: target, dropped: true };
+      }
       if (prior && prior.heard !== normText(target.heard) && now - prior.at < DELIVERED_FINAL_TTL_MS) {
         return { turns: next, patched: target, dropped: true };
       }
@@ -186,7 +218,7 @@ export function applyTranscriptTurnPatch(
         for (const [k, v] of delivered) {
           if (now - v.at >= DELIVERED_FINAL_TTL_MS) delivered.delete(k);
         }
-        delivered.set(normText(patch.translated), { heard: normText(target.heard), at: now });
+        delivered.set(normText(patch.translated), { heard: normText(target.heard), peerId, at: now });
       }
     }
     patched = target;

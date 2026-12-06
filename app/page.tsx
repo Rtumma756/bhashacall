@@ -12,6 +12,8 @@ import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import DiagOverlay, { type DiagOverlayData } from "@/components/DiagOverlay";
 import {
   applyTranscriptTurnPatch,
+  DUPLICATE_FINAL_WINDOW_MS,
+  normText,
   type DeliveredFinals,
   type TranscriptTurn,
   type TranscriptTurnPatch,
@@ -1812,6 +1814,12 @@ export default function Home() {
   // translation is a re-delivery, not a new translation — the
   // turn store drops it instead of pairing it onto the next turn.
   const deliveredFinalsRef = useRef<DeliveredFinals>(new Map());
+  // Dec 6 dedup fix: the last translated-final DROPPED as a
+  // duplicate (normalised text + when). The Live engine asks about
+  // it before voicing a turn — its own played record cannot see
+  // across a session restart, and a Text-only session never played
+  // anything, so the page answers.
+  const droppedDuplicateRef = useRef<{ norm: string; at: number } | null>(null);
   // Turns already claimed by the lag rescue / catch-up (Dec 4):
   // the rescue fires from two places (the 1 s watchdog and the
   // session-end catch-up) and must never translate the same turn
@@ -3836,7 +3844,16 @@ export default function Home() {
       );
       transcriptTurnsRef.current = turns;
       setTranscriptTurns(turns);
-      if (dropped) return true;
+      if (dropped) {
+        // Dec 6 dedup fix: remember the dropped duplicate final
+        // so the Live engine can skip voicing it — the engine's
+        // own played record cannot see across a restart.
+        const droppedTranslated = patch.translated ?? "";
+        if (patch.translatedFinal === true && droppedTranslated.trim()) {
+          droppedDuplicateRef.current = { norm: normText(droppedTranslated), at: Date.now() };
+        }
+        return true;
+      }
       // Mirror only the field this patch touched — a heard chunk
       // arriving before any translated chunk must not blank the
       // last translation on the legacy caption.
@@ -4860,6 +4877,16 @@ export default function Home() {
       // WHICH peer's pipeline dropped something.
       onDiagEvent: (kind, detail) =>
         diagRef.current?.noteEngineEvent(kind, detail, shortPeerId(peerId)),
+      // Dec 6 dedup fix: the engine asks before voicing a turn
+      // whether its text was just dropped here as a duplicate
+      // final — the engine's own played record cannot see across
+      // a session restart. Best-effort; the engine never throws
+      // on it.
+      isDuplicateVoiceOver: (text) => {
+        const d = droppedDuplicateRef.current;
+        if (!d) return false;
+        return normText(text) === d.norm && Date.now() - d.at < DUPLICATE_FINAL_WINDOW_MS;
+      },
       callbacks: {
         onState: (s) => {
           // Moderated handover signal: a turn's voice-over just
