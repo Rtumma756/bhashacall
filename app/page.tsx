@@ -6775,7 +6775,7 @@ export default function Home() {
             : "Moderated";
     return {
       variant: "V1 · Gemini Live original",
-      commit: "b47c364",
+      commit: (process.env.NEXT_PUBLIC_DEPLOY_COMMIT || "b47c364").slice(0, 7),
       deployHost: typeof window !== "undefined" ? window.location.host : "n/a",
       room: roomCode,
       modeLabel,
