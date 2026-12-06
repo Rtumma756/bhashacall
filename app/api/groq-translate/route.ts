@@ -53,6 +53,18 @@ import { translateWithFallback } from "@/lib/translate-chain";
  */
 export const dynamic = "force-dynamic";
 
+/** Dec 6 UAT: after Gemini answers 429, its leg is skipped for
+ * this long — a throttled leg re-429s on every turn and burns
+ * the thin free quota (~5 RPM / 20 RPD) for nothing. Best-effort
+ * per-instance guard (module state survives across requests on
+ * one warm serverless instance); the chain still falls back to
+ * Groq + ERNIE in the meantime, and the leg rejoins when the
+ * window ends. Only a Gemini 429 cools the Gemini leg — a Groq
+ * or ERNIE 429 leaves it alone (the chain reports which leg was
+ * throttled). */
+const GEMINI_COOLDOWN_MS = 60_000;
+let geminiCoolUntilMs = 0;
+
 export async function POST(req: Request): Promise<NextResponse> {
   const apiKey = groqApiKey();
   // The ERNIE layer is dormant until this is set on the project
@@ -61,8 +73,11 @@ export async function POST(req: Request): Promise<NextResponse> {
   // The Gemini leg (Dec 6) reuses the Live session's key — the
   // same GEMINI_API_KEY the /api/live-token route already reads.
   // No new key, no user action. A leg with no key is skipped
-  // inside the chain, never called with an empty key.
-  const geminiKey = process.env.GEMINI_API_KEY ?? null;
+  // inside the chain, never called with an empty key. While the
+  // leg cools down from a 429 it is passed as null, so the chain
+  // skips it instead of re-429ing (see GEMINI_COOLDOWN_MS above).
+  const geminiKey =
+    Date.now() < geminiCoolUntilMs ? null : (process.env.GEMINI_API_KEY ?? null);
   // UAT only: TRANSLATE_FORCE_GEMINI=1 skips Groq + ERNIE so a
   // live turn proves via Gemini without waiting for the earlier
   // legs to fail. Off by default; never leave it on outside a
@@ -140,7 +155,12 @@ export async function POST(req: Request): Promise<NextResponse> {
     return groqUnreachable();
   }
   if (!result.ok) {
-    if (result.error === "rate_limited") return groqUpstreamError(429);
+    if (result.error === "rate_limited") {
+      if (result.rateLimitedLeg === "gemini") {
+        geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;
+      }
+      return groqUpstreamError(429);
+    }
     return groqUpstreamError(502);
   }
   return NextResponse.json({ translated: result.translated, via: result.via });

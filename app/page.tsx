@@ -49,6 +49,7 @@ import {
   MAX_PARTICIPANTS,
   asrLanguageCodes,
   textMatchesSupportedScripts,
+  hasSpeechText,
   type DataConnection,
   type ClarifyMessage,
   type FloorMessage,
@@ -666,6 +667,11 @@ export default function Home() {
    * stopped listening. Cleared when any translator starts
    * again, or by Retry. */
   const [chainDead, setChainDead] = useState<"service-unavailable" | "unsupported" | "exhausted" | null>(null);
+  // Dec 6 UAT: which step died — the banner names it
+  // ("Transcription stopped" vs "Translation stopped"). The
+  // Groq engine reports the step on failure; Web Speech is
+  // recognition, so its failure is always "transcribe".
+  const [chainDeadStep, setChainDeadStep] = useState<"transcribe" | "translate" | null>(null);
   const [translatedCaption, setTranslatedCaption] = useState("");
   const [heardCaption, setHeardCaption] = useState("");
   // Per-peer rolling transcript (Dec 1 group fix): one entry per
@@ -824,6 +830,16 @@ export default function Home() {
   // has produced no audio for a while — hear the other person raw
   // instead of sitting on "Listening…" in silence.
   const [rawFallback, setRawFallback] = useState(false);
+  // Dec 6 UAT: the other side's voice went quiet in Original voice
+  // and nothing on screen said why — say so plainly instead of
+  // leaving the user in unexplained silence. Fires in Call only /
+  // Text only when remote sound was heard before and has now been
+  // absent for 10 s (they stepped away, or their app went to the
+  // background and its mic capture suspended). Auto-clears when
+  // their sound returns.
+  const [remoteQuiet, setRemoteQuiet] = useState(false);
+  const remoteQuietRef = useRef(false);
+  const remoteQuietDismissedRef = useRef(false);
   // The media path never built (stream arrived but ICE never
   // connected and no audio flows): say so plainly instead of leaving
   // the user on "Connecting audio…" forever.
@@ -1840,6 +1856,10 @@ export default function Home() {
   // Dec 6: chainDead mirrored for the raw-audio fail-open (the
   // duck callback reads refs, not state).
   const chainDeadRef = useRef<"service-unavailable" | "unsupported" | "exhausted" | null>(null);
+  // Dec 6 UAT: the failed step, mirrored the same way — the
+  // Groq failure happens before Web Speech fails and sets the
+  // banner, so the step must survive across that gap.
+  const chainDeadStepRef = useRef<"transcribe" | "translate" | null>(null);
   // Round 5 mirrors (read inside event handlers, where React state
   // may lag a render behind the real ICE/socket state).
   const reconnectingRef = useRef(false);
@@ -1908,6 +1928,7 @@ export default function Home() {
   liveStateRef.current = liveState;
   liveFailedRef.current = liveFailed;
   chainDeadRef.current = chainDead;
+  chainDeadStepRef.current = chainDeadStep;
   mutedRef.current = muted;
   rawFallbackRef.current = rawFallback;
 
@@ -2136,6 +2157,10 @@ export default function Home() {
       // plain words instead of going silently dead. Null while
       // any engine is up.
       chainDead,
+      // Dec 6 UAT: which step died ("transcribe" | "translate")
+      // — the suite reads it to prove the banner names the step
+      // that actually failed.
+      chainDeadStep,
       // Dec 5: this browser profile's stable device id — the
       // suite reads it to prove two pages in one profile share
       // the id (and the host dedupes them into one roster entry).
@@ -2897,7 +2922,21 @@ export default function Home() {
       // it) + the same meter per peer (their speaking dot + the
       // "heard them" latch). The test hook groupFloorSpeech can
       // drive a peer's speaking state in the suite.
-      if (analyserRef.current) {
+      // Dec 6 UAT: __BHASHACALL_TEST__.remoteSoundOverride drives
+      // the primary remote-sound reading deterministically (true
+      // = sound arriving, false = silent) so the suite can prove
+      // the remote-quiet note — the VM's fake tone never stops,
+      // so the real meter can never go quiet here.
+      const remoteSoundOverride = (
+        window as unknown as { __BHASHACALL_TEST__?: { remoteSoundOverride?: boolean } }
+      ).__BHASHACALL_TEST__?.remoteSoundOverride;
+      if (typeof remoteSoundOverride === "boolean") {
+        if (remoteSoundOverride) {
+          lastSoundAtRef.current = now;
+          everHeardSoundRef.current = true;
+        }
+        setRemoteSound(remoteSoundOverride);
+      } else if (analyserRef.current) {
         const arr = new Float32Array(analyserRef.current.fftSize);
         analyserRef.current.getFloatTimeDomainData(arr);
         let sum = 0;
@@ -3058,8 +3097,11 @@ export default function Home() {
       }
       // Self-heal 2 — the WebKit 198545 kick: connected, RTP
       // flowing, raw audible in this mode, but no sound has EVER
-      // been heard. The element claims to be playing while silent;
-      // pause()+play() re-primes it. Bounded: ≥10 s apart, max 3.
+      // been heard — or sound was heard and has now been absent
+      // for 10 s (Dec 6 UAT: the voice stopped mid-call in
+      // Original voice after the peer went quiet). The element
+      // claims to be playing while silent; pause()+play()
+      // re-primes it. Bounded: ≥10 s apart, max 3.
       // (Test hook: audioKickMs shortens the first-kick delay;
       // production default is 5 s.)
       const kickMs =
@@ -3070,7 +3112,8 @@ export default function Home() {
         el.srcObject &&
         !el.paused &&
         (voiceModeRef.current === "call" || voiceModeRef.current === "text") &&
-        !everHeardSoundRef.current &&
+        (!everHeardSoundRef.current ||
+          (lastSoundAtRef.current > 0 && Date.now() - lastSoundAtRef.current > 10000)) &&
         connectedAtRef.current > 0 &&
         Date.now() - connectedAtRef.current > kickMs &&
         Date.now() - lastAudioKickAtRef.current > 10000 &&
@@ -3142,7 +3185,27 @@ export default function Home() {
           // it — the speakerphone AEC gray zone (echo). Take turns
           // is built for exactly this: one person speaks at a
           // time, so echo cannot build. Suggest it once per call.
-          if (voiceModeRef.current !== "moderated" && !echoSuggestShownRef.current) {
+          // Dec 6 UAT: the suggest fires ONLY in the gray zone
+          // (level present RIGHT NOW — raw RMS in (0.003, 0.01],
+          // below audibility). Pure silence (RMS ≈ 0) is a
+          // listener, not a broken mic — suggesting Take turns
+          // to someone quietly listening was a false positive
+          // (the Dec 6 call showed it while the user was simply
+          // listening). The mic re-acquire above still runs on
+          // silence (bounded, inaudible); only the suggestion is
+          // gated. The gate reads the raw level, not the
+          // peak-held mic state: the speaking dot holds "live"
+          // for 3 s after the last sound, and in that window a
+          // silent mic would read "live" with RMS ≈ 0 — the
+          // exact false positive the suite caught (test 1ai
+          // flaked on it: the 2 s silence window fired inside
+          // the 3 s peak-hold).
+          const grayZone = localRms > 0.003 && localRms <= 0.01;
+          if (
+            grayZone &&
+            voiceModeRef.current !== "moderated" &&
+            !echoSuggestShownRef.current
+          ) {
             echoSuggestShownRef.current = true;
             setEchoSuggest(true);
           }
@@ -3240,6 +3303,36 @@ export default function Home() {
             `${Math.round(since / 1000)}s without translation audio`,
             shortPeerId(primaryPeerIdRef.current ?? ""),
           );
+        }
+      }
+      // Dec 6 UAT — remote gone quiet (Call only / Text only):
+      // sound was heard before, but the remote stream has produced
+      // nothing audible for 10 s. The peer likely stepped away or
+      // backgrounded their app (their mic capture suspends in the
+      // in-app webview) — say so instead of unexplained silence.
+      // Not shown while the RTP-stall note (audioStuck) covers it.
+      // Clears the moment their sound returns; a dismiss lasts
+      // until then.
+      {
+        const quietMs =
+          (window as unknown as { __BHASHACALL_TEST__?: { remoteQuietMs?: number } })
+            .__BHASHACALL_TEST__?.remoteQuietMs ?? 10000;
+        const heardBefore = everHeardSoundRef.current && lastSoundAtRef.current > 0;
+        const quietNow =
+          callStateRef.current === "connected" &&
+          (voiceModeRef.current === "call" || voiceModeRef.current === "text") &&
+          heardBefore &&
+          !rtpStalledRef.current &&
+          Date.now() - lastSoundAtRef.current > quietMs;
+        if (!quietNow) {
+          remoteQuietDismissedRef.current = false;
+          if (remoteQuietRef.current) {
+            remoteQuietRef.current = false;
+            setRemoteQuiet(false);
+          }
+        } else if (!remoteQuietRef.current && !remoteQuietDismissedRef.current) {
+          remoteQuietRef.current = true;
+          setRemoteQuiet(true);
         }
       }
     }, 1000);
@@ -4398,6 +4491,11 @@ export default function Home() {
           });
         }
       } else {
+        // Dec 6 UAT: a heard text of "." / "00" is no speech, not
+        // a turn — drop it before the diag counts it or the
+        // transcript shows it (the engine guards too; this is
+        // the second net for peer-sent Web Speech text).
+        if (msg.text.trim() && !hasSpeechText(msg.text)) return;
         diagRef.current?.noteHeard(msg.text, true, shortPeerId(fromId));
         updateTranscriptTurn(fromId, fromLang, { heard: msg.text, heardFinal: true });
       }
@@ -4472,12 +4570,17 @@ export default function Home() {
           setChainDead(
             kind === "service-unavailable" ? "service-unavailable" : kind === "unsupported" ? "unsupported" : "exhausted",
           );
+          // Dec 6 UAT: name the step that died — the Groq step
+          // recorded earlier, or "transcribe" (Web Speech is
+          // recognition, so its own failure is always that step).
+          setChainDeadStep(chainDeadStepRef.current ?? "transcribe");
         },
         onStateChange: (state) => {
           /* the session is speaker-side — no peer pill to move.
            * But a session that is LISTENING is a live engine
            * again: clear the dead-chain banner (Dec 5). */
           if (state === "listening") setChainDead(null);
+          if (state === "listening") setChainDeadStep(null);
         },
         onDiagEvent: (kind, detail) => {
           diagRef.current?.noteEngineEvent(kind, detail);
@@ -4538,6 +4641,12 @@ export default function Home() {
         callbacks: {
           onHeardText: (text, isFinal) => {
             if (text.trim() && from && !textMatchesSupportedScripts(text)) return;
+            // Dec 6 UAT: "." / "00" is no speech, not a turn —
+            // drop it before the diag counts it or the transcript
+            // shows it (the engine guards too; this is the
+            // second net). The script guard above passes
+            // letter-less text by design, so this check is separate.
+            if (text.trim() && !hasSpeechText(text)) return;
             diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId));
             if (text.trim() && isFinal === true) {
               setHeardAny(true);
@@ -4557,10 +4666,14 @@ export default function Home() {
             diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
             updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
           },
-          onFailure: () => {
+          onFailure: (kind, step) => {
             rec.groq = null;
             if (rec.translatorKind === "groq") rec.translatorKind = null;
             rec.liveState = "ended";
+            // Dec 6 UAT: remember which step died — the
+            // dead-chain banner names it when Web Speech fails
+            // next and sets the banner.
+            if (step) chainDeadStepRef.current = step;
             aggregateLiveStateRef.current();
             advanceFallbackFor(peerId);
           },
@@ -4571,6 +4684,7 @@ export default function Home() {
             // that is LISTENING is a live engine again — clear
             // the dead-chain banner (Dec 5).
             if (state === "listening") setChainDead(null);
+            if (state === "listening") setChainDeadStep(null);
             rec.liveState = state === "listening" ? "listening" : state === "connecting" ? "connecting" : "ended";
             aggregateLiveStateRef.current();
           },
@@ -4760,6 +4874,7 @@ export default function Home() {
             // Dec 5: a Live session that is LISTENING is a live
             // engine again — clear the dead-chain banner.
             setChainDead(null);
+            setChainDeadStep(null);
             if (!rec.liveStartedLogged) {
               rec.liveStartedLogged = true;
               diagRef.current?.noteSessionStart(shortPeerId(peerId), from, to);
@@ -4807,6 +4922,11 @@ export default function Home() {
           // supported script). The previous caption stays until
           // real words land.
           if (text.trim() && fromLang && !textMatchesSupportedScripts(text)) return;
+          // Dec 6 UAT: "." / "00" is no speech, not a turn —
+          // drop it before the diag counts it or the transcript
+          // shows it. The script guard above passes letter-less
+          // text by design, so this check is separate.
+          if (text.trim() && !hasSpeechText(text)) return;
           // Silent diagnostics: final heard turns only (interim
           // updates are cumulative repeats of the same turn) —
           // attributed to this peer, so a group call's log can
@@ -5054,6 +5174,7 @@ export default function Home() {
     // spoken modes) from a clean slate.
     endWebSpeech();
     setChainDead(null);
+    setChainDeadStep(null);
     setLiveFailed(null);
     setLiveState("connecting");
     setTranslationQueued(false);
@@ -11174,14 +11295,26 @@ export default function Home() {
             Live card above only shows when liveFailed is set —
             in Text only Live never runs, so no card showed at
             all. Retry restarts the whole chain (Groq first in
-            Text only, Live first in the spoken modes). */}
+            Text only, Live first in the spoken modes).
+            Dec 6 UAT: the banner names the step that died —
+            "Transcription stopped" when transcribe failed (the
+            translate chain never ran), "Translation stopped"
+            when the translate chain failed. The transcribe
+            variants name Groq + Gemini only — ERNIE is a
+            translate leg and never runs on a transcribe failure. */}
           {chainDead && voiceMode !== "call" && (
             <div className="alert alert-danger" role="alert" data-testid="chain-dead-note">
-              {chainDead === "service-unavailable"
-                ? "Translation stopped — this browser's speech service isn't available right now, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
-                : chainDead === "unsupported"
-                  ? "Translation stopped — this browser has no speech recognition, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
-                  : "Translation stopped — Groq, ERNIE and Gemini all failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."}{" "}
+              {chainDeadStep === "transcribe"
+                ? chainDead === "service-unavailable"
+                  ? "Transcription stopped — this browser's speech service isn't available right now, and Groq and Gemini both failed too. You're hearing their original voice now. The call itself still works."
+                  : chainDead === "unsupported"
+                    ? "Transcription stopped — this browser has no speech recognition, and Groq and Gemini both failed too. You're hearing their original voice now. The call itself still works."
+                    : "Transcription stopped — Groq and Gemini both failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."
+                : chainDead === "service-unavailable"
+                  ? "Translation stopped — this browser's speech service isn't available right now, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
+                  : chainDead === "unsupported"
+                    ? "Translation stopped — this browser has no speech recognition, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
+                    : "Translation stopped — Groq, ERNIE and Gemini all failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."}{" "}
               <button
                 type="button"
                 data-testid="retry-translation-chain"
@@ -11216,6 +11349,33 @@ export default function Home() {
           {audioStuck && !reconnecting && (
             <div className="alert alert-danger" role="alert" data-testid="audio-failed-note">
               The audio couldn&apos;t connect — {audioBlockedAdvice(!icePair?.hasRelay)}
+            </div>
+          )}
+
+          {/* Dec 6 UAT: their voice has gone quiet in Original
+            voice / Text only — they may have stepped away or
+            their app went to the background. The call is still
+            connected; the note clears when their sound returns. */}
+          {remoteQuiet && (voiceMode === "call" || voiceMode === "text") && (
+            <div
+              className="alert alert-info d-flex justify-content-between align-items-center"
+              role="status"
+              data-testid="remote-quiet-note"
+            >
+              <span>
+                Their voice has gone quiet — they may have stepped away or their app went to the
+                background. The call is still connected.
+              </span>
+              <button
+                type="button"
+                className="btn-close"
+                aria-label="Dismiss"
+                onClick={() => {
+                  remoteQuietDismissedRef.current = true;
+                  remoteQuietRef.current = false;
+                  setRemoteQuiet(false);
+                }}
+              />
             </div>
           )}
 

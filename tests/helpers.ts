@@ -9,6 +9,7 @@ export type Hook = {
   // Dec 5: every input engine is dead (chain-exhausted) — null
   // while any engine is up.
   chainDead: "service-unavailable" | "unsupported" | "exhausted" | null;
+  chainDeadStep: "transcribe" | "translate" | null;
   // Dec 5: this browser profile's stable device id.
   deviceId: string;
   voiceMode: string;

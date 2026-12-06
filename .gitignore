@@ -14,3 +14,6 @@ tsconfig.tsbuildinfo
 # Playwright regression suite output
 test-results/
 tests/report/
+
+# Unit-test compile output (repo-local so peerjs resolves)
+.unit-tmp/

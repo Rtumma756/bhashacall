@@ -123,6 +123,23 @@ export function textMatchesSupportedScripts(text: string): boolean {
   });
 }
 
+/**
+ * Does this transcription hold any real speech? Whisper returns
+ * " ." and Gemini "00" for silence / a tone / noise — a turn
+ * with no letters is no speech, not a sentence (a spoken number
+ * transcribes as words, so requiring a letter is safe). The
+ * engines, the heard paths and the transcript funnel all use
+ * this, so a no-speech turn is never recorded, translated, shown
+ * or counted as missed (Dec 6 UAT, room 6yec32: the transcript
+ * filled with "English: ." while all three legs failed).
+ * Note textMatchesSupportedScripts deliberately returns true for
+ * letter-less text (its job is script filtering, not speech
+ * detection) — that is how "." got through it.
+ */
+export function hasSpeechText(text: string): boolean {
+  return /\p{L}/u.test(text);
+}
+
 const CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"; // no 0/o/1/l
 const RAND_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 

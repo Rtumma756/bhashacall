@@ -28,6 +28,7 @@
  * in node; app/page.tsx `updateTranscriptTurn` delegates to it.
  */
 import type { Lang } from "./peer";
+import { hasSpeechText } from "./peer";
 
 export interface TranscriptTurn {
   id: string;
@@ -77,12 +78,34 @@ export function applyTranscriptTurnPatch(
   turns: TranscriptTurn[],
   peerId: string,
   fromLang: Lang | null,
-  patch: TranscriptTurnPatch,
+  origPatch: TranscriptTurnPatch,
   makeId: () => string,
   delivered?: DeliveredFinals,
   nowMs?: number,
 ): { turns: TranscriptTurn[]; patched: TranscriptTurn; dropped?: boolean } {
   const next = turns.map((t) => ({ ...t }));
+  // Dec 6 UAT (room 6yec32): a heard patch of "." / "00" — what
+  // Whisper and Gemini return for silence — is NO SPEECH, not a
+  // turn. Drop it outright: no turn is created, no caption
+  // mirrors it. (Callers guard before noteHeard too, so the diag
+  // never counts it as heard or missed.) An empty heard ("")
+  // still applies — it clears a caption. A translated patch
+  // riding along keeps its half; only the heard half is dropped.
+  let patch = origPatch;
+  if (patch.heard !== undefined && patch.heard.trim() !== "" && !hasSpeechText(patch.heard)) {
+    if (patch.translated === undefined) {
+      const last = next[next.length - 1];
+      if (!last) {
+        return {
+          turns: next,
+          patched: { id: "none", peerId, fromLang, heard: "", translated: "", final: false, at: Date.now() },
+          dropped: true,
+        };
+      }
+      return { turns: next, patched: last, dropped: true };
+    }
+    patch = { ...patch, heard: undefined };
+  }
   const openIndices = (): number[] => {
     const idx: number[] = [];
     for (let i = 0; i < next.length; i++) {

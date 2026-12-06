@@ -11,6 +11,7 @@
 import { test, expect } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { hasSpeechText } from "../lib/peer";
 import { createRoom, joinRoom, hook, waitForHook, readRepoFile, digitGroups } from "./helpers";
 
 const BASE = "https://bhashacall-one.vercel.app";
@@ -449,5 +450,37 @@ test("11. Gemini transcribe leg answers live — the Dec 6 fallback (real key + 
   expect(res.ok).toBe(true);
   const data = (await res.json()) as { text?: unknown };
   expect(typeof data.text).toBe("string");
+});
+
+test("12. a no-speech turn answers with no letters — the app must never record it as a turn (Dec 6 UAT)", async () => {
+  // Dec 6 UAT, room 6yec32: this 1 s tone is silence to the
+  // transcribers — Groq answers " ." and Gemini "00" — and the
+  // app recorded each as a turn ("English: ."). The routes are
+  // unchanged (they report what the model said); the fix is the
+  // app's hasSpeechText guard. This test pins the upstream
+  // behaviour the guard depends on: the tone's text holds no
+  // letters, so the guard drops it. If a provider ever returns
+  // real words for this tone, the guard's premise is wrong and
+  // this test goes red on purpose. A 429 is inconclusive, never
+  // red (the free tier throttles); a 503 means the key is missing
+  // and fails.
+  const { readFile } = await import("node:fs/promises");
+  const audio = await readFile(join(process.cwd(), "tests/fixtures/probe-tone.wav"));
+  for (const route of ["groq-transcribe", "gemini-transcribe"]) {
+    const form = new FormData();
+    form.append("file", new Blob([audio], { type: "audio/wav" }), "probe-tone.wav");
+    form.append("language", "auto");
+    const res = await fetch(`${BASE}/api/${route}`, { method: "POST", body: form });
+    if (!res.ok && res.status === 429) {
+      test.skip(true, `${route} throttled (429) — inconclusive, not a failure`);
+    }
+    expect(res.ok).toBe(true);
+    const data = (await res.json()) as { text?: unknown };
+    expect(typeof data.text).toBe("string");
+    expect(
+      hasSpeechText(data.text as string),
+      `${route} answered ${JSON.stringify(data.text)} — expected no letters`,
+    ).toBe(false);
+  }
 });
 

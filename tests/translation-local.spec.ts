@@ -627,13 +627,16 @@ test("1j. dead chain says so in plain words, with Retry (Dec 5)", async ({ brows
   // cause and a Retry — never a silent dead mode, and never the
   // misleading "Starting translation…" while nothing listens.
   // (With the constructors removed, Web Speech fails at once with
-  // "unsupported" — the card's no-recognition wording.)
+  // "unsupported" — the card's no-recognition wording.) Dec 6
+  // UAT: the stubs fail TRANSCRIBE, so the card names that step
+  // ("Transcription stopped") — translate never ran.
   const card = host.getByTestId("chain-dead-note");
   await expect(card).toBeVisible({ timeout: 30_000 });
-  await expect(card).toContainText("Translation stopped");
+  await expect(card).toContainText("Transcription stopped");
   await expect(card).toContainText("no speech recognition");
   const dead = await waitForHook(host, (h) => h.chainDead !== null, 30_000);
   expect(dead.chainDead).toBe("unsupported");
+  expect(dead.chainDeadStep).toBe("transcribe");
   await expect(host.getByTestId("live-pill")).toHaveText("Translation off — tap Retry", {
     timeout: 15_000,
   });
@@ -1983,16 +1986,28 @@ test("1ac. Groq transcribe 502s → Gemini transcribe rescues the turn (Dec 6 Ge
   );
 
   // Text only: the Groq engine transcribes the joiner's audio.
+  // Dismiss the earphone nudge first — it covers the mode pill
+  // while it is up (see 1ag: the click waits behind the modal
+  // until the 60 s test timeout).
+  await dismissEarphone(host);
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.voiceMode === "text", 15_000);
 
   // The turn flushes (~3 s), transcribes via the Gemini stub,
   // translates via the stub — the heard caption appears and the
-  // session stays alive (no 3x failure, no chain-dead).
+  // session stays alive (no 3x failure, no chain-dead). The wait
+  // covers heard AND translated: the turn is recorded the moment
+  // the transcription lands, and the translate chain fills
+  // `translated` a beat later — asserting on the first half
+  // alone races it (the suite caught this: the turn read
+  // translated "" before the stub answered).
   const state = await waitForHook(
     host,
-    (h) => h.transcriptTurns.some((t) => (t.heard ?? "").includes("నమస్కారం")),
+    (h) =>
+      h.transcriptTurns.some(
+        (t) => (t.heard ?? "").includes("నమస్కారం") && t.translated === "Hello, how are you?",
+      ),
     30_000,
   );
   expect(state.chainDead).toBeNull();
@@ -2148,4 +2163,236 @@ test("1af. a host reload mid-call keeps the guest's language — the roster stil
   await waitForHook(host, (h) => h.screen === "calling" && h.callState === "connected", 30_000);
   const joinerHeld = await hook(joiner);
   expect(joinerHeld.screen).toBe("calling");
+});
+
+test("1ag. a no-speech transcription ('.' / '00') records NO turn and never calls translate (Dec 6 UAT)", async ({
+  browser,
+}) => {
+  // Dec 6 UAT, room 6yec32: Whisper returned " ." and Gemini "00"
+  // for silence, and each became a transcript turn ("English: .")
+  // that then ran the translate chain and counted as missed.
+  // A turn with no letters is no speech: never recorded, never
+  // translated, never counted.
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+
+  // Fast turns: the fake mic is a continuous tone (no silence),
+  // so the turn flushes on the max-turn cap — shrink it.
+  await host.evaluate(() => {
+    (window as unknown as { __BHASHACALL_TEST__?: unknown }).__BHASHACALL_TEST__ = {
+      groqMaxTurnMs: 3000,
+      groqMinTurnMs: 500,
+      groqSilenceMs: 500,
+    };
+  });
+
+  // Both transcribers answer 200 with no-speech text (tonight's
+  // exact answers: Groq " .", Gemini "00").
+  await host.route("**/api/groq-transcribe", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ text: " ." }),
+    }),
+  );
+  await host.route("**/api/gemini-transcribe", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ text: "00" }),
+    }),
+  );
+  let translateCalls = 0;
+  await host.route("**/api/groq-translate", (route) => {
+    translateCalls++;
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ translated: ".", via: "groq" }),
+    });
+  });
+
+  // The earphone nudge opens once per call on its own timer and
+  // covers the mode pill while it is up — dismiss it BEFORE the
+  // mode click, or the click waits behind the modal until the
+  // 60 s test timeout (the suite caught this: 1ag first ran with
+  // the dialog already open and never got past the click). The
+  // post-click dismiss stays: the nudge can also fire on the
+  // mode switch itself.
+  await dismissEarphone(host);
+  await host.getByTestId("voice-mode-text").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "text", 15_000);
+
+  // Let several turns flush (~3 s each) — none may become a turn,
+  // none may call translate, and the session stays alive.
+  await host.waitForTimeout(10_000);
+  const state = await hook(host);
+  expect(state.transcriptTurns.length).toBe(0);
+  expect(translateCalls).toBe(0);
+  expect(state.chainDead).toBeNull();
+});
+
+test("1ah. a hung Groq transcribe is abandoned at the timeout and the Gemini leg rescues the turn (Dec 6 UAT)", async ({
+  browser,
+}) => {
+  // Dec 6 UAT: transcribe had NO timeout — a hung Whisper fetch
+  // blocked the turn chain behind it. Each leg now gets a hard
+  // timeout (8 s production); the suite shortens it so the rescue
+  // proves in seconds, not minutes.
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+
+  await host.evaluate(() => {
+    (window as unknown as { __BHASHACALL_TEST__?: unknown }).__BHASHACALL_TEST__ = {
+      groqMaxTurnMs: 3000,
+      groqMinTurnMs: 500,
+      groqSilenceMs: 500,
+      groqTranscribeTimeoutMs: 800,
+      geminiBackoffMs: 100,
+    };
+  });
+
+  // Groq transcribe hangs forever (the route never answers — the
+  // GET key-check still answers, or start() would never proceed);
+  // Gemini answers at once with real text; translate answers.
+  await host.route("**/api/groq-transcribe", (route) => {
+    if (route.request().method() === "GET") {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true }),
+      });
+    }
+    return new Promise(() => {});
+  });
+  await host.route("**/api/gemini-transcribe", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ text: "నమస్కారం" }),
+    }),
+  );
+  await host.route("**/api/groq-translate", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ translated: "Hello", via: "gemini" }),
+    }),
+  );
+
+  // Dismiss the earphone nudge first — it covers the mode pill
+  // while it is up (see 1ag: the click waits behind the modal
+  // until the 60 s test timeout).
+  await dismissEarphone(host);
+  await host.getByTestId("voice-mode-text").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "text", 15_000);
+
+  // The turn flushes (~3 s), Groq hangs, the 800 ms timeout
+  // abandons it, Gemini serves the turn — and the turn completes
+  // well inside the 30 s budget (a hung leg must not stall it).
+  // The wait covers heard AND translated: the turn is recorded
+  // the moment the transcription lands, and the translate chain
+  // fills `translated` a beat later — asserting on the first
+  // half alone races it (the suite caught this: first attempt
+  // read translated "" before the stub answered).
+  const t0 = Date.now();
+  const state = await waitForHook(
+    host,
+    (h) =>
+      h.transcriptTurns.some(
+        (t) => (t.heard ?? "").includes("నమస్కారం") && t.translated === "Hello",
+      ),
+    30_000,
+  );
+  expect(Date.now() - t0).toBeLessThan(20_000);
+  expect(state.chainDead).toBeNull();
+  const turn = state.transcriptTurns.find((t) => (t.heard ?? "").includes("నమస్కారం"));
+  expect(turn?.translated).toBe("Hello");
+});
+
+test("1ai. the 'mic sounds very quiet' suggestion fires only in the AEC gray zone, never for a listener (Dec 6 UAT)", async ({
+  browser,
+}) => {
+  // Dec 6 UAT: the banner showed while the user was simply
+  // listening — pure silence (mic "silent", RMS ≈ 0) is a
+  // listener, not a broken mic. The suggest must fire only when
+  // the mic reads live but below audibility (RMS in (0.003, 0.01]
+  // — the speakerphone AEC gray zone).
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+
+  // Shorten the 10 s silence window; drop the peer-heard gate
+  // (the VM never hears the peer — no RTP flows here).
+  await host.evaluate(() => {
+    (window as unknown as { __BHASHACALL_TEST__?: unknown }).__BHASHACALL_TEST__ = {
+      micSilentMs: 2000,
+      forceMicWatchdog: true,
+      localRmsOverride: 0,
+    };
+  });
+
+  // Phase 1 — pure silence: the user is listening. No suggest,
+  // even after the silence window fires (the mic re-acquire still
+  // runs — it is bounded and inaudible — but no banner).
+  await host.waitForTimeout(6000);
+  await expect(host.getByTestId("echo-suggest-note")).toBeHidden();
+
+  // Phase 2 — gray zone: level present but below audibility.
+  await host.evaluate(() => {
+    const h = (window as unknown as { __BHASHACALL_TEST__?: { localRmsOverride?: number } })
+      .__BHASHACALL_TEST__;
+    if (h) h.localRmsOverride = 0.005;
+  });
+  await expect(host.getByTestId("echo-suggest-note")).toBeVisible({ timeout: 30_000 });
+  await expect(host.getByTestId("echo-suggest-note")).toContainText("Your mic sounds very quiet");
+});
+
+test("1aj. the remote-quiet note appears when their voice stops after being heard (Dec 6 UAT)", async ({
+  browser,
+}) => {
+  // Dec 6 UAT: the voice stopped in Original voice and nothing on
+  // screen said why. When remote sound was heard before and has
+  // now been absent for 10 s, the call says so plainly.
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+
+  // Drive the remote-sound reading: heard first, then silent.
+  // (The VM's fake tone never stops, so the real meter can never
+  // go quiet here.)
+  await host.evaluate(() => {
+    (window as unknown as { __BHASHACALL_TEST__?: unknown }).__BHASHACALL_TEST__ = {
+      remoteSoundOverride: true,
+      remoteQuietMs: 2000,
+    };
+  });
+  await host.waitForTimeout(2000);
+  await host.evaluate(() => {
+    const h = (window as unknown as { __BHASHACALL_TEST__?: { remoteSoundOverride?: boolean } })
+      .__BHASHACALL_TEST__;
+    if (h) h.remoteSoundOverride = false;
+  });
+  await expect(host.getByTestId("remote-quiet-note")).toBeVisible({ timeout: 15_000 });
+  await expect(host.getByTestId("remote-quiet-note")).toContainText("Their voice has gone quiet");
 });

@@ -104,7 +104,15 @@ export type TranslateVia = "groq" | "ernie" | "gemini";
 
 export type TranslateResult =
   | { ok: true; translated: string; via: TranslateVia }
-  | { ok: false; error: "rate_limited" | "unavailable"; status: number };
+  | {
+      ok: false;
+      error: "rate_limited" | "unavailable";
+      status: number;
+      /** Dec 6 UAT: which leg was throttled (if any) — the route
+       * cools that leg down instead of re-hitting it on every
+       * turn. Absent when nothing was rate-limited. */
+      rateLimitedLeg?: TranslateVia;
+    };
 
 export interface TranslateChainOpts {
   /** The meaning-first, output-only system prompt (built by the route). */
@@ -249,25 +257,30 @@ export async function translateWithFallback(opts: TranslateChainOpts): Promise<T
   const fetchFn = opts.fetchFn ?? fetch;
   const timeoutMs = opts.legTimeoutMs ?? LEG_TIMEOUT_MS;
   let sawRateLimit = false;
+  let rateLimitedLeg: TranslateVia | undefined;
   if (!opts.forceGemini && opts.groqKey) {
     const groq = await tryGroq(opts.systemPrompt, opts.userText, opts.groqKey, fetchFn, timeoutMs);
     if (groq.ok) return { ok: true, translated: groq.translated, via: "groq" };
     sawRateLimit = groq.rateLimited;
+    if (groq.rateLimited) rateLimitedLeg = "groq";
   }
   if (!opts.forceGemini && opts.openRouterKey) {
     const ernie = await tryErnie(opts.systemPrompt, opts.userText, opts.openRouterKey, fetchFn, timeoutMs);
     if (ernie.ok) return { ok: true, translated: ernie.translated, via: "ernie" };
     sawRateLimit = sawRateLimit || ernie.rateLimited;
+    if (ernie.rateLimited) rateLimitedLeg = "ernie";
   }
   if (opts.geminiKey) {
     const gemini = await tryGemini(opts.systemPrompt, opts.userText, opts.geminiKey, fetchFn, timeoutMs);
     if (gemini.ok) return { ok: true, translated: gemini.translated, via: "gemini" };
     sawRateLimit = sawRateLimit || gemini.rateLimited;
+    if (gemini.rateLimited) rateLimitedLeg = "gemini";
   }
   return {
     ok: false,
     error: sawRateLimit ? "rate_limited" : "unavailable",
     status: sawRateLimit ? 429 : 502,
+    ...(rateLimitedLeg ? { rateLimitedLeg } : {}),
   };
 }
 

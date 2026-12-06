@@ -102,6 +102,8 @@ function okJson(translated, extra = {}) {
 
 // 3. Groq 429 + ERNIE 429 — rate_limited, so the client advances
 //    to Web Speech instead of spinning on a throttled chain.
+//    rateLimitedLeg names the LAST throttled leg (Dec 6 UAT — the
+//    route cools that leg down).
 {
   const { fn, calls } = stubFetch([
     { status: 429, json: {} },
@@ -111,7 +113,7 @@ function okJson(translated, extra = {}) {
     systemPrompt: SYSTEM, userText: TEXT,
     groqKey: "groq-test-key", openRouterKey: "or-test-key", fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429 });
+  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429, rateLimitedLeg: "ernie" });
   assert.equal(calls.length, 2);
 }
 
@@ -136,7 +138,7 @@ function okJson(translated, extra = {}) {
     systemPrompt: SYSTEM, userText: TEXT,
     groqKey: "groq-test-key", openRouterKey: null, fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429 });
+  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429, rateLimitedLeg: "groq" });
   assert.equal(calls.length, 1);
 }
 
@@ -171,7 +173,8 @@ function okJson(translated, extra = {}) {
 
 // 7b. Groq 429 + ERNIE 200 empty — the either-layer rule: Groq
 //     was rate-limited, so the answer is rate_limited even though
-//     ERNIE's failure was starvation, not throttling.
+//     ERNIE's failure was starvation, not throttling. The leg
+//     named is Groq — ERNIE was not throttled.
 {
   const { fn } = stubFetch([
     { status: 429, json: {} },
@@ -181,7 +184,7 @@ function okJson(translated, extra = {}) {
     systemPrompt: SYSTEM, userText: TEXT,
     groqKey: "groq-test-key", openRouterKey: "or-test-key", fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429 });
+  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429, rateLimitedLeg: "groq" });
 }
 
 // 8. Groq 200 with an empty answer (non-speech) — returned as-is,
@@ -222,6 +225,8 @@ function geminiJson(text) {
 }
 
 // 10. All three legs 429 — rate_limited (any layer throttled).
+//     The leg named is the last one throttled (Gemini) — the
+//     route cools that leg down (Dec 6 UAT).
 {
   const { fn, calls } = stubFetch([
     { status: 429, json: {} },
@@ -232,7 +237,7 @@ function geminiJson(text) {
     systemPrompt: SYSTEM, userText: TEXT,
     groqKey: "groq-test-key", openRouterKey: "or-test-key", geminiKey: "gem-test-key", fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429 });
+  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429, rateLimitedLeg: "gemini" });
   assert.equal(calls.length, 3);
 }
 
@@ -407,6 +412,23 @@ function timeoutStub(behaviors) {
   assert.ok(calls.every((c) => c.signal.aborted), "every hung leg is aborted");
 }
 
+// 10b. Groq 502 + ERNIE 502 + Gemini 429 — rate_limited with the
+//      leg named as Gemini, so the route cools that leg down
+//      instead of re-429ing it on every turn (Dec 6 UAT).
+{
+  const { fn, calls } = stubFetch([
+    { status: 502, json: {} },
+    { status: 502, json: {} },
+    { status: 429, json: {} },
+  ]);
+  const r = await translateWithFallback({
+    systemPrompt: SYSTEM, userText: TEXT,
+    groqKey: "groq-test-key", openRouterKey: "or-test-key", geminiKey: "gem-test-key", fetchFn: fn,
+  });
+  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429, rateLimitedLeg: "gemini" });
+  assert.equal(calls.length, 3);
+}
+
 // 20. Groq 502 + ERNIE 502 + Gemini hangs — unavailable, and the
 //     Gemini fetch is aborted too (the signal reaches the third leg).
 {
@@ -427,4 +449,4 @@ function timeoutStub(behaviors) {
   assert.equal(calls[2].signal.aborted, true, "the hung Gemini fetch is aborted at the timeout");
 }
 
-console.log("translate-chain: all 21 stubbed-fallback checks green (Groq first, ERNIE second, Gemini third, rate-limit advances the chain, slow legs time out at 4 s).");
+console.log("translate-chain: all 22 stubbed-fallback checks green (Groq first, ERNIE second, Gemini third, rate-limit advances the chain, slow legs time out at 4 s, throttled leg named).");

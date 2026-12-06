@@ -14,11 +14,15 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 
-const outDir = mkdtempSync(join(tmpdir(), "transcript-turns-"));
+// Dec 6 UAT: lib/transcript-turns.ts now imports a VALUE from
+// lib/peer.ts (hasSpeechText), and peer.ts imports peerjs — so the
+// compiled output must sit under the repo for node to resolve
+// peerjs from the project's node_modules (a /tmp dir cannot).
+const outDir = join(process.cwd(), ".unit-tmp", "transcript-turns");
+rmSync(outDir, { recursive: true, force: true });
 execFileSync(
   "npx",
   ["tsc", "lib/transcript-turns.ts", "--outDir", outDir, "--module", "nodenext", "--target", "es2022", "--moduleResolution", "nodenext", "--skipLibCheck"],
@@ -165,4 +169,58 @@ assert.equal(turns[0].heard, "");
   assert.equal(turns[0].heardFinalAt, 1_234_567_890);
 }
 
-console.log("transcript-turns: 10 scenarios pass");
+// 11. Dec 6 UAT (room 6yec32): a heard patch of "." — what Whisper
+//     returns for silence — creates NO turn and is dropped, so the
+//     transcript never fills with "English: ." entries.
+{
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: " .", heardFinal: true }, makeId);
+  turns = r.turns;
+  assert.equal(r.dropped, true, "a '.' heard patch is dropped");
+  assert.equal(turns.length, 0, "no turn is created for '.'");
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "00", heardFinal: true }, makeId);
+  turns = r.turns;
+  assert.equal(r.dropped, true, "a '00' heard patch is dropped");
+  assert.equal(turns.length, 0, "no turn is created for '00'");
+}
+
+// 12. A dropped no-speech heard patch does not disturb a real
+//     turn: real words after it open a normal turn, and a
+//     translated patch riding along with a "." heard half keeps
+//     its translated half.
+{
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: ".", heardFinal: true }, makeId);
+  turns = r.turns;
+  assert.equal(turns.length, 0);
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "నమస్కారం", heardFinal: true }, makeId);
+  turns = r.turns;
+  assert.equal(turns.length, 1, "real words after '.' open a turn");
+  assert.equal(turns[0].heard, "నమస్కారం");
+  r = applyTranscriptTurnPatch(
+    turns, peer, "te",
+    { heard: ".", heardFinal: true, translated: "Hello", translatedFinal: true }, makeId,
+  );
+  turns = r.turns;
+  assert.equal(r.dropped, undefined, "a translated half is not dropped with the heard half");
+  assert.equal(turns[0].translated, "Hello");
+  assert.equal(turns[0].final, true);
+}
+
+// 13. An empty heard ("") still applies — it clears a caption —
+//     only non-empty letter-less text is dropped.
+{
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Hello", heardFinal: false }, makeId);
+  turns = r.turns;
+  assert.equal(turns[0].heard, "Hello");
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "" }, makeId);
+  turns = r.turns;
+  assert.equal(r.dropped, undefined, "an empty heard patch is not dropped");
+  assert.equal(turns.length, 1, "an empty heard patch does not open a new turn");
+  assert.equal(turns[0].heard, "");
+}
+
+console.log("transcript-turns: 13 scenarios pass");
+
+rmSync(outDir, { recursive: true, force: true });
