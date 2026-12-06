@@ -1,14 +1,14 @@
 {
   "name": "bhashacall",
   "version": "1.0.0",
-  "description": "BhashaCall — free live translated voice calls between two people. Hindi, Telugu, Gujarati, English. WebRTC + Gemini Live translation, both ends.",
+  "description": "BhashaCall \u2014 free live translated voice calls between two people. Hindi, Telugu, Gujarati, English. WebRTC + Gemini Live translation, both ends.",
   "private": true,
   "scripts": {
     "build": "next build",
     "dev": "next dev",
     "start": "next start",
     "test": "playwright test",
-    "test:unit": "node tests/unit/voice-warmup.test.mjs && node tests/unit/translate-chain.test.mjs && node tests/unit/gemini-client.test.mjs && node tests/unit/transcript-turns.test.mjs && node tests/unit/diag-pairing.test.mjs && node tests/unit/no-speech.test.mjs"
+    "test:unit": "node tests/unit/voice-warmup.test.mjs && node tests/unit/translate-chain.test.mjs && node tests/unit/openrouter-client.test.mjs && node tests/unit/transcript-turns.test.mjs && node tests/unit/diag-pairing.test.mjs && node tests/unit/no-speech.test.mjs"
   },
   "keywords": [],
   "author": "",

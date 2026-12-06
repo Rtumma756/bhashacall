@@ -1,5 +1,13 @@
 # JusTalk — free live translated voice calls
 
+> **V3 variant (Dec 6, 2026 — this checkout only, `justalk-v3-openrouter`):**
+> transcribe + translate run on ONE paid leg — OpenRouter
+> `google/gemini-3.5-flash-lite` (~$0.30/M tokens, his credit).
+> Live calling is unchanged (direct Gemini Live). No Groq, no
+> ERNIE, no direct-Gemini REST, no MyMemory, no server TTS.
+> Deployed as `bhashacall-openrouter` (separate Vercel project);
+> the main app is untouched.
+
 Two people, two languages, one call. One person creates a call and shares
 the link; the other opens it, picks their language, and joins. Each of you
 hears the other in your own language — Hindi, Telugu, Gujarati, or English — translated

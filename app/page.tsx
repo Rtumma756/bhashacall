@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { CallLiveSession, GROUP_MAX_QUEUE_WAIT_MS, VOICE_OVER_MAX_WAIT_ABSOLUTE_MS, type CallLiveState, type HeldState } from "@/lib/call-live";
-import { CallGroqSession, type GroqFailureKind } from "@/lib/call-groq";
+import { CallOpenRouterSession, type OpenRouterFailureKind } from "@/lib/call-openrouter";
 import {
   CallWebSpeechSession,
   speakWithSpeechSynthesis,
@@ -343,7 +343,7 @@ function shortPeerId(id: string): string {
 const LIVE_RETRY_MAX = 3;
 const LIVE_RETRY_DELAYS_MS = [5000, 15000, 30000];
 /** Lag-rescue threshold (Dec 4): a heard-final turn with no
- * translation this long is translated by Groq even while the Live
+ * translation this long is translated by OpenRouter even while the Live
  * session is still up — the Dec 4 call's Live session transcribed
  * for ~175 s without ever completing a turn, and the stall
  * watchdog never fired because ANY server message (including a
@@ -654,14 +654,14 @@ export default function Home() {
   const [translationQueued, setTranslationQueued] = useState(false);
   const [liveFailed, setLiveFailed] = useState<LiveFailureKind | null>(null);
   /** Every input engine is dead (Dec 5 — the modes that went
-   * silently dead): the Groq chain failed 3x AND Web Speech
+   * silently dead): the OpenRouter chain failed 3x AND Web Speech
    * refused (or was unsupported), so the mode has no ears and
    * nothing will ever be translated until it is restarted.
    * The reason is the plain-words cause: "service-unavailable"
    * (the browser's speech service refused the session),
    * "unsupported" (this browser has no speech recognition at
    * all), or "exhausted" (every engine failed — usually a
-   * network/Groq outage). Drives the visible card + the pill
+   * network/OpenRouter outage). Drives the visible card + the pill
    * ("Translation off — tap Retry") — the Dec 5 call showed
    * these modes with NO indication at all that they had
    * stopped listening. Cleared when any translator starts
@@ -669,7 +669,7 @@ export default function Home() {
   const [chainDead, setChainDead] = useState<"service-unavailable" | "unsupported" | "exhausted" | null>(null);
   // Dec 6 UAT: which step died — the banner names it
   // ("Transcription stopped" vs "Translation stopped"). The
-  // Groq engine reports the step on failure; Web Speech is
+  // OpenRouter engine reports the step on failure; Web Speech is
   // recognition, so its failure is always "transcribe".
   const [chainDeadStep, setChainDeadStep] = useState<"transcribe" | "translate" | null>(null);
   const [translatedCaption, setTranslatedCaption] = useState("");
@@ -686,9 +686,9 @@ export default function Home() {
   // translatedCaption / heardCaption for the 1:1 paths + suite.
   const [transcriptTurns, setTranscriptTurns] = useState<TranscriptTurn[]>([]);
   const transcriptTurnsRef = useRef<TranscriptTurn[]>([]);
-  // Engine attempts this call, in start order ("live" | "groq" |
+  // Engine attempts this call, in start order ("live" | "openrouter" |
   // "webspeech") — the suite reads it to prove which engine is
-  // primary per mode (Dec 3: Text only starts Groq, the spoken
+  // primary per mode (Dec 3: Text only starts OpenRouter, the spoken
   // modes start Live). Test-only read path; capped, no UI.
   const engineAttemptsRef = useRef<string[]>([]);
   // Rolling translation feed (user, Dec 1): a sidebar of what was
@@ -965,16 +965,16 @@ export default function Home() {
     liveRetryTimer: ReturnType<typeof setTimeout> | null;
     /** The live-started diagnostic for this peer was logged. */
     liveStartedLogged: boolean;
-    /** Groq fallback session for this peer (Dec 3) — runs only
+    /** OpenRouter fallback session for this peer (Dec 3) — runs only
      * while the Live session is down; the page pre-empts it the
      * moment Live recovers. Null when Live (or nothing) is the
      * translator. */
-    groq: CallGroqSession | null;
+    openrouter: CallOpenRouterSession | null;
     /** Which engine is currently translating this peer's speech:
-     * "live" (Gemini), "groq" (fallback), "webspeech" (the
+     * "live" (Gemini), "openrouter" (fallback), "webspeech" (the
      * speaker-side Web Speech fallback, whose text arrives over
      * the data/media path), or null (no translation). */
-    translatorKind: "live" | "groq" | "webspeech" | null;
+    translatorKind: "live" | "openrouter" | "webspeech" | null;
   };
   /** What the roster card renders: one row per participant. */
   type ParticipantView = {
@@ -1199,36 +1199,22 @@ export default function Home() {
   // mode switch), cleared after 5 s.
   const [modeNotice, setModeNotice] = useState<string | null>(null);
   const modeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Dec 6: the transient fallback-leg notice — a cloud leg
-  // failed and a later leg is serving the turn ("Groq was
-  // unavailable — translating via Gemini"). Plain words, gone
-  // after 8 s, cleared at once when the primary leg serves
-  // again. The Dec 6 outage showed nothing on screen while
-  // the chain silently died leg by leg.
+  // Dec 6: the transient fallback-leg notice. V3 has ONE leg
+  // (OpenRouter) per step, so there is no later leg to fall
+  // back to — onLegUsed only ever reports "openrouter", which
+  // clears any notice. Kept so the engine's callback shape is
+  // unchanged and a stale notice never lingers.
   const [legNotice, setLegNotice] = useState<string | null>(null);
   const legNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showLegNotice = useCallback(
-    (step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini") => {
-      if (leg === "groq") {
-        if (legNoticeTimerRef.current) {
-          clearTimeout(legNoticeTimerRef.current);
-          legNoticeTimerRef.current = null;
-        }
-        setLegNotice(null);
-        return;
-      }
-      const text =
-        step === "transcribe"
-          ? "Groq transcription was unavailable — transcribing this call via Gemini."
-          : leg === "ernie"
-            ? "Groq translation was unavailable — translating via ERNIE."
-            : "Groq and ERNIE translation was unavailable — translating via Gemini.";
-      setLegNotice(text);
-      if (legNoticeTimerRef.current) clearTimeout(legNoticeTimerRef.current);
-      legNoticeTimerRef.current = setTimeout(() => {
+    (step: "transcribe" | "translate", leg: "openrouter") => {
+      void step;
+      void leg;
+      if (legNoticeTimerRef.current) {
+        clearTimeout(legNoticeTimerRef.current);
         legNoticeTimerRef.current = null;
-        setLegNotice(null);
-      }, 8000);
+      }
+      setLegNotice(null);
     },
     [],
   );
@@ -1818,7 +1804,7 @@ export default function Home() {
   // later rescue can retry it.
   const rescueClaimedRef = useRef(new Set<string>());
   // Voice-over sources currently playing on this phone (Dec 4):
-  // "live" (the model's audio), "groq" (Groq TTS / synth), "synth"
+  // "live" (the model's audio), "openrouter" (OpenRouter TTS / synth), "synth"
   // (speechSynthesis voice-overs + Repeat). While any source is
   // playing, the local mic is muted — the app's own TTS must never
   // be picked up and translated again (the feedback loop).
@@ -1857,7 +1843,7 @@ export default function Home() {
   // duck callback reads refs, not state).
   const chainDeadRef = useRef<"service-unavailable" | "unsupported" | "exhausted" | null>(null);
   // Dec 6 UAT: the failed step, mirrored the same way — the
-  // Groq failure happens before Web Speech fails and sets the
+  // OpenRouter failure happens before Web Speech fails and sets the
   // banner, so the step must survive across that gap.
   const chainDeadStepRef = useRef<"transcribe" | "translate" | null>(null);
   // Round 5 mirrors (read inside event handlers, where React state
@@ -2232,14 +2218,14 @@ export default function Home() {
       // below.)
       role: roleRef.current,
       // Dec 3 fallback chain: which engine is translating each
-      // peer right now ("live" | "groq" | "webspeech" | null),
+      // peer right now ("live" | "openrouter" | "webspeech" | null),
       // and whether the speaker-side Web Speech session runs.
       translatorKinds: Object.fromEntries(
         [...peersRef.current.entries()].map(([id, r]) => [id, r.translatorKind]),
       ),
       // Dec 3 translation fix: engine attempts this call, in
       // start order — the suite reads it to prove Text only
-      // starts Groq first and the spoken modes start Live first.
+      // starts OpenRouter first and the spoken modes start Live first.
       engineAttempts: [...engineAttemptsRef.current],
       webSpeechActive: webSpeechActiveRef.current,
       // The floor in Moderated mode: "open" (nobody speaking),
@@ -2346,7 +2332,7 @@ export default function Home() {
       // Test-only (Dec 4 lag rescue): run the shared rescue for
       // one peer through the same path the watchdog and the
       // session-end catch-up use — the suite intercepts
-      // /api/groq-translate to prove a stalled turn is translated
+      // /api/openrouter-translate to prove a stalled turn is translated
       // exactly once, even when the rescue fires twice.
       rescueTurns: (peerId: string) => rescuePendingTurns(peerId, { reason: "catch-up" }),
       // Group calls (max 4, mesh): who is in the call, my id, the
@@ -3697,7 +3683,7 @@ export default function Home() {
   // - voice-over: Translated-only and Moderated turns are
   //   uninterruptible — they play to completion (the bursts fix).
   // - voice-over mute (Dec 4): while ANY voice-over plays on this
-  //   phone — Live model audio, Groq TTS, or a speechSynthesis
+  //   phone — Live model audio, OpenRouter TTS, or a speechSynthesis
   //   voice-over — my local mic track is HELD too. The app's own
   //   TTS must never be picked up by the mic and translated again
   //   (the Dec 4 feedback loop: the translated voice was
@@ -3749,7 +3735,7 @@ export default function Home() {
 
   // Live voice-over playing (Dec 4): the aggregate liveState is
   // "speaking" while any Live session's model audio plays — that
-  // is the voice-over-mute signal for the Live engine. (Groq and
+  // is the voice-over-mute signal for the Live engine. (OpenRouter and
   // speechSynthesis report through their own callbacks, below.)
   useEffect(() => {
     setVoiceOverSource("live", liveState === "speaking");
@@ -3776,11 +3762,11 @@ export default function Home() {
   const aggregateLiveState = useCallback(() => {
     const states: CallLiveState[] = [];
     for (const rec of peersRef.current.values()) {
-      // A peer with a Live session OR a Groq fallback session
-      // contributes its (shared) liveState — the Groq engine's
+      // A peer with a Live session OR a OpenRouter fallback session
+      // contributes its (shared) liveState — the OpenRouter engine's
       // onStateChange maintains rec.liveState the same way, so
       // the pill stays honest while the fallback is translating.
-      if (rec.live || rec.groq) states.push(rec.liveState);
+      if (rec.live || rec.openrouter) states.push(rec.liveState);
     }
     if (states.length === 0) {
       setLiveState("connecting");
@@ -3844,19 +3830,19 @@ export default function Home() {
   // dropped. Two triggers share this one function, so a turn is
   // translated at most once no matter how many times either fires:
   // - session end (Dec 3): a mode switch or a failure that falls
-  //   back to Groq — the Dec 3 test call lost 7 turns in one
+  //   back to OpenRouter — the Dec 3 test call lost 7 turns in one
   //   burst at a restart.
   // - lag (Dec 4): the 1 s watchdog calls with onlyStaleMs while
   //   the Live session is STILL UP — the Dec 4 call's Live session
   //   transcribed for ~175 s without ever completing a turn, and
   //   no fallback engaged because the session never failed. The
-  //   rescue translates the stalled turn through Groq (meaning-
+  //   rescue translates the stalled turn through OpenRouter (meaning-
   //   first, whole sentences, last two turns as context) WITHOUT
   //   tearing Live down: Live keeps running, and if its own late
   //   final arrives afterwards the turn store drops it as a
   //   duplicate. That is the seamless switch — no dropped turns,
   //   no restart gap, no user-visible break.
-  // Best-effort and sequential: a Groq failure leaves the turn
+  // Best-effort and sequential: a OpenRouter failure leaves the turn
   // exactly as it is today (missed), never worse; a failed claim
   // is released so a later rescue can retry it.
   const rescuePendingTurns = useCallback(
@@ -3908,7 +3894,7 @@ export default function Home() {
           const timer = setTimeout(() => ctrl.abort(), 8000);
           let res: Response;
           try {
-            res = await fetch("/api/groq-translate", {
+            res = await fetch("/api/openrouter-translate", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               signal: ctrl.signal,
@@ -3927,9 +3913,9 @@ export default function Home() {
           }
           const data = (await res.json()) as { translated?: unknown; via?: string };
           const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
-          // Dec 6: the route reports which leg served the rescue
-          // — a fallback leg is said plainly, like everywhere else.
-          if (data.via === "groq" || data.via === "ernie" || data.via === "gemini") {
+          // V3: the route reports which leg served the rescue —
+          // always "openrouter" (one leg); the notice clears.
+          if (data.via === "openrouter") {
             showLegNotice("translate", data.via);
           }
           if (!translated) {
@@ -3967,7 +3953,7 @@ export default function Home() {
 
   // Missed-turn catch-up (Dec 3): when a Live session ends — a
   // mode switch across the text/spoken boundary, or a failure
-  // that falls back to Groq — its open turns are rescued through
+  // that falls back to OpenRouter — its open turns are rescued through
   // the shared path above (same claim guard, same context).
   const catchUpPendingTurns = useCallback(
     async (peerId: string): Promise<void> => {
@@ -3979,11 +3965,11 @@ export default function Home() {
   // Lag watchdog (Dec 4): runs on the 1 s call timer. A Live
   // session that is alive but stalled — transcribing without ever
   // completing a turn — never trips the stall watchdog (ANY server
-  // message resets it) and never fires onFailure, so the Groq
+  // message resets it) and never fires onFailure, so the OpenRouter
   // fallback never engages. This is the seamless switch: stale
-  // heard-final turns are rescued through Groq while Live keeps
+  // heard-final turns are rescued through OpenRouter while Live keeps
   // running. Only peers whose Live session is up are rescued
-  // (Groq-active peers translate their own turns in ~1–2 s and
+  // (OpenRouter-active peers translate their own turns in ~1–2 s and
   // fail fast on their own budget; Text only and Call only have
   // no Live session to stall).
   useEffect(() => {
@@ -4351,7 +4337,7 @@ export default function Home() {
 
   // End one peer's translation session (their record is cleared;
   // the aggregate state is recomputed from the survivors). Ends
-  // the Groq fallback too — a mode switch to Call only (or a
+  // the OpenRouter fallback too — a mode switch to Call only (or a
   // peer leaving) must not leave a fallback session recording.
   const endLiveFor = useCallback((peerId: string) => {
     const rec = peersRef.current.get(peerId);
@@ -4364,9 +4350,9 @@ export default function Home() {
       rec.live = null;
       rec.liveState = "ended";
     }
-    if (rec?.groq) {
-      rec.groq.end("user");
-      rec.groq = null;
+    if (rec?.openrouter) {
+      rec.openrouter.end("user");
+      rec.openrouter = null;
     }
     if (rec) rec.translatorKind = null;
     if (peerId === primaryPeerIdRef.current && liveRef.current) {
@@ -4383,9 +4369,9 @@ export default function Home() {
         rec.live = null;
         rec.liveState = "ended";
       }
-      if (rec.groq) {
-        rec.groq.end("user");
-        rec.groq = null;
+      if (rec.openrouter) {
+        rec.openrouter.end("user");
+        rec.openrouter = null;
       }
       rec.translatorKind = null;
     }
@@ -4401,25 +4387,25 @@ export default function Home() {
     setLiveState("connecting");
   }, []);
 
-  // --- Dec 3 fallback chain: Live -> Groq -> Web Speech ------
+  // --- Dec 3 fallback chain: Live -> OpenRouter -> Web Speech ------
   // Gemini Live is primary. When a Live session fails with
   // quota/rate-limit (1011) or a session error, the page starts
-  // the Groq cascaded fallback for that peer IN PARALLEL with
+  // the OpenRouter cascaded fallback for that peer IN PARALLEL with
   // Live's own retry timer — translation resumes in seconds via
-  // Groq instead of after 15 s+ of retries. The moment a Live
+  // OpenRouter instead of after 15 s+ of retries. The moment a Live
   // session recovers, maybeStartTranslatorFor pre-empts the
-  // fallback (endGroqFor) — Live always wins when it is back.
-  // If Groq fails too (no key, rate-limited, unavailable), the
+  // fallback (endOpenRouterFor) — Live always wins when it is back.
+  // If OpenRouter fails too (no key, rate-limited, unavailable), the
   // chain advances to the speaker-side Web Speech fallback (one
   // session per call, not per peer), whose translated text rides
   // the data channel / media path to each peer.
-  const endGroqFor = useCallback((peerId: string) => {
+  const endOpenRouterFor = useCallback((peerId: string) => {
     const rec = peersRef.current.get(peerId);
-    if (rec?.groq) {
-      rec.groq.end("user");
-      rec.groq = null;
+    if (rec?.openrouter) {
+      rec.openrouter.end("user");
+      rec.openrouter = null;
     }
-    if (rec && rec.translatorKind === "groq") rec.translatorKind = null;
+    if (rec && rec.translatorKind === "openrouter") rec.translatorKind = null;
     aggregateLiveStateRef.current();
   }, []);
 
@@ -4483,7 +4469,7 @@ export default function Home() {
         if (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") {
           // Dec 4: the peer-side voice-over mutes the local mic
           // while it plays — same feedback-loop guard as Live
-          // and Groq (the app's own TTS must never re-enter the
+          // and OpenRouter (the app's own TTS must never re-enter the
           // pipeline).
           void speakWithSpeechSynthesis(msg.text, myLangRef.current, {
             onStart: () => setVoiceOverSource("synth", true),
@@ -4518,7 +4504,7 @@ export default function Home() {
 
   // The Web Speech session runs while at least one peer's
   // translator is "webspeech"; it ends the moment none needs it
-  // (Live/Groq recovered for every peer, or the mode went to
+  // (Live/OpenRouter recovered for every peer, or the mode went to
   // Call only). Called after every chain transition.
   const updateWebSpeechSession = useCallback(() => {
     const needed = [...peersRef.current.values()].some((r) => r.translatorKind === "webspeech");
@@ -4528,7 +4514,7 @@ export default function Home() {
   // Start the speaker-side Web Speech fallback (once per call):
   // my speech is recognised on this phone, translated into each
   // peer's language, and fanned out to the peers that need it
-  // (translatorKind "webspeech"). A peer whose Live/Groq
+  // (translatorKind "webspeech"). A peer whose Live/OpenRouter
   // recovers stops receiving it (its kind moves on).
   const startWebSpeechFor = useCallback(() => {
     if (webSpeechRef.current) return;
@@ -4552,7 +4538,7 @@ export default function Home() {
           // Dec 5: the chain is exhausted — no engine is left.
           // Say so IN THE UI (chainDead), not only in a quiet
           // diag note: before this the modes went silently dead
-          // (Dec 5 call: Groq 502 x3, then Web Speech
+          // (Dec 5 call: OpenRouter 502 x3, then Web Speech
           // "service-not-allowed", and nothing on screen said
           // the modes had stopped listening). The kind is the
           // plain-words cause: "service-unavailable" (the
@@ -4570,7 +4556,7 @@ export default function Home() {
           setChainDead(
             kind === "service-unavailable" ? "service-unavailable" : kind === "unsupported" ? "unsupported" : "exhausted",
           );
-          // Dec 6 UAT: name the step that died — the Groq step
+          // Dec 6 UAT: name the step that died — the OpenRouter step
           // recorded earlier, or "transcribe" (Web Speech is
           // recognition, so its own failure is always that step).
           setChainDeadStep(chainDeadStepRef.current ?? "transcribe");
@@ -4597,9 +4583,9 @@ export default function Home() {
     session.start();
   }, [sendWsText, showLegNotice]);
 
-  // Advance one peer's chain past Groq: mark it "webspeech" and
+  // Advance one peer's chain past OpenRouter: mark it "webspeech" and
   // make sure the speaker-side session is running. Called when
-  // the Groq session fails (any kind — the engine already
+  // the OpenRouter session fails (any kind — the engine already
   // budgets its own consecutive-turn failures) or cannot start.
   const advanceFallbackFor = useCallback(
     (peerId: string) => {
@@ -4616,23 +4602,23 @@ export default function Home() {
     [startWebSpeechFor],
   );
 
-  const startGroqFor = useCallback(
+  const startOpenRouterFor = useCallback(
     (peerId: string) => {
       if (voiceModeRef.current === "call") return;
       const rec = peersRef.current.get(peerId);
-      if (!rec || rec.live || rec.groq) return;
+      if (!rec || rec.live || rec.openrouter) return;
       const remote = rec.stream;
       const from = rec.lang;
       if (!remote || !from) return;
       const audioCtx = sharedAudioCtxRef.current;
       if (!audioCtx) {
         // No AudioContext yet (the call has not unlocked audio)
-        // — Groq cannot capture; advance the chain.
+        // — OpenRouter cannot capture; advance the chain.
         advanceFallbackFor(peerId);
         return;
       }
       const to = myLangRef.current;
-      const session = new CallGroqSession({
+      const session = new CallOpenRouterSession({
         inputStream: remote,
         audioCtx,
         sourceLang: from,
@@ -4667,8 +4653,8 @@ export default function Home() {
             updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
           },
           onFailure: (kind, step) => {
-            rec.groq = null;
-            if (rec.translatorKind === "groq") rec.translatorKind = null;
+            rec.openrouter = null;
+            if (rec.translatorKind === "openrouter") rec.translatorKind = null;
             rec.liveState = "ended";
             // Dec 6 UAT: remember which step died — the
             // dead-chain banner names it when Web Speech fails
@@ -4679,8 +4665,8 @@ export default function Home() {
           },
           onStateChange: (state) => {
             // Feed the shared pill: the aggregate reads
-            // rec.liveState for any peer with a live OR groq
-            // session (see aggregateLiveState). A Groq session
+            // rec.liveState for any peer with a live OR openrouter
+            // session (see aggregateLiveState). A OpenRouter session
             // that is LISTENING is a live engine again — clear
             // the dead-chain banner (Dec 5).
             if (state === "listening") setChainDead(null);
@@ -4706,15 +4692,15 @@ export default function Home() {
             playedTurnTextsRef.current.push(text);
             while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
           },
-          // Dec 4: Groq's voice-over (Orpheus / speechSynthesis)
-          // mutes the local mic while it plays — the app's own
-          // TTS must never re-enter the pipeline.
-          onVoiceOverPlaying: (playing) => setVoiceOverSource("groq", playing),
+          // Dec 4: the OpenRouter engine's voice-over
+          // (speechSynthesis) mutes the local mic while it plays
+          // — the app's own TTS must never re-enter the pipeline.
+          onVoiceOverPlaying: (playing) => setVoiceOverSource("openrouter", playing),
         },
       });
-      rec.groq = session;
-      rec.translatorKind = "groq";
-      engineAttemptsRef.current.push("groq");
+      rec.openrouter = session;
+      rec.translatorKind = "openrouter";
+      engineAttemptsRef.current.push("openrouter");
       while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
       rec.liveState = "connecting";
       aggregateLiveStateRef.current();
@@ -4731,7 +4717,7 @@ export default function Home() {
   // connecting. The primary peer's session is mirrored into
   // liveRef / remoteStreamRef / peerLangRef, so every 1:1 code
   // path reads it exactly as before. This is the SPOKEN-mode
-  // engine; Text only goes through Groq (see
+  // engine; Text only goes through OpenRouter (see
   // maybeStartTranslatorFor below).
   const startLiveFor = useCallback((peerId: string) => {
     // Call only: a plain voice call — no Live session at all, no
@@ -5029,16 +5015,16 @@ export default function Home() {
             // the retry banner must not linger.
             setLiveRetryCount(0);
           }
-          // Dec 3 fallback chain: start the Groq fallback for
+          // Dec 3 fallback chain: start the OpenRouter fallback for
           // this peer NOW — in parallel with the retry timer
           // above, not after it. A rate-limited Live session
           // waits 15 s+ per retry (x3); translation resumes in
-          // seconds via Groq, and the Live retry pre-empts it
+          // seconds via OpenRouter, and the Live retry pre-empts it
           // when it recovers. No-key / session-unavailable never
           // retry, so the fallback is the only path. (Not during
           // teardown — a deliberate end must not start a session.)
           if (!tearingDownRef.current && screenRef.current === "calling") {
-            startGroqFor(peerId);
+            startOpenRouterFor(peerId);
           }
           aggregateLiveStateRef.current();
         },
@@ -5083,12 +5069,12 @@ export default function Home() {
       },
     });
     // Dec 3 fallback chain: Live is back (fresh start or retry)
-    // — pre-empt any Groq fallback still translating for this
+    // — pre-empt any OpenRouter fallback still translating for this
     // peer, or two engines would double-translate the same
     // speech. Live is primary and always wins when it recovers.
     // The Web Speech session ends too if no peer needs it
     // anymore (this peer's kind just moved back to "live").
-    endGroqFor(peerId);
+    endOpenRouterFor(peerId);
     rec.translatorKind = "live";
     engineAttemptsRef.current.push("live");
     while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
@@ -5103,7 +5089,7 @@ export default function Home() {
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, [catchUpPendingTurns, endGroqFor, localSpeechActive, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
+  }, [catchUpPendingTurns, endOpenRouterFor, localSpeechActive, startOpenRouterFor, updateTranscriptTurn, updateWebSpeechSession]);
 
   // Engine dispatch (Dec 3 translation fix) — WHICH engine
   // translates a peer depends on the mode, because the engines
@@ -5116,22 +5102,22 @@ export default function Home() {
   // 40 of 44 turns lagging, even though the session never failed.
   // Text can never be instant through a voice that speaks in
   // real time, and the audio is thrown away in Text only anyway.
-  // So Text only runs the Groq TEXT pipeline first (Whisper +
-  // gpt-oss: whole sentences in ~1 s), and falls back to Web
-  // Speech if Groq is down — never to Live-as-text. The spoken
+  // So Text only runs the OpenRouter TEXT pipeline first (OpenRouter
+  // transcribe + translate: whole sentences in ~1 s), and falls back to Web
+  // Speech if OpenRouter is down — never to Live-as-text. The spoken
   // modes (Translated / Moderated) keep Live primary: the
-  // voice-over IS the product there, and Groq is the fallback
+  // voice-over IS the product there, and OpenRouter is the fallback
   // when Live fails, exactly as before.
   const maybeStartTranslatorFor = useCallback(
     (peerId: string) => {
       if (voiceModeRef.current === "call") return;
       if (voiceModeRef.current === "text") {
-        startGroqFor(peerId);
+        startOpenRouterFor(peerId);
         return;
       }
       startLiveFor(peerId);
     },
-    [startGroqFor, startLiveFor],
+    [startOpenRouterFor, startLiveFor],
   );
 
   const maybeStartTranslator = useCallback(() => {
@@ -5170,7 +5156,7 @@ export default function Home() {
     // failed Web Speech session (it clears the stale
     // "webspeech" translatorKind on every peer) and drop the
     // chain-dead banner, so maybeStartTranslator can re-run the
-    // full chain (Groq first in Text only, Live first in the
+    // full chain (OpenRouter first in Text only, Live first in the
     // spoken modes) from a clean slate.
     endWebSpeech();
     setChainDead(null);
@@ -5255,7 +5241,7 @@ export default function Home() {
         liveRetries: 0,
         liveRetryTimer: null,
         liveStartedLogged: false,
-        groq: null,
+        openrouter: null,
         translatorKind: null,
       };
       peersRef.current.set(id, rec);
@@ -9417,17 +9403,17 @@ export default function Home() {
           const ids = [...peersRef.current.keys()];
           ids.forEach((id, i) => {
             const rec = peersRef.current.get(id);
-            // Dec 3: a Groq-primary peer (Text only) has no Live
+            // Dec 3: a OpenRouter-primary peer (Text only) has no Live
             // session, and a WebSpeech-fallback peer has neither
-            // Live nor Groq — skipping either here would leave
-            // the old engine running after a mode switch (a Groq
+            // Live nor OpenRouter — skipping either here would leave
+            // the old engine running after a mode switch (a OpenRouter
             // session with speakTranslation=false in a spoken
             // mode = no voice-over; a WebSpeech peer never
             // re-tried on the new mode's primary engine at all —
             // the 1b suite failure: switching back to Text only
-            // from Translated started no Groq attempt). Any live
+            // from Translated started no OpenRouter attempt). Any live
             // engine restarts.
-            if (!rec?.live && !rec?.groq && rec?.translatorKind !== "webspeech") return;
+            if (!rec?.live && !rec?.openrouter && rec?.translatorKind !== "webspeech") return;
             const held = rec.live?.takeHeldState();
             if (held && (held.queue.length > 0 || held.input.length > 0)) {
               pendingHeldStateRef.current.set(id, held);
@@ -9940,13 +9926,13 @@ export default function Home() {
   // dead with nothing on screen saying which input was in use.
   // Derived from the peer records at render (the 1 s tick
   // re-renders, so this refreshes as the chain moves): a live
-  // Live session wins, else a Groq session, else the speaker-side
+  // Live session wins, else a OpenRouter session, else the speaker-side
   // Web Speech session, else nothing.
-  const activeEngine: "Live" | "Groq" | "Web Speech" | null =
+  const activeEngine: "Live" | "OpenRouter" | "Web Speech" | null =
     [...peersRef.current.values()].some((r) => r.live)
       ? "Live"
-      : [...peersRef.current.values()].some((r) => r.groq)
-        ? "Groq"
+      : [...peersRef.current.values()].some((r) => r.openrouter)
+        ? "OpenRouter"
         : [...peersRef.current.values()].some((r) => r.translatorKind === "webspeech")
           ? "Web Speech"
           : null;
@@ -9971,7 +9957,7 @@ export default function Home() {
   // does NOT work here: with both mics blocked callState never
   // leaves "connecting", so it would keep the banner stuck —
   // test 1l.)
-  const anyTranslatorSession = [...peersRef.current.values()].some((r) => r.live || r.groq);
+  const anyTranslatorSession = [...peersRef.current.values()].some((r) => r.live || r.openrouter);
   const anyRemoteStream = [...peersRef.current.values()].some(
     (r) => (r.stream?.getAudioTracks().length ?? 0) > 0,
   );
@@ -10138,8 +10124,23 @@ export default function Home() {
           <h1 className="h4 mb-0 fw-bold">JusTalk</h1>
           <div className="text-muted small">Talk. Each hears their own language.</div>
         </div>
-        <span className="badge bg-success fs-6" data-testid="free-badge">Free</span>
+        {/* V3 variant marker (Dec 6): transcribe + translate run on
+          paid OpenRouter (google/gemini-3.5-flash-lite) — NOT the
+          free Groq/ERNIE/Gemini chain. Live calling is unchanged
+          (direct Gemini Live). */}
+        <span className="badge bg-warning text-dark fs-6" data-testid="variant-label">
+          V3 · OpenRouter (paid)
+        </span>
       </header>
+
+      {/* V3 variant note (Dec 6): visible on the home screen so the
+        tester knows this build spends paid OpenRouter credit. */}
+      {screen === "home" && (
+        <div className="alert alert-warning py-2 small mb-3" role="note" data-testid="variant-note">
+          V3 test build — transcription &amp; translation run on paid OpenRouter
+          (Gemini 3.5 Flash Lite, ~$0.30/M tokens). Live calling is unchanged.
+        </div>
+      )}
 
       {/* Reload restore (round 5): a call was live in this tab when
           the page went away (reload, discarded background tab).
@@ -11289,32 +11290,31 @@ export default function Home() {
 
           {/* Dec 5: every input engine is dead — say so in plain
             words, with the cause and a Retry. Before this the
-            modes went silently dead (Dec 5 call: Groq 502 x3,
+            modes went silently dead (Dec 5 call: OpenRouter 502 x3,
             then Web Speech "service-not-allowed", and nothing on
             screen said the modes had stopped listening). The
             Live card above only shows when liveFailed is set —
             in Text only Live never runs, so no card showed at
-            all. Retry restarts the whole chain (Groq first in
+            all. Retry restarts the whole chain (OpenRouter first in
             Text only, Live first in the spoken modes).
             Dec 6 UAT: the banner names the step that died —
             "Transcription stopped" when transcribe failed (the
             translate chain never ran), "Translation stopped"
-            when the translate chain failed. The transcribe
-            variants name Groq + Gemini only — ERNIE is a
-            translate leg and never runs on a transcribe failure. */}
+            when the translate chain failed. V3 has one leg per
+            step (OpenRouter) — no second engine behind it. */}
           {chainDead && voiceMode !== "call" && (
             <div className="alert alert-danger" role="alert" data-testid="chain-dead-note">
               {chainDeadStep === "transcribe"
                 ? chainDead === "service-unavailable"
-                  ? "Transcription stopped — this browser's speech service isn't available right now, and Groq and Gemini both failed too. You're hearing their original voice now. The call itself still works."
+                  ? "Transcription stopped — this browser's speech service isn't available right now, and OpenRouter failed too. You're hearing their original voice now. The call itself still works."
                   : chainDead === "unsupported"
-                    ? "Transcription stopped — this browser has no speech recognition, and Groq and Gemini both failed too. You're hearing their original voice now. The call itself still works."
-                    : "Transcription stopped — Groq and Gemini both failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."
+                    ? "Transcription stopped — this browser has no speech recognition, and OpenRouter failed too. You're hearing their original voice now. The call itself still works."
+                    : "Transcription stopped — OpenRouter failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."
                 : chainDead === "service-unavailable"
-                  ? "Translation stopped — this browser's speech service isn't available right now, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
+                  ? "Translation stopped — this browser's speech service isn't available right now, and OpenRouter failed too. You're hearing their original voice now. The call itself still works."
                   : chainDead === "unsupported"
-                    ? "Translation stopped — this browser has no speech recognition, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
-                    : "Translation stopped — Groq, ERNIE and Gemini all failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."}{" "}
+                    ? "Translation stopped — this browser has no speech recognition, and OpenRouter failed too. You're hearing their original voice now. The call itself still works."
+                    : "Translation stopped — OpenRouter failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."}{" "}
               <button
                 type="button"
                 data-testid="retry-translation-chain"

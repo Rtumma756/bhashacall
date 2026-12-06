@@ -6,6 +6,16 @@ them: call quality, session, translation. Every item is covered by the
 regression suite, and no fix or update ships unless the suite is green.
 Last updated: Dec 6, 2026.
 
+> **V3 variant (Dec 6, 2026 — this checkout only):** the fallback
+> engine is OpenRouter, not Groq. Transcribe + translate run on
+> ONE leg, `google/gemini-3.5-flash-lite` via paid OpenRouter
+> credit — no Groq, no ERNIE, no direct-Gemini REST, no MyMemory,
+> no server TTS (voice-over is the phone's speechSynthesis in
+> every language). Item 8 ("Fully free") is SUPERSEDED in V3:
+> this build spends paid credit (~$0.30/M tokens). Item 7's
+> Orpheus note is SUPERSEDED in V3 (no Orpheus). Everything else
+> below still applies, with "Groq" read as "OpenRouter".
+
 ## Call quality (never drop)
 
 1. **Quick connect** — when someone opens the app, they connect fast.
@@ -18,10 +28,10 @@ Last updated: Dec 6, 2026.
 4. **Host-drop resilience** — if the host drops, remaining callers keep
    going and elect a new host (batch 1, live Dec 3).
 5. **First-join sync** — both sides sync fast when joining (batch 1).
-6. **Groq fallback live** — when Gemini hits quota, Groq takes over
-   automatically (key live Dec 3, Production + Preview).
+6. **OpenRouter fallback live (V3)** — when Gemini hits quota, OpenRouter takes over
+   automatically (paid credit; key on the V3 project).
 7. **Group calls, max 4.**
-8. **Fully free** — no capped free minutes, no paid tiers.
+8. **Fully free** — no capped free minutes, no paid tiers. [SUPERSEDED in V3: paid OpenRouter credit.]
 
 ## Session (never drop)
 
@@ -93,7 +103,7 @@ Last updated: Dec 6, 2026.
 1. **Near-instant text translation** — talking turns into text almost
    near-instant, without missing sense or meaning.
 2. **Meaning-based translation, always** — never word-for-word. Meaning
-   and essence of what the speaker said, on every path (Live, Groq,
+   and essence of what the speaker said, on every path (Live, OpenRouter,
    Web Speech).
 3. **Text-only translation quality is the floor** — near-perfect transcript
    including code-mixed Hinglish, translation high for meaning, medium
@@ -112,9 +122,10 @@ Last updated: Dec 6, 2026.
    voice-over must not sound robotic when a natural voice is on
    the phone. (Dec 4; proven by the voice-warmup unit test.)
 7. **TTS is clean** — Dec 3 review: peak −1.3 dBFS, RMS −16 dB, nothing
-   hallucinated. Orpheus voice "autumn" is Groq's documented
-   default (Dec 4 check — "tara" is not a Groq Orpheus voice and
-   400s); the Live voice-over is the model's default voice.
+   hallucinated. [V3: the Orpheus voice note is superseded — no
+   server TTS in V3; the fallback voice-over is the phone's
+   speechSynthesis in every language.] The Live voice-over is the
+   model's default voice.
 8. **Any language in, the listener's language out** — the speaker may
    speak any language, or mix languages mid-sentence, whatever
    language they picked; the translation always goes into the OTHER
@@ -123,8 +134,8 @@ Last updated: Dec 6, 2026.
    never pinned to the declared language. (Dec 3 live call:
    translation lagged on Telugu / Hindi / code-mixed speech,
    including Hindi spoken in Telugu script; the pinned declared
-   language made Whisper transcribe garbage and the turn come
-   back empty.)
+   language made the transcriber return garbage and the turn
+   come back empty.)
 9. **Whole sentences, with context** — a turn translates as a complete
    sentence, as soon as its meaning is clear — never a fragment or
    a guess; the last two turns travel as context so a fragment
@@ -141,28 +152,25 @@ Last updated: Dec 6, 2026.
     every lagged turn with the NEXT turn's original — the "jumbled"
     feed. The fix is in lib/transcript-turns.ts, proven by the
     unit tests + the local suite's injectTurn probe.)
-11. **Text only runs the Groq TEXT pipeline first** — Live speaks its
+11. **Text only runs the OpenRouter TEXT pipeline first (V3)** — Live speaks its
     translation in real time (AUDIO is its only modality) and the
     text only finalises when the speech ends: p50 13 s, p95 32 s
     in the Dec 3 call, 40 of 44 turns lagged, even though the
     session never failed. Text can never be instant through a
     voice that speaks in real time, and the audio is thrown away
     in Text only anyway. So Text only translates whole sentences
-    via Groq (Whisper + gpt-oss, ~1 s) and falls back to Web
-    Speech — never to Live-as-text. The spoken modes (Translated
-    / Moderated) keep Live primary, Groq as the fallback. The
-    suite (local 1b) proves which engine starts first per mode.
-    (Dec 5: the text route has a second layer inside it — when
-    Groq fails, OpenRouter ERNIE 5.5 Flash takes the turn
-    instead (lib/translate-chain.ts; phase-2 verified 6/6 clean
-    live, max_tokens 1000, output-only prompt). The chain is
-    Groq → ERNIE → Web Speech; the route answers { translated,
-    via } so the caller can see which engine served the turn.
-    The ERNIE layer is dormant until OPENROUTER_API_KEY is set
-    on the project — without it the Groq failure passes straight
-    through, exactly as before. Stubbed chain-order tests:
+    via OpenRouter (transcribe + translate, ~1 s) and falls back
+    to Web Speech — never to Live-as-text. The spoken modes
+    (Translated / Moderated) keep Live primary, OpenRouter as the
+    fallback. The suite (local 1b) proves which engine starts
+    first per mode. (V3: the text route has ONE leg inside it —
+    OpenRouter google/gemini-3.5-flash-lite, max_tokens 1024,
+    output-only prompt. There is no second layer: when the leg
+    fails, the route answers rate_limited / unavailable and the
+    turn fails. Stubbed single-leg tests:
     tests/unit/translate-chain.test.mjs; wiring pinned by local
-    1g; live test 10 asserts the deployed route reports `via`.
+    1g; call-quality test 7 asserts the deployed route reports
+    `via: "openrouter"`.
     A live 429 after the single retry reports inconclusive,
     never red.)
 12. **Stalled Live turns are rescued in-call (lag watchdog)** — a
@@ -548,7 +556,10 @@ Last updated: Dec 6, 2026.
     suite bound proves boundedness under load, not a phone
     time. (Dec 5 UAT: rejoining an empty room sat on
     "Still finding the room… (attempt 3 of 3)" for ~15 s.)
-42. **Gemini transcribe fallback (Dec 6)** — when Groq Whisper
+42. **Gemini transcribe fallback (Dec 6)** — [V3 SUPERSEDED: no
+    second transcriber in V3 — OpenRouter is the only transcribe
+    leg; a 502 drops the turn. Proven by rewritten local 1ac.]
+    When Groq Whisper
     fails, the SAME audio is transcribed via Gemini 3.5
     Flash-Lite (`/api/gemini-transcribe`, same contract as
     `/api/groq-transcribe`); both legs failing counts as ONE
@@ -572,7 +583,9 @@ Last updated: Dec 6, 2026.
     gemini-3.5-flash-lite instead — the same sources agree
     the Lite models answer in ~1 s on the free tier, proven
     by the live probe after the switch.
-43. **Gemini translate leg (Dec 6)** — the chain is Groq →
+43. **Gemini translate leg (Dec 6)** — [V3 SUPERSEDED: no
+    Gemini translate leg — the chain is OpenRouter only.]
+    The chain is Groq →
     ERNIE → Gemini Flash-Lite → Web Speech. Gemini is a genuinely
     separate provider (Google) with rate limits separate from
     the Gemini Live call's, so one provider going down no
@@ -587,7 +600,9 @@ Last updated: Dec 6, 2026.
     skips Groq + ERNIE so a turn proves via Gemini — off by
     default, never left on outside a UAT window (it burns the
     thin Gemini quota on every turn).
-44. **A slow leg times out at 4 s (Dec 6)** — each leg gets
+44. **A slow leg times out at 4 s (Dec 6)** — [V3: single leg —
+    a timeout reports unavailable; worst case is 4 s, not
+    3 legs x 4 s.] Each leg gets
     LEG_TIMEOUT_MS (4 s): a leg that hasn't answered is
     aborted and the chain falls through to the next leg, so a
     slow leg can never stall the whole turn; worst case is
@@ -613,7 +628,9 @@ Last updated: Dec 6, 2026.
     silence was the ducking rule meeting a dead chain, not a
     Live-session failure: the Live session recorded no
     failure in the diag.)
-46. **The fallback is said plainly on screen (Dec 6)** — when
+46. **The fallback is said plainly on screen (Dec 6)** — [V3
+    SUPERSEDED: no fallback-leg notice — one leg, nothing to
+    fall back to; the notice never renders.] When
     a leg fails, a notice names what failed and what carries
     the turn ("Groq transcription was unavailable —
     transcribing this call via Gemini.",
@@ -673,14 +690,16 @@ Last updated: Dec 6, 2026.
     it correctly stays at 00:00 (Dec 6 UAT). Do not "fix" it
     to tick on connect.
 52. **The fallback-leg notice fires in-call (Dec 6, confirmed)**
-    — a turn served by ERNIE or Gemini sets the notice ("…via
-    ERNIE" / "…via Gemini", data-testid fallback-leg-note, 8 s);
-    the Dec 6 UAT did not see it because no leg failed and no
-    turn was ever attempted (no audio flowed). Proven in-call
-    by test 1ac (stubbed Groq 502 → notice names Gemini).
-53. **A no-speech turn is never a turn (Dec 6 UAT, room 6yec32)** — Whisper returns " ." and Gemini "00" for silence/tone/noise; a transcription with no letters is no speech: it is never recorded as a heard turn, never shown in the transcript, never run through the translate chain, and never counted as missed. (Proven by unit tests no-speech + transcript-turns scenarios 11–13, Playwright test 1ag, and live test 12, which pins the tone's answers as letter-less.)
-54. **Transcribe legs time out, back off, and cool down (Dec 6 UAT)** — each transcribe leg gets an 8 s hard timeout (a hung fetch used to block the turn chain); after a Groq failure the Gemini leg waits 750 ms; after a Gemini 429 the leg is skipped for 60 s instead of re-429ing (5 RPM free tier). The translate route cools the Gemini leg the same way, but only when the chain names Gemini as the throttled leg (rateLimitedLeg). (Proven by test 1ah — a hung Groq transcribe is abandoned and Gemini rescues the turn — and translate-chain unit checks 10b/22.)
-55. **The dead-chain notice names the step that died (Dec 6 UAT)** — "Transcription stopped" when transcribe failed (Groq + Gemini named; ERNIE is a translate leg and never runs there), "Translation stopped" when the translate chain failed. The Dec 6 banner said Translation when the failure was in transcribe and translate never ran. (Proven by updated test 1j, which stubs transcribe 502s and expects "Transcription stopped" + chainDeadStep "transcribe".)
+    — [V3 SUPERSEDED: one leg, no fallback notice — the notice
+    never renders.] A turn served by ERNIE or Gemini sets the
+    notice ("…via ERNIE" / "…via Gemini", data-testid
+    fallback-leg-note, 8 s); the Dec 6 UAT did not see it
+    because no leg failed and no turn was ever attempted (no
+    audio flowed). Proven in-call by test 1ac (stubbed Groq
+    502 → notice names Gemini).
+53. **A no-speech turn is never a turn (Dec 6 UAT, room 6yec32)** — [V3: the model returns " ." for silence/tone/noise; the guard is unchanged.] Whisper returns " ." and Gemini "00" for silence/tone/noise; a transcription with no letters is no speech: it is never recorded as a heard turn, never shown in the transcript, never run through the translate chain, and never counted as missed. (Proven by unit tests no-speech + transcript-turns scenarios 11–13, Playwright test 1ag, and live test 12, which pins the tone's answers as letter-less.)
+54. **Transcribe legs time out, back off, and cool down (Dec 6 UAT)** — [V3: single leg — an 8 s hard timeout (a hung fetch used to block the turn chain); after an OpenRouter 429 the leg is skipped for 60 s instead of re-429ing. No backoff (no second leg); the translate route cools the same way. Proven by rewritten test 1ah — a hung OpenRouter transcribe is abandoned at the timeout and the turn fails — and the single-leg translate-chain unit checks.] Each transcribe leg gets an 8 s hard timeout (a hung fetch used to block the turn chain); after a Groq failure the Gemini leg waits 750 ms; after a Gemini 429 the leg is skipped for 60 s instead of re-429ing (5 RPM free tier). The translate route cools the Gemini leg the same way, but only when the chain names Gemini as the throttled leg (rateLimitedLeg). (Proven by test 1ah — a hung Groq transcribe is abandoned and Gemini rescues the turn — and translate-chain unit checks 10b/22.)
+55. **The dead-chain notice names the step that died (Dec 6 UAT)** — [V3: the banner names OpenRouter only.] "Transcription stopped" when transcribe failed (Groq + Gemini named; ERNIE is a translate leg and never runs there), "Translation stopped" when the translate chain failed. The Dec 6 banner said Translation when the failure was in transcribe and translate never ran. (Proven by updated test 1j, which stubs transcribe 502s and expects "Transcription stopped" + chainDeadStep "transcribe".)
 56. **A voice that goes quiet gets a plain-language state (Dec 6 UAT)** — in Original voice / Text only, when remote sound was heard before and has now been absent for 10 s, the call shows "Their voice has gone quiet — they may have stepped away or their app went to the background. The call is still connected." (auto-clears when sound returns; dismissible). The WebKit re-prime kick also fires again in that case (it used to fire only when sound was NEVER heard). The mode-switch mute/duck path itself is verified correct (setVoiceMode → syncRemoteAudioDuck un-mutes and ramps to 1); the Dec 6 silence itself was most likely the guest backgrounding (diag: "backgrounded: peer stepped away" at ~87 s) with the in-app webview suspending mic capture — a platform limit, not a code bug. (Proven by test 1aj.)
 57. **The "mic sounds very quiet" suggestion fires only in the AEC gray zone (Dec 6 UAT)** — raw mic level present right now (RMS in (0.003, 0.01], below audibility). Pure silence (RMS ≈ 0) is a listener, not a broken mic — suggesting Take turns to someone quietly listening was a false positive (the Dec 6 call showed it while the user was listening). The gate reads the raw level, not the peak-held mic state (the speaking dot holds "live" for 3 s after the last sound, which let a silent mic read "live" with RMS ≈ 0). The mic re-acquire still runs on silence (bounded, inaudible); only the suggestion is gated. (Proven by test 1ai.)
 

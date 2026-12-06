@@ -1,5 +1,14 @@
 # JusTalk regression suite — the gate for QUALITY-BAR.md
 
+> **V3 variant (Dec 6, 2026):** this checkout is the OpenRouter
+> variant — transcribe + translate run on ONE leg,
+> `google/gemini-3.5-flash-lite` via paid OpenRouter credit.
+> The `local` project is the gate here (`npx playwright test
+> --project=local`). The `live` project (`tests/translation.spec.ts`)
+> still targets the MAIN production app and is NOT run for V3 —
+> test 7 in `call-quality.spec.ts` is the V3 live check instead
+> (variant deployment, skips while its keys are unset).
+
 No fix or update ships unless this suite is green. It mirrors
 `QUALITY-BAR.md` exactly: one group per heading, one test per
 item.
@@ -10,7 +19,7 @@ item.
 npm test            # full gate: local (Call quality + Session) + live (Translation)
 npm run test:unit   # voice-pick unit test (node, no browser)
 npx playwright test --project=local   # UI/flow only, dev server
-npx playwright test --project=live    # API/pipeline only, production
+npx playwright test --project=live    # API/pipeline only, production (MAIN app — not run for V3)
 ```
 
 The `local` project starts the dev server plus a local PeerJS
@@ -18,7 +27,8 @@ signaling server (`tests/run-dev-with-peer.sh`, port 9000) and
 points the app at it (`PEER_HOST=localhost …`). The VM's egress
 proxy blocks WebSocket tunnels to the PeerJS public cloud, so two
 pages in the VM can never signal through the cloud. The `live`
-project tests production, where the Groq + Gemini keys live.
+project tests the MAIN production app (not this V3 variant) and
+is NOT run here — see the V3 note at the top.
 
 ### What the VM can and cannot do (Dec 3 findings)
 
@@ -65,9 +75,9 @@ project tests production, where the Groq + Gemini keys live.
    the roster at join (the mode switcher only exists in-call, so
    the host is already in a call in Read translation when the
    guest arrives).
-7. Groq fallback live — configured + translating (production).
+7. OpenRouter fallback live — configured + translating (V3 variant deployment; skips while the keys are unset).
 8. Group calls, max 4 — fifth joiner refused with the full-room error.
-9. Fully free — "Free" copy, no paywall words, no billing code.
+9. V3 variant label — the header shows "V3 · OpenRouter (paid)" (this build spends paid OpenRouter credit; the main app's "Free" badge is gone here).
 
 ### Session (`tests/session.spec.ts`, local)
 
@@ -106,7 +116,7 @@ project tests production, where the Groq + Gemini keys live.
 1. Near-instant text translation — 10 fixed probe turns, p50 < 3 s,
    p95 < 6 s; 5 s voice-over cap + catch-up present in code.
 2. Meaning-based, always — the instruction is in every path (Live,
-   Groq, Web Speech Groq-first) + the greeting renders naturally.
+   OpenRouter, Web Speech OpenRouter-only) + the greeting renders naturally.
 3. Text-only floor — same probes, no regression: non-empty,
    numbers intact, no hallucination, code-mixed Hinglish
    translates, and the same numbers as the committed baseline
@@ -144,15 +154,15 @@ speech (the VM has none):
     belongs to, not the next one (injectTurn drives the page's
     own updateTranscriptTurn through a lagged heard/translated
     sequence); the live caption mirrors the patched turn.
-1b. Engine routing — Text only starts Groq first, the spoken
+1b. Engine routing — Text only starts OpenRouter first, the spoken
     modes start Live first, and switching back to Text only
-    starts Groq again (the mode-switch restart loop must not
-    skip a Groq-primary peer).
+    starts OpenRouter again (the mode-switch restart loop must not
+    skip an OpenRouter-primary peer).
 1c. Source assertions — every path detects the spoken language
     ("auto", never the declared one), carries the last two turns
     as context, translates whole sentences (never a fragment or
     a guess), never repeats the original words back, and the
-    Groq turn cap is 15 s.
+    OpenRouter turn cap is 15 s.
 1d. No repeats + wait pill (Dec 4) — a late duplicate final is
     dropped in the live page (the turn it would have mis-paired
     onto stays empty); while a heard-final turn has no
@@ -160,12 +170,12 @@ speech (the VM has none):
     and it leaves the wait state once every turn is translated.
 1e. Lag rescue, exactly once (Dec 4) — the shared rescue path
     (same as the watchdog and the catch-up) translates a stalled
-    heard-final turn through /api/groq-translate (intercepted —
+    heard-final turn through /api/openrouter-translate (intercepted —
     no key in dev) with from:"auto" + context, and a second
     rescue fires no second fetch (first-wins claim).
 1f. Dec 4 mechanisms in source — the lag watchdog (6 s), the
     voice-over absolute ceiling (10 s), the mic mute during
-    voice-over (Live / Groq / synth sources), the duplicate-final
+    voice-over (Live / synth sources), the duplicate-final
     drop, the wait pill, and the pause-tolerant instruction.
 
 Unit tests (node, no browser): `tests/unit/transcript-turns.test.mjs`
@@ -180,9 +190,11 @@ the voice one with `npm run test:unit`; the others directly with
 
 ## Cost per run
 
-- ~10 Groq translate calls + 1 TTS call + a couple of Live token
-  mints (prefetch at create/join). Inside the free quotas — but
-  do not run the live project in a tight loop.
+- Local project: no paid calls (all OpenRouter routes are
+  intercepted in the tests). Test 7 in call-quality hits the V3
+  deployment: 1 translate call (~$0.0001) + a couple of Live
+  token mints (prefetch at create/join, Gemini free tier). Do
+  not run the live project in a tight loop.
 
 ## Fixtures
 

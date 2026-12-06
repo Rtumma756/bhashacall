@@ -172,7 +172,7 @@ export async function readRepoFile(rel: string): Promise<string> {
 /** Extract every digit group from a string (numbers must survive
  * translation intact). A thousands comma is formatting, not a
  * different number — "2,500" is 2500, so digit-commas are
- * stripped first (Dec 6: Groq returned "2,500" for the 2500
+ * stripped first (Dec 6: the translate leg returned "2,500" for the 2500
  * probe and the split groups ["2","500"] failed a test whose
  * meaning was intact). */
 export function digitGroups(s: string): string[] {

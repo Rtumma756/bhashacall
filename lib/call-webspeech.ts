@@ -1,29 +1,25 @@
 /**
  * Web Speech fallback (Dec 3, 2026) — the no-key, no-cap backup
- * at the end of the fallback chain (Live -> Groq -> Web Speech).
- * Text-only first.
+ * at the end of the fallback chain (Live -> OpenRouter -> Web
+ * Speech). Text-only first.
  *
  * Architecture — SPEAKER-side, by necessity: the browser's
  * SpeechRecognition hears ONLY the device microphone; it cannot
  * transcribe a remote audio stream. So this engine transcribes
- * MY speech (my language) on my phone, translates it (Groq's
- * meaning-first route first, MyMemory only when Groq does not
- * answer), and the page sends the translated text to each peer
- * (data channel if open, else the media-path return call — the
- * same transport as the roster push). The peer displays it
- * (Text only) or speaks it via speechSynthesis (Translated
- * only). The direction is reversed from Live/Groq
- * (receiver-side) — that is the only shape the Web Speech API
- * allows, and the README says so.
+ * MY speech (my language) on my phone, translates it (the
+ * OpenRouter meaning-first route — the ONLY leg, V3: the
+ * MyMemory fallback is removed), and the page sends the
+ * translated text to each peer (data channel if open, else the
+ * media-path return call — the same transport as the roster
+ * push). The peer displays it (Text only) or speaks it via
+ * speechSynthesis (Translated only). The direction is reversed
+ * from Live/OpenRouter (receiver-side) — that is the only shape
+ * the Web Speech API allows, and the README says so.
  *
- * Translation: MyMemory (GET api.mymemory.translated.net/get,
- * no key, CORS *). Anonymous cap 5,000 chars/day, 500 bytes per
- * request — a thin last-resort MT, not a workhorse; a long call
- * exhausts it, and quality varies by language pair. When MT
- * fails or returns the source unchanged, the ORIGINAL text is
- * delivered marked untranslated, so the peer sees my words in
- * my language rather than nothing (the page shows it as the
- * heard line, never as a translation).
+ * Translation: OpenRouter only. When it fails, the ORIGINAL
+ * text is delivered marked untranslated, so the peer sees my
+ * words in my language rather than nothing (the page shows it
+ * as the heard line, never as a translation).
  *
  * iOS Safari (AGENTS.md): recognition.start() is allowed ONLY
  * from a user gesture, and iOS ignores `continuous` — one tap =
@@ -67,10 +63,10 @@ export interface WebSpeechCallbacks {
   onFailure(kind: WebSpeechFailureKind): void;
   onStateChange(state: WebSpeechState): void;
   onDiagEvent?(kind: DiagEngineEventKind, detail: string): void;
-  /** Dec 6: which provider served a translation (the shared
-   * route reports "groq" | "ernie" | "gemini") — the page shows
-   * a fallback leg plainly. */
-  onLegUsed?(step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini"): void;
+  /** V3: which provider served a translation (the shared
+   * route reports "openrouter") — the page shows the leg
+   * plainly. */
+  onLegUsed?(step: "transcribe" | "translate", leg: "openrouter"): void;
 }
 
 export interface CallWebSpeechSessionOpts {
@@ -105,9 +101,6 @@ interface SpeechRecognitionEventLike {
   }>;
 }
 
-const MYMEMORY_URL = "https://api.mymemory.translated.net/get";
-/** MyMemory counts each request's size; 500 bytes is its per-request cap. */
-const MYMEMORY_MAX_BYTES = 450;
 /** Consecutive recognition errors before the session gives up. */
 const MAX_CONSECUTIVE_RECOGNITION_ERRORS = 3;
 
@@ -126,9 +119,9 @@ function recognitionCtor(): SpeechRecognitionCtor | null {
 }
 
 /**
- * Speak text with the phone's own voices (shared by the Groq
- * engine for non-English targets and by the Web Speech peer
- * side). Cancels any utterance in progress first — a live call
+ * Speak text with the phone's own voices (shared by the OpenRouter
+ * engine — V3 voices every language this way — and by the Web
+ * Speech peer side). Cancels any utterance in progress first — a live call
  * always speaks the latest turn, never a stale queue. Picks a
  * voice matching the language from the warmed-up cache
  * (lib/voice-warmup — the list is loaded at app start, so the
@@ -136,7 +129,7 @@ function recognitionCtor(): SpeechRecognitionCtor | null {
  * otherwise the browser's default for the utterance language.
  *
  * Returns a promise that resolves when the utterance ends (or
- * immediately when synthesis is unavailable) — the Groq engine
+ * immediately when synthesis is unavailable) — the OpenRouter engine
  * uses it to know when its voice-over actually finished, so the
  * page's mic mute brackets the real audio. The hooks fire on the
  * utterance's own start/end for callers that cannot await. The
@@ -194,7 +187,6 @@ export class CallWebSpeechSession {
   private recognition: SpeechRecognitionLike | null = null;
   private gestureRetryArmed = false;
   private consecutiveRecognitionErrors = 0;
-  private mtExhausted = false;
 
   constructor(opts: CallWebSpeechSessionOpts) {
     this.myLang = opts.myLang;
@@ -269,7 +261,6 @@ export class CallWebSpeechSession {
       myLang: this.myLang,
       targetLangs: this.targetLangs,
       gestureRetryArmed: this.gestureRetryArmed,
-      mtExhausted: this.mtExhausted,
       consecutiveRecognitionErrors: this.consecutiveRecognitionErrors,
     };
   }
@@ -348,8 +339,9 @@ export class CallWebSpeechSession {
     if (error === "service-not-allowed") {
       // Dec 5: the recognition SERVICE refused the session —
       // the browser's speech service is not available in this
-      // context (Dec 5 call: both phones hit this after Groq
-      // died, and the modes went silently dead). Deterministic:
+      // context (Dec 5 call: both phones hit this after the
+      // fallback engine died, and the modes went silently dead).
+      // Deterministic:
       // fail at once with a distinct kind so the page can say
       // so in plain words, instead of burning the 3-error
       // budget on a refusal that will not clear.
@@ -386,14 +378,6 @@ export class CallWebSpeechSession {
     if (this.ended || this.failed) return;
     const targets = this.targetLangs.filter((t) => t !== this.myLang);
     if (targets.length === 0) return;
-    if (this.mtExhausted) {
-      // The daily MT cap is spent — deliver the original text
-      // marked untranslated rather than nothing.
-      for (const target of targets) {
-        this.callbacks.onMyTranslatedText(text, target, false);
-      }
-      return;
-    }
     for (const target of targets) {
       if (this.ended || this.failed) return;
       const translated = await this.translateOne(text, target);
@@ -409,22 +393,19 @@ export class CallWebSpeechSession {
 
   /**
    * Translate one turn into one language. Meaning-first, always
-   * (Dec 3 standing rule): the Groq route carries the
-   * meaning-first prompt, so it is tried FIRST whenever it
-   * answers — MyMemory is a raw MT endpoint with no instruction
-   * and a tiny anonymous daily quota (429 = spent for the day,
-   * measured live Dec 3), so it is only the no-key fallback.
-   * Returns the translation, or null when both failed (the caller
-   * delivers the original text instead). A MyMemory 429 means the
-   * daily cap is spent — the engine stops translating and
-   * delivers originals from then on (the session itself keeps
-   * listening). */
+   * (Dec 3 standing rule): the OpenRouter route carries the
+   * meaning-first prompt. V3: ONE leg — the MyMemory fallback
+   * is removed, so a failed OpenRouter turn returns null (the
+   * caller delivers the original text, flagged untranslated)
+   * instead of a second, instruction-less engine answering.
+   * Returns the translation, or null when OpenRouter failed. */
   private async translateOne(text: string, target: Lang): Promise<string | null> {
-    // Groq first (meaning-first). A non-OK status (503 no key,
-    // 429 free-tier, 502 upstream) falls through to MyMemory —
-    // never fail the turn while the fallback might work.
+    // OpenRouter only (meaning-first). A non-OK status (503 no
+    // key, 429 throttled, 502 upstream) returns null — never
+    // fail the turn while the caller can still deliver the
+    // original text, flagged.
     try {
-      const res = await this.fetchFn("/api/groq-translate", {
+      const res = await this.fetchFn("/api/openrouter-translate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         // "auto" (Dec 3): the speaker may slip into another
@@ -435,49 +416,17 @@ export class CallWebSpeechSession {
       if (res.ok) {
         const data = (await res.json()) as { translated?: unknown; via?: string };
         const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
-        // Dec 6: the route reports which leg served the turn —
-        // the page shows a fallback leg plainly.
-        if (data.via === "groq" || data.via === "ernie" || data.via === "gemini") {
+        // V3: the route reports which leg served the turn —
+        // always "openrouter" (one leg).
+        if (data.via === "openrouter") {
           this.callbacks.onLegUsed?.("translate", data.via);
         }
         if (translated) return translated;
       }
     } catch {
-      /* Groq unreachable — fall through to MyMemory */
+      /* OpenRouter unreachable — the caller delivers the original */
     }
-    const chunks = splitForMyMemory(text);
-    const out: string[] = [];
-    for (const chunk of chunks) {
-      const params = new URLSearchParams({
-        q: chunk,
-        langpair: `${this.myLang}|${target}`,
-      });
-      let res: Response;
-      try {
-        res = await this.fetchFn(`${MYMEMORY_URL}?${params.toString()}`);
-      } catch {
-        return null;
-      }
-      if (res.status === 429) {
-        this.mtExhausted = true;
-        this.callbacks.onDiagEvent?.("quiet-note", "mymemory daily cap spent");
-        return null;
-      }
-      if (!res.ok) return null;
-      let data: { responseData?: { translatedText?: string }; responseStatus?: number };
-      try {
-        data = (await res.json()) as typeof data;
-      } catch {
-        return null;
-      }
-      if (data.responseStatus !== 200) return null;
-      const translated = (data.responseData?.translatedText ?? "").trim();
-      // MyMemory returns the source unchanged when it has no
-      // translation for the pair — that is not a translation.
-      if (!translated || translated.toLowerCase() === chunk.toLowerCase()) return null;
-      out.push(translated);
-    }
-    return out.join(" ").trim() || null;
+    return null;
   }
 
   // -- state ------------------------------------------------------
@@ -505,36 +454,4 @@ export class CallWebSpeechSession {
     this.callbacks.onDiagEvent?.("quiet-note", `webspeech failed: ${detail}`);
     this.callbacks.onFailure(kind);
   }
-}
-
-/** Split a turn into <=450-byte pieces for MyMemory's per-request
- * cap, on word boundaries (a single long word is hard-split). */
-export function splitForMyMemory(text: string): string[] {
-  const encoder = new TextEncoder();
-  const words = text.split(/\s+/).filter(Boolean);
-  const chunks: string[] = [];
-  let current = "";
-  for (const word of words) {
-    const next = current ? current + " " + word : word;
-    if (encoder.encode(next).length <= MYMEMORY_MAX_BYTES) {
-      current = next;
-      continue;
-    }
-    if (current) chunks.push(current);
-    if (encoder.encode(word).length <= MYMEMORY_MAX_BYTES) {
-      current = word;
-    } else {
-      // One word over the cap — hard-split it by bytes.
-      let rest = word;
-      while (encoder.encode(rest).length > MYMEMORY_MAX_BYTES) {
-        let cut = rest.length;
-        while (cut > 0 && encoder.encode(rest.slice(0, cut)).length > MYMEMORY_MAX_BYTES) cut--;
-        chunks.push(rest.slice(0, Math.max(cut, 1)));
-        rest = rest.slice(Math.max(cut, 1));
-      }
-      current = rest;
-    }
-  }
-  if (current) chunks.push(current);
-  return chunks.length > 0 ? chunks : [text];
 }

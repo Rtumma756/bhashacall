@@ -9,7 +9,7 @@ import { createRoom, dismissEarphone, hook, joinRoom, readRepoFile, twoPageCall,
  *    it belongs to, not to the turn that happened after it.
  *    (The Dec 3 call: 40 of 44 turns lagged; every lagged turn
  *    paired with the NEXT turn's original — the "jumbled" feed.)
- * 2. Engine routing — Text only must run the Groq TEXT pipeline
+ * 2. Engine routing — Text only must run the OpenRouter TEXT pipeline
  *    first (whole sentences in ~1 s), because Live speaks its
  *    translation in real time and the text only finalises when
  *    the speech ends (p50 13 s, p95 32 s in the Dec 3 call).
@@ -128,7 +128,7 @@ test("1a. lagged translation pairs with ITS OWN turn, not the next one", async (
   expect(state.translatedCaption).toBe("Translation of sentence two");
 });
 
-test("1b. Text only starts Groq first; the spoken modes start Live first", async ({ browser }) => {
+test("1b. Text only starts OpenRouter first; the spoken modes start Live first", async ({ browser }) => {
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   const host = await ctxA.newPage();
@@ -140,12 +140,12 @@ test("1b. Text only starts Groq first; the spoken modes start Live first", async
   // Call only: no engine starts.
   expect((await hook(host)).engineAttempts).toHaveLength(0);
 
-  // Switch to Text only — the FIRST attempt must be Groq, not
+  // Switch to Text only — the FIRST attempt must be OpenRouter, not
   // Live (Live-as-text was the Dec 3 lag: p50 13 s per turn).
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.engineAttempts.length >= 1, 15_000);
-  expect((await hook(host)).engineAttempts[0]).toBe("groq");
+  expect((await hook(host)).engineAttempts[0]).toBe("openrouter");
   expect((await hook(host)).voiceMode).toBe("text");
 
   // Switch to Translated only — a Live attempt must start (the
@@ -161,46 +161,46 @@ test("1b. Text only starts Groq first; the spoken modes start Live first", async
   expect(after.engineAttempts.slice(before)).toContain("live");
   expect(after.voiceMode).toBe("translated");
 
-  // Switch back to Text only — a Groq attempt must start again
-  // (the mode-switch restart loop must not skip a Groq-primary
+  // Switch back to Text only — a OpenRouter attempt must start again
+  // (the mode-switch restart loop must not skip a OpenRouter-primary
   // peer — the Dec 3 guard only restarted Live peers).
   const before2 = (await hook(host)).engineAttempts.length;
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
   const after2 = await waitForHook(
     host,
-    (h) => h.engineAttempts.length > before2 && h.engineAttempts.slice(before2).includes("groq"),
+    (h) => h.engineAttempts.length > before2 && h.engineAttempts.slice(before2).includes("openrouter"),
     15_000,
   );
-  expect(after2.engineAttempts.slice(before2)).toContain("groq");
+  expect(after2.engineAttempts.slice(before2)).toContain("openrouter");
   expect(after2.voiceMode).toBe("text");
 });
 
 test("1c. every translation path detects the spoken language and translates whole sentences with context", async () => {
-  // Groq transcribe: the spoken language is never pinned to the
-  // peer's DECLARED language (Whisper's `language` is a lock,
+  // OpenRouter transcribe: the spoken language is never pinned to the
+  // peer's DECLARED language (the model's `language` is a lock,
   // not a hint — a pinned wrong language transcribes garbage).
-  const transcribe = await readRepoFile("app/api/groq-transcribe/route.ts");
+  const transcribe = await readRepoFile("app/api/openrouter-transcribe/route.ts");
   expect(transcribe).toContain('"auto"');
-  expect(transcribe).not.toContain("if (!GROQ_LANGS.has(language))");
+  expect(transcribe).not.toContain("if (!LANGS.has(language))");
 
-  // Groq translate: accepts from:"auto" and conversation
+  // OpenRouter translate: accepts from:"auto" and conversation
   // context, and the instruction says to use the context to
   // resolve fragments instead of guessing from the fragment.
-  const translate = await readRepoFile("app/api/groq-translate/route.ts");
+  const translate = await readRepoFile("app/api/openrouter-translate/route.ts");
   expect(translate).toContain('"auto"');
   expect(translate).toContain("context");
   expect(translate).toContain("use the conversation context to resolve what it refers to");
 
-  // Groq client: sends "auto" (not the declared source lang)
+  // OpenRouter client: sends "auto" (not the declared source lang)
   // and passes the last two turns as context; a turn is only
   // forced out at 15 s (was 10 s — a long sentence was cut
   // mid-thought).
-  const groq = await readRepoFile("lib/call-groq.ts");
-  expect(groq).toContain('form.append("language", "auto")');
-  expect(groq).toContain('from: "auto"');
-  expect(groq).toContain("recentContext");
-  expect(groq).toContain("GROQ_MAX_TURN_MS = 15000");
+  const openrouter = await readRepoFile("lib/call-openrouter.ts");
+  expect(openrouter).toContain('form.append("language", "auto")');
+  expect(openrouter).toContain('from: "auto"');
+  expect(openrouter).toContain("recentContext");
+  expect(openrouter).toContain("OPENROUTER_MAX_TURN_MS = 15000");
 
   // Web Speech fallback: also auto-detects.
   const webspeech = await readRepoFile("lib/call-webspeech.ts");
@@ -220,10 +220,10 @@ test("1c. every translation path detects the spoken language and translates whol
   // failure) also auto-detects.
   expect(page).toContain('from: "auto"');
 
-  // The engine dispatch exists: Text only starts Groq, the
+  // The engine dispatch exists: Text only starts OpenRouter, the
   // spoken modes start Live.
   expect(page).toContain("if (voiceModeRef.current === \"text\")");
-  expect(page).toContain("startGroqFor(peerId);");
+  expect(page).toContain("startOpenRouterFor(peerId);");
   expect(page).toContain("startLiveFor(peerId);");
 
   // The probe fixtures for the live suite (code-mixed turns are
@@ -311,13 +311,13 @@ test("1e. lag rescue translates a stalled turn exactly once (first-wins claim)",
   const pid = (await hook(host)).peers[0].id;
   expect(pid).toBeTruthy();
 
-  // The Groq route has no key in dev — intercept it with a canned
+  // The OpenRouter route has no key in dev — intercept it with a canned
   // translation so the rescue path itself is what is proven.
   let translateCalls = 0;
   const lastBodyHolder: { body: { from?: string; to?: string; context?: string[] } | null } = {
     body: null,
   };
-  await host.route("**/api/groq-translate", async (route) => {
+  await host.route("**/api/openrouter-translate", async (route) => {
     translateCalls += 1;
     try {
       lastBodyHolder.body = JSON.parse(route.request().postData() ?? "{}");
@@ -371,40 +371,44 @@ test("1e. lag rescue translates a stalled turn exactly once (first-wins claim)",
   expect(Array.isArray(lastBodyHolder.body?.context)).toBe(true);
 });
 
-test("1g. Groq translate falls back to OpenRouter ERNIE before giving up", async () => {
-  // Dec 5: the phase-2 verified base (ERNIE 5.5 Flash, 6/6 clean
-  // live) is the second layer of the text-translation chain —
-  // Groq first, ERNIE second, Web Speech last. The key is read
-  // from env, never hardcoded; the call needs max_tokens 1000
-  // and the output-only prompt (reasoning eats a 300-token
-  // budget). The chain module is pure, so the ordering itself is
-  // proven by tests/unit/translate-chain.test.mjs with stubbed
-  // fetch; this test pins the wiring in source.
-  const route = await readRepoFile("app/api/groq-translate/route.ts");
+test("1g. translate runs on ONE OpenRouter leg — no Groq, no ERNIE, no direct-Gemini REST (V3)", async () => {
+  // V3: the text-translation chain is a single leg — OpenRouter
+  // google/gemini-3.5-flash-lite. When it fails, the route
+  // reports rate_limited / unavailable; there is no second leg
+  // to fall back to. The key is read from env, never hardcoded;
+  // the call needs max_tokens 1024 (reasoning eats a small
+  // budget) and the output-only prompt. The chain module is
+  // pure, so the single-leg behaviour itself is proven by
+  // tests/unit/translate-chain.test.mjs with stubbed fetch;
+  // this test pins the wiring in source.
+  const route = await readRepoFile("app/api/openrouter-translate/route.ts");
   expect(route).toContain("OPENROUTER_API_KEY");
   expect(route).toContain("translateWithFallback");
   expect(route).not.toContain("sk-or-");
+  expect(route).not.toContain("GROQ_API_KEY");
+  expect(route).not.toContain("GEMINI_API_KEY");
   const chain = await readRepoFile("lib/translate-chain.ts");
-  expect(chain).toContain("baidu/ernie-5.5-flash-preview:free");
-  expect(chain).toContain("OPENROUTER_ERNIE_MODEL");
-  expect(chain).toContain("OPENROUTER_ERNIE_MAX_TOKENS = 1000");
-  expect(chain).toContain("max_tokens: OPENROUTER_ERNIE_MAX_TOKENS");
-  // Groq is tried before ERNIE: the Groq URL precedes the
-  // OpenRouter URL in the chain module.
-  expect(chain.indexOf("api.groq.com")).toBeGreaterThan(-1);
-  expect(chain.indexOf("openrouter.ai")).toBeGreaterThan(chain.indexOf("api.groq.com"));
-  // An empty ERNIE answer is a failure (reasoning starved),
+  expect(chain).toContain("google/gemini-3.5-flash-lite");
+  expect(chain).toContain("OPENROUTER_MODEL");
+  expect(chain).not.toContain("api.groq.com");
+  expect(chain).not.toContain("ernie");
+  expect(chain).not.toContain("ERNIE");
+  expect(chain).not.toContain("gemini-client");
+  expect(chain).not.toContain("forceGemini");
+  const client = await readRepoFile("lib/openrouter-client.ts");
+  expect(client).toContain("max_tokens: OPENROUTER_TRANSLATE_MAX_TOKENS");
+  expect(client).toContain("input_audio");
+  // An empty answer is a failure (reasoning starved),
   // never a silent empty turn.
   expect(chain).toContain("reasoning starved");
-  // Either layer rate-limited reports rate_limited, so the page
+  // A rate-limited leg reports rate_limited, so the page
   // advances to Web Speech instead of spinning on a throttled chain.
   expect(chain).toContain('error: "rate_limited"');
 });
-
 test("1f. Dec 4 mechanisms are wired in source (lag watchdog, voice-over cap, mic mute)", async () => {
   const page = await readRepoFile("app/page.tsx");
 
-  // Lag watchdog: a stalled Live turn is rescued through Groq
+  // Lag watchdog: a stalled Live turn is rescued through OpenRouter
   // while the session is still up (6 s), with a first-wins claim
   // so two triggers never translate the same turn twice, and the
   // last two turns travelling as context.
@@ -424,14 +428,15 @@ test("1f. Dec 4 mechanisms are wired in source (lag watchdog, voice-over cap, mi
   expect(live).toContain("maxQueueWaitAbsoluteMs");
   expect(live).toContain("waitedAbsolute");
 
-  // Mic mute during voice-over: Live speaking, Groq TTS and the
-  // speechSynthesis voice-overs all feed one source set, and the
-  // mic gate holds the track while any source plays.
+  // Mic mute during voice-over: Live speaking and the
+  // speechSynthesis voice-overs (V3 voices every language that
+  // way — there is no server TTS) all feed one source set, and
+  // the mic gate holds the track while any source plays.
   expect(page).toContain('setVoiceOverSource("live", liveState === "speaking")');
-  expect(page).toContain('onVoiceOverPlaying: (playing) => setVoiceOverSource("groq", playing)');
+  expect(page).toContain('onVoiceOverPlaying: (playing) => setVoiceOverSource("openrouter", playing)');
   expect(page).toContain("voiceOverSourcesRef.current.size > 0");
-  const groq = await readRepoFile("lib/call-groq.ts");
-  expect(groq).toContain("onVoiceOverPlaying");
+  const openrouter = await readRepoFile("lib/call-openrouter.ts");
+  expect(openrouter).toContain("onVoiceOverPlaying");
 
   // No repeats: the turn store drops a late duplicate final
   // (same translation, different heard text).
@@ -461,15 +466,15 @@ test("1h. lag rescue finishes a turn whose translation is a stale interim (Dec 5
   const pid = (await hook(host)).peers[0].id;
   expect(pid).toBeTruthy();
 
-  // The Groq route has no key in dev — intercept it with a canned
+  // The OpenRouter route has no key in dev — intercept it with a canned
   // translation so the rescue path itself is what is proven.
   let translateCalls = 0;
-  await host.route("**/api/groq-translate", async (route) => {
+  await host.route("**/api/openrouter-translate", async (route) => {
     translateCalls += 1;
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ translated: "Light", via: "groq" }),
+      body: JSON.stringify({ translated: "Light", via: "openrouter" }),
     });
   });
 
@@ -596,12 +601,12 @@ test("1j. dead chain says so in plain words, with Retry (Dec 5)", async ({ brows
   await joinRoom(joiner, code, "en");
   await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
 
-  // The Dec 5 call, reproduced: Groq transcribe fails transiently
+  // The Dec 5 call, reproduced: OpenRouter transcribe fails transiently
   // (502 — the route itself is fine, the upstream is down), the
   // 3x budget exhausts, and Web Speech refuses in this browser.
   // The GET key-check is stubbed configured so the session reaches
   // the turn-failure path instead of failing fast on no-key.
-  await host.route("**/api/groq-transcribe", async (route) => {
+  await host.route("**/api/openrouter-transcribe", async (route) => {
     if (route.request().method() === "GET") {
       await route.fulfill({
         status: 200,
@@ -612,16 +617,16 @@ test("1j. dead chain says so in plain words, with Retry (Dec 5)", async ({ brows
     }
     await route.fulfill({ status: 502, contentType: "application/json", body: "{}" });
   });
-  await host.route("**/api/groq-translate", async (route) => {
+  await host.route("**/api/openrouter-translate", async (route) => {
     await route.fulfill({ status: 502, contentType: "application/json", body: "{}" });
   });
 
-  // Text only runs Groq first — the chain starts there, fails 3x,
+  // Text only runs OpenRouter first — the chain starts there, fails 3x,
   // advances to Web Speech, and that fails too.
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.voiceMode === "text", 15_000);
-  await waitForHook(host, (h) => h.engineAttempts.includes("groq"), 15_000);
+  await waitForHook(host, (h) => h.engineAttempts.includes("openrouter"), 15_000);
 
   // The mode must SAY it is dead — a visible card with the plain
   // cause and a Retry — never a silent dead mode, and never the
@@ -742,11 +747,11 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
 
   // Dec 5 follow-up #4 (re-test note): once a session is
   // listening, the pill and the translation label name the live
-  // engine — Live, Groq, or Web Speech — from the peer records.
+  // engine — Live, OpenRouter, or Web Speech — from the peer records.
   expect(page).toContain("Listening via ${activeEngine}");
   expect(page).toContain("Translation live via ${activeEngine}");
   expect(page).toContain("some((r) => r.live)");
-  expect(page).toContain("some((r) => r.groq)");
+  expect(page).toContain("some((r) => r.openrouter)");
   expect(page).toContain('r.translatorKind === "webspeech"');
 
   // Dec 5 follow-up #2 (round 2): a peer whose audio never
@@ -1933,18 +1938,16 @@ test("1ab. a join to an empty room fails fast — 'Nobody is waiting' in seconds
   expect(done.screen).toBe("home");
 });
 
-test("1ac. Groq transcribe 502s → Gemini transcribe rescues the turn (Dec 6 Gemini leg)", async ({
+test("1ac. OpenRouter transcribe 502s → the turn FAILS (V3 has no second transcriber)", async ({
   browser,
 }) => {
-  // Dec 6 outage reproduction: Groq Whisper 502s, so the turn
-  // must complete via the Gemini transcribe fallback — the
-  // session must NOT fail 3x, the heard caption must appear,
-  // and the fallback notice must name Gemini. The routes are
-  // stubbed (the dev server has no keys): groq-transcribe 502
-  // (tonight's failure), gemini-transcribe 200 with canned
-  // Telugu text, groq-translate 200 with a canned translation
-  // via gemini (so the notice persists). The real Gemini route
-  // is proven by the live suite (test 11) + live probes.
+  // V3: there is ONE transcriber (OpenRouter). When it 502s,
+  // the turn is dropped — translate is never called for it —
+  // and after 3 consecutive failures the session fails and the
+  // chain advances to Web Speech. Nothing is rescued, and no
+  // fallback-leg notice ever names a second engine (there is
+  // none). The routes are stubbed (the dev server has no keys):
+  // openrouter-transcribe 502, openrouter-translate 200 canned.
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   const host = await ctxA.newPage();
@@ -1957,35 +1960,30 @@ test("1ac. Groq transcribe 502s → Gemini transcribe rescues the turn (Dec 6 Ge
   // so the turn flushes on the max-turn cap — shrink it.
   await host.evaluate(() => {
     (window as unknown as { __BHASHACALL_TEST__?: unknown }).__BHASHACALL_TEST__ = {
-      groqMaxTurnMs: 3000,
-      groqMinTurnMs: 500,
-      groqSilenceMs: 500,
+      openrouterMaxTurnMs: 3000,
+      openrouterMinTurnMs: 500,
+      openrouterSilenceMs: 500,
     };
   });
 
-  await host.route("**/api/groq-transcribe", (route) =>
+  await host.route("**/api/openrouter-transcribe", (route) =>
     route.fulfill({
       status: 502,
       contentType: "application/json",
-      body: JSON.stringify({ error: "groq_unavailable" }),
+      body: JSON.stringify({ error: "openrouter_unavailable" }),
     }),
   );
-  await host.route("**/api/gemini-transcribe", (route) =>
-    route.fulfill({
+  let translateCalls = 0;
+  await host.route("**/api/openrouter-translate", (route) => {
+    translateCalls++;
+    return route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ text: "నమస్కారం, ఎలా ఉన్నారు?" }),
-    }),
-  );
-  await host.route("**/api/groq-translate", (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({ translated: "Hello, how are you?", via: "gemini" }),
-    }),
-  );
+      body: JSON.stringify({ translated: "Hello, how are you?", via: "openrouter" }),
+    });
+  });
 
-  // Text only: the Groq engine transcribes the joiner's audio.
+  // Text only: the OpenRouter engine transcribes the joiner's audio.
   // Dismiss the earphone nudge first — it covers the mode pill
   // while it is up (see 1ag: the click waits behind the modal
   // until the 60 s test timeout).
@@ -1994,31 +1992,19 @@ test("1ac. Groq transcribe 502s → Gemini transcribe rescues the turn (Dec 6 Ge
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.voiceMode === "text", 15_000);
 
-  // The turn flushes (~3 s), transcribes via the Gemini stub,
-  // translates via the stub — the heard caption appears and the
-  // session stays alive (no 3x failure, no chain-dead). The wait
-  // covers heard AND translated: the turn is recorded the moment
-  // the transcription lands, and the translate chain fills
-  // `translated` a beat later — asserting on the first half
-  // alone races it (the suite caught this: the turn read
-  // translated "" before the stub answered).
+  // Several turns flush (~3 s each) — none is recorded (the
+  // transcribe leg failed), translate is never called, and the
+  // chain advances past OpenRouter to Web Speech after the 3x
+  // budget is spent (the engine attempt list proves it).
   const state = await waitForHook(
     host,
-    (h) =>
-      h.transcriptTurns.some(
-        (t) => (t.heard ?? "").includes("నమస్కారం") && t.translated === "Hello, how are you?",
-      ),
+    (h) => h.engineAttempts.includes("webspeech"),
     30_000,
   );
-  expect(state.chainDead).toBeNull();
-  const turn = state.transcriptTurns.find((t) => (t.heard ?? "").includes("నమస్కారం"));
-  expect(turn?.translated).toBe("Hello, how are you?");
-  // The fallback is said plainly on screen.
-  await expect(host.getByTestId("fallback-leg-note")).toContainText("via Gemini", {
-    timeout: 10_000,
-  });
+  expect(state.transcriptTurns.length).toBe(0);
+  expect(translateCalls).toBe(0);
+  expect(state.engineAttempts[0]).toBe("openrouter");
 });
-
 test("1ad. a rejoin after both sides ended lists only the rejoiner — no ghost host (Dec 6 UAT)", async ({ browser }) => {
   test.setTimeout(120_000);
   // Dec 6 UAT, commits a61c13f+21b9ed4+40ecbae (room SMF7KK):
@@ -2165,14 +2151,15 @@ test("1af. a host reload mid-call keeps the guest's language — the roster stil
   expect(joinerHeld.screen).toBe("calling");
 });
 
-test("1ag. a no-speech transcription ('.' / '00') records NO turn and never calls translate (Dec 6 UAT)", async ({
+test("1ag. a no-speech transcription ('.') records NO turn and never calls translate (Dec 6 UAT)", async ({
   browser,
 }) => {
-  // Dec 6 UAT, room 6yec32: Whisper returned " ." and Gemini "00"
-  // for silence, and each became a transcript turn ("English: .")
-  // that then ran the translate chain and counted as missed.
-  // A turn with no letters is no speech: never recorded, never
-  // translated, never counted.
+  // Dec 6 UAT, room 6yec32: the model returned " ." for silence,
+  // and it became a transcript turn ("English: .") that then ran
+  // the translate chain and counted as missed. A turn with no
+  // letters is no speech: never recorded, never translated,
+  // never counted. V3: one transcriber answers 200 with
+  // no-speech text.
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   const host = await ctxA.newPage();
@@ -2185,35 +2172,27 @@ test("1ag. a no-speech transcription ('.' / '00') records NO turn and never call
   // so the turn flushes on the max-turn cap — shrink it.
   await host.evaluate(() => {
     (window as unknown as { __BHASHACALL_TEST__?: unknown }).__BHASHACALL_TEST__ = {
-      groqMaxTurnMs: 3000,
-      groqMinTurnMs: 500,
-      groqSilenceMs: 500,
+      openrouterMaxTurnMs: 3000,
+      openrouterMinTurnMs: 500,
+      openrouterSilenceMs: 500,
     };
   });
 
-  // Both transcribers answer 200 with no-speech text (tonight's
-  // exact answers: Groq " .", Gemini "00").
-  await host.route("**/api/groq-transcribe", (route) =>
+  // The transcriber answers 200 with no-speech text.
+  await host.route("**/api/openrouter-transcribe", (route) =>
     route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({ text: " ." }),
     }),
   );
-  await host.route("**/api/gemini-transcribe", (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({ text: "00" }),
-    }),
-  );
   let translateCalls = 0;
-  await host.route("**/api/groq-translate", (route) => {
+  await host.route("**/api/openrouter-translate", (route) => {
     translateCalls++;
     return route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ translated: ".", via: "groq" }),
+      body: JSON.stringify({ translated: ".", via: "openrouter" }),
     });
   });
 
@@ -2237,14 +2216,16 @@ test("1ag. a no-speech transcription ('.' / '00') records NO turn and never call
   expect(translateCalls).toBe(0);
   expect(state.chainDead).toBeNull();
 });
-
-test("1ah. a hung Groq transcribe is abandoned at the timeout and the Gemini leg rescues the turn (Dec 6 UAT)", async ({
+test("1ah. a hung OpenRouter transcribe is abandoned at the timeout and the turn FAILS — no rescue leg (V3)", async ({
   browser,
 }) => {
-  // Dec 6 UAT: transcribe had NO timeout — a hung Whisper fetch
-  // blocked the turn chain behind it. Each leg now gets a hard
-  // timeout (8 s production); the suite shortens it so the rescue
-  // proves in seconds, not minutes.
+  // V3: transcribe has ONE leg with a hard timeout (8 s
+  // production); the suite shortens it so the failure proves in
+  // seconds, not minutes. A hung fetch is abandoned at the
+  // timeout and the turn is dropped — there is no second leg to
+  // rescue it. The proof the timeout fired (not just that the
+  // turn never landed) is the chain advancing: after 3 hung
+  // turns the session fails and Web Speech is attempted.
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   const host = await ctxA.newPage();
@@ -2255,18 +2236,17 @@ test("1ah. a hung Groq transcribe is abandoned at the timeout and the Gemini leg
 
   await host.evaluate(() => {
     (window as unknown as { __BHASHACALL_TEST__?: unknown }).__BHASHACALL_TEST__ = {
-      groqMaxTurnMs: 3000,
-      groqMinTurnMs: 500,
-      groqSilenceMs: 500,
-      groqTranscribeTimeoutMs: 800,
-      geminiBackoffMs: 100,
+      openrouterMaxTurnMs: 3000,
+      openrouterMinTurnMs: 500,
+      openrouterSilenceMs: 500,
+      openrouterTranscribeTimeoutMs: 800,
     };
   });
 
-  // Groq transcribe hangs forever (the route never answers — the
-  // GET key-check still answers, or start() would never proceed);
-  // Gemini answers at once with real text; translate answers.
-  await host.route("**/api/groq-transcribe", (route) => {
+  // OpenRouter transcribe hangs forever (the route never answers
+  // — the GET key-check still answers, or start() would never
+  // proceed); translate answers canned but must never be called.
+  await host.route("**/api/openrouter-transcribe", (route) => {
     if (route.request().method() === "GET") {
       return route.fulfill({
         status: 200,
@@ -2276,20 +2256,15 @@ test("1ah. a hung Groq transcribe is abandoned at the timeout and the Gemini leg
     }
     return new Promise(() => {});
   });
-  await host.route("**/api/gemini-transcribe", (route) =>
-    route.fulfill({
+  let translateCalls = 0;
+  await host.route("**/api/openrouter-translate", (route) => {
+    translateCalls++;
+    return route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ text: "నమస్కారం" }),
-    }),
-  );
-  await host.route("**/api/groq-translate", (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({ translated: "Hello", via: "gemini" }),
-    }),
-  );
+      body: JSON.stringify({ translated: "Hello", via: "openrouter" }),
+    });
+  });
 
   // Dismiss the earphone nudge first — it covers the mode pill
   // while it is up (see 1ag: the click waits behind the modal
@@ -2299,29 +2274,19 @@ test("1ah. a hung Groq transcribe is abandoned at the timeout and the Gemini leg
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.voiceMode === "text", 15_000);
 
-  // The turn flushes (~3 s), Groq hangs, the 800 ms timeout
-  // abandons it, Gemini serves the turn — and the turn completes
-  // well inside the 30 s budget (a hung leg must not stall it).
-  // The wait covers heard AND translated: the turn is recorded
-  // the moment the transcription lands, and the translate chain
-  // fills `translated` a beat later — asserting on the first
-  // half alone races it (the suite caught this: first attempt
-  // read translated "" before the stub answered).
-  const t0 = Date.now();
+  // Turns flush (~3 s each), each transcribe hangs, the 800 ms
+  // timeout abandons it — and after the 3x budget the chain
+  // advances to Web Speech. No turn is ever recorded and
+  // translate is never called: a hung leg must not stall the
+  // chain behind it.
   const state = await waitForHook(
     host,
-    (h) =>
-      h.transcriptTurns.some(
-        (t) => (t.heard ?? "").includes("నమస్కారం") && t.translated === "Hello",
-      ),
+    (h) => h.engineAttempts.includes("webspeech"),
     30_000,
   );
-  expect(Date.now() - t0).toBeLessThan(20_000);
-  expect(state.chainDead).toBeNull();
-  const turn = state.transcriptTurns.find((t) => (t.heard ?? "").includes("నమస్కారం"));
-  expect(turn?.translated).toBe("Hello");
+  expect(state.transcriptTurns.length).toBe(0);
+  expect(translateCalls).toBe(0);
 });
-
 test("1ai. the 'mic sounds very quiet' suggestion fires only in the AEC gray zone, never for a listener (Dec 6 UAT)", async ({
   browser,
 }) => {

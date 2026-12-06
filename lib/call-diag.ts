@@ -97,15 +97,15 @@ export type DiagEventKind =
   | "repair-clarify-received"
   // Dec 3: the host dropped and the survivors elected a new one.
   | "host-handover"
-  // Dec 3: the Groq fallback engine failed.
-  | "groq-failed"
+  // Dec 3: the OpenRouter fallback engine failed.
+  | "openrouter-failed"
   // Dec 3: a side backgrounded the app (minimize / WhatsApp
   // share) and told its peers, or a peer stepped away.
   | "backgrounded"
-  // Dec 3: an open heard turn was translated through the Groq
+  // Dec 3: an open heard turn was translated through the OpenRouter
   // route after its Live session ended, instead of being dropped.
   | "catch-up"
-  // Dec 4: an open heard turn was translated through the Groq
+  // Dec 4: an open heard turn was translated through the OpenRouter
   // route while its Live session was still up (lag watchdog).
   | "lag-rescue";
 
@@ -256,19 +256,19 @@ export type DiagEngineEventKind =
   // host (lowest peer id among the survivors) instead of
   // ending the call. The detail names the new host id.
   | "host-handover"
-  // Dec 3: the Groq fallback engine failed (no-key /
+  // Dec 3: the OpenRouter fallback engine failed (no-key /
   // rate-limited / unavailable). The detail names the step.
-  | "groq-failed"
+  | "openrouter-failed"
   // Dec 3: a side backgrounded the app (minimize / WhatsApp
   // share) and told its peers, or a peer stepped away. The
   // detail names the side / peer.
   | "backgrounded"
-  // Dec 3: an open heard turn was translated through the Groq
+  // Dec 3: an open heard turn was translated through the OpenRouter
   // route after its Live session ended (mode switch / failure),
   // instead of being silently dropped. The detail is the heard
   // text (truncated).
   | "catch-up"
-  // Dec 4: an open heard turn was translated through the Groq
+  // Dec 4: an open heard turn was translated through the OpenRouter
   // route while its Live session was STILL UP — the session was
   // alive but stalled (transcribing without completing a turn),
   // so the lag watchdog rescued it. The detail is the heard

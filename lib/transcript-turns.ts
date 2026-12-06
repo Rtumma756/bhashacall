@@ -85,7 +85,7 @@ export function applyTranscriptTurnPatch(
 ): { turns: TranscriptTurn[]; patched: TranscriptTurn; dropped?: boolean } {
   const next = turns.map((t) => ({ ...t }));
   // Dec 6 UAT (room 6yec32): a heard patch of "." / "00" — what
-  // Whisper and Gemini return for silence — is NO SPEECH, not a
+  // the models return for silence — is NO SPEECH, not a
   // turn. Drop it outright: no turn is created, no caption
   // mirrors it. (Callers guard before noteHeard too, so the diag
   // never counts it as heard or missed.) An empty heard ("")
@@ -162,8 +162,9 @@ export function applyTranscriptTurnPatch(
     const target = idx < 0 ? newTurn() : next[idx];
     // No repeats (Dec 4): a translated-FINAL whose text was
     // already delivered for DIFFERENT heard text is a late
-    // re-delivery of an already-closed turn — the rescue (Groq)
-    // closed it and Live's slow final is arriving after. It must
+    // re-delivery of an already-closed turn — the rescue
+    // (OpenRouter) closed it and Live's slow final is arriving
+    // after. It must
     // NOT attach to the next open turn (that is the Dec 4 log's
     // "Say something." x2 / mispaired turns). Drop it; the turn
     // it belongs to already shows the translation. A genuine

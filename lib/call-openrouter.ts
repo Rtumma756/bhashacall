@@ -1,42 +1,39 @@
 /**
- * Groq cascaded fallback translator (Dec 3, 2026) — the fallback
+ * OpenRouter fallback translator — V3 (Dec 6, 2026). The fallback
  * when Gemini Live fails with quota/rate-limit (1011) or session
  * errors. Gemini Live stays primary; this engine only runs while
  * Live is down, and the page pre-empts it the moment a Live
  * session recovers.
  *
- * Pipeline (all server-side, behind /api/groq-* so the key never
- * reaches the browser):
- *   remote audio -> MediaRecorder chunks -> Whisper-large-v3-turbo
- *   (STT, with a Gemini 3.5 Flash-Lite transcribe fallback on the same
- *   audio when Whisper fails — Dec 6) -> gpt-oss-120b (translation,
- *   via the Groq -> ERNIE -> Gemini chain) -> Orpheus TTS for
- *   English voice-over, speechSynthesis for te/hi/gu (Groq's TTS
- *   is English/Arabic only — Orpheus has no Telugu/Hindi/Gujarati
- *   voices).
+ * Pipeline (all server-side, behind /api/openrouter-* so the key
+ * never reaches the browser) — ONE model, ONE leg per step:
+ *   remote audio -> MediaRecorder chunks -> OpenRouter
+ *   google/gemini-3.5-flash-lite (transcribe, chat completions
+ *   input_audio) -> the same model (translate, via the single-leg
+ *   chain in lib/translate-chain.ts) -> the phone's own
+ *   speechSynthesis for voice-over in every language (V3 has no
+ *   server TTS: the model has text-only output, so the old Groq
+ *   Orpheus English voice-over is gone — English now uses the
+ *   device voices, exactly like te/hi/gu already did).
  *
- * Chunked Whisper means a turn costs a few seconds: the speaker
- * pauses (500 ms trailing silence, the same VAD as Live) or the
- * turn hits the 10 s cap, then Whisper (~0.5-1 s) + gpt-oss
- * (~0.5-1 s) + TTS. The p50 < 3 s / p95 < 6 s guardrails apply
- * to the generation latency (heard-final -> translated-final),
- * measured by the same noteHeard/noteTranslated pair as Live —
- * the silence wait and STT time are NOT in that number, so the
- * end-to-end (speech -> translation) latency is longer; the
- * README says so plainly.
+ * A turn costs a few seconds: the speaker pauses (500 ms trailing
+ * silence, the same VAD as Live) or the turn hits the 15 s cap,
+ * then transcribe + translate. The p50 < 3 s / p95 < 6 s
+ * guardrails apply to the generation latency (heard-final ->
+ * translated-final), measured by the same noteHeard/noteTranslated
+ * pair as Live — the silence wait and STT time are NOT in that
+ * number, so the end-to-end (speech -> translation) latency is
+ * longer; the README says so plainly.
  *
- * Free-plan limits (verified Dec 3): Whisper 20 RPM, 2,000
- * req/day, 7,200 audio-sec/hour; gpt-oss-120b 30 RPM, 1,000
- * req/day, 200k tokens/day. A turn is ~1 Whisper + 1 LLM
- * request, so a busy hour of turns is ~700 of each — the
- * fallback is bounded by Live being down, not by a timer.
- * Gemini 3.5 Flash-Lite (Dec 6, free tier, reported ~5 RPM /
- * 20 RPD) only fires when Groq fails, so it stays a reserve.
+ * Paid (the user's OpenRouter credit): ~$0.30/M prompt tokens,
+ * audio tokens priced the same; a translate turn is ~100-200
+ * prompt tokens + ~30 completion tokens (~$0.0001/turn). A turn
+ * is ~1 transcribe + 1 translate request, so a busy hour of
+ * turns is ~700 of each — the fallback is bounded by Live being
+ * down, not by a timer.
  *
- * Requires GROQ_API_KEY in the Vercel env (same key as FusionAI)
- * for the Groq legs, and GEMINI_API_KEY (the Live session's key)
- * for the Gemini legs. Without EITHER transcriber configured
- * the routes answer 503 "not-configured" and this engine fails
+ * Requires OPENROUTER_API_KEY in the Vercel env. Without it the
+ * route answers 503 "not-configured" and this engine fails
  * "no-key" at once, so the page's chain advances to the Web
  * Speech fallback instead of retrying a missing key.
  */
@@ -45,23 +42,23 @@ import { LANG_BCP47, hasSpeechText, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
 
-export type GroqState = "connecting" | "listening" | "failed" | "ended";
+export type OpenRouterState = "connecting" | "listening" | "failed" | "ended";
 
 /** Failure kinds mirror CallLiveSession's, so the page's fallback
  * chain treats both engines uniformly. */
-export type GroqFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported";
+export type OpenRouterFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported";
 
 /** Which pipeline step failed — the page names it in the
  * dead-chain notice ("Transcription stopped" vs "Translation
  * stopped", Dec 6 UAT: the banner said Translation when the
  * failure was in transcribe and translate never ran). */
-export type GroqFailedStep = "transcribe" | "translate";
+export type OpenRouterFailedStep = "transcribe" | "translate";
 
-export interface GroqSessionCallbacks {
+export interface OpenRouterSessionCallbacks {
   onHeardText(text: string, isFinal: boolean): void;
   onTranslatedText(text: string, isFinal: boolean): void;
-  onFailure(kind: GroqFailureKind, step?: GroqFailedStep): void;
-  onStateChange(state: GroqState): void;
+  onFailure(kind: OpenRouterFailureKind, step?: OpenRouterFailedStep): void;
+  onStateChange(state: OpenRouterState): void;
   onInterrupted?(): void;
   onTurnPlayed?(text: string): void;
   /** A voice-over started / finished playing on this phone
@@ -69,15 +66,13 @@ export interface GroqSessionCallbacks {
    * app's own TTS is never picked up and translated again. */
   onVoiceOverPlaying?(playing: boolean): void;
   onDiagEvent?(kind: DiagEngineEventKind, detail: string): void;
-  /** Dec 6: which provider served a turn's step — the page
-   * shows plainly what failed and what it fell back to
-   * ("Groq was unavailable — translating via Gemini"). Fires
-   * for every served turn (the page only surfaces the
-   * fallback legs, not the primary). */
-  onLegUsed?(step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini"): void;
+  /** V3: which provider served a turn's step — always
+   * "openrouter" (there is only one leg); the page surfaces it
+   * in the fallback-leg notice. */
+  onLegUsed?(step: "transcribe" | "translate", leg: "openrouter"): void;
 }
 
-export interface CallGroqSessionOpts {
+export interface CallOpenRouterSessionOpts {
   inputStream: MediaStream;
   audioCtx: AudioContext;
   sourceLang: Lang;
@@ -85,99 +80,81 @@ export interface CallGroqSessionOpts {
   /** Translated only / Moderated: voice the translation. Text only:
    * display it, never speak it. */
   speakTranslation: boolean;
-  callbacks: GroqSessionCallbacks;
+  callbacks: OpenRouterSessionCallbacks;
   /** Tests only — defaults to the global fetch. */
   fetchFn?: typeof fetch;
 }
 
 /** Trailing silence that closes a turn (same VAD as Live). */
-export const GROQ_SILENCE_MS = 500;
+export const OPENROUTER_SILENCE_MS = 500;
 /** Minimum audio in a turn — shorter blips are noise, not speech. */
-export const GROQ_MIN_TURN_MS = 1000;
+export const OPENROUTER_MIN_TURN_MS = 1000;
 /** A turn is forced out at 15 s even if the speaker never pauses
  * (was 10 s — a long sentence was cut mid-thought, and the
  * fragment then translated without its ending; the silence close
  * is the normal path, the cap is only the exception). */
-export const GROQ_MAX_TURN_MS = 15000;
+export const OPENROUTER_MAX_TURN_MS = 15000;
 /** RMS below this is silence (same threshold as the page's remote
  * meter). */
-export const GROQ_SILENCE_RMS = 0.02;
-/** Voice-over pause gate: hold the spoken turn while the peer is
- * talking, up to this long, then play anyway. */
-export const GROQ_TTS_MAX_HOLD_MS = 8000;
-/** Orpheus refuses input over 200 characters — chunk with margin. */
-export const GROQ_TTS_CHUNK_CHARS = 180;
+export const OPENROUTER_SILENCE_RMS = 0.02;
 /** Consecutive un-mappable turn failures before the session gives
  * up (a single 500 / network blip must not kill the fallback). */
-export const GROQ_MAX_CONSECUTIVE_TURN_FAILURES = 3;
-/** A transcribe leg that hasn't answered in this long is
- * abandoned and the turn falls through (Dec 6 UAT: transcribe
- * had NO timeout — a hung Whisper/Gemini fetch blocked the turn
- * chain behind it. Measured live latencies for a 1 s turn are
- * ~0.9 s (Groq) / ~1.9 s (Gemini), so 8 s is generous headroom
- * that still bounds a hang). */
-export const GROQ_TRANSCRIBE_TIMEOUT_MS = 8000;
-/** Pause after a Groq transcribe failure before trying Gemini
- * (Dec 6 UAT: turns flushed ~1/s during the outage and every
- * retry hit Gemini at once — 5 RPM — so Gemini 429'd and all
- * legs died together). The pause spaces the Gemini calls out. */
-export const GEMINI_TRANSCRIBE_BACKOFF_MS = 750;
-/** After Gemini answers 429, the leg is skipped for this long
- * (Dec 6 UAT: retrying a throttled leg only re-429s and burns
- * the thin free quota). The turn still fails over to Web Speech
+export const OPENROUTER_MAX_CONSECUTIVE_TURN_FAILURES = 3;
+/** A transcribe call that hasn't answered in this long is
+ * abandoned (Dec 6 UAT: transcribe had NO timeout — a hung
+ * fetch blocked the turn chain behind it. 8 s is generous
+ * headroom that still bounds a hang). */
+export const OPENROUTER_TRANSCRIBE_TIMEOUT_MS = 8000;
+/** After OpenRouter answers 429, the leg is skipped for this
+ * long (retrying a throttled leg only re-429s and burns paid
+ * credit for nothing). The turn still fails over to Web Speech
  * through the normal chain; the leg rejoins when the window ends. */
-export const GEMINI_COOLDOWN_MS = 60_000;
+export const OPENROUTER_COOLDOWN_MS = 60_000;
 
-const GROQ_MIME_TYPES = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", ""];
+const OPENROUTER_MIME_TYPES = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", ""];
 
-function groqTestOverrides(): {
+function openRouterTestOverrides(): {
   maxTurnMs?: number;
   silenceMs?: number;
   minTurnMs?: number;
-  ttsMaxHoldMs?: number;
   transcribeTimeoutMs?: number;
-  geminiBackoffMs?: number;
 } {
   if (typeof window === "undefined") return {};
   const hook = (
     window as unknown as {
       __BHASHACALL_TEST__?: {
-        groqMaxTurnMs?: number;
-        groqSilenceMs?: number;
-        groqMinTurnMs?: number;
-        groqTtsMaxHoldMs?: number;
-        groqTranscribeTimeoutMs?: number;
-        geminiBackoffMs?: number;
+        openrouterMaxTurnMs?: number;
+        openrouterSilenceMs?: number;
+        openrouterMinTurnMs?: number;
+        openrouterTranscribeTimeoutMs?: number;
       };
     }
   ).__BHASHACALL_TEST__;
   if (!hook || typeof hook !== "object") return {};
   return {
-    maxTurnMs: hook.groqMaxTurnMs,
-    silenceMs: hook.groqSilenceMs,
-    minTurnMs: hook.groqMinTurnMs,
-    ttsMaxHoldMs: hook.groqTtsMaxHoldMs,
-    transcribeTimeoutMs: hook.groqTranscribeTimeoutMs,
-    geminiBackoffMs: hook.geminiBackoffMs,
+    maxTurnMs: hook.openrouterMaxTurnMs,
+    silenceMs: hook.openrouterSilenceMs,
+    minTurnMs: hook.openrouterMinTurnMs,
+    transcribeTimeoutMs: hook.openrouterTranscribeTimeoutMs,
   };
 }
 
-function mapGroqHttpToFailure(status: number): GroqFailureKind {
+function mapOpenRouterHttpToFailure(status: number): OpenRouterFailureKind {
   if (status === 503) return "no-key";
   if (status === 429) return "rate-limited";
   return "unavailable";
 }
 
-export class CallGroqSession {
+export class CallOpenRouterSession {
   private inputStream: MediaStream;
   private readonly audioCtx: AudioContext;
   private readonly sourceLang: Lang;
   private readonly targetLang: Lang;
   private readonly speakTranslation: boolean;
-  private readonly callbacks: GroqSessionCallbacks;
+  private readonly callbacks: OpenRouterSessionCallbacks;
   private readonly fetchFn: typeof fetch;
 
-  private state: GroqState = "connecting";
+  private state: OpenRouterState = "connecting";
   private ended = false;
   private failed = false;
 
@@ -199,13 +176,13 @@ export class CallGroqSession {
   private consecutiveTurnFailures = 0;
   /** Dec 6: which provider served the last turn's steps — the
    * page's fallback notice reads these (via onLegUsed), and
-   * debug() exposes them to the suite. */
-  private lastTranscribeLeg: "groq" | "gemini" | null = null;
-  private lastTranslateLeg: "groq" | "ernie" | "gemini" | null = null;
-  /** Dec 6 UAT: Gemini 429s at 5 RPM — after one, the leg is
-   * skipped until this time (ms epoch) instead of re-429ing on
-   * every turn. */
-  private geminiCoolUntilMs = 0;
+   * debug() exposes them to the suite. V3: always "openrouter"
+   * (one leg). */
+  private lastTranscribeLeg: "openrouter" | null = null;
+  private lastTranslateLeg: "openrouter" | null = null;
+  /** After OpenRouter answers 429, the leg is skipped until
+   * this time (ms epoch) instead of re-429ing on every turn. */
+  private openRouterCoolUntilMs = 0;
   /** Last completed turns ("heard => translated") — sent with
    * each translate call so a fragment translates with the
    * sentence and conversation behind it, not in isolation
@@ -214,7 +191,7 @@ export class CallGroqSession {
    * small. */
   private recentContext: string[] = [];
 
-  constructor(opts: CallGroqSessionOpts) {
+  constructor(opts: CallOpenRouterSessionOpts) {
     this.inputStream = opts.inputStream;
     this.audioCtx = opts.audioCtx;
     this.sourceLang = opts.sourceLang;
@@ -237,19 +214,16 @@ export class CallGroqSession {
     }
     // Fail fast on a missing key: the configured check is one
     // cheap GET, and a session that waits for its first turn
-    // before discovering Groq is not configured wastes the
-    // speaker's first sentence. Dec 6: BOTH transcribers are
-    // checked (Groq Whisper + Gemini Flash) — the session only
-    // fails "no-key" when NEITHER is configured. A failed check
-    // (network) does NOT fail the session — the transcribe call
-    // surfaces the real error instead.
+    // before discovering OpenRouter is not configured wastes the
+    // speaker's first sentence. V3: ONE transcriber is checked
+    // (OpenRouter) — the session fails "no-key" when it is not
+    // configured. A failed check (network) does NOT fail the
+    // session — the transcribe call surfaces the real error
+    // instead.
     try {
-      const [groqCfg, geminiCfg] = await Promise.all([
-        configuredCheck(this.fetchFn, "/api/groq-transcribe"),
-        configuredCheck(this.fetchFn, "/api/gemini-transcribe"),
-      ]);
-      if (groqCfg === false && geminiCfg === false) {
-        this.fail("no-key", "no transcriber configured (groq + gemini)", "transcribe");
+      const openrouterCfg = await configuredCheck(this.fetchFn, "/api/openrouter-transcribe");
+      if (openrouterCfg === false) {
+        this.fail("no-key", "no transcriber configured (openrouter)", "transcribe");
         return;
       }
     } catch {
@@ -269,7 +243,7 @@ export class CallGroqSession {
       window as unknown as { __CALL_LIVE_TEST__?: unknown }
     ).__CALL_LIVE_TEST__;
     if (hook) {
-      (window as unknown as { __CALL_GROQ_SESSION__?: CallGroqSession }).__CALL_GROQ_SESSION__ =
+      (window as unknown as { __CALL_OPENROUTER_SESSION__?: CallOpenRouterSession }).__CALL_OPENROUTER_SESSION__ =
         this;
     }
     this.setState("listening");
@@ -316,7 +290,7 @@ export class CallGroqSession {
       consecutiveTurnFailures: this.consecutiveTurnFailures,
       lastTranscribeLeg: this.lastTranscribeLeg,
       lastTranslateLeg: this.lastTranslateLeg,
-      geminiCoolingDown: Date.now() < this.geminiCoolUntilMs,
+      openRouterCoolingDown: Date.now() < this.openRouterCoolUntilMs,
       bcp47: LANG_BCP47[this.sourceLang],
     };
   }
@@ -339,7 +313,7 @@ export class CallGroqSession {
     // audio/mp4, desktop Chrome audio/webm;opus. The first
     // supported type wins; "" lets the browser choose.
     let mimeType = "";
-    for (const candidate of GROQ_MIME_TYPES) {
+    for (const candidate of OPENROUTER_MIME_TYPES) {
       if (candidate === "" || MediaRecorder.isTypeSupported(candidate)) {
         mimeType = candidate;
         break;
@@ -358,15 +332,15 @@ export class CallGroqSession {
     recorder.onerror = () => {
       // A recorder error mid-call is a turn-level failure, not a
       // session failure — the next turn restarts capture.
-      this.callbacks.onDiagEvent?.("quiet-note", "groq recorder error");
+      this.callbacks.onDiagEvent?.("quiet-note", "openrouter recorder error");
     };
     recorder.start(250);
     this.recorder = recorder;
 
-    const overrides = groqTestOverrides();
-    const silenceMs = overrides.silenceMs ?? GROQ_SILENCE_MS;
-    const minTurnMs = overrides.minTurnMs ?? GROQ_MIN_TURN_MS;
-    const maxTurnMs = overrides.maxTurnMs ?? GROQ_MAX_TURN_MS;
+    const overrides = openRouterTestOverrides();
+    const silenceMs = overrides.silenceMs ?? OPENROUTER_SILENCE_MS;
+    const minTurnMs = overrides.minTurnMs ?? OPENROUTER_MIN_TURN_MS;
+    const maxTurnMs = overrides.maxTurnMs ?? OPENROUTER_MAX_TURN_MS;
     this.tickTimer = setInterval(() => {
       if (this.ended || this.failed) return;
       const silent = this.isSilentNow();
@@ -413,7 +387,7 @@ export class CallGroqSession {
       const v = (this.analyserData[i] - 128) / 128;
       sum += v * v;
     }
-    return Math.sqrt(sum / this.analyserData.length) < GROQ_SILENCE_RMS;
+    return Math.sqrt(sum / this.analyserData.length) < OPENROUTER_SILENCE_RMS;
   }
 
   private flushTurn(): void {
@@ -440,7 +414,7 @@ export class CallGroqSession {
     if (this.ended || this.failed) return;
     const heard = await this.transcribe(audio);
     if (heard === null) return; // session already failed inside transcribe
-    // Dec 6 UAT (room 6yec32): Whisper returns " ." and Gemini
+    // Dec 6 UAT (room 6yec32): Whisper returned " ." and Gemini
     // "00" for silence/tone/noise — the old `!heard.trim()`
     // guard let both through, so the transcript filled with
     // "English: ." turns that then ran the translate chain and
@@ -465,114 +439,82 @@ export class CallGroqSession {
   }
 
   private async transcribe(audio: Blob): Promise<string | null> {
-    // Leg 1: Groq Whisper. Leg 2 (Dec 6): Gemini Flash on the
-    // same turn audio — a separate provider, so a Groq outage
-    // (the Dec 6 502s) no longer kills the turn. A fresh
-    // FormData per leg: the first fetch consumes its body.
-    // Both legs failing counts as ONE consecutive failure for
-    // the turn (not two) — the budget is per turn, not per leg.
-    // Dec 6 UAT discipline: each leg gets a hard timeout (a hung
-    // fetch used to block the turn chain behind it); a pause
-    // before the Gemini leg spaces its calls out (5 RPM); and a
-    // Gemini 429 cools the leg down for a minute instead of
-    // re-429ing on every turn.
-    const overrides = groqTestOverrides();
-    const timeoutMs = overrides.transcribeTimeoutMs ?? GROQ_TRANSCRIBE_TIMEOUT_MS;
-    const backoffMs = overrides.geminiBackoffMs ?? GEMINI_TRANSCRIBE_BACKOFF_MS;
-    let groqStatus: number | "network" | "timeout" | null = null;
+    // V3: ONE leg — OpenRouter gemini-3.5-flash-lite on the same
+    // turn audio. No second leg: when it fails, the turn fails
+    // (the page's chain advances to Web Speech). Dec 6 UAT
+    // discipline kept: a hard timeout (a hung fetch used to block
+    // the turn chain behind it), and a 429 cools the leg down
+    // for a minute instead of re-429ing on every turn.
+    const overrides = openRouterTestOverrides();
+    const timeoutMs = overrides.transcribeTimeoutMs ?? OPENROUTER_TRANSCRIBE_TIMEOUT_MS;
+    if (Date.now() < this.openRouterCoolUntilMs) {
+      this.callbacks.onDiagEvent?.("quiet-note", "openrouter transcribe cooling down after 429");
+      return this.handleTranscribeFailed("cooling-down");
+    }
+    let status: number | "network" | "timeout" | "cooling-down" | null = null;
     try {
       const form = new FormData();
       form.append("file", audio, "turn.webm");
       // "auto" (Dec 3): never pin the peer's DECLARED language —
       // the peer may speak a different language than declared, and
-      // Whisper's `language` is a lock, not a hint: a pinned wrong
-      // language transcribes garbage and the turn comes back empty.
-      // Whisper detects the spoken language itself.
+      // a pinned wrong language transcribes garbage and the turn
+      // comes back empty. The model detects the spoken language
+      // itself.
       form.append("language", "auto");
-      const res = await fetchWithTimeout(this.fetchFn, "/api/groq-transcribe", { method: "POST", body: form }, timeoutMs);
+      const res = await fetchWithTimeout(this.fetchFn, "/api/openrouter-transcribe", { method: "POST", body: form }, timeoutMs);
       if (res === null) {
-        groqStatus = "timeout";
+        status = "timeout";
       } else if (res.ok) {
         const data = (await res.json()) as { text?: string };
-        this.lastTranscribeLeg = "groq";
-        this.callbacks.onLegUsed?.("transcribe", "groq");
+        this.lastTranscribeLeg = "openrouter";
+        this.callbacks.onLegUsed?.("transcribe", "openrouter");
         return typeof data.text === "string" ? data.text : "";
       } else {
-        groqStatus = res.status;
+        status = res.status;
+        if (res.status === 429) this.openRouterCoolUntilMs = Date.now() + OPENROUTER_COOLDOWN_MS;
       }
     } catch {
-      groqStatus = "network";
+      status = "network";
     }
-    if (this.ended || this.failed) return null;
-    // Backoff before the Gemini leg — and skip it entirely while
-    // it is cooling down from a 429 (the turn still fails over
-    // to Web Speech through the normal chain).
-    await sleep(backoffMs);
-    if (this.ended || this.failed) return null;
-    if (Date.now() < this.geminiCoolUntilMs) {
-      this.callbacks.onDiagEvent?.("quiet-note", "gemini transcribe cooling down after 429");
-      return this.handleTranscribeBothFailed(groqStatus, "cooling-down");
-    }
-    let geminiStatus: number | "network" | "timeout" | "cooling-down" | null = null;
-    try {
-      const form2 = new FormData();
-      form2.append("file", audio, "turn.webm");
-      form2.append("language", "auto");
-      const res = await fetchWithTimeout(this.fetchFn, "/api/gemini-transcribe", { method: "POST", body: form2 }, timeoutMs);
-      if (res === null) {
-        geminiStatus = "timeout";
-      } else if (res.ok) {
-        const data = (await res.json()) as { text?: string };
-        this.lastTranscribeLeg = "gemini";
-        this.callbacks.onLegUsed?.("transcribe", "gemini");
-        return typeof data.text === "string" ? data.text : "";
-      } else {
-        geminiStatus = res.status;
-        if (res.status === 429) this.geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;
-      }
-    } catch {
-      geminiStatus = "network";
-    }
-    return this.handleTranscribeBothFailed(groqStatus, geminiStatus);
+    return this.handleTranscribeFailed(status);
   }
 
-  /** Both transcribers failed on one turn: name BOTH legs in the
-   * diag (tonight's outage logged a bare "HTTP 502" that hid
-   * which provider failed). No-key only when both are
-   * unconfigured; rate-limited when any leg was throttled;
-   * anything else counts once toward the 3-failure budget. */
-  private handleTranscribeBothFailed(
-    groq: number | "network" | "timeout" | null,
-    gemini: number | "network" | "timeout" | "cooling-down" | null,
+  /** The (single) transcriber failed on one turn: name the
+   * outcome in the diag (a bare "HTTP 502" hid which provider
+   * failed). No-key only when unconfigured; rate-limited when
+   * throttled; anything else counts once toward the 3-failure
+   * budget. */
+  private handleTranscribeFailed(
+    status: number | "network" | "timeout" | "cooling-down" | null,
   ): null {
-    const label = (s: number | "network" | "timeout" | "cooling-down" | null): string =>
-      s === "network"
+    const label =
+      status === "network"
         ? "network error"
-        : s === "timeout"
+        : status === "timeout"
           ? "timeout"
-          : s === "cooling-down"
+          : status === "cooling-down"
             ? "cooling down after 429"
-            : `HTTP ${s}`;
-    const detail = `groq transcribe ${label(groq)}; gemini transcribe ${label(gemini)}`;
-    if (groq === 503 && gemini === 503) {
+            : `HTTP ${status}`;
+    const detail = `openrouter transcribe ${label}`;
+    if (status === 503) {
       this.fail("no-key", detail, "transcribe");
       return null;
     }
-    if (groq === 429 || gemini === 429) {
+    if (status === 429) {
       this.fail("rate-limited", detail, "transcribe");
       return null;
     }
     this.consecutiveTurnFailures++;
     this.callbacks.onDiagEvent?.("quiet-note", detail);
-    if (this.consecutiveTurnFailures >= GROQ_MAX_CONSECUTIVE_TURN_FAILURES) {
-      this.fail("unavailable", `transcribe failed ${this.consecutiveTurnFailures}x (groq + gemini)`, "transcribe");
+    if (this.consecutiveTurnFailures >= OPENROUTER_MAX_CONSECUTIVE_TURN_FAILURES) {
+      this.fail("unavailable", `transcribe failed ${this.consecutiveTurnFailures}x (openrouter)`, "transcribe");
     }
     return null;
   }
 
   private async translate(text: string): Promise<string | null> {
     try {
-      const res = await this.fetchFn("/api/groq-translate", {
+      const res = await this.fetchFn("/api/openrouter-translate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         // "auto" (Dec 3): the transcript may be in any language
@@ -585,10 +527,10 @@ export class CallGroqSession {
         return this.handleTurnHttpError(res.status, "translate");
       }
       const data = (await res.json()) as { translated?: string; via?: string };
-      // Dec 6: the route reports which leg served the turn
-      // ("groq" | "ernie" | "gemini") — the page shows a
-      // fallback leg plainly instead of silently switching.
-      if (data.via === "groq" || data.via === "ernie" || data.via === "gemini") {
+      // V3: the route reports which leg served the turn — always
+      // "openrouter" (one leg). The page shows the fallback leg
+      // plainly instead of silently switching.
+      if (data.via === "openrouter") {
         this.lastTranslateLeg = data.via;
         this.callbacks.onLegUsed?.("translate", data.via);
       }
@@ -603,17 +545,17 @@ export class CallGroqSession {
    * the chain); anything else counts toward the
    * consecutive-failure budget and only fails the session after
    * 3 in a row. Returns null (the turn is dropped either way).
-   * The route's 502 now means the WHOLE chain failed
-   * (Groq + ERNIE + Gemini), not just Groq — the diag says so. */
+   * The route's 502 now means the OpenRouter leg failed — there
+   * is no second leg behind it. */
   private handleTurnHttpError(status: number, step: string): null {
-    const kind = mapGroqHttpToFailure(status);
+    const kind = mapOpenRouterHttpToFailure(status);
     if (kind === "no-key" || kind === "rate-limited") {
       this.fail(kind, `translate chain HTTP ${status}`, "translate");
       return null;
     }
     this.consecutiveTurnFailures++;
     this.callbacks.onDiagEvent?.("quiet-note", `translate chain HTTP ${status}`);
-    if (this.consecutiveTurnFailures >= GROQ_MAX_CONSECUTIVE_TURN_FAILURES) {
+    if (this.consecutiveTurnFailures >= OPENROUTER_MAX_CONSECUTIVE_TURN_FAILURES) {
       this.fail("unavailable", `translate chain failed ${this.consecutiveTurnFailures}x`, "translate");
     }
     return null;
@@ -621,9 +563,9 @@ export class CallGroqSession {
 
   private handleTurnError(step: string): null {
     this.consecutiveTurnFailures++;
-    this.callbacks.onDiagEvent?.("quiet-note", `groq ${step} network error`);
-    if (this.consecutiveTurnFailures >= GROQ_MAX_CONSECUTIVE_TURN_FAILURES) {
-      this.fail("unavailable", `groq ${step} network failed ${this.consecutiveTurnFailures}x`, "translate");
+    this.callbacks.onDiagEvent?.("quiet-note", `openrouter ${step} network error`);
+    if (this.consecutiveTurnFailures >= OPENROUTER_MAX_CONSECUTIVE_TURN_FAILURES) {
+      this.fail("unavailable", `openrouter ${step} network failed ${this.consecutiveTurnFailures}x`, "translate");
     }
     return null;
   }
@@ -631,113 +573,26 @@ export class CallGroqSession {
   // -- voice-over ---------------------------------------------------
 
   private async voiceOver(text: string): Promise<void> {
+    // V3: no server TTS — the OpenRouter model has text-only
+    // output, so the old Orpheus English voice-over is gone.
+    // Every language (including English) uses the phone's own
+    // speechSynthesis voices, exactly like te/hi/gu already did.
     // Dec 4: the page mutes the mic while a voice-over plays —
-    // the signal brackets the actual audio. Orpheus awaits its
-    // buffer end. The speechSynthesis path stays non-blocking
-    // (the next turn's text must not wait behind the utterance):
-    // its promise resolves when the utterance actually ends, and
-    // that is what fires the end signal.
+    // the signal brackets the actual audio. The speechSynthesis
+    // path stays non-blocking (the next turn's text must not wait
+    // behind the utterance): its promise resolves when the
+    // utterance actually ends, and that is what fires the end
+    // signal.
     this.callbacks.onVoiceOverPlaying?.(true);
-    try {
-      if (this.targetLang === "en") {
-        await this.voiceOverOrpheus(text);
-      } else {
-        // Groq's TTS is English/Arabic only — Telugu, Hindi and
-        // Gujarati voice-over uses the phone's own voices.
-        speakWithSpeechSynthesis(text, this.targetLang).then(
-          () => this.callbacks.onVoiceOverPlaying?.(false),
-          () => this.callbacks.onVoiceOverPlaying?.(false),
-        );
-      }
-    } finally {
-      if (this.targetLang === "en") this.callbacks.onVoiceOverPlaying?.(false);
-    }
-  }
-
-  /** Orpheus TTS (English only): chunk the translation into
-   * <=180-char pieces, synthesise each, and play them in order
-   * through the call's AudioContext — held for a pause in the
-   * peer's speech (max 8 s), so the voice-over never talks over
-   * them. */
-  private async voiceOverOrpheus(text: string): Promise<void> {
-    const chunks = chunkForTts(text, GROQ_TTS_CHUNK_CHARS);
-    for (const chunk of chunks) {
-      if (this.ended || this.failed) return;
-      let wav: ArrayBuffer | null = null;
-      try {
-        const res = await this.fetchFn("/api/groq-tts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: chunk, lang: "en" }),
-        });
-        if (!res.ok) {
-          if (mapGroqHttpToFailure(res.status) === "no-key") {
-            // TTS is voice-over, not translation — but the
-            // session cannot speak translations without it, so
-            // the step reported is "translate".
-            this.fail("no-key", `groq tts HTTP ${res.status}`, "translate");
-            return;
-          }
-          // A single TTS failure must not kill the translation —
-          // the text is already on screen; skip the voice.
-          this.callbacks.onDiagEvent?.("quiet-note", `groq tts HTTP ${res.status}`);
-          continue;
-        }
-        wav = await res.arrayBuffer();
-      } catch {
-        this.callbacks.onDiagEvent?.("quiet-note", "groq tts network error");
-        continue;
-      }
-      if (!wav || wav.byteLength === 0) continue;
-      try {
-        const buffer = await this.audioCtx.decodeAudioData(wav.slice(0));
-        await this.playGated(buffer);
-      } catch {
-        /* un-decodable chunk — skip it, keep the next one */
-      }
-    }
-  }
-
-  /** Hold the buffer until the peer pauses (>=300 ms of silence)
-   * or the hold cap expires, then play it through the call's
-   * AudioContext. */
-  private async playGated(buffer: AudioBuffer): Promise<void> {
-    const overrides = groqTestOverrides();
-    const maxHoldMs = overrides.ttsMaxHoldMs ?? GROQ_TTS_MAX_HOLD_MS;
-    const started = Date.now();
-    while (!this.ended && !this.failed && Date.now() - started < maxHoldMs) {
-      if (this.isSilentNow()) {
-        // One quiet tick is not a pause — wait for a sustained
-        // 300 ms of silence before speaking over them.
-        await sleep(300);
-        if (this.isSilentNow()) break;
-      } else {
-        await sleep(100);
-      }
-    }
-    if (this.ended || this.failed) return;
-    if (this.audioCtx.state === "suspended") {
-      try {
-        await this.audioCtx.resume();
-      } catch {
-        /* play on next gesture */
-      }
-    }
-    const src = this.audioCtx.createBufferSource();
-    src.buffer = buffer;
-    src.connect(this.audioCtx.destination);
-    src.start();
-    await new Promise<void>((resolve) => {
-      src.onended = () => resolve();
-      // A buffer that never fires onended (detached context)
-      // must not stall the turn chain.
-      setTimeout(resolve, Math.ceil(buffer.duration * 1000) + 500);
-    });
+    speakWithSpeechSynthesis(text, this.targetLang).then(
+      () => this.callbacks.onVoiceOverPlaying?.(false),
+      () => this.callbacks.onVoiceOverPlaying?.(false),
+    );
   }
 
   // -- state ------------------------------------------------------
 
-  private setState(state: GroqState): void {
+  private setState(state: OpenRouterState): void {
     if (this.state === state) return;
     this.state = state;
     try {
@@ -747,12 +602,12 @@ export class CallGroqSession {
     }
   }
 
-  private fail(kind: GroqFailureKind, detail: string, step?: GroqFailedStep): void {
+  private fail(kind: OpenRouterFailureKind, detail: string, step?: OpenRouterFailedStep): void {
     if (this.failed || this.ended) return;
     this.failed = true;
     this.stopCapture();
     this.setState("failed");
-    this.callbacks.onDiagEvent?.("groq-failed", detail);
+    this.callbacks.onDiagEvent?.("openrouter-failed", detail);
     this.callbacks.onFailure(kind, step);
   }
 }
@@ -785,10 +640,6 @@ async function fetchWithTimeout(
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 /** One route's configured flag: true (key set), false (route
  * says no key), or null (the check itself failed / non-ok —
  * unknown, not a verdict). Only an explicit false counts
@@ -805,39 +656,4 @@ async function configuredCheck(
   } catch {
     return null;
   }
-}
-
-/** Split text into <=maxChars pieces on sentence boundaries (a
- * piece never splits mid-word unless a single word exceeds the
- * cap). */
-export function chunkForTts(text: string, maxChars: number): string[] {
-  const sentences = text.match(/[^.!?]+[.!?]+["')\]]*\s*|[^.!?]+$/g) ?? [text];
-  const chunks: string[] = [];
-  let current = "";
-  for (const sentence of sentences) {
-    const piece = sentence.trim();
-    if (!piece) continue;
-    if ((current + " " + piece).trim().length <= maxChars) {
-      current = (current + " " + piece).trim();
-      continue;
-    }
-    if (current) chunks.push(current);
-    if (piece.length <= maxChars) {
-      current = piece;
-      continue;
-    }
-    // One very long sentence: hard-split on word boundaries.
-    const words = piece.split(/\s+/);
-    current = "";
-    for (const word of words) {
-      if ((current + " " + word).trim().length <= maxChars) {
-        current = (current + " " + word).trim();
-      } else {
-        if (current) chunks.push(current);
-        current = word;
-      }
-    }
-  }
-  if (current) chunks.push(current);
-  return chunks.length > 0 ? chunks : [text];
 }
