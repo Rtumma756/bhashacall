@@ -89,6 +89,9 @@ export type DiagEventKind =
   // say WHY sessions died.
   | "live-close"
   | "mode"
+  // Dec 6 dedup fix: a voice-over skipped as a re-delivery (see
+  // DiagEngineEventKind "voiceover-dup" — same event, page side).
+  | "voiceover-dup"
   | "translation-lag"
   | "turn-missed"
   | "repair-repeat"
@@ -278,7 +281,12 @@ export type DiagEngineEventKind =
   // (1011 server internal vs 1006 network vs 1000 clean). The
   // close code was never captured, so the outage log could not
   // say WHY sessions died.
-  | "live-close";
+  | "live-close"
+  // Dec 6 dedup fix: a voice-over skipped because its text is a
+  // re-delivery — the mode-flip restart re-heard a sentence the
+  // old session already translated, or a late chunk re-completed
+  // a turn already voiced/queued. The detail is the skipped text.
+  | "voiceover-dup";
 
 function emptySummary(): DiagSummary {
   return {

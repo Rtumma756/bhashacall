@@ -119,21 +119,25 @@ assert.equal(turns[0].heard, "");
   assert.equal(r.turns[1].translated, "", "turn 2 keeps no translation from the duplicate");
 }
 
-// 8. A genuine repeat of the same sentence is KEPT: same
-// translation text AND same heard text is a real second turn,
-// not a re-delivery.
+// 8. A genuine repeat of the same sentence AFTER the dedup window
+// is KEPT: same translation text AND same heard text is a real
+// second turn, not a re-delivery. (Before the Dec 6 dedup fix this
+// was asserted with no time gap — but a repeat within the 10 s
+// window is now dropped by design, see scenario 14: the
+// mode-flip restart re-delivers the same sentence, and the two
+// cannot be told apart inside the window.)
 {
   const delivered = new Map();
   turns = [];
-  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Yes", heardFinal: true }, makeId, delivered);
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Yes", heardFinal: true }, makeId, delivered, 1_000_000);
   turns = r.turns;
-  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Yes", heardFinal: true }, makeId, delivered);
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Yes", heardFinal: true }, makeId, delivered, 1_000_000);
   turns = r.turns;
-  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Yes.", translatedFinal: true }, makeId, delivered);
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Yes.", translatedFinal: true }, makeId, delivered, 1_000_000);
   turns = r.turns;
-  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Yes.", translatedFinal: true }, makeId, delivered);
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Yes.", translatedFinal: true }, makeId, delivered, 1_015_000);
   turns = r.turns;
-  assert.equal(r.dropped, undefined, "genuine repeat is not dropped");
+  assert.equal(r.dropped, undefined, "genuine repeat after the window is not dropped");
   assert.equal(turns[1].translated, "Yes.");
   assert.equal(turns[1].final, true);
 }
@@ -221,6 +225,46 @@ assert.equal(turns[0].heard, "");
   assert.equal(turns[0].heard, "");
 }
 
-console.log("transcript-turns: 13 scenarios pass");
+// 14. Dec 6 dedup fix: a translated-final matching the previous
+//     final from the SAME peer within the 10 s window is a
+//     re-delivery — the mode-flip restart re-hears the tail of a
+//     sentence the old session already translated, so the same
+//     translation finalises twice (shown twice + spoken twice).
+//     The duplicate is dropped, its turn is closed so the next
+//     translation does not FIFO onto it, and the next turn pairs
+//     correctly. A different peer, or different text, is kept.
+{
+  const delivered = new Map();
+  turns = [];
+  const deliver = (p, heard, translated, now) => {
+    let x = applyTranscriptTurnPatch(turns, p, "te", { heard, heardFinal: true }, makeId, delivered, now);
+    turns = x.turns;
+    x = applyTranscriptTurnPatch(turns, p, "te", { translated, translatedFinal: true }, makeId, delivered, now);
+    turns = x.turns;
+    return x;
+  };
+  r = deliver(peer, "namaste", "Hello", 1_000_000);
+  assert.equal(r.dropped, undefined, "first final kept");
+  assert.equal(turns.length, 1);
+  r = deliver(peer, "namaste", "Hello", 1_005_000);
+  assert.equal(r.dropped, true, "duplicate within the window is dropped");
+  assert.equal(turns.length, 2, "the heard patch still opened the re-heard turn");
+  assert.equal(turns[1].final, true, "the duplicate turn is closed, not left dangling");
+  assert.equal(turns[1].translated, "", "the duplicate turn carries no translation");
+  r = deliver(peer, "phir milenge", "See you again", 1_008_000);
+  assert.equal(r.dropped, undefined, "the next turn is not dropped");
+  assert.equal(turns[2].heard, "phir milenge", "the next translation pairs with its own heard text");
+  assert.equal(turns[2].translated, "See you again");
+  // Same text, different peer, within the window — kept.
+  r = deliver(other, "namaste", "Hello", 1_009_000);
+  assert.equal(r.dropped, undefined, "same text from another peer is kept");
+  // Normalisation: case + spacing must not hide the duplicate.
+  r = deliver(peer, "namaste", "  hello   world ", 2_000_000);
+  assert.equal(r.dropped, undefined, "normalised first final kept");
+  r = deliver(peer, "namaste", "HELLO WORLD", 2_005_000);
+  assert.equal(r.dropped, true, "normalised duplicate is dropped");
+}
+
+console.log("transcript-turns: 14 scenarios pass");
 
 rmSync(outDir, { recursive: true, force: true });
