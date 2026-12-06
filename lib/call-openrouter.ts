@@ -8,7 +8,7 @@
  * Pipeline (all server-side, behind /api/openrouter-* so the key
  * never reaches the browser) — ONE model, ONE leg per step:
  *   remote audio -> MediaRecorder chunks -> OpenRouter
- *   google/gemini-3.5-flash-lite (transcribe, chat completions
+ *   google/gemini-3.5-flash (transcribe, chat completions
  *   input_audio) -> the same model (translate, via the single-leg
  *   chain in lib/translate-chain.ts) -> the phone's own
  *   speechSynthesis for voice-over in every language (V3 has no
@@ -25,9 +25,9 @@
  * number, so the end-to-end (speech -> translation) latency is
  * longer; the README says so plainly.
  *
- * Paid (the user's OpenRouter credit): ~$0.30/M prompt tokens,
+ * Paid (the user's OpenRouter credit): ~$1.50/M prompt tokens,
  * audio tokens priced the same; a translate turn is ~100-200
- * prompt tokens + ~30 completion tokens (~$0.0001/turn). A turn
+ * prompt tokens + ~30 completion tokens (~$0.0005/turn). A turn
  * is ~1 transcribe + 1 translate request, so a busy hour of
  * turns is ~700 of each — the fallback is bounded by Live being
  * down, not by a timer.
@@ -102,9 +102,11 @@ export const OPENROUTER_SILENCE_RMS = 0.02;
 export const OPENROUTER_MAX_CONSECUTIVE_TURN_FAILURES = 3;
 /** A transcribe call that hasn't answered in this long is
  * abandoned (Dec 6 UAT: transcribe had NO timeout — a hung
- * fetch blocked the turn chain behind it. 8 s is generous
- * headroom that still bounds a hang). */
-export const OPENROUTER_TRANSCRIBE_TIMEOUT_MS = 8000;
+ * fetch blocked the turn chain behind it. Dec 6 fix 5: 15 s —
+ * upstream was observed answering in ~16.5 s on the Gemini
+ * path, so 15 s is ~2x headroom over the old 8 s that still
+ * bounds a hang). */
+export const OPENROUTER_TRANSCRIBE_TIMEOUT_MS = 15000;
 /** After OpenRouter answers 429, the leg is skipped for this
  * long (retrying a throttled leg only re-429s and burns paid
  * credit for nothing). The turn still fails over to Web Speech
@@ -439,7 +441,7 @@ export class CallOpenRouterSession {
   }
 
   private async transcribe(audio: Blob): Promise<string | null> {
-    // V3: ONE leg — OpenRouter gemini-3.5-flash-lite on the same
+    // V3: ONE leg — OpenRouter gemini-3.5-flash on the same
     // turn audio. No second leg: when it fails, the turn fails
     // (the page's chain advances to Web Speech). Dec 6 UAT
     // discipline kept: a hard timeout (a hung fetch used to block
@@ -461,6 +463,13 @@ export class CallOpenRouterSession {
       // comes back empty. The model detects the spoken language
       // itself.
       form.append("language", "auto");
+      // Dec 6 fix 4: conversation context into the transcribe
+      // prompt (the last 2 turns, already kept for translate) —
+      // a fragment transcribes with the conversation behind it,
+      // not in isolation. Only when non-empty.
+      if (this.recentContext.length > 0) {
+        form.append("context", JSON.stringify(this.recentContext));
+      }
       const res = await fetchWithTimeout(this.fetchFn, "/api/openrouter-transcribe", { method: "POST", body: form }, timeoutMs);
       if (res === null) {
         status = "timeout";

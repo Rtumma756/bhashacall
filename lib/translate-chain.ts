@@ -1,6 +1,6 @@
 /**
  * translate-chain.ts — V3 (Dec 6, 2026): SINGLE leg, OpenRouter
- * google/gemini-3.5-flash-lite. No Groq, no ERNIE, no direct-
+ * google/gemini-3.5-flash. No Groq, no ERNIE, no direct-
  * Gemini REST, no Web Speech leg — when this leg fails, the
  * turn fails (the route reports rate_limited / unavailable and
  * the client names the failed step; there is no silent second
@@ -106,10 +106,9 @@ export async function translateWithFallback(opts: TranslateChainOpts): Promise<T
       status: r.rateLimited ? 429 : 502,
     };
   }
-  // An empty answer on real input is a failure (reasoning
-  // starved) — never a silent empty turn: non-speech is
-  // answered empty by the transcribe step and never reaches
-  // translate.
+  // An empty answer on real input is a failure (reasoning starved)
+  // — never a silent empty turn: non-speech is answered empty by
+  // the transcribe step and never reaches translate.
   if (!r.text.trim()) return { ok: false, error: "unavailable", status: 502 };
   return { ok: true, translated: r.text, via: "openrouter" };
 }

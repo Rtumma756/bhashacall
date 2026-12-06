@@ -11,8 +11,8 @@ import { translateWithFallback } from "@/lib/translate-chain";
 /**
  * POST /api/openrouter-translate — V3 (Dec 6, 2026). JusTalk
  * text translation, single leg: OpenRouter
- * google/gemini-3.5-flash-lite (cheapest Gemini on OpenRouter,
- * ~$0.30/M prompt tokens, on the user's paid credit). One
+ * google/gemini-3.5-flash (~$1.50/M prompt tokens, on the
+ * user's paid credit). One
  * fallback here covers both callers, the OpenRouter session
  * AND the lag rescue, since both hit this route. No Groq, no
  * ERNIE, no direct-Gemini REST, no Web Speech leg — when the

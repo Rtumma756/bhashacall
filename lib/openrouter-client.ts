@@ -1,7 +1,7 @@
 /**
  * openrouter-client.ts — V3 (Dec 6, 2026). The ONLY provider for
  * JusTalk V3's transcribe + translate legs: one model,
- * google/gemini-3.5-flash-lite, through OpenRouter chat
+ * google/gemini-3.5-flash, through OpenRouter chat
  * completions, on the user's paid OpenRouter credit. No Groq,
  * no direct-Gemini REST, no Web Speech leg in either chain.
  * Live calling is untouched — it stays on direct Gemini Live
@@ -9,12 +9,13 @@
  * Live WebSocket.
  *
  * Model facts (verified Dec 6 against OpenRouter's live model
- * list): google/gemini-3.5-flash-lite is the cheapest Gemini on
- * OpenRouter at $0.30/M prompt tokens ($0.0000003/token) and
- * $2.50/M completion tokens; audio input is priced the same as
- * text prompt tokens ($0.30/M audio tokens). Its catalogue entry
- * lists input modalities text+image+video+file+audio, so audio
- * input is supported — via the chat-completions `input_audio`
+ * list): google/gemini-3.5-flash is the stronger Gemini on
+ * OpenRouter at $1.50/M prompt tokens ($0.0000015/token) and
+ * $9.00/M completion tokens (vs flash-lite $0.30/M / $2.50/M);
+ * audio input is priced the same as text prompt tokens
+ * ($1.50/M audio tokens). Its catalogue entry lists input
+ * modalities text+image+video+file+audio, so audio input is
+ * supported — via the chat-completions `input_audio`
  * content part (base64, format declared). OpenRouter's audio
  * docs list wav, mp3, flac, m4a, ogg, webm, aac as accepted
  * formats for input_audio (more permissive than OpenAI's
@@ -34,7 +35,7 @@
  * key is set on the project.
  *
  * Pricing note: a translate turn is ~100-200 prompt tokens +
- * ~30 completion tokens — roughly $0.0001/turn. A 10 s turn's
+ * ~30 completion tokens — roughly $0.0005/turn. A 10 s turn's
  * audio is a few hundred audio tokens. Smoke tests cost cents.
  *
  * Reasoning headroom: the catalogue entry marks reasoning
@@ -50,8 +51,10 @@
  */
 
 export const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
-/** Cheapest Gemini on OpenRouter (~$0.30/M prompt tokens). */
-export const OPENROUTER_MODEL = "google/gemini-3.5-flash-lite";
+/** Stronger Gemini on OpenRouter (~$1.50/M prompt tokens) — Dec 6
+ * fix 4: flash-lite was the cheapest, flash is the better model
+ * for the same paid credit (still ~$0.0005/turn). */
+export const OPENROUTER_MODEL = "google/gemini-3.5-flash";
 /** Translate budget (reasoning + answer share it). */
 export const OPENROUTER_TRANSLATE_MAX_TOKENS = 1024;
 /** Transcribe budget (reasoning + answer share it). */
@@ -173,16 +176,33 @@ export async function openRouterTranslateText(opts: {
  * answers empty — returned as an empty success, exactly like
  * Whisper's "". audioBase64 is the raw turn audio (webm from
  * Chrome, mp4 from iOS Safari); mimeType rides along so the
- * format is declared correctly.
+ * format is declared correctly. context (Dec 6 fix 4) is the
+ * last turns' "heard => translated" summaries — the model uses
+ * them only to disambiguate what it hears, and still
+ * transcribes ONLY the current clip's speech.
  */
 export async function openRouterTranscribeAudio(opts: {
   apiKey: string;
   audioBase64: string;
   mimeType: string;
+  context?: string[];
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
 }): Promise<OpenRouterResult> {
   const fetchFn = opts.fetchFn ?? fetch;
+  // Dec 6 fix 4: mixed-language instruction — the speaker may
+  // code-mix (Telugu / Gujarati / Hindi with English words);
+  // every word is transcribed exactly as spoken, in the language
+  // it was spoken — never translated across languages.
+  // Context (last turns) disambiguates; it never adds words.
+  let prompt =
+    "Transcribe the speech in this audio clip. Output ONLY the transcription: no explanation, no quotes, no preamble. If there is no speech (silence, noise, a filler sound), output an empty string. The speaker may mix languages (for example Telugu, Gujarati or Hindi with English words). Transcribe every word exactly as spoken, in the language it was spoken — do not translate English words into another language or vice versa; preserve code-mixed words as heard.";
+  const contextLines = (opts.context ?? [])
+    .filter((c) => typeof c === "string" && c.trim())
+    .slice(0, 2);
+  if (contextLines.length > 0) {
+    prompt += ` Conversation context from the previous turns (use it only to disambiguate what you hear — transcribe ONLY the speech in this clip, nothing from the context): ${contextLines.map((c) => `"${c}"`).join(" | ")}`;
+  }
   const r = await callChatCompletions(
     opts.apiKey,
     {
@@ -195,7 +215,7 @@ export async function openRouterTranscribeAudio(opts: {
           content: [
             {
               type: "text",
-              text: "Transcribe the speech in this audio clip. Output ONLY the transcription: no explanation, no quotes, no preamble. If there is no speech (silence, noise, a filler sound), output an empty string.",
+              text: prompt,
             },
             {
               type: "input_audio",

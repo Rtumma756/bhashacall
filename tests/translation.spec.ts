@@ -420,7 +420,7 @@ test("10. the deployed route reports which engine served the translation", async
   expect(["groq", "ernie", "gemini"]).toContain(data.via);
 });
 
-test("11. Gemini transcribe leg answers live — the Dec 6 fallback (real key + real gemini-3.5-flash-lite)", async () => {
+test("11. Gemini transcribe leg answers live — the Dec 6 fallback (real key + real gemini-3.5-flash)", async () => {
   // Dec 6: the outage was Groq Whisper 502ing, and transcribe is
   // a single point of failure — when Whisper dies, the translate
   // chain never runs. This test proves the Gemini transcribe

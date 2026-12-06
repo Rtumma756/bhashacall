@@ -9,17 +9,19 @@ import {
 
 /**
  * POST /api/openrouter-transcribe — V3 (Dec 6, 2026). The ONLY
- * transcriber: OpenRouter google/gemini-3.5-flash-lite via chat
+ * transcriber: OpenRouter google/gemini-3.5-flash via chat
  * completions `input_audio` (audio input is a listed input
  * modality for this model; the dedicated /audio/transcriptions
  * endpoint only works on OpenAI-compatible providers, so it is
- * not used for Gemini). Paid — ~$0.30/M audio tokens on the
+ * not used for Gemini). Paid — ~$1.50/M audio tokens on the
  * user's OpenRouter credit.
  *
  * Body (multipart/form-data): file (audio blob: webm/opus from
  * Chrome, mp4 from iOS Safari — declared to OpenRouter as webm
  * / m4a from the blob's MIME), language (one of hi/te/gu/en, or
- * "auto"). Returns { text } — "" when the turn held no speech.
+ * "auto"), context (optional JSON array of recent turn
+ * summaries, "heard => translated", for disambiguation only).
+ * Returns { text } — "" when the turn held no speech.
  * Same contract as the old /api/groq-transcribe, so the client
  * swaps URLs.
  *
@@ -59,6 +61,27 @@ export async function POST(req: Request): Promise<NextResponse> {
   if (typeof language !== "string" || (language !== "auto" && !LANGS.has(language))) {
     return NextResponse.json({ error: "bad_request", reason: "language_required" }, { status: 400 });
   }
+  // Dec 6 fix 4: conversation context for the transcribe prompt
+  // — validated, never trusted blindly: a JSON array of strings,
+  // capped at 2 entries, each truncated to ~150 chars. Invalid
+  // context is ignored (the turn still transcribes), never a
+  // 400 — a bad context field must not kill a turn.
+  let context: string[] | undefined;
+  const rawContext = form.get("context");
+  if (typeof rawContext === "string" && rawContext.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(rawContext);
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed
+          .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+          .slice(0, 2)
+          .map((c) => c.slice(0, 150));
+        if (cleaned.length > 0) context = cleaned;
+      }
+    } catch {
+      /* invalid context — transcribe without it */
+    }
+  }
 
   let audioBase64: string;
   try {
@@ -74,6 +97,7 @@ export async function POST(req: Request): Promise<NextResponse> {
       apiKey,
       audioBase64,
       mimeType: file.type || "audio/webm",
+      context,
     });
   } catch {
     return openRouterUnreachable();

@@ -2,7 +2,7 @@
 
 > **V3 variant (Dec 6, 2026):** this checkout is the OpenRouter
 > variant — transcribe + translate run on ONE leg,
-> `google/gemini-3.5-flash-lite` via paid OpenRouter credit.
+> `google/gemini-3.5-flash` via paid OpenRouter credit.
 > The `local` project is the gate here (`npx playwright test
 > --project=local`). The `live` project (`tests/translation.spec.ts`)
 > still targets the MAIN production app and is NOT run for V3 —

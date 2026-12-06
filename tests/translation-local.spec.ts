@@ -373,7 +373,7 @@ test("1e. lag rescue translates a stalled turn exactly once (first-wins claim)",
 
 test("1g. translate runs on ONE OpenRouter leg — no Groq, no ERNIE, no direct-Gemini REST (V3)", async () => {
   // V3: the text-translation chain is a single leg — OpenRouter
-  // google/gemini-3.5-flash-lite. When it fails, the route
+  // google/gemini-3.5-flash. When it fails, the route
   // reports rate_limited / unavailable; there is no second leg
   // to fall back to. The key is read from env, never hardcoded;
   // the call needs max_tokens 1024 (reasoning eats a small
@@ -388,11 +388,15 @@ test("1g. translate runs on ONE OpenRouter leg — no Groq, no ERNIE, no direct-
   expect(route).not.toContain("GROQ_API_KEY");
   expect(route).not.toContain("GEMINI_API_KEY");
   const chain = await readRepoFile("lib/translate-chain.ts");
-  expect(chain).toContain("google/gemini-3.5-flash-lite");
+  expect(chain).toContain("google/gemini-3.5-flash");
   expect(chain).toContain("OPENROUTER_MODEL");
   expect(chain).not.toContain("api.groq.com");
+  // No ERNIE leg: the header names ERNIE only to say it is NOT
+  // used ("No Groq, no ERNIE"), so the uppercase assertion
+  // would fail on the comment itself — pin the absence of an
+  // ERNIE implementation (lowercase identifier / key) instead.
   expect(chain).not.toContain("ernie");
-  expect(chain).not.toContain("ERNIE");
+  expect(chain).not.toContain("ERNIE_API_KEY");
   expect(chain).not.toContain("gemini-client");
   expect(chain).not.toContain("forceGemini");
   const client = await readRepoFile("lib/openrouter-client.ts");
@@ -1941,6 +1945,7 @@ test("1ab. a join to an empty room fails fast — 'Nobody is waiting' in seconds
 test("1ac. OpenRouter transcribe 502s → the turn FAILS (V3 has no second transcriber)", async ({
   browser,
 }) => {
+  test.setTimeout(180_000);
   // V3: there is ONE transcriber (OpenRouter). When it 502s,
   // the turn is dropped — translate is never called for it —
   // and after 3 consecutive failures the session fails and the
@@ -1994,16 +1999,22 @@ test("1ac. OpenRouter transcribe 502s → the turn FAILS (V3 has no second trans
 
   // Several turns flush (~3 s each) — none is recorded (the
   // transcribe leg failed), translate is never called, and the
-  // chain advances past OpenRouter to Web Speech after the 3x
-  // budget is spent (the engine attempt list proves it).
+  // chain advances past OpenRouter — Dec 6 fix 3: in Text only
+  // Live is tried FIRST (it supports text mode), and Web Speech
+  // only after both budgets are spent (the engine attempt list
+  // proves the order: live before webspeech).
   const state = await waitForHook(
     host,
     (h) => h.engineAttempts.includes("webspeech"),
-    30_000,
+    90_000,
   );
   expect(state.transcriptTurns.length).toBe(0);
   expect(translateCalls).toBe(0);
   expect(state.engineAttempts[0]).toBe("openrouter");
+  expect(state.engineAttempts.indexOf("live")).toBeGreaterThan(-1);
+  expect(state.engineAttempts.indexOf("live")).toBeLessThan(
+    state.engineAttempts.indexOf("webspeech"),
+  );
 });
 test("1ad. a rejoin after both sides ended lists only the rejoiner — no ghost host (Dec 6 UAT)", async ({ browser }) => {
   test.setTimeout(120_000);
@@ -2219,8 +2230,9 @@ test("1ag. a no-speech transcription ('.') records NO turn and never calls trans
 test("1ah. a hung OpenRouter transcribe is abandoned at the timeout and the turn FAILS — no rescue leg (V3)", async ({
   browser,
 }) => {
-  // V3: transcribe has ONE leg with a hard timeout (8 s
-  // production); the suite shortens it so the failure proves in
+  test.setTimeout(180_000);
+  // V3: transcribe has ONE leg with a hard timeout (15 s
+  // production, Dec 6 fix 5 — was 8 s); the suite shortens it so the failure proves in
   // seconds, not minutes. A hung fetch is abandoned at the
   // timeout and the turn is dropped — there is no second leg to
   // rescue it. The proof the timeout fired (not just that the
@@ -2276,13 +2288,21 @@ test("1ah. a hung OpenRouter transcribe is abandoned at the timeout and the turn
 
   // Turns flush (~3 s each), each transcribe hangs, the 800 ms
   // timeout abandons it — and after the 3x budget the chain
-  // advances to Web Speech. No turn is ever recorded and
-  // translate is never called: a hung leg must not stall the
-  // chain behind it.
+  // advances: Dec 6 fix 3 tries Live first in Text only (it
+  // supports text mode), and Web Speech only after both budgets
+  // are spent — so the wait is longer than the old 30 s (each
+  // OpenRouter cycle is ~3 hung turns, interleaved with fast
+  // Live failures against the keyless dev server). No turn is
+  // ever recorded and translate is never called: a hung leg
+  // must not stall the chain behind it.
   const state = await waitForHook(
     host,
     (h) => h.engineAttempts.includes("webspeech"),
-    30_000,
+    90_000,
+  );
+  expect(state.engineAttempts.indexOf("live")).toBeGreaterThan(-1);
+  expect(state.engineAttempts.indexOf("live")).toBeLessThan(
+    state.engineAttempts.indexOf("webspeech"),
   );
   expect(state.transcriptTurns.length).toBe(0);
   expect(translateCalls).toBe(0);

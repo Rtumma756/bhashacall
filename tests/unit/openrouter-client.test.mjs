@@ -6,7 +6,7 @@
  * the response parsing for both the translate leg (text -> text)
  * and the transcribe leg (audio -> text), with a stubbed fetch
  * — never a real model call. Live-model behaviour (real key +
- * real google/gemini-3.5-flash-lite, incl. real webm/mp4 turn
+ * real google/gemini-3.5-flash, incl. real webm/mp4 turn
  * audio) is covered by the deployed variant's smoke tests.
  *
  * Runs in plain node (no browser): compiles lib/openrouter-client.ts
@@ -49,7 +49,7 @@ const {
   OPENROUTER_TRANSCRIBE_MAX_TOKENS,
 } = mod;
 
-assert.equal(OPENROUTER_MODEL, "google/gemini-3.5-flash-lite");
+assert.equal(OPENROUTER_MODEL, "google/gemini-3.5-flash");
 assert.equal(OPENROUTER_CHAT_URL, "https://openrouter.ai/api/v1/chat/completions");
 assert.equal(OPENROUTER_TRANSLATE_MAX_TOKENS, 1024);
 assert.equal(OPENROUTER_TRANSCRIBE_MAX_TOKENS, 2048);
@@ -107,7 +107,7 @@ assert.equal(openRouterAudioFormat(""), "webm");
   });
   assert.equal(calls[0].url, "https://openrouter.ai/api/v1/chat/completions");
   assert.equal(calls[0].headers.Authorization, "Bearer or-test-key");
-  assert.equal(calls[0].body.model, "google/gemini-3.5-flash-lite");
+  assert.equal(calls[0].body.model, "google/gemini-3.5-flash");
   assert.equal(calls[0].body.temperature, 0.2);
   assert.equal(calls[0].body.max_tokens, 1024);
   assert.equal(calls[0].body.messages[0].role, "system");
@@ -176,14 +176,45 @@ assert.equal(openRouterAudioFormat(""), "webm");
   });
   assert.deepEqual(r, { ok: true, text: "Good morning", usage: undefined });
   const content = calls[0].body.messages[0].content;
-  assert.equal(calls[0].body.model, "google/gemini-3.5-flash-lite");
+  assert.equal(calls[0].body.model, "google/gemini-3.5-flash");
   assert.equal(calls[0].body.temperature, 0);
   assert.equal(calls[0].body.max_tokens, 2048);
   assert.equal(content[0].type, "text");
   assert.match(content[0].text, /Transcribe the speech/);
+  // Dec 6 fix 4: mixed-language instruction — code-mixed words
+  // are transcribed as spoken, never translated across languages.
+  assert.match(content[0].text, /mix languages/);
+  assert.match(content[0].text, /preserve code-mixed words as heard/);
   assert.equal(content[1].type, "input_audio");
   assert.equal(content[1].input_audio.data, B64);
   assert.equal(content[1].input_audio.format, "webm");
+}
+
+// 6b. Transcribe with conversation context — the last turns ride
+// in the prompt for disambiguation only (transcribe ONLY the
+// current clip); without context the prompt carries none.
+{
+  const { fn, calls } = stubFetch([{ status: 200, json: okJson("Good morning") }]);
+  const r = await openRouterTranscribeAudio({
+    apiKey: "or-test-key",
+    audioBase64: B64,
+    mimeType: "audio/webm;codecs=opus",
+    context: ["Namaste => Hello", "Ela unnaru => How are you"],
+    fetchFn: fn,
+  });
+  assert.deepEqual(r, { ok: true, text: "Good morning", usage: undefined });
+  const prompt = calls[0].body.messages[0].content[0].text;
+  assert.match(prompt, /Conversation context/);
+  assert.match(prompt, /Namaste => Hello/);
+  assert.match(prompt, /transcribe ONLY the speech in this clip/);
+  const { fn: fn2, calls: calls2 } = stubFetch([{ status: 200, json: okJson("Hi") }]);
+  await openRouterTranscribeAudio({
+    apiKey: "or-test-key",
+    audioBase64: B64,
+    mimeType: "audio/webm",
+    fetchFn: fn2,
+  });
+  assert.doesNotMatch(calls2[0].body.messages[0].content[0].text, /Conversation context/);
 }
 
 // 7. Transcribe (mp4) — declared m4a.
@@ -244,4 +275,4 @@ assert.equal(openRouterAudioFormat(""), "webm");
   assert.deepEqual(r2, { ok: false, rateLimited: false });
 }
 
-console.log("openrouter-client: all 11 stubbed-model checks green (translate + transcribe, key header, input_audio webm/m4a, empty-as-failure for translate, empty-as-success for transcribe).");
+console.log("openrouter-client: all 12 stubbed-model checks green (translate + transcribe, key header, input_audio webm/m4a, empty-as-failure for translate, empty-as-success for transcribe, mixed-language prompt, context in prompt).");

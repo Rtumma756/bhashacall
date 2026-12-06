@@ -1,7 +1,7 @@
 /**
  * Translate-chain unit test — V3 (Dec 6, 2026). Stubbed-model
  * logic tests for lib/translate-chain.ts: they prove the SINGLE
- * OpenRouter leg (google/gemini-3.5-flash-lite) with a stubbed
+ * OpenRouter leg (google/gemini-3.5-flash) with a stubbed
  * fetch, never a real model call. There is no second leg — when
  * the leg fails, the chain reports rate_limited / unavailable.
  * Live-model behaviour (real key + real model) is covered by
@@ -40,7 +40,7 @@ execFileSync(
 const mod = await import(join(outDir, "translate-chain.js"));
 const { translateWithFallback, OPENROUTER_MODEL, OPENROUTER_CHAT_URL, LEG_TIMEOUT_MS } = mod;
 
-assert.equal(OPENROUTER_MODEL, "google/gemini-3.5-flash-lite");
+assert.equal(OPENROUTER_MODEL, "google/gemini-3.5-flash");
 assert.equal(OPENROUTER_CHAT_URL, "https://openrouter.ai/api/v1/chat/completions");
 assert.equal(LEG_TIMEOUT_MS, 4000);
 
@@ -80,7 +80,7 @@ function okJson(translated, extra = {}) {
   assert.deepEqual(r, { ok: true, translated: "శుభోదయం", via: "openrouter" });
   assert.equal(calls.length, 1, "single leg: exactly one upstream call");
   assert.equal(calls[0].url, "https://openrouter.ai/api/v1/chat/completions");
-  assert.equal(calls[0].body.model, "google/gemini-3.5-flash-lite");
+  assert.equal(calls[0].body.model, "google/gemini-3.5-flash");
   assert.equal(calls[0].body.max_tokens, 1024);
   assert.equal(calls[0].body.messages[0].content, SYSTEM);
   assert.equal(calls[0].body.messages[1].content, TEXT);

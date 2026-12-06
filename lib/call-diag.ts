@@ -102,6 +102,9 @@ export type DiagEventKind =
   | "host-handover"
   // Dec 3: the OpenRouter fallback engine failed.
   | "openrouter-failed"
+  // Dec 6 fix 2: the V2 Groq engine's failure kind — dead on
+  // V3, kept for symmetry with the overlay's error filter.
+  | "groq-failed"
   // Dec 3: a side backgrounded the app (minimize / WhatsApp
   // share) and told its peers, or a peer stepped away.
   | "backgrounded"
@@ -236,6 +239,10 @@ export type DiagEngineEventKind =
   | "resumption-ok"
   | "quiet-note"
   | "live-failed"
+  // Dec 6 fix 2: the V2 Groq engine's failure kind — dead on
+  // V3 (no Groq engine here), kept for symmetry with the
+  // overlay's error filter, which still lists it.
+  | "groq-failed"
   // Dec 2: a session that went silent while the peer kept
   // speaking, and the stall watchdog's proactive reconnect.
   | "stall-detected"
@@ -676,6 +683,16 @@ export class CallDiag {
       if (kind === "session-expired") s.sessionExpired++;
       if (kind === "quiet-note") s.quietNotes++;
       if (kind === "live-failed" && detail) {
+        s.failures.push(detail);
+        const stats = this.peerStats(peer);
+        if (stats) stats.failures.push(detail);
+      }
+      // Dec 6 fix 2: the OpenRouter engine's failure was recorded
+      // as an event but never in s.failures, so the overlay's leg
+      // detail read "failures none" while the chain was dead —
+      // record it (and groq-failed for symmetry) the same way
+      // live-failed is recorded.
+      if ((kind === "openrouter-failed" || kind === "groq-failed") && detail) {
         s.failures.push(detail);
         const stats = this.peerStats(peer);
         if (stats) stats.failures.push(detail);

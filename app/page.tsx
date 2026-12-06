@@ -345,6 +345,12 @@ function shortPeerId(id: string): string {
  * never retries). */
 const LIVE_RETRY_MAX = 3;
 const LIVE_RETRY_DELAYS_MS = [5000, 15000, 30000];
+/** Per-peer OpenRouter retry (Dec 6 fix 1): backoff after a
+ * failed fallback session (rate-limited / unavailable only —
+ * a missing key never retries). Mirrors the Live retry
+ * pattern exactly, same budget language, same timer shape. */
+const OPENROUTER_RETRY_MAX = 3;
+const OPENROUTER_RETRY_DELAYS_MS = [30000, 60000, 60000];
 /** Lag-rescue threshold (Dec 4): a heard-final turn with no
  * translation this long is translated by OpenRouter even while the Live
  * session is still up — the Dec 4 call's Live session transcribed
@@ -966,6 +972,13 @@ export default function Home() {
      * untranslated for the whole call. No-key is never retried. */
     liveRetries: number;
     liveRetryTimer: ReturnType<typeof setTimeout> | null;
+    /** OpenRouter-fallback start retries for this peer (Dec 6
+     * fix 1): a failed OpenRouter session is retried on a
+     * backoff instead of parking forever on the mic-only Web
+     * Speech fallback (which cannot hear this peer). Mirrors
+     * the Live retry pattern. */
+    openRouterRetries: number;
+    openRouterRetryTimer: ReturnType<typeof setTimeout> | null;
     /** The live-started diagnostic for this peer was logged. */
     liveStartedLogged: boolean;
     /** OpenRouter fallback session for this peer (Dec 3) — runs only
@@ -1654,6 +1667,15 @@ export default function Home() {
   // (1..3, 0 = not retrying) — surfaced as "Translation paused
   // — retrying (N/3)" while the backoff runs.
   const [liveRetryCount, setLiveRetryCount] = useState(0);
+  // Dec 6 fix 1: the primary OpenRouter session's current retry
+  // attempt (1..3, 0 = not retrying) — surfaced as "Her voice
+  // can't be transcribed right now — retrying (N/3)".
+  const [openRouterRetryCount, setOpenRouterRetryCount] = useState(0);
+  // Dec 6 fix 1: the OpenRouter retry budget is exhausted for
+  // the primary peer (no engine left for inbound) — keeps the
+  // pill honest after the timers end, and drives the
+  // openrouter-dead-note banner.
+  const [openRouterDead, setOpenRouterDead] = useState(false);
   // A call was live in this tab when the page went away (reload,
   // discarded background tab) — offer to rejoin it.
   const [restoreSession, setRestoreSession] = useState<SavedSession | null>(null);
@@ -1848,6 +1870,10 @@ export default function Home() {
   // itself (rendered state can lag a drain by a render).
   const prevLiveStateRef = useRef<CallLiveState>("connecting");
   const liveFailedRef = useRef<LiveFailureKind | null>(null);
+  // Dec 6 fix 1: openRouterDead mirrored for aggregateLiveState
+  // (which reads refs, not state) — the same mirror liveFailed
+  // / liveFailedRef use.
+  const openRouterDeadRef = useRef(false);
   // Dec 6: chainDead mirrored for the raw-audio fail-open (the
   // duck callback reads refs, not state).
   const chainDeadRef = useRef<"service-unavailable" | "unsupported" | "exhausted" | null>(null);
@@ -1922,6 +1948,7 @@ export default function Home() {
   callStateRef.current = callState;
   liveStateRef.current = liveState;
   liveFailedRef.current = liveFailed;
+  openRouterDeadRef.current = openRouterDead;
   chainDeadRef.current = chainDead;
   chainDeadStepRef.current = chainDeadStep;
   mutedRef.current = muted;
@@ -3785,7 +3812,21 @@ export default function Home() {
       if (rec.live || rec.openrouter) states.push(rec.liveState);
     }
     if (states.length === 0) {
-      setLiveState("connecting");
+      // Dec 6 fix 1: "connecting" lied when no engine existed at
+      // all (a dead OpenRouter chain parked on mic-only Web
+      // Speech while the pill still read "connecting"). A
+      // pending retry or a recorded failure means translation is
+      // off, not starting — report "ended". Genuine startup (no
+      // failure, no retry pending) still reads "connecting" so
+      // "Starting translation…" survives.
+      const anyRetryPending = [...peersRef.current.values()].some(
+        (r) => r.liveRetryTimer || r.openRouterRetryTimer,
+      );
+      const anyFailure =
+        liveFailedRef.current !== null ||
+        chainDeadRef.current !== null ||
+        openRouterDeadRef.current;
+      setLiveState(anyRetryPending || anyFailure ? "ended" : "connecting");
       return;
     }
     if (states.includes("speaking")) setLiveState("speaking");
@@ -4370,6 +4411,17 @@ export default function Home() {
       clearTimeout(rec.liveRetryTimer);
       rec.liveRetryTimer = null;
     }
+    // Dec 6 fix 1: the OpenRouter retry timer + budget end with
+    // the peer's translation, same as Live's.
+    if (rec?.openRouterRetryTimer) {
+      clearTimeout(rec.openRouterRetryTimer);
+      rec.openRouterRetryTimer = null;
+    }
+    if (rec) rec.openRouterRetries = 0;
+    if (peerId === primaryPeerIdRef.current) {
+      setOpenRouterRetryCount(0);
+      setOpenRouterDead(false);
+    }
     if (rec?.live) {
       rec.live.end("user");
       rec.live = null;
@@ -4426,6 +4478,20 @@ export default function Home() {
   // the data channel / media path to each peer.
   const endOpenRouterFor = useCallback((peerId: string) => {
     const rec = peersRef.current.get(peerId);
+    // Dec 6 fix 1: ending the fallback (Live pre-emption is the
+    // only caller) also clears a pending OpenRouter retry — the
+    // retry timer must not restart a session Live just replaced
+    // — and resets the retry budget, so a later failure retries
+    // fresh.
+    if (rec?.openRouterRetryTimer) {
+      clearTimeout(rec.openRouterRetryTimer);
+      rec.openRouterRetryTimer = null;
+    }
+    if (rec) rec.openRouterRetries = 0;
+    if (peerId === primaryPeerIdRef.current) {
+      setOpenRouterRetryCount(0);
+      setOpenRouterDead(false);
+    }
     if (rec?.openrouter) {
       rec.openrouter.end("user");
       rec.openrouter = null;
@@ -4618,6 +4684,36 @@ export default function Home() {
       if (!rec) return;
       if (voiceModeRef.current === "call") return;
       if (rec.live) return; // Live is back — no fallback needed
+      // Dec 6 fix 3: in Text only ("Read translation") the REST
+      // chain (OpenRouter) is primary and Live was never tried
+      // after it failed — the chain went straight to the mic-only
+      // Web Speech engine, which cannot hear this peer. Try Live
+      // first: it fully supports text mode (speakTranslation is
+      // false, whole-sentence instruction — see startLiveFor),
+      // so a dead REST chain still gets a real transcriber.
+      // In the spoken modes Live is already primary — no change
+      // there. Web Speech is the last resort, once both budgets
+      // are spent.
+      if (
+        voiceModeRef.current === "text" &&
+        !rec.live &&
+        rec.stream &&
+        rec.lang &&
+        rec.liveRetries < LIVE_RETRY_MAX
+      ) {
+        // Loop guard: Live's onFailure only counts
+        // rate-limited / unavailable toward liveRetries — a
+        // no-key or session-unavailable Live failure would
+        // otherwise ping-pong with OpenRouter forever, never
+        // reaching Web Speech. Count the text-mode Live attempt
+        // itself, so the loop terminates for every failure kind;
+        // a Live session that reaches listening resets the
+        // counter (see startLiveFor onState), so a recovered
+        // Live re-arms it.
+        rec.liveRetries++;
+        startLiveFor(peerId);
+        return;
+      }
       if (rec.translatorKind === "webspeech") return;
       rec.translatorKind = "webspeech";
       engineAttemptsRef.current.push("webspeech");
@@ -4643,6 +4739,7 @@ export default function Home() {
         return;
       }
       const to = myLangRef.current;
+      const isPrimary = peerId === primaryPeerIdRef.current;
       const session = new CallOpenRouterSession({
         inputStream: remote,
         audioCtx,
@@ -4687,6 +4784,42 @@ export default function Home() {
             if (step) chainDeadStepRef.current = step;
             aggregateLiveStateRef.current();
             advanceFallbackFor(peerId);
+            // Dec 6 fix 1: a failed OpenRouter session used to
+            // park forever on the mic-only Web Speech fallback
+            // (which cannot hear this peer), so inbound
+            // translation stayed dead after one transcribe
+            // outage. Retry the OpenRouter chain on a backoff
+            // (max 3 attempts) instead — the legs recover within
+            // minutes. No-key never retries.
+            if (
+              (kind === "rate-limited" || kind === "unavailable") &&
+              rec.openRouterRetries < OPENROUTER_RETRY_MAX
+            ) {
+              rec.openRouterRetries++;
+              if (isPrimary) setOpenRouterRetryCount(rec.openRouterRetries);
+              const delay =
+                OPENROUTER_RETRY_DELAYS_MS[
+                  Math.min(rec.openRouterRetries - 1, OPENROUTER_RETRY_DELAYS_MS.length - 1)
+                ];
+              diagRef.current?.noteSessionRetry(shortPeerId(peerId), rec.openRouterRetries, kind);
+              if (rec.openRouterRetryTimer) clearTimeout(rec.openRouterRetryTimer);
+              rec.openRouterRetryTimer = setTimeout(() => {
+                rec.openRouterRetryTimer = null;
+                if (tearingDownRef.current) return;
+                // startOpenRouterFor no-ops if Live came back
+                // meanwhile (rec.live set) or a OpenRouter
+                // session already exists; it also bails in
+                // Call-only mode and when the peer/stream is gone.
+                startOpenRouterFor(peerId);
+              }, delay);
+            } else if (isPrimary) {
+              // No retry is coming (budget exhausted, or no-key)
+              // — remember it so the pill stays honest (see
+              // aggregateLiveState) instead of falling back to
+              // "connecting" with no engine.
+              setOpenRouterDead(true);
+              setOpenRouterRetryCount(0);
+            }
           },
           onStateChange: (state) => {
             // Feed the shared pill: the aggregate reads
@@ -4694,8 +4827,17 @@ export default function Home() {
             // session (see aggregateLiveState). A OpenRouter session
             // that is LISTENING is a live engine again — clear
             // the dead-chain banner (Dec 5).
-            if (state === "listening") setChainDead(null);
-            if (state === "listening") setChainDeadStep(null);
+            if (state === "listening") {
+              setChainDead(null);
+              setChainDeadStep(null);
+              // Dec 6 fix 1: a later failure retries fresh —
+              // the retry budget re-arms on recovery.
+              rec.openRouterRetries = 0;
+              if (isPrimary) {
+                setOpenRouterRetryCount(0);
+                setOpenRouterDead(false);
+              }
+            }
             rec.liveState = state === "listening" ? "listening" : state === "connecting" ? "connecting" : "ended";
             aggregateLiveStateRef.current();
           },
@@ -4896,6 +5038,14 @@ export default function Home() {
             // engine again — clear the dead-chain banner.
             setChainDead(null);
             setChainDeadStep(null);
+            // Dec 6 fix 1: Live is back, so an engine exists for
+            // inbound again — the OpenRouter-dead flag (and its
+            // retry budget) clears too, whatever killed OpenRouter.
+            rec.openRouterRetries = 0;
+            if (isPrimary) {
+              setOpenRouterRetryCount(0);
+              setOpenRouterDead(false);
+            }
             if (!rec.liveStartedLogged) {
               rec.liveStartedLogged = true;
               diagRef.current?.noteSessionStart(shortPeerId(peerId), from, to);
@@ -5173,6 +5323,16 @@ export default function Home() {
         clearTimeout(rec.liveRetryTimer);
         rec.liveRetryTimer = null;
       }
+      // Dec 6 fix 1: a manual retry re-arms the OpenRouter
+      // auto-retry budget too — the new session gets its own 3
+      // attempts instead of inheriting the exhausted one.
+      if (rec?.openRouterRetryTimer) {
+        clearTimeout(rec.openRouterRetryTimer);
+        rec.openRouterRetryTimer = null;
+      }
+      if (rec) rec.openRouterRetries = 0;
+      setOpenRouterRetryCount(0);
+      setOpenRouterDead(false);
       // A manual retry re-arms the auto-retry budget — the new
       // session gets its own 3 attempts instead of inheriting
       // the exhausted one from the failed session.
@@ -5275,6 +5435,8 @@ export default function Home() {
         redialAttempts: 0,
         liveRetries: 0,
         liveRetryTimer: null,
+        openRouterRetries: 0,
+        openRouterRetryTimer: null,
         liveStartedLogged: false,
         openrouter: null,
         translatorKind: null,
@@ -10119,10 +10281,28 @@ export default function Home() {
     const startedAt = snap?.startedAt ?? 0;
     const wall = (at: number) => (startedAt > 0 ? startedAt + at : 0);
     const errEvents = (snap?.events ?? [])
-      .filter((e) =>
-        ["live-failed", "live-close", "session-expired", "session-busy", "groq-failed"].includes(
-          e.kind,
-        ),
+      .filter(
+        (e) =>
+          // Dec 6 fix 2: "openrouter-failed" was missing here, so
+          // a dead OpenRouter chain never showed in the overlay's
+          // errors (the "groq-failed" entry is a dead kind on V3,
+          // kept for symmetry).
+          [
+            "live-failed",
+            "live-close",
+            "session-expired",
+            "session-busy",
+            "groq-failed",
+            "openrouter-failed",
+          ].includes(e.kind) ||
+          // Dec 6 fix 2: per-turn failure detail — the OpenRouter
+          // session already emits each dead turn as a quiet-note
+          // ("openrouter transcribe HTTP 502", "timeout",
+          // "cooling down after 429"); include the ones that name
+          // a transcribe/translate step, so the next chain death
+          // names its culprit (429 vs 502 vs timeout). Other
+          // quiet-notes stay out (too noisy).
+          (e.kind === "quiet-note" && /transcrib|translat/i.test(e.detail ?? "")),
       )
       .slice(-3)
       .map((e) => ({ code: e.detail ? `${e.kind} ${e.detail}` : e.kind, atMs: wall(e.at) }));
@@ -10180,7 +10360,7 @@ export default function Home() {
     const primaryKind =
       peersRef.current.get(primaryPeerIdRef.current ?? "")?.translatorKind ?? "n/a";
     return {
-      variant: "V3 · OpenRouter (gemini-3.5-flash-lite)",
+      variant: "V3 · OpenRouter (gemini-3.5-flash)",
       commit: (process.env.NEXT_PUBLIC_DEPLOY_COMMIT || "9db86d9").slice(0, 7),
       deployHost: typeof window !== "undefined" ? window.location.host : "n/a",
       room: roomCode,
@@ -10208,7 +10388,7 @@ export default function Home() {
       reconnects: s?.reconnects ?? 0,
       retries: s?.retries ?? 0,
       sessionExpired: s?.sessionExpired ?? 0,
-      legs: "Live + OpenRouter gemini-3.5-flash-lite",
+      legs: "Live + OpenRouter gemini-3.5-flash",
       legDetail: `engine ${primaryKind} · chainDead ${chainDeadStep ?? "none"} · attempts ${engineAttemptsRef.current.slice(-3).join(" > ") || "n/a"} · failures ${s?.failures?.length ? s.failures.join(", ") : "none"}`,
       mic: mediaDiag.micLabel ? `${mediaDiag.mic} (${mediaDiag.micLabel})` : mediaDiag.mic,
       micRms: mediaDiag.localRms,
@@ -10272,7 +10452,7 @@ export default function Home() {
           <div className="text-muted small">Talk. Each hears their own language.</div>
         </div>
         {/* V3 variant marker (Dec 6): transcribe + translate run on
-          paid OpenRouter (google/gemini-3.5-flash-lite) — NOT the
+          paid OpenRouter (google/gemini-3.5-flash) — NOT the
           free Groq/ERNIE/Gemini chain. Live calling is unchanged
           (direct Gemini Live). */}
         <span className="badge bg-warning text-dark fs-6" data-testid="variant-label">
@@ -11437,6 +11617,35 @@ export default function Home() {
           {liveRetryCount > 0 && liveFailed && voiceMode !== "call" && (
             <div className="alert alert-info" role="status" data-testid="live-retrying-note">
               Translation paused — retrying ({liveRetryCount}/3)
+            </div>
+          )}
+
+          {/* Dec 6 fix 1: the OpenRouter chain is retrying on its
+            backoff — the call continues, and the retry count is
+            visible. Web Speech keeps the outbound path working
+            meanwhile (advanceFallbackFor ran first). */}
+          {openRouterRetryCount > 0 && voiceMode !== "call" && (
+            <div className="alert alert-warning" role="alert" data-testid="openrouter-retry-note">
+              Her voice can&rsquo;t be transcribed right now — retrying ({openRouterRetryCount}
+              /3). The call itself still works.
+            </div>
+          )}
+
+          {/* Dec 6 fix 1: the OpenRouter retry budget is exhausted
+            and no engine is left for inbound — say so in plain
+            words, with a Retry. */}
+          {openRouterDead && voiceMode !== "call" && (
+            <div className="alert alert-danger" role="alert" data-testid="openrouter-dead-note">
+              Transcription stopped — OpenRouter failed. Your voice still reaches them; theirs
+              can&rsquo;t come back right now.{" "}
+              <button
+                type="button"
+                data-testid="retry-translation-openrouter"
+                className="btn btn-sm btn-danger ms-1"
+                onClick={retryTranslation}
+              >
+                Retry translation
+              </button>
             </div>
           )}
 
