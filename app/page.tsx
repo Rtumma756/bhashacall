@@ -496,14 +496,19 @@ type SavedSession = {
    * absent in older sessions, which read as Call only. */
   mode?: VoiceMode;
   modeAt?: number;
-  /** The peer ids of the OTHER participants at save time (Dec 5
-   * round 4): a rejoining host dials them back — the joiner
-   * cannot re-dial, because its media conn may not have closed
-   * yet (ICE takes seconds to notice a dead remote) and the
-   * 10 s leaving grace fires first. Absent in older sessions,
-   * which read as no peers (the old behaviour: wait for the
-   * joiner to re-dial). */
-  peers?: string[];
+  /** The OTHER participants at save time (Dec 5 round 4), each
+   * with the language last known for them (Dec 6): a rejoining
+   * host dials them back — the joiner cannot re-dial, because
+   * its media conn may not have closed yet (ICE takes seconds
+   * to notice a dead remote) and the 10 s leaving grace fires
+   * first — and the restored roster keeps their language from
+   * the first sighting instead of re-learning it over the wire
+   * (Dec 6 UAT: a host reload relabelled the guest "Guest 1",
+   * language lost). Absent in older sessions, which read as no
+   * peers (the old behaviour: wait for the joiner to re-dial);
+   * a bare id string (pre-Dec-6 sessions) reads as unknown
+   * language. */
+  peers?: Array<{ id: string; lang: Lang | null }>;
   /** Where this restore came from — session storage, the
    * localStorage mirror (round 6), or the URL itself (Dec 4 Move
    * to Safari: a Safari tab has a different localStorage from
@@ -583,10 +588,27 @@ function parseSaved(raw: string | null, source: "session" | "local"): SavedSessi
         modeAt: typeof d.modeAt === "number" && d.modeAt >= 0 ? d.modeAt : 0,
         // Dec 5 round 4: the saved peers ride back into the
         // room on reload (host dials them). Capped — a room
-        // holds 4 at most.
+        // holds 4 at most. Dec 6: each entry carries the
+        // language last known for that peer, so the restored
+        // roster keeps it from the first sighting; a bare id
+        // string (pre-Dec-6 sessions) reads as unknown
+        // language, never as a different one.
         peers: Array.isArray(d.peers)
-          ? d.peers
-              .filter((p): p is string => typeof p === "string" && p.length > 0)
+          ? (d.peers as unknown[])
+              .map((p: unknown): { id: string; lang: Lang | null } | null => {
+                if (typeof p === "string" && p.length > 0) return { id: p, lang: null };
+                if (p && typeof p === "object") {
+                  const id = (p as { id?: unknown }).id;
+                  if (typeof id !== "string" || id.length === 0) return null;
+                  const l = (p as { lang?: unknown }).lang;
+                  return {
+                    id,
+                    lang: l === "hi" || l === "te" || l === "gu" || l === "en" ? l : null,
+                  };
+                }
+                return null;
+              })
+              .filter((p): p is { id: string; lang: Lang | null } => p !== null)
               .slice(0, 8)
           : [],
         source,
@@ -2026,6 +2048,12 @@ export default function Home() {
   // each time, so the raw participants dep would re-save
   // constantly).
   const participantIds = participants.map((p) => p.id).sort().join(",");
+  // Dec 6: the roster languages, as a cheap string — the save
+  // effect re-saves when a peer's language is learned (the
+  // string only changes on an id:lang change, never on a
+  // speaking tick), so the stored session always carries the
+  // latest known language for every peer.
+  const rosterLangs = participants.map((p) => `${p.id}:${p.lang ?? ""}`).join(",");
   useEffect(() => {
     if ((screen === "waiting" || screen === "calling") && roomCode && roleRef.current) {
       saveSession({
@@ -2036,10 +2064,12 @@ export default function Home() {
         peerId: peerRef.current?.id ?? null,
         mode: voiceModeRef.current,
         modeAt: modeStampRef.current,
-        peers: rosterRef.current.filter((p) => p.id !== myPeerIdRef.current).map((p) => p.id),
+        peers: rosterRef.current
+          .filter((p) => p.id !== myPeerIdRef.current)
+          .map((p) => ({ id: p.id, lang: p.lang ?? null })),
       });
     }
-  }, [screen, roomCode, myLang, peerLang, voiceMode, participantIds]);
+  }, [screen, roomCode, myLang, peerLang, voiceMode, participantIds, rosterLangs]);
 
   // Silent call diagnostics (Dec 1): invisible capture for Muse
   // triage — nothing in the UI. Starts when the call screen opens
@@ -5477,6 +5507,28 @@ export default function Home() {
     syncParticipants();
   }, [broadcastRoster, syncParticipants]);
 
+  // Host only: a peer's language was learned AFTER admission
+  // (hello / call metadata arriving after the roster entry was
+  // created with a null language) — write it into the roster
+  // entry too, so the roster (and the saved session derived
+  // from it) stays authoritative, not just the peer record.
+  // The display already falls back to rec.lang, but a null
+  // roster entry would re-save as unknown language and the
+  // NEXT reload would lose it again. Bumps the version +
+  // broadcasts so joiners' copies update as well. No-op when
+  // the entry is missing or already carries the language.
+  const setRosterLang = useCallback((id: string, lang: Lang) => {
+    if (roleRef.current !== "host") return;
+    const entry = rosterRef.current.find((p) => p.id === id);
+    if (!entry || entry.lang === lang) return;
+    rosterVersionRef.current += 1;
+    rosterRef.current = rosterRef.current.map((p) =>
+      p.id === id ? { id: p.id, lang } : p,
+    );
+    broadcastRoster();
+    syncParticipants();
+  }, [broadcastRoster, syncParticipants]);
+
   // Open a media + data connection to a peer (mesh formation).
   // The roster rides in the call metadata so the callee can
   // mesh without waiting for a data channel. A no-op when a
@@ -6830,6 +6882,8 @@ export default function Home() {
             setPeerLang(validMetaLang);
           }
           maybeStartTranslatorFor(fromId);
+          // Dec 6: the roster entry learns it too (host-side).
+          setRosterLang(fromId, validMetaLang);
         }
         if (meta.roster && isRosterMessage(meta.roster)) applyRoster(meta.roster);
         // Dec 3 Web Speech fallback: a peer's translated turn,
@@ -6923,6 +6977,8 @@ export default function Home() {
             setPeerLang(validMetaLang);
           }
           maybeStartTranslatorFor(fromId);
+          // Dec 6: the roster entry learns it too (host-side).
+          setRosterLang(fromId, validMetaLang);
           syncParticipants();
         }
         // Glare: we dialed them and they dialed us at the same
@@ -7100,7 +7156,7 @@ export default function Home() {
       admitAndReply(fromId);
       syncParticipants();
     },
-    [maybeStartTranslatorFor, wireMediaConn, applyRoster, applyWsText, addToRoster, replacePeerId, currentRosterMessage, handleFull, ensurePeerRecord, syncParticipants, admitAndReply],
+    [maybeStartTranslatorFor, wireMediaConn, applyRoster, applyWsText, addToRoster, replacePeerId, currentRosterMessage, handleFull, ensurePeerRecord, syncParticipants, admitAndReply, setRosterLang],
   );
 
   const wireDataConn = useCallback(
@@ -7244,6 +7300,9 @@ export default function Home() {
           // end the call after all.
           cancelLeavingGraceRef.current(id);
           rec.lang = data.lang;
+          // Dec 6: the roster entry learns it too (host-side) —
+          // see setRosterLang — so a later save carries it.
+          setRosterLang(id, data.lang);
           // Dec 5: learn the peer's stable device id, and — on
           // the host — recognise a rejoin from the same device
           // under a NEW peer id (second tab, or a fresh PeerJS
@@ -7427,7 +7486,7 @@ export default function Home() {
     // P0-2: scheduleHostDial is intentionally absent — it is
     // defined below (after getMic) and is only ever invoked from
     // a data event, long after the component has rendered.
-    [maybeStartTranslatorFor, applyRoster, enqueueFloorTake, applyFloorHolder, removePeer, handleFull, ensurePeerRecord, isGroupCall, currentRosterMessage, syncParticipants, replacePeerId],
+    [maybeStartTranslatorFor, applyRoster, enqueueFloorTake, applyFloorHolder, removePeer, handleFull, ensurePeerRecord, isGroupCall, currentRosterMessage, syncParticipants, replacePeerId, setRosterLang],
   );
 
   wireDataConnRef.current = wireDataConn;
@@ -8656,9 +8715,15 @@ export default function Home() {
     // redial budget (~15 s), so no phantom lingers.
     const dialSavedPeers = (pending: SavedSession | null) => {
       if (!pending || pending.role !== "host") return;
-      for (const pid of pending.peers ?? []) {
+      for (const peer of pending.peers ?? []) {
+        const pid = peer.id;
         if (pid === hostPeerId(code)) continue;
-        ensurePeerRecord(pid);
+        // Dec 6: the saved language rides into the record, so
+        // the roster entry the host dial admits (scheduleHostDial
+        // reads rec.lang) carries it from the start — the guest
+        // is "Guest — Hindi" on the first sighting, not after
+        // the re-handshake.
+        ensurePeerRecord(pid, peer.lang ?? undefined);
         scheduleHostDial(pid);
       }
     };
@@ -8848,19 +8913,21 @@ export default function Home() {
       peerRef.current = peer;
       const hostId = hostPeerId(code);
       // Group: my id is the peer id I registered with; the host is
-      // the room's host id. The roster starts with host + me (the
-      // host's broadcast fills in the rest). Incoming data conns
-      // from other peers land here too — the mesh is peer-to-peer,
-      // not only through the host.
+      // the room's host id. The roster starts with ME ONLY (Dec 6
+      // UAT: seeding [host, me] presented the host as a
+      // participant before they were ever reached — a rejoin to an
+      // ended room read "In this call (2/4)" with a ghost host
+      // until the first peer-unavailable pruned it). The host
+      // appears when contact is actually made — the host's roster
+      // broadcast, hello, or media call — never as a guess.
+      // Incoming data conns from other peers land here too — the
+      // mesh is peer-to-peer, not only through the host.
       myPeerIdRef.current = myId;
       hostIdRef.current = hostId;
       // Dec 3 host-drop resilience: the original host id (see
       // createCall) — a promoted survivor never outranks it.
       originalHostIdRef.current = hostId;
-      rosterRef.current = [
-        { id: hostId, lang: inviteHostLang },
-        { id: myId, lang: myLangRef.current },
-      ];
+      rosterRef.current = [{ id: myId, lang: myLangRef.current }];
       rosterVersionRef.current = 0;
       lastRosterVersionRef.current = 0;
       syncParticipants();
@@ -9774,9 +9841,15 @@ export default function Home() {
   // start; so is a live remote stream (the session starts from
   // it the moment the peer's language is known). A call with
   // neither — both mics blocked, no stream, no session — falls
-  // through to "Translation off". (A callState gate does NOT
-  // work here: with both mics blocked callState never leaves
-  // "connecting", so it would keep the banner stuck — test 1l.)
+  // through to the MODE NAME, not "Translation off" (Dec 6 UAT:
+  // the pill read "Translation off" while "Hear translation"
+  // was selected — the pill reports engine state, the user reads
+  // it as the mode). The pill never claims translation is off
+  // while a translation mode is selected; a real failure still
+  // says so above (chainDead / liveFailed). (A callState gate
+  // does NOT work here: with both mics blocked callState never
+  // leaves "connecting", so it would keep the banner stuck —
+  // test 1l.)
   const anyTranslatorSession = [...peersRef.current.values()].some((r) => r.live || r.groq);
   const anyRemoteStream = [...peersRef.current.values()].some(
     (r) => (r.stream?.getAudioTracks().length ?? 0) > 0,
@@ -9805,7 +9878,7 @@ export default function Home() {
                       ? { label: `Translating (${translatingSecs}s)`, cls: "bg-success" }
                       : liveState === "listening"
                         ? { label: activeEngine ? `Listening via ${activeEngine}` : "Listening", cls: "bg-success" }
-                        : { label: "Translation off", cls: "bg-secondary" };
+                        : { label: MODE_LABEL[voiceMode], cls: "bg-secondary" };
 
   // Diagnostics line (plain words, small text under the timer): how
   // the call connected, how the audio is flowing, whether translation

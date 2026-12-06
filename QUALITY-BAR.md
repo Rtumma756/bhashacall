@@ -640,6 +640,44 @@ Last updated: Dec 6, 2026.
     function, or the log pipeline drops entries. The Gemini
     leg + the fail-open + the timeout make the call survive
     the next upstream outage either way.
+48. **A rejoin lists only the rejoiner — no ghost host (Dec 6)**
+    — the joiner's roster starts with ME ONLY; the host appears
+    when contact is actually made (roster broadcast / hello /
+    media call), never as a seeded guess. A rejoin to an ended
+    room used to read "In this call (2/4)" with a ghost host
+    until the first peer-unavailable pruned it (Dec 6 UAT, room
+    SMF7KK). The round-5 prune stays as defence in depth.
+    (Proven by test 1ad.)
+49. **The mode pill names the selected mode (Dec 6)** — when a
+    translation mode is selected and translation has not failed,
+    the pill reads the mode ("Hear translation", "Read
+    translation", "Take turns") instead of "Translation off".
+    The pill used to report engine state (no session exists
+    yet — mic blocked, no remote stream) while the user reads
+    it as the mode (Dec 6 UAT). A real failure still says so
+    ("Translation off — tap Retry", "Translation paused").
+    (Proven by tests 1ae + 1aa.)
+50. **A peer's language survives a reload (Dec 6)** — the saved
+    session carries each peer's language, and a reload-restore
+    seeds the peer records (and roster entries) with it, so the
+    roster keeps "Guest — Hindi" from the first sighting instead
+    of re-learning it over the wire (Dec 6 UAT: a host reload
+    relabelled the guest "Guest 1"). A language learned after
+    admission is written into the roster entry too (host-side),
+    so the next save carries it. Older sessions (bare peer ids)
+    read as unknown language, never as a different one.
+    (Proven by test 1af.)
+51. **The call timer starts on the first remote stream (Dec 6,
+    confirmed, not a defect)** — the timer ticks only once media
+    arrives; with both mics blocked and no audio ever flowing
+    it correctly stays at 00:00 (Dec 6 UAT). Do not "fix" it
+    to tick on connect.
+52. **The fallback-leg notice fires in-call (Dec 6, confirmed)**
+    — a turn served by ERNIE or Gemini sets the notice ("…via
+    ERNIE" / "…via Gemini", data-testid fallback-leg-note, 8 s);
+    the Dec 6 UAT did not see it because no leg failed and no
+    turn was ever attempted (no audio flowed). Proven in-call
+    by test 1ac (stubbed Groq 502 → notice names Gemini).
 
 ## Process rule (user, Dec 3)
 

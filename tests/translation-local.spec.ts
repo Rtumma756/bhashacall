@@ -1853,7 +1853,10 @@ test("1aa. 'Starting translation…' clears after a mode switch when no translat
   // pill only says "Starting translation…" while a session is
   // actually starting (a session object exists) or a live remote
   // stream exists for one to start from; a call with neither
-  // says "Translation off".
+  // says the MODE NAME, not "Starting translation…" — Dec 6: the
+  // old "Translation off" fallback contradicted the selected
+  // mode, so the pill now names the mode instead of claiming it
+  // is off.
   const denyMic = () => {
     const md = window.navigator.mediaDevices;
     if (md) {
@@ -1879,10 +1882,17 @@ test("1aa. 'Starting translation…' clears after a mode switch when no translat
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.voiceMode === "moderated", 15_000);
   await waitForHook(joiner, (h) => h.voiceMode === "moderated", 15_000);
-  // Neither side may still claim a start: the pill says
-  // "Translation off", not "Starting translation…".
-  await expect(host.getByTestId("live-pill")).toHaveText("Translation off", { timeout: 15_000 });
-  await expect(joiner.getByTestId("live-pill")).toHaveText("Translation off", { timeout: 15_000 });
+  // Neither side may still claim a start: the pill names the
+  // selected mode ("Take turns"), not "Starting translation…"
+  // (Dec 6: the fallback used to read "Translation off" while a
+  // translation mode was selected — the pill reports engine
+  // state, the user reads it as the mode — so it now names the
+  // mode instead of claiming it is off; a real failure still
+  // says so above the fallback).
+  await expect(host.getByTestId("live-pill")).toHaveText("Take turns", { timeout: 15_000 });
+  await expect(joiner.getByTestId("live-pill")).toHaveText("Take turns", { timeout: 15_000 });
+  await expect(host.getByTestId("live-pill")).not.toHaveText("Starting translation…");
+  await expect(joiner.getByTestId("live-pill")).not.toHaveText("Starting translation…");
   await dismissEarphone(joiner);
 });
 
@@ -1992,4 +2002,150 @@ test("1ac. Groq transcribe 502s → Gemini transcribe rescues the turn (Dec 6 Ge
   await expect(host.getByTestId("fallback-leg-note")).toContainText("via Gemini", {
     timeout: 10_000,
   });
+});
+
+test("1ad. a rejoin after both sides ended lists only the rejoiner — no ghost host (Dec 6 UAT)", async ({ browser }) => {
+  test.setTimeout(120_000);
+  // Dec 6 UAT, commits a61c13f+21b9ed4+40ecbae (room SMF7KK):
+  // after both sides ended, the host rejoined via the share link
+  // and the roster read "In this call (2/4)" — "You — English"
+  // + "Host — English (Host)" — although no other real
+  // participant was present. Root cause: the joiner's roster is
+  // SEEDED with [host, me] — a guess presented as fact — and the
+  // round-5 prune only removes the host when the first
+  // peer-unavailable arrives. Until then the ghost is listed.
+  // Fix: seed the joiner's roster with me only; the host appears
+  // when contact is actually made (roster broadcast / hello /
+  // media call). The prune stays as defence in depth.
+  const [host, joiner] = await twoPageCall(browser);
+  const code = (await hook(host)).roomCode;
+  await host.getByTestId("end-btn").click();
+  await waitForHook(host, (h) => h.screen === "ended", 15_000);
+  await waitForHook(joiner, (h) => h.screen === "ended", 15_000);
+  // Host rejoins via the share link, same as the UAT.
+  await host.goto(`/?room=${code}&hostLang=en`);
+  await host.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await host.getByTestId("joiner-lang-en").click();
+  // From the first observation of the join, the roster lists only
+  // me — sample fast (50 ms) so a transient ghost is caught too.
+  const t0 = Date.now();
+  let sawGhost = false;
+  let settledOne = false;
+  while (Date.now() - t0 < 8_000) {
+    const h = await hook(host).catch(() => null);
+    if (h) {
+      if (h.participants.length > 1) sawGhost = true;
+      if (h.screen === "calling" && h.participants.length === 1 && h.participants[0]?.isMe === true) {
+        settledOne = true;
+        break;
+      }
+    }
+    await host.waitForTimeout(50);
+  }
+  expect(settledOne).toBe(true);
+  expect(sawGhost).toBe(false);
+  // ...and the join still ends honestly once the budget is spent.
+  await waitForHook(host, (h) => (h.error ?? "").includes("Nobody is waiting"), 25_000);
+  expect((await hook(host)).screen).toBe("home");
+});
+
+test("1ae. the mode pill agrees with the selected mode — no 'Translation off' while Hear translation is selected (Dec 6 UAT)", async ({ browser }) => {
+  test.setTimeout(120_000);
+  // Dec 6 UAT, commits a61c13f+21b9ed4+40ecbae: in "Hear
+  // translation" mode with status "Connected — waiting for
+  // audio…", the top-left pill read "Translation off". Root
+  // cause: the pill's final fallback reports ENGINE state (no
+  // session exists yet — mic blocked, no remote stream) instead
+  // of the selected mode. Fix: when a translation mode is
+  // selected and translation has not failed, the pill names the
+  // mode instead of claiming it is off. (Mic blocked on both
+  // sides, so no session can ever start — the 1aa setup.)
+  const denyMic = () => {
+    const md = window.navigator.mediaDevices;
+    if (md) {
+      md.getUserMedia = () =>
+        Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
+    }
+  };
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  await host.addInitScript(denyMic);
+  await joiner.addInitScript(denyMic);
+  const code = await createRoom(host);
+  await joiner.goto(`/?room=${code}&hostLang=te`);
+  await joiner.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await joiner.getByTestId("joiner-lang-en").click();
+  await waitForHook(joiner, (h) => h.screen === "calling", 30_000);
+  await waitForHook(host, (h) => h.screen === "calling" && h.peerCount >= 2, 30_000);
+  await host.getByTestId("voice-mode-translated").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "translated", 15_000);
+  await waitForHook(joiner, (h) => h.voiceMode === "translated", 15_000);
+  // The pill names the selected mode on both sides — never
+  // "Translation off", and never a start that never began.
+  await expect(host.getByTestId("live-pill")).toHaveText("Hear translation", { timeout: 15_000 });
+  await expect(joiner.getByTestId("live-pill")).toHaveText("Hear translation", { timeout: 15_000 });
+  await expect(host.getByTestId("live-pill")).not.toHaveText("Starting translation…");
+});
+
+test("1af. a host reload mid-call keeps the guest's language — the roster still says 'Guest — Hindi' (Dec 6 UAT)", async ({ browser }) => {
+  test.setTimeout(180_000);
+  // Dec 6 UAT, commits a61c13f+21b9ed4+40ecbae: after the host
+  // reloaded mid-call, the guest was relabelled "Guest 1" — the
+  // language was lost (it had been "Guest — Hindi"). The mode
+  // survived the reload but the peer's language did not. Root
+  // cause: the language lives only in memory (peer record +
+  // roster entry); the saved session persists peer ids only, so
+  // the restored roster is seeded without languages and the
+  // label depends on the re-handshake arriving. Fix: the saved
+  // session carries each peer's language, and the restore seeds
+  // the peer records (and roster entries) with it — so the
+  // language is present from the first sighting, not after the
+  // handshake.
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "hi");
+  await waitForHook(host, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+  await waitForHook(joiner, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+  // The guest's language is known on the host before the reload.
+  await waitForHook(
+    host,
+    (h) => h.participants.some((p) => !p.isMe && p.lang === "hi"),
+    15_000,
+  );
+  // The saved session itself must carry the language — the
+  // reload restores from it, not from a re-handshake.
+  const savedRaw = await host.evaluate(() => localStorage.getItem("bhashacall-session"));
+  expect(savedRaw).not.toBeNull();
+  const saved = JSON.parse(savedRaw as string) as { peers?: Array<{ id: string; lang: string | null }> };
+  expect(saved.peers?.some((p) => p.lang === "hi")).toBe(true);
+  // The host tab reloads mid-call — the real path, not a teardown.
+  await host.reload();
+  // Sample fast from the rejoin: the FIRST sighting of the guest
+  // in the restored roster must already carry Hindi.
+  const t0 = Date.now();
+  let firstLang: string | null | undefined;
+  let sawGuest = false;
+  while (Date.now() - t0 < 60_000) {
+    // The hook is unmounted mid-reload — tolerate it.
+    const h = await hook(host).catch(() => null);
+    const guest = h?.participants.find((p) => !p.isMe && !p.isHost);
+    if (guest) {
+      sawGuest = true;
+      firstLang = guest.lang;
+      break;
+    }
+    await host.waitForTimeout(100);
+  }
+  expect(sawGuest).toBe(true);
+  expect(firstLang).toBe("hi");
+  // And the call itself holds: host back in-call, guest never left.
+  await waitForHook(host, (h) => h.screen === "calling" && h.callState === "connected", 30_000);
+  const joinerHeld = await hook(joiner);
+  expect(joinerHeld.screen).toBe("calling");
 });
