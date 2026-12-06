@@ -10137,6 +10137,9 @@ export default function Home() {
         <div>
           <h1 className="h4 mb-0 fw-bold">JusTalk</h1>
           <div className="text-muted small">Talk. Each hears their own language.</div>
+          <div className="small fw-semibold text-primary" data-testid="variant-label">
+            V2 · Multi-model (Groq → ERNIE → Gemini)
+          </div>
         </div>
         <span className="badge bg-success fs-6" data-testid="free-badge">Free</span>
       </header>

@@ -5,7 +5,7 @@ import PwaRegister from "@/components/PwaRegister";
 import ErrorBoundary from "@/components/ErrorBoundary";
 
 export const metadata: Metadata = {
-  title: "JusTalk — Free translated calls",
+  title: "JusTalk V2 — Multi-model (Groq → ERNIE → Gemini)",
   description:
     "Two people, two languages, one call. Speak Hindi, Telugu, Gujarati or English — each of you hears the other in your own language. Free, no account.",
   manifest: "/manifest.webmanifest",
