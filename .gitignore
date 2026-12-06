@@ -17,3 +17,6 @@ tests/report/
 
 # Unit-test compile output (repo-local so peerjs resolves)
 .unit-tmp/
+
+# (also ignore a symlinked node_modules dir)
+node_modules

@@ -183,14 +183,16 @@ test("6. first-join sync — guest adopts the host mode fast", async ({ browser 
   await ctxC.close();
 });
 
-test("7. Groq fallback live — configured and translating", async ({ page }) => {
+test("7. Gemini engine live — configured and translating (V1 Gemini-only)", async ({ page }) => {
   // Production (the keys live there, not in local dev). Node
   // fetch, not Playwright's request fixture: the VM's proxy
   // breaks Playwright's TLS stack to production (EPROTO).
-  const tr = await fetch(`${LIVE}/api/groq-transcribe`);
+  // V1: the only transcriber/translator is Gemini — no Groq
+  // routes exist on this deployment.
+  const tr = await fetch(`${LIVE}/api/gemini-transcribe`);
   expect(tr.ok).toBe(true);
   expect(((await tr.json()) as { configured: boolean }).configured).toBe(true);
-  const res = await fetch(`${LIVE}/api/groq-translate`, {
+  const res = await fetch(`${LIVE}/api/gemini-translate`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ text: "Good morning, how are you?", from: "en", to: "te" }),

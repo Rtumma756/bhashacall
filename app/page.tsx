@@ -2,12 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { CallLiveSession, GROUP_MAX_QUEUE_WAIT_MS, VOICE_OVER_MAX_WAIT_ABSOLUTE_MS, type CallLiveState, type HeldState } from "@/lib/call-live";
-import { CallGroqSession, type GroqFailureKind } from "@/lib/call-groq";
-import {
-  CallWebSpeechSession,
-  speakWithSpeechSynthesis,
-  type WebSpeechFailureKind,
-} from "@/lib/call-webspeech";
+import { CallGeminiSession, type GeminiFailureKind } from "@/lib/call-gemini";
+import { speakWithSpeechSynthesis } from "@/lib/speech-synth";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
   applyTranscriptTurnPatch,
@@ -42,7 +38,6 @@ import {
   isRosterMessage,
   isSpeakingMessage,
   isValidRoomCode,
-  isWsTextMessage,
   getOrCreateDeviceId,
   makeJoinerId,
   makeRoomCode,
@@ -66,7 +61,6 @@ import {
   type RosterPeer,
   type SpeakingMessage,
   type VoiceMode,
-  type WsTextMessage,
 } from "@/lib/peer";
 import type { Peer } from "peerjs";
 
@@ -342,16 +336,10 @@ function shortPeerId(id: string): string {
  * never retries). */
 const LIVE_RETRY_MAX = 3;
 const LIVE_RETRY_DELAYS_MS = [5000, 15000, 30000];
-/** Lag-rescue threshold (Dec 4): a heard-final turn with no
- * translation this long is translated by Groq even while the Live
- * session is still up — the Dec 4 call's Live session transcribed
- * for ~175 s without ever completing a turn, and the stall
- * watchdog never fired because ANY server message (including a
- * transcription) reset it. Healthy Live turns complete in ~1–3 s,
- * so 6 s rescues only the stalled tail without racing good turns.
- * First-wins: whichever engine delivers first shows; the late
- * final is dropped as a duplicate. */
-const LAG_RESCUE_MS = 6000;
+/** V1: the Dec 4 lag-rescue threshold is REMOVED with the lag
+ * watchdog — a stalled Live turn is no longer rescued through
+ * another engine while Live keeps running. Open turns are only
+ * caught up (via Gemini) when a Live session ENDS. */
 /** Per-peer jitter, 0–3 s, stable per peer id: three sessions
  * failing together used to retry at the same instant and 429
  * again as one — the jitter spreads the retries so they do not
@@ -654,23 +642,22 @@ export default function Home() {
   const [translationQueued, setTranslationQueued] = useState(false);
   const [liveFailed, setLiveFailed] = useState<LiveFailureKind | null>(null);
   /** Every input engine is dead (Dec 5 — the modes that went
-   * silently dead): the Groq chain failed 3x AND Web Speech
-   * refused (or was unsupported), so the mode has no ears and
-   * nothing will ever be translated until it is restarted.
-   * The reason is the plain-words cause: "service-unavailable"
-   * (the browser's speech service refused the session),
-   * "unsupported" (this browser has no speech recognition at
-   * all), or "exhausted" (every engine failed — usually a
-   * network/Groq outage). Drives the visible card + the pill
-   * ("Translation off — tap Retry") — the Dec 5 call showed
-   * these modes with NO indication at all that they had
-   * stopped listening. Cleared when any translator starts
+   * silently dead). V1 Gemini-only: the Gemini engine failed
+   * (3 consecutive turn failures, no key, or rate-limited), so
+   * the mode has no ears and nothing will ever be translated
+   * until it is restarted — there is no fallback engine to
+   * degrade to. The reason is the plain-words cause:
+   * "unsupported" (this browser cannot capture the remote
+   * audio at all) or "exhausted" (Gemini failed — usually
+   * down or out of free quota). Drives the visible card + the
+   * pill ("Translation off — tap Retry") — the Dec 5 call
+   * showed these modes with NO indication at all that they
+   * had stopped listening. Cleared when any translator starts
    * again, or by Retry. */
   const [chainDead, setChainDead] = useState<"service-unavailable" | "unsupported" | "exhausted" | null>(null);
   // Dec 6 UAT: which step died — the banner names it
   // ("Transcription stopped" vs "Translation stopped"). The
-  // Groq engine reports the step on failure; Web Speech is
-  // recognition, so its failure is always "transcribe".
+  // Gemini engine reports the step on failure.
   const [chainDeadStep, setChainDeadStep] = useState<"transcribe" | "translate" | null>(null);
   const [translatedCaption, setTranslatedCaption] = useState("");
   const [heardCaption, setHeardCaption] = useState("");
@@ -686,9 +673,9 @@ export default function Home() {
   // translatedCaption / heardCaption for the 1:1 paths + suite.
   const [transcriptTurns, setTranscriptTurns] = useState<TranscriptTurn[]>([]);
   const transcriptTurnsRef = useRef<TranscriptTurn[]>([]);
-  // Engine attempts this call, in start order ("live" | "groq" |
-  // "webspeech") — the suite reads it to prove which engine is
-  // primary per mode (Dec 3: Text only starts Groq, the spoken
+  // Engine attempts this call, in start order ("live" |
+  // "gemini") — the suite reads it to prove which engine is
+  // primary per mode (V1: Text only starts Gemini, the spoken
   // modes start Live). Test-only read path; capped, no UI.
   const engineAttemptsRef = useRef<string[]>([]);
   // Rolling translation feed (user, Dec 1): a sidebar of what was
@@ -965,16 +952,15 @@ export default function Home() {
     liveRetryTimer: ReturnType<typeof setTimeout> | null;
     /** The live-started diagnostic for this peer was logged. */
     liveStartedLogged: boolean;
-    /** Groq fallback session for this peer (Dec 3) — runs only
-     * while the Live session is down; the page pre-empts it the
-     * moment Live recovers. Null when Live (or nothing) is the
-     * translator. */
-    groq: CallGroqSession | null;
+    /** Gemini engine session for this peer (V1) — runs only
+     * while the Live session is down (Text only always); the page
+     * pre-empts it the moment Live recovers. Null when Live (or
+     * nothing) is the translator. */
+    gemini: CallGeminiSession | null;
     /** Which engine is currently translating this peer's speech:
-     * "live" (Gemini), "groq" (fallback), "webspeech" (the
-     * speaker-side Web Speech fallback, whose text arrives over
-     * the data/media path), or null (no translation). */
-    translatorKind: "live" | "groq" | "webspeech" | null;
+     * "live" (Gemini Live) or "gemini" (the Gemini REST engine),
+     * or null (no translation). V1 has no other engine. */
+    translatorKind: "live" | "gemini" | null;
   };
   /** What the roster card renders: one row per participant. */
   type ParticipantView = {
@@ -1199,39 +1185,10 @@ export default function Home() {
   // mode switch), cleared after 5 s.
   const [modeNotice, setModeNotice] = useState<string | null>(null);
   const modeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Dec 6: the transient fallback-leg notice — a cloud leg
-  // failed and a later leg is serving the turn ("Groq was
-  // unavailable — translating via Gemini"). Plain words, gone
-  // after 8 s, cleared at once when the primary leg serves
-  // again. The Dec 6 outage showed nothing on screen while
-  // the chain silently died leg by leg.
-  const [legNotice, setLegNotice] = useState<string | null>(null);
-  const legNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showLegNotice = useCallback(
-    (step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini") => {
-      if (leg === "groq") {
-        if (legNoticeTimerRef.current) {
-          clearTimeout(legNoticeTimerRef.current);
-          legNoticeTimerRef.current = null;
-        }
-        setLegNotice(null);
-        return;
-      }
-      const text =
-        step === "transcribe"
-          ? "Groq transcription was unavailable — transcribing this call via Gemini."
-          : leg === "ernie"
-            ? "Groq translation was unavailable — translating via ERNIE."
-            : "Groq and ERNIE translation was unavailable — translating via Gemini.";
-      setLegNotice(text);
-      if (legNoticeTimerRef.current) clearTimeout(legNoticeTimerRef.current);
-      legNoticeTimerRef.current = setTimeout(() => {
-        legNoticeTimerRef.current = null;
-        setLegNotice(null);
-      }, 8000);
-    },
-    [],
-  );
+  // V1: no fallback-leg notice — there is only one leg
+  // (Gemini), so there is nothing to fall back to and nothing
+  // to announce. (The Dec 6 legNotice state + showLegNotice
+  // were removed with the Groq/ERNIE legs.)
   // Conversation repair (Dec 2): the transient "asked you to
   // repeat that" notice — a peer asked THIS phone's user to
   // clarify a turn. Small and non-interrupting, gone after 6 s.
@@ -1811,14 +1768,15 @@ export default function Home() {
   // translation is a re-delivery, not a new translation — the
   // turn store drops it instead of pairing it onto the next turn.
   const deliveredFinalsRef = useRef<DeliveredFinals>(new Map());
-  // Turns already claimed by the lag rescue / catch-up (Dec 4):
-  // the rescue fires from two places (the 1 s watchdog and the
-  // session-end catch-up) and must never translate the same turn
+  // Turns already claimed by the catch-up rescue (Dec 4; V1: the
+  // lag-rescue trigger is removed): the rescue fires from the
+  // session-end catch-up and must never translate the same turn
   // twice. A claim is dropped again when the fetch fails, so a
   // later rescue can retry it.
   const rescueClaimedRef = useRef(new Set<string>());
   // Voice-over sources currently playing on this phone (Dec 4):
-  // "live" (the model's audio), "groq" (Groq TTS / synth), "synth"
+  // "live" (the model's audio), "gemini" (the Gemini engine's
+  // speechSynthesis voice-over), "synth"
   // (speechSynthesis voice-overs + Repeat). While any source is
   // playing, the local mic is muted — the app's own TTS must never
   // be picked up and translated again (the feedback loop).
@@ -1857,8 +1815,8 @@ export default function Home() {
   // duck callback reads refs, not state).
   const chainDeadRef = useRef<"service-unavailable" | "unsupported" | "exhausted" | null>(null);
   // Dec 6 UAT: the failed step, mirrored the same way — the
-  // Groq failure happens before Web Speech fails and sets the
-  // banner, so the step must survive across that gap.
+  // Gemini failure sets the banner, so the step must survive
+  // across the retry gap.
   const chainDeadStepRef = useRef<"transcribe" | "translate" | null>(null);
   // Round 5 mirrors (read inside event handlers, where React state
   // may lag a render behind the real ICE/socket state).
@@ -1911,11 +1869,8 @@ export default function Home() {
   const HOST_SILENCE_MS = 15000;
   const lastRosterAtRef = useRef(0);
   const lastHeartbeatAtRef = useRef(0);
-  // Dec 3 fallback chain: the speaker-side Web Speech session
-  // (one per call, not per peer) and whether it is running.
-  const webSpeechRef = useRef<CallWebSpeechSession | null>(null);
-  const webSpeechActiveRef = useRef(false);
-  const endWebSpeechRef = useRef<() => void>(() => {});
+  // V1: no speaker-side Web Speech session — removed with the
+  // Web Speech fallback (Dec 6, 2026). Gemini is the only engine.
   // Dec 3 first-join sync: one speculatively minted Live token,
   // held for the first session at mode-switch time (see
   // prefetchLiveToken). Single-use; freshness-checked on use.
@@ -2231,17 +2186,15 @@ export default function Home() {
       // (hostId is already exposed in the participants block
       // below.)
       role: roleRef.current,
-      // Dec 3 fallback chain: which engine is translating each
-      // peer right now ("live" | "groq" | "webspeech" | null),
-      // and whether the speaker-side Web Speech session runs.
+      // V1: which engine is translating each peer right now
+      // ("live" | "gemini" | null). Gemini-only — no fallback.
       translatorKinds: Object.fromEntries(
         [...peersRef.current.entries()].map(([id, r]) => [id, r.translatorKind]),
       ),
-      // Dec 3 translation fix: engine attempts this call, in
-      // start order — the suite reads it to prove Text only
-      // starts Groq first and the spoken modes start Live first.
+      // V1: engine attempts this call, in start order — the
+      // suite reads it to prove Text only starts Gemini first
+      // and the spoken modes start Live first.
       engineAttempts: [...engineAttemptsRef.current],
-      webSpeechActive: webSpeechActiveRef.current,
       // The floor in Moderated mode: "open" (nobody speaking),
       // "mine" (my turn), "theirs" (their turn — please wait).
       floor,
@@ -2270,7 +2223,6 @@ export default function Home() {
       // mode actually sent, and whether a switch is still waiting
       // for the data channel to open (the fallback — see sendMode).
       modeNotice,
-      legNotice,
       // Conversation repair (Dec 2): the clarify notice on this
       // phone, the last clarify request this phone sent, and the
       // turns whose original is hidden. injectClarify simulates
@@ -2343,11 +2295,11 @@ export default function Home() {
         const fromLang = peersRef.current.get(peerId)?.lang ?? null;
         updateTranscriptTurn(peerId, fromLang, patch);
       },
-      // Test-only (Dec 4 lag rescue): run the shared rescue for
-      // one peer through the same path the watchdog and the
-      // session-end catch-up use — the suite intercepts
-      // /api/groq-translate to prove a stalled turn is translated
-      // exactly once, even when the rescue fires twice.
+      // Test-only (Dec 4 catch-up): run the shared rescue for
+      // one peer through the same path the session-end catch-up
+      // uses — the suite intercepts /api/gemini-translate to
+      // prove a stalled turn is translated exactly once, even
+      // when the rescue fires twice.
       rescueTurns: (peerId: string) => rescuePendingTurns(peerId, { reason: "catch-up" }),
       // Group calls (max 4, mesh): who is in the call, my id, the
       // host's id, the floor holder + take queue (Moderated), the
@@ -3697,8 +3649,8 @@ export default function Home() {
   // - voice-over: Translated-only and Moderated turns are
   //   uninterruptible — they play to completion (the bursts fix).
   // - voice-over mute (Dec 4): while ANY voice-over plays on this
-  //   phone — Live model audio, Groq TTS, or a speechSynthesis
-  //   voice-over — my local mic track is HELD too. The app's own
+  //   phone — Live model audio, or the Gemini engine's
+  //   speechSynthesis voice-over — my local mic track is HELD too. The app's own
   //   TTS must never be picked up by the mic and translated again
   //   (the Dec 4 feedback loop: the translated voice was
   //   re-translated on the other side, then re-translated back).
@@ -3749,8 +3701,8 @@ export default function Home() {
 
   // Live voice-over playing (Dec 4): the aggregate liveState is
   // "speaking" while any Live session's model audio plays — that
-  // is the voice-over-mute signal for the Live engine. (Groq and
-  // speechSynthesis report through their own callbacks, below.)
+  // is the voice-over-mute signal for the Live engine. (The
+  // Gemini engine reports through its own callback, below.)
   useEffect(() => {
     setVoiceOverSource("live", liveState === "speaking");
   }, [liveState, setVoiceOverSource]);
@@ -3776,11 +3728,11 @@ export default function Home() {
   const aggregateLiveState = useCallback(() => {
     const states: CallLiveState[] = [];
     for (const rec of peersRef.current.values()) {
-      // A peer with a Live session OR a Groq fallback session
-      // contributes its (shared) liveState — the Groq engine's
+      // A peer with a Live session OR a Gemini engine session
+      // contributes its (shared) liveState — the Gemini engine's
       // onStateChange maintains rec.liveState the same way, so
-      // the pill stays honest while the fallback is translating.
-      if (rec.live || rec.groq) states.push(rec.liveState);
+      // the pill stays honest while the engine is translating.
+      if (rec.live || rec.gemini) states.push(rec.liveState);
     }
     if (states.length === 0) {
       setLiveState("connecting");
@@ -3839,24 +3791,16 @@ export default function Home() {
     [],
   );
 
-  // Missed-turn rescue (Dec 3 catch-up, Dec 4 lag watchdog): an
-  // open (heard but untranslated) turn must not be silently
-  // dropped. Two triggers share this one function, so a turn is
-  // translated at most once no matter how many times either fires:
-  // - session end (Dec 3): a mode switch or a failure that falls
-  //   back to Groq — the Dec 3 test call lost 7 turns in one
-  //   burst at a restart.
-  // - lag (Dec 4): the 1 s watchdog calls with onlyStaleMs while
-  //   the Live session is STILL UP — the Dec 4 call's Live session
-  //   transcribed for ~175 s without ever completing a turn, and
-  //   no fallback engaged because the session never failed. The
-  //   rescue translates the stalled turn through Groq (meaning-
-  //   first, whole sentences, last two turns as context) WITHOUT
-  //   tearing Live down: Live keeps running, and if its own late
-  //   final arrives afterwards the turn store drops it as a
-  //   duplicate. That is the seamless switch — no dropped turns,
-  //   no restart gap, no user-visible break.
-  // Best-effort and sequential: a Groq failure leaves the turn
+  // Missed-turn rescue (Dec 3 catch-up; V1: the Dec 4 lag
+  // watchdog trigger is REMOVED): an open (heard but
+  // untranslated) turn must not be silently dropped when a Live
+  // session ends — a mode switch or a failure that falls back to
+  // the Gemini engine (the Dec 3 test call lost 7 turns in one
+  // burst at a restart). The rescue translates the open turn
+  // through Gemini (meaning-first, whole sentences, last two
+  // turns as context). First-wins claim: a turn is translated
+  // at most once no matter how many times the rescue fires.
+  // Best-effort and sequential: a Gemini failure leaves the turn
   // exactly as it is today (missed), never worse; a failed claim
   // is released so a later rescue can retry it.
   const rescuePendingTurns = useCallback(
@@ -3908,7 +3852,7 @@ export default function Home() {
           const timer = setTimeout(() => ctrl.abort(), 8000);
           let res: Response;
           try {
-            res = await fetch("/api/groq-translate", {
+            res = await fetch("/api/gemini-translate", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               signal: ctrl.signal,
@@ -3927,10 +3871,10 @@ export default function Home() {
           }
           const data = (await res.json()) as { translated?: unknown; via?: string };
           const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
-          // Dec 6: the route reports which leg served the rescue
-          // — a fallback leg is said plainly, like everywhere else.
-          if (data.via === "groq" || data.via === "ernie" || data.via === "gemini") {
-            showLegNotice("translate", data.via);
+          // V1: the route reports which leg served the rescue —
+          // only "gemini" exists now.
+          if (data.via !== "gemini" && data.via !== undefined) {
+            diagRef.current?.noteEngineEvent("quiet-note", `rescue served by unexpected via: ${data.via}`);
           }
           if (!translated) {
             rescueClaimedRef.current.delete(turn.id);
@@ -3962,13 +3906,14 @@ export default function Home() {
         }
       }
     },
-    [showLegNotice, updateTranscriptTurn],
+    [updateTranscriptTurn],
   );
 
   // Missed-turn catch-up (Dec 3): when a Live session ends — a
   // mode switch across the text/spoken boundary, or a failure
-  // that falls back to Groq — its open turns are rescued through
-  // the shared path above (same claim guard, same context).
+  // that falls back to the Gemini engine — its open turns are
+  // rescued through the shared path above (same claim guard,
+  // same context).
   const catchUpPendingTurns = useCallback(
     async (peerId: string): Promise<void> => {
       await rescuePendingTurns(peerId, { reason: "catch-up" });
@@ -3976,27 +3921,12 @@ export default function Home() {
     [rescuePendingTurns],
   );
 
-  // Lag watchdog (Dec 4): runs on the 1 s call timer. A Live
-  // session that is alive but stalled — transcribing without ever
-  // completing a turn — never trips the stall watchdog (ANY server
-  // message resets it) and never fires onFailure, so the Groq
-  // fallback never engages. This is the seamless switch: stale
-  // heard-final turns are rescued through Groq while Live keeps
-  // running. Only peers whose Live session is up are rescued
-  // (Groq-active peers translate their own turns in ~1–2 s and
-  // fail fast on their own budget; Text only and Call only have
-  // no Live session to stall).
-  useEffect(() => {
-    if (screen !== "calling" || callState !== "connected") return;
-    if (voiceModeRef.current !== "translated" && voiceModeRef.current !== "moderated") return;
-    for (const rec of peersRef.current.values()) {
-      if (!rec.live) continue;
-      void rescuePendingTurns(rec.id, { onlyStaleMs: LAG_RESCUE_MS, reason: "lag-rescue" });
-    }
-    // Runs once a second on the call timer; rescuePendingTurns
-    // claims each turn, so re-fires are no-ops.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [elapsed]);
+  // V1: the Dec 4 lag watchdog is REMOVED — a Live session
+  // that is alive but stalled is no longer rescued through
+  // another engine while it keeps running. Open turns are only
+  // caught up (via Gemini) when a Live session ENDS
+  // (catchUpPendingTurns above). A stalled Live session stays
+  // stalled until the socket drops or the 9-minute resumption.
 
   // Speaker label for one participant id — the same Host /
   // Guest 1 / Guest 2 names as the participants card.
@@ -4351,8 +4281,8 @@ export default function Home() {
 
   // End one peer's translation session (their record is cleared;
   // the aggregate state is recomputed from the survivors). Ends
-  // the Groq fallback too — a mode switch to Call only (or a
-  // peer leaving) must not leave a fallback session recording.
+  // the Gemini engine too — a mode switch to Call only (or a
+  // peer leaving) must not leave an engine session recording.
   const endLiveFor = useCallback((peerId: string) => {
     const rec = peersRef.current.get(peerId);
     if (rec?.liveRetryTimer) {
@@ -4364,9 +4294,9 @@ export default function Home() {
       rec.live = null;
       rec.liveState = "ended";
     }
-    if (rec?.groq) {
-      rec.groq.end("user");
-      rec.groq = null;
+    if (rec?.gemini) {
+      rec.gemini.end("user");
+      rec.gemini = null;
     }
     if (rec) rec.translatorKind = null;
     if (peerId === primaryPeerIdRef.current && liveRef.current) {
@@ -4383,9 +4313,9 @@ export default function Home() {
         rec.live = null;
         rec.liveState = "ended";
       }
-      if (rec.groq) {
-        rec.groq.end("user");
-        rec.groq = null;
+      if (rec.gemini) {
+        rec.gemini.end("user");
+        rec.gemini = null;
       }
       rec.translatorKind = null;
     }
@@ -4393,246 +4323,53 @@ export default function Home() {
       liveRef.current.end("user");
       liveRef.current = null;
     }
-    // The speaker-side Web Speech fallback ends with the call's
-    // translation (see endWebSpeech below — defined after the
-    // fallback chain; called here through its ref).
-    endWebSpeechRef.current();
     setLiveFailed(null);
     setLiveState("connecting");
   }, []);
 
-  // --- Dec 3 fallback chain: Live -> Groq -> Web Speech ------
+  // --- V1 Gemini-only engine: Live -> Gemini --------------------
   // Gemini Live is primary. When a Live session fails with
   // quota/rate-limit (1011) or a session error, the page starts
-  // the Groq cascaded fallback for that peer IN PARALLEL with
-  // Live's own retry timer — translation resumes in seconds via
-  // Groq instead of after 15 s+ of retries. The moment a Live
-  // session recovers, maybeStartTranslatorFor pre-empts the
-  // fallback (endGroqFor) — Live always wins when it is back.
-  // If Groq fails too (no key, rate-limited, unavailable), the
-  // chain advances to the speaker-side Web Speech fallback (one
-  // session per call, not per peer), whose translated text rides
-  // the data channel / media path to each peer.
-  const endGroqFor = useCallback((peerId: string) => {
+  // the Gemini REST engine for that peer IN PARALLEL with Live's
+  // own retry timer — translation resumes in seconds via Gemini
+  // instead of after 15 s+ of retries. The moment a Live session
+  // recovers, maybeStartTranslatorFor pre-empts the Gemini engine
+  // (endGeminiFor) — Live always wins when it is back.
+  // If the Gemini engine fails too (no key, rate-limited,
+  // unavailable after 3 consecutive turn failures), there is NO
+  // further fallback: the chain is dead and the banner says so
+  // plainly, naming the step that died. V1 never degrades to
+  // Groq, ERNIE/OpenRouter, or Web Speech — those engines were
+  // removed Dec 6, 2026.
+  const endGeminiFor = useCallback((peerId: string) => {
     const rec = peersRef.current.get(peerId);
-    if (rec?.groq) {
-      rec.groq.end("user");
-      rec.groq = null;
+    if (rec?.gemini) {
+      rec.gemini.end("user");
+      rec.gemini = null;
     }
-    if (rec && rec.translatorKind === "groq") rec.translatorKind = null;
+    if (rec && rec.translatorKind === "gemini") rec.translatorKind = null;
     aggregateLiveStateRef.current();
   }, []);
 
-  // Deliver one Web Speech turn to ONE peer: the data channel
-  // when it is open, else a short return call carrying it in
-  // metadata (the roster-push dual transport). Best-effort — a
-  // turn that cannot be delivered is dropped, never queued.
-  const sendWsText = useCallback((peerId: string, text: string, translated: boolean) => {
-    const rec = peersRef.current.get(peerId);
-    if (!rec) return;
-    const msg: WsTextMessage = {
-      type: "ws-text",
-      from: myPeerIdRef.current ?? "",
-      text,
-      translated,
-      at: Date.now(),
-    };
-    let sent = false;
-    try {
-      if (rec.dataConn?.open) {
-        rec.dataConn.send(msg);
-        sent = true;
-      }
-    } catch {
-      /* closed mid-send */
-    }
-    if (sent) return;
-    try {
-      const peer = peerRef.current;
-      const liveStream = localStreamRef.current;
-      if (!peer || !liveStream) return;
-      const back = peer.call(peerId, liveStream, {
-        metadata: { lang: myLangRef.current, returnCall: true, wsText: true, wsTextMsg: msg },
-      });
-      back.on("error", () => {});
-      setTimeout(() => {
-        try {
-          back.close();
-        } catch {
-          /* already closed */
-        }
-      }, 10000);
-    } catch {
-      /* media path is best-effort */
-    }
-  }, []);
-
-  // Apply a Web Speech turn FROM a peer: their speech, already
-  // translated into my language (or the original, when their
-  // keyless MT failed — shown as the heard line, never as a
-  // translation). In Translated only / Moderated it is voiced
-  // with my phone's own voices.
-  const applyWsText = useCallback(
-    (msg: WsTextMessage) => {
-      const fromId = msg.from;
-      const rec = peersRef.current.get(fromId);
-      const fromLang = rec?.lang ?? null;
-      if (msg.translated) {
-        diagRef.current?.noteTranslated(msg.text, true, shortPeerId(fromId));
-        updateTranscriptTurn(fromId, fromLang, { translated: msg.text, translatedFinal: true });
-        if (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") {
-          // Dec 4: the peer-side voice-over mutes the local mic
-          // while it plays — same feedback-loop guard as Live
-          // and Groq (the app's own TTS must never re-enter the
-          // pipeline).
-          void speakWithSpeechSynthesis(msg.text, myLangRef.current, {
-            onStart: () => setVoiceOverSource("synth", true),
-            onEnd: () => setVoiceOverSource("synth", false),
-          });
-        }
-      } else {
-        // Dec 6 UAT: a heard text of "." / "00" is no speech, not
-        // a turn — drop it before the diag counts it or the
-        // transcript shows it (the engine guards too; this is
-        // the second net for peer-sent Web Speech text).
-        if (msg.text.trim() && !hasSpeechText(msg.text)) return;
-        diagRef.current?.noteHeard(msg.text, true, shortPeerId(fromId));
-        updateTranscriptTurn(fromId, fromLang, { heard: msg.text, heardFinal: true });
-      }
-      if (rec) rec.lastTurnActivityAt = Date.now();
-    },
-    [setVoiceOverSource, updateTranscriptTurn],
-  );
-
-  const endWebSpeech = useCallback(() => {
-    if (webSpeechRef.current) {
-      webSpeechRef.current.end("user");
-      webSpeechRef.current = null;
-    }
-    webSpeechActiveRef.current = false;
-    for (const rec of peersRef.current.values()) {
-      if (rec.translatorKind === "webspeech") rec.translatorKind = null;
-    }
-  }, []);
-  endWebSpeechRef.current = endWebSpeech;
-
-  // The Web Speech session runs while at least one peer's
-  // translator is "webspeech"; it ends the moment none needs it
-  // (Live/Groq recovered for every peer, or the mode went to
-  // Call only). Called after every chain transition.
-  const updateWebSpeechSession = useCallback(() => {
-    const needed = [...peersRef.current.values()].some((r) => r.translatorKind === "webspeech");
-    if (!needed && webSpeechRef.current) endWebSpeech();
-  }, [endWebSpeech]);
-
-  // Start the speaker-side Web Speech fallback (once per call):
-  // my speech is recognised on this phone, translated into each
-  // peer's language, and fanned out to the peers that need it
-  // (translatorKind "webspeech"). A peer whose Live/Groq
-  // recovers stops receiving it (its kind moves on).
-  const startWebSpeechFor = useCallback(() => {
-    if (webSpeechRef.current) return;
-    if (voiceModeRef.current === "call") return;
-    const targets = [...peersRef.current.values()]
-      .filter((r) => r.translatorKind === "webspeech" && r.lang)
-      .map((r) => r.lang as Lang);
-    if (targets.length === 0) return;
-    const session = new CallWebSpeechSession({
-      myLang: myLangRef.current,
-      targetLangs: targets,
-      callbacks: {
-        onMyTranslatedText: (text, targetLang, translated) => {
-          for (const rec of peersRef.current.values()) {
-            if (rec.translatorKind === "webspeech" && rec.lang === targetLang) {
-              sendWsText(rec.id, text, translated);
-            }
-          }
-        },
-        onFailure: (kind) => {
-          // Dec 5: the chain is exhausted — no engine is left.
-          // Say so IN THE UI (chainDead), not only in a quiet
-          // diag note: before this the modes went silently dead
-          // (Dec 5 call: Groq 502 x3, then Web Speech
-          // "service-not-allowed", and nothing on screen said
-          // the modes had stopped listening). The kind is the
-          // plain-words cause: "service-unavailable" (the
-          // browser's speech service refused the session) or
-          // "unsupported" (no speech recognition in this
-          // browser) — "unavailable" (the 3-error budget) is
-          // just exhausted. The Live retry timer (if any) keeps
-          // running, but the Live card alone is NOT the signal:
-          // in Text only Live never runs, so no card shows.
-          webSpeechRef.current = null;
-          webSpeechActiveRef.current = false;
-          for (const rec of peersRef.current.values()) {
-            if (rec.translatorKind === "webspeech") rec.translatorKind = null;
-          }
-          setChainDead(
-            kind === "service-unavailable" ? "service-unavailable" : kind === "unsupported" ? "unsupported" : "exhausted",
-          );
-          // Dec 6 UAT: name the step that died — the Groq step
-          // recorded earlier, or "transcribe" (Web Speech is
-          // recognition, so its own failure is always that step).
-          setChainDeadStep(chainDeadStepRef.current ?? "transcribe");
-        },
-        onStateChange: (state) => {
-          /* the session is speaker-side — no peer pill to move.
-           * But a session that is LISTENING is a live engine
-           * again: clear the dead-chain banner (Dec 5). */
-          if (state === "listening") setChainDead(null);
-          if (state === "listening") setChainDeadStep(null);
-        },
-        onDiagEvent: (kind, detail) => {
-          diagRef.current?.noteEngineEvent(kind, detail);
-        },
-        // Dec 6: a fallback leg served a translation — say so
-        // plainly (the outage died silently leg by leg).
-        onLegUsed: (step, leg) => {
-          showLegNotice(step, leg);
-        },
-      },
-    });
-    webSpeechRef.current = session;
-    webSpeechActiveRef.current = true;
-    session.start();
-  }, [sendWsText, showLegNotice]);
-
-  // Advance one peer's chain past Groq: mark it "webspeech" and
-  // make sure the speaker-side session is running. Called when
-  // the Groq session fails (any kind — the engine already
-  // budgets its own consecutive-turn failures) or cannot start.
-  const advanceFallbackFor = useCallback(
-    (peerId: string) => {
-      const rec = peersRef.current.get(peerId);
-      if (!rec) return;
-      if (voiceModeRef.current === "call") return;
-      if (rec.live) return; // Live is back — no fallback needed
-      if (rec.translatorKind === "webspeech") return;
-      rec.translatorKind = "webspeech";
-      engineAttemptsRef.current.push("webspeech");
-      while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
-      startWebSpeechFor();
-    },
-    [startWebSpeechFor],
-  );
-
-  const startGroqFor = useCallback(
+  const startGeminiFor = useCallback(
     (peerId: string) => {
       if (voiceModeRef.current === "call") return;
       const rec = peersRef.current.get(peerId);
-      if (!rec || rec.live || rec.groq) return;
+      if (!rec || rec.live || rec.gemini) return;
       const remote = rec.stream;
       const from = rec.lang;
       if (!remote || !from) return;
       const audioCtx = sharedAudioCtxRef.current;
       if (!audioCtx) {
         // No AudioContext yet (the call has not unlocked audio)
-        // — Groq cannot capture; advance the chain.
-        advanceFallbackFor(peerId);
+        // — the Gemini engine cannot capture; the chain is dead
+        // (no fallback engine exists in V1 to advance to).
+        setChainDead("exhausted");
+        setChainDeadStep(chainDeadStepRef.current ?? "transcribe");
         return;
       }
       const to = myLangRef.current;
-      const session = new CallGroqSession({
+      const session = new CallGeminiSession({
         inputStream: remote,
         audioCtx,
         sourceLang: from,
@@ -4667,20 +4404,25 @@ export default function Home() {
             updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
           },
           onFailure: (kind, step) => {
-            rec.groq = null;
-            if (rec.translatorKind === "groq") rec.translatorKind = null;
+            rec.gemini = null;
+            if (rec.translatorKind === "gemini") rec.translatorKind = null;
             rec.liveState = "ended";
-            // Dec 6 UAT: remember which step died — the
-            // dead-chain banner names it when Web Speech fails
-            // next and sets the banner.
-            if (step) chainDeadStepRef.current = step;
+            // V1: the Gemini engine is the LAST engine — its
+            // failure is the dead chain, said plainly in the UI
+            // (no fallback to advance to). The step names what
+            // died ("Transcription stopped" vs "Translation
+            // stopped"); "unsupported" keeps its own cause.
+            if (step) {
+              chainDeadStepRef.current = step;
+              setChainDeadStep(step);
+            }
+            setChainDead(kind === "unsupported" ? "unsupported" : "exhausted");
             aggregateLiveStateRef.current();
-            advanceFallbackFor(peerId);
           },
           onStateChange: (state) => {
             // Feed the shared pill: the aggregate reads
-            // rec.liveState for any peer with a live OR groq
-            // session (see aggregateLiveState). A Groq session
+            // rec.liveState for any peer with a live OR gemini
+            // session (see aggregateLiveState). A Gemini session
             // that is LISTENING is a live engine again — clear
             // the dead-chain banner (Dec 5).
             if (state === "listening") setChainDead(null);
@@ -4690,11 +4432,6 @@ export default function Home() {
           },
           onDiagEvent: (kind, detail) => {
             diagRef.current?.noteEngineEvent(kind, detail, shortPeerId(peerId));
-          },
-          // Dec 6: a fallback leg served a turn — say so plainly
-          // (the outage died silently leg by leg).
-          onLegUsed: (step, leg) => {
-            showLegNotice(step, leg);
           },
           onTurnPlayed: (text) => {
             try {
@@ -4706,21 +4443,22 @@ export default function Home() {
             playedTurnTextsRef.current.push(text);
             while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
           },
-          // Dec 4: Groq's voice-over (Orpheus / speechSynthesis)
-          // mutes the local mic while it plays — the app's own
-          // TTS must never re-enter the pipeline.
-          onVoiceOverPlaying: (playing) => setVoiceOverSource("groq", playing),
+          // Dec 4: the Gemini engine's voice-over
+          // (speechSynthesis) mutes the local mic while it
+          // plays — the app's own TTS must never re-enter the
+          // pipeline.
+          onVoiceOverPlaying: (playing) => setVoiceOverSource("gemini", playing),
         },
       });
-      rec.groq = session;
-      rec.translatorKind = "groq";
-      engineAttemptsRef.current.push("groq");
+      rec.gemini = session;
+      rec.translatorKind = "gemini";
+      engineAttemptsRef.current.push("gemini");
       while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
       rec.liveState = "connecting";
       aggregateLiveStateRef.current();
       void session.start();
     },
-    [advanceFallbackFor, setVoiceOverSource, showLegNotice, updateTranscriptTurn],
+    [setVoiceOverSource, updateTranscriptTurn],
   );
 
   // One Live session per remote peer: each incoming stream feeds
@@ -4731,7 +4469,7 @@ export default function Home() {
   // connecting. The primary peer's session is mirrored into
   // liveRef / remoteStreamRef / peerLangRef, so every 1:1 code
   // path reads it exactly as before. This is the SPOKEN-mode
-  // engine; Text only goes through Groq (see
+  // engine; Text only goes through the Gemini engine (see
   // maybeStartTranslatorFor below).
   const startLiveFor = useCallback((peerId: string) => {
     // Call only: a plain voice call — no Live session at all, no
@@ -5029,16 +4767,16 @@ export default function Home() {
             // the retry banner must not linger.
             setLiveRetryCount(0);
           }
-          // Dec 3 fallback chain: start the Groq fallback for
+          // V1: start the Gemini engine for
           // this peer NOW — in parallel with the retry timer
           // above, not after it. A rate-limited Live session
           // waits 15 s+ per retry (x3); translation resumes in
-          // seconds via Groq, and the Live retry pre-empts it
+          // seconds via Gemini, and the Live retry pre-empts it
           // when it recovers. No-key / session-unavailable never
-          // retry, so the fallback is the only path. (Not during
+          // retry, so the Gemini engine is the only path. (Not during
           // teardown — a deliberate end must not start a session.)
           if (!tearingDownRef.current && screenRef.current === "calling") {
-            startGroqFor(peerId);
+            startGeminiFor(peerId);
           }
           aggregateLiveStateRef.current();
         },
@@ -5082,17 +4820,14 @@ export default function Home() {
         },
       },
     });
-    // Dec 3 fallback chain: Live is back (fresh start or retry)
-    // — pre-empt any Groq fallback still translating for this
-    // peer, or two engines would double-translate the same
-    // speech. Live is primary and always wins when it recovers.
-    // The Web Speech session ends too if no peer needs it
-    // anymore (this peer's kind just moved back to "live").
-    endGroqFor(peerId);
+    // V1: Live is back (fresh start or retry) — pre-empt any
+    // Gemini engine still translating for this peer, or two
+    // engines would double-translate the same speech. Live is
+    // primary and always wins when it recovers.
+    endGeminiFor(peerId);
     rec.translatorKind = "live";
     engineAttemptsRef.current.push("live");
     while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
-    updateWebSpeechSession();
     rec.live = session;
     rec.liveState = "connecting";
     if (isPrimary) {
@@ -5103,7 +4838,7 @@ export default function Home() {
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, [catchUpPendingTurns, endGroqFor, localSpeechActive, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
+  }, [catchUpPendingTurns, endGeminiFor, localSpeechActive, startGeminiFor, updateTranscriptTurn]);
 
   // Engine dispatch (Dec 3 translation fix) — WHICH engine
   // translates a peer depends on the mode, because the engines
@@ -5116,22 +4851,23 @@ export default function Home() {
   // 40 of 44 turns lagging, even though the session never failed.
   // Text can never be instant through a voice that speaks in
   // real time, and the audio is thrown away in Text only anyway.
-  // So Text only runs the Groq TEXT pipeline first (Whisper +
-  // gpt-oss: whole sentences in ~1 s), and falls back to Web
-  // Speech if Groq is down — never to Live-as-text. The spoken
-  // modes (Translated / Moderated) keep Live primary: the
-  // voice-over IS the product there, and Groq is the fallback
+  // So Text only runs the Gemini TEXT pipeline (Flash-Lite
+  // transcribe + translate: whole sentences in ~1–2 s) — never
+  // to Live-as-text, and with no fallback if Gemini is down:
+  // the dead-chain banner says so plainly. The spoken modes
+  // (Translated / Moderated) keep Live primary: the voice-over
+  // IS the product there, and the Gemini engine is the fallback
   // when Live fails, exactly as before.
   const maybeStartTranslatorFor = useCallback(
     (peerId: string) => {
       if (voiceModeRef.current === "call") return;
       if (voiceModeRef.current === "text") {
-        startGroqFor(peerId);
+        startGeminiFor(peerId);
         return;
       }
       startLiveFor(peerId);
     },
-    [startGroqFor, startLiveFor],
+    [startGeminiFor, startLiveFor],
   );
 
   const maybeStartTranslator = useCallback(() => {
@@ -5166,13 +4902,10 @@ export default function Home() {
       liveRef.current.end("user");
       liveRef.current = null;
     }
-    // Dec 5: a retry also restarts the dead chain — end the
-    // failed Web Speech session (it clears the stale
-    // "webspeech" translatorKind on every peer) and drop the
+    // Dec 5: a retry also restarts the dead chain — drop the
     // chain-dead banner, so maybeStartTranslator can re-run the
-    // full chain (Groq first in Text only, Live first in the
+    // chain (Gemini first in Text only, Live first in the
     // spoken modes) from a clean slate.
-    endWebSpeech();
     setChainDead(null);
     setChainDeadStep(null);
     setLiveFailed(null);
@@ -5184,7 +4917,7 @@ export default function Home() {
     lastSpokeAtRef.current = 0;
     connectedAtRef.current = Date.now();
     maybeStartTranslator();
-  }, [endWebSpeech, maybeStartTranslator]);
+  }, [maybeStartTranslator]);
 
   // ------------------------------------------------------------------
   // Group calls (max 4, mesh). Forward refs for the media/data
@@ -5255,7 +4988,7 @@ export default function Home() {
         liveRetries: 0,
         liveRetryTimer: null,
         liveStartedLogged: false,
-        groq: null,
+        gemini: null,
         translatorKind: null,
       };
       peersRef.current.set(id, rec);
@@ -6869,8 +6602,6 @@ export default function Home() {
             recallFrom?: unknown;
             full?: unknown;
             bye?: unknown;
-            wsText?: unknown;
-            wsTextMsg?: unknown;
             /** Stable per-browser-profile id (Dec 5): the same
              * for every tab this person opens. */
             deviceId?: unknown;
@@ -7007,12 +6738,9 @@ export default function Home() {
           setRosterLang(fromId, validMetaLang);
         }
         if (meta.roster && isRosterMessage(meta.roster)) applyRoster(meta.roster);
-        // Dec 3 Web Speech fallback: a peer's translated turn,
-        // carried on the media path because their data channel
-        // is down. Apply it, then close at once.
-        if (meta.wsText === true && meta.wsTextMsg && isWsTextMessage(meta.wsTextMsg)) {
-          applyWsText(meta.wsTextMsg);
-        }
+        // V1: ws-text (the removed Web Speech fallback's
+        // transport) is ignored — a peer's translated turn can
+        // only arrive via Gemini now.
         try {
           incoming.close();
         } catch {
@@ -7277,7 +7005,7 @@ export default function Home() {
       admitAndReply(fromId);
       syncParticipants();
     },
-    [maybeStartTranslatorFor, wireMediaConn, applyRoster, applyWsText, addToRoster, replacePeerId, currentRosterMessage, handleFull, ensurePeerRecord, syncParticipants, admitAndReply, setRosterLang],
+    [maybeStartTranslatorFor, wireMediaConn, applyRoster, addToRoster, replacePeerId, currentRosterMessage, handleFull, ensurePeerRecord, syncParticipants, admitAndReply, setRosterLang],
   );
 
   const wireDataConn = useCallback(
@@ -7513,11 +7241,6 @@ export default function Home() {
           // The host's participant list (joiners only — the host
           // owns the roster and never applies one).
           if (roleRef.current !== "host") applyRoster(data);
-        } else if (isWsTextMessage(data)) {
-          // Web Speech fallback: a peer's speech, translated on
-          // their phone into my language (or the original, when
-          // their keyless MT failed).
-          applyWsText(data);
         } else if (isFullMessage(data)) {
           // The host says the room is full.
           handleFull();
@@ -9417,17 +9140,15 @@ export default function Home() {
           const ids = [...peersRef.current.keys()];
           ids.forEach((id, i) => {
             const rec = peersRef.current.get(id);
-            // Dec 3: a Groq-primary peer (Text only) has no Live
-            // session, and a WebSpeech-fallback peer has neither
-            // Live nor Groq — skipping either here would leave
-            // the old engine running after a mode switch (a Groq
+            // V1: a Gemini-primary peer (Text only) has no Live
+            // session — skipping it here would leave the old
+            // engine running after a mode switch (a Gemini
             // session with speakTranslation=false in a spoken
-            // mode = no voice-over; a WebSpeech peer never
-            // re-tried on the new mode's primary engine at all —
-            // the 1b suite failure: switching back to Text only
-            // from Translated started no Groq attempt). Any live
-            // engine restarts.
-            if (!rec?.live && !rec?.groq && rec?.translatorKind !== "webspeech") return;
+            // mode = no voice-over; the 1b suite failure:
+            // switching back to Text only from Translated
+            // started no Gemini attempt). Any live engine
+            // restarts.
+            if (!rec?.live && !rec?.gemini) return;
             const held = rec.live?.takeHeldState();
             if (held && (held.queue.length > 0 || held.input.length > 0)) {
               pendingHeldStateRef.current.set(id, held);
@@ -9437,13 +9158,6 @@ export default function Home() {
             // with it (the 7-turn burst in the Dec 3 test call).
             void catchUpPendingTurns(id);
             endLiveFor(id);
-            // A restarted WebSpeech peer leaves the shared
-            // speaker-side session with no consumer — end it
-            // when no peer needs it, so it does not linger
-            // recognising speech for nobody (the dispatcher
-            // below starts a fresh one if the fallback is
-            // reached again).
-            updateWebSpeechSession();
             rec.liveRetries = 0;
             if (i === 0) maybeStartTranslatorFor(id);
             else setTimeout(() => maybeStartTranslatorFor(id), i * 800);
@@ -9547,7 +9261,7 @@ export default function Home() {
       if (roleRef.current === "host") rosterVersionRef.current += 1;
       broadcastRoster();
     },
-    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns, updateWebSpeechSession, broadcastRoster],
+    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns, broadcastRoster],
   );
 
   /**
@@ -9940,16 +9654,14 @@ export default function Home() {
   // dead with nothing on screen saying which input was in use.
   // Derived from the peer records at render (the 1 s tick
   // re-renders, so this refreshes as the chain moves): a live
-  // Live session wins, else a Groq session, else the speaker-side
-  // Web Speech session, else nothing.
-  const activeEngine: "Live" | "Groq" | "Web Speech" | null =
+  // Live session wins, else a Gemini engine session, else nothing.
+  // V1 Gemini-only — there is no third engine.
+  const activeEngine: "Live" | "Gemini" | null =
     [...peersRef.current.values()].some((r) => r.live)
       ? "Live"
-      : [...peersRef.current.values()].some((r) => r.groq)
-        ? "Groq"
-        : [...peersRef.current.values()].some((r) => r.translatorKind === "webspeech")
-          ? "Web Speech"
-          : null;
+      : [...peersRef.current.values()].some((r) => r.gemini)
+        ? "Gemini"
+        : null;
 
   // Dec 5 round 5: "Starting translation…" is only honest while
   // a translation session is actually starting. With no session
@@ -9971,7 +9683,7 @@ export default function Home() {
   // does NOT work here: with both mics blocked callState never
   // leaves "connecting", so it would keep the banner stuck —
   // test 1l.)
-  const anyTranslatorSession = [...peersRef.current.values()].some((r) => r.live || r.groq);
+  const anyTranslatorSession = [...peersRef.current.values()].some((r) => r.live || r.gemini);
   const anyRemoteStream = [...peersRef.current.values()].some(
     (r) => (r.stream?.getAudioTracks().length ?? 0) > 0,
   );
@@ -10137,6 +9849,11 @@ export default function Home() {
         <div>
           <h1 className="h4 mb-0 fw-bold">JusTalk</h1>
           <div className="text-muted small">Talk. Each hears their own language.</div>
+          {/* V1 variant marker: this build is Gemini-only (free) — no
+            Groq, no ERNIE/OpenRouter, no Web Speech fallback. */}
+          <span className="badge bg-primary mt-1" data-testid="variant-badge">
+            V1 · Gemini-only (free)
+          </span>
         </div>
         <span className="badge bg-success fs-6" data-testid="free-badge">Free</span>
       </header>
@@ -11220,31 +10937,6 @@ export default function Home() {
             </div>
           )}
 
-          {/* Dec 6: a cloud leg failed and a later leg is serving
-            the turn — said plainly, gone after 8 s. The outage
-            died silently leg by leg with nothing on screen. */}
-          {legNotice && (
-            <div
-              className="alert alert-info d-flex justify-content-between align-items-center"
-              role="status"
-              data-testid="fallback-leg-note"
-            >
-              <span className="fw-semibold">{legNotice}</span>
-              <button
-                type="button"
-                className="btn-close"
-                aria-label="Dismiss"
-                onClick={() => {
-                  if (legNoticeTimerRef.current) {
-                    clearTimeout(legNoticeTimerRef.current);
-                    legNoticeTimerRef.current = null;
-                  }
-                  setLegNotice(null);
-                }}
-              />
-            </div>
-          )}
-
           {/* Conversation repair (Dec 2): a peer asked me to
             repeat a turn — a small notice only, gone after 6 s.
             It interrupts nothing: no mute, no replay, no mic
@@ -11288,33 +10980,29 @@ export default function Home() {
           )}
 
           {/* Dec 5: every input engine is dead — say so in plain
-            words, with the cause and a Retry. Before this the
-            modes went silently dead (Dec 5 call: Groq 502 x3,
-            then Web Speech "service-not-allowed", and nothing on
-            screen said the modes had stopped listening). The
-            Live card above only shows when liveFailed is set —
-            in Text only Live never runs, so no card showed at
-            all. Retry restarts the whole chain (Groq first in
-            Text only, Live first in the spoken modes).
-            Dec 6 UAT: the banner names the step that died —
-            "Transcription stopped" when transcribe failed (the
-            translate chain never ran), "Translation stopped"
-            when the translate chain failed. The transcribe
-            variants name Groq + Gemini only — ERNIE is a
-            translate leg and never runs on a transcribe failure. */}
+            words, with the cause and a Retry. V1 Gemini-only:
+            the Gemini engine failed (down or out of free quota)
+            and there is no fallback engine — the banner names
+            the failure plainly instead of silently degrading.
+            Before this the modes went silently dead (Dec 5 call)
+            and nothing on screen said the modes had stopped
+            listening. The Live card above only shows when
+            liveFailed is set — in Text only Live never runs, so
+            no card showed at all. Retry restarts the chain
+            (Gemini first in Text only, Live first in the spoken
+            modes). Dec 6 UAT: the banner names the step that
+            died — "Transcription stopped" when transcribe failed
+            (the translate step never ran), "Translation stopped"
+            when the translate step failed. */}
           {chainDead && voiceMode !== "call" && (
             <div className="alert alert-danger" role="alert" data-testid="chain-dead-note">
               {chainDeadStep === "transcribe"
-                ? chainDead === "service-unavailable"
-                  ? "Transcription stopped — this browser's speech service isn't available right now, and Groq and Gemini both failed too. You're hearing their original voice now. The call itself still works."
-                  : chainDead === "unsupported"
-                    ? "Transcription stopped — this browser has no speech recognition, and Groq and Gemini both failed too. You're hearing their original voice now. The call itself still works."
-                    : "Transcription stopped — Groq and Gemini both failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."
-                : chainDead === "service-unavailable"
-                  ? "Translation stopped — this browser's speech service isn't available right now, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
-                  : chainDead === "unsupported"
-                    ? "Translation stopped — this browser has no speech recognition, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
-                    : "Translation stopped — Groq, ERNIE and Gemini all failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."}{" "}
+                ? chainDead === "unsupported"
+                  ? "Transcription stopped — this browser can't record the other side's audio, and Gemini transcription failed too. You're hearing their original voice now. The call itself still works."
+                  : "Transcription stopped — Gemini transcription failed (Gemini may be down or out of free quota). You're hearing their original voice now. The call itself still works."
+                : chainDead === "unsupported"
+                  ? "Translation stopped — this browser can't record the other side's audio, and Gemini translation failed too. You're hearing their original voice now. The call itself still works."
+                  : "Translation stopped — Gemini translation failed (Gemini may be down or out of free quota). You're hearing their original voice now. The call itself still works."}{" "}
               <button
                 type="button"
                 data-testid="retry-translation-chain"

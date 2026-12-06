@@ -1,34 +1,19 @@
 import { NextResponse } from "next/server";
-import {
-  GROQ_LANGS,
-  GROQ_LANG_NAME,
-  groqApiKey,
-  groqNotConfigured,
-  groqUnreachable,
-  groqUpstreamError,
-} from "@/lib/groq-server";
-import { translateWithFallback } from "@/lib/translate-chain";
+import { LANG_NAME } from "@/lib/peer";
+import { translateViaGemini } from "@/lib/translate-chain";
 
 /**
- * POST /api/groq-translate — JusTalk text translation (Dec 3, 2026).
+ * POST /api/gemini-translate — JusTalk text translation, V1
+ * Gemini-only (Dec 6, 2026). Replaces /api/groq-translate.
  *
- * Chain (lib/translate-chain.ts — one fallback here covers both
- * callers, the Groq session AND the lag rescue, since both hit
- * this route):
- *   1. Groq gpt-oss-120b over the Whisper transcript.
- *   2. OpenRouter ERNIE 5.5 Flash (free, 1,000/day) — the Dec 5
- *      phase-2 verified base: 6/6 clean meaning-based
- *      Telugu/Hindi turns at max_tokens 1000. Engages only when
- *      Groq fails AND OPENROUTER_API_KEY is set in the Vercel env
- *      (read from env, never hardcoded, never logged).
- *   3. Gemini 3.5 Flash-Lite (Dec 6) — the separate-provider leg, on
- *      the Live session's GEMINI_API_KEY (same key, no new key).
- *      Free of charge on the Gemini API free tier; reported
- *      limits ~5 RPM / 20 RPD, so it sits last and only fires
- *      when Groq + ERNIE fail. TRANSLATE_FORCE_GEMINI=1 skips
- *      legs 1–2 (UAT only) so a live turn proves via Gemini.
- *   4. (Client) Web Speech — this route answers 429/502 and the
- *      page advances the chain.
+ * ONE leg: Gemini 3.5 Flash-Lite (lib/translate-chain.ts) on
+ * the Live session's GEMINI_API_KEY (the same key the
+ * /api/live-token route already reads — no new key). NO Groq
+ * gpt-oss-120b, NO OpenRouter ERNIE, NO Web Speech after it.
+ * If Gemini fails, the caller sees it plainly: rate-limited
+ * (any 429) -> 429 { error: "rate_limited" }; any other
+ * upstream failure -> 502. The turn is never silently served
+ * by another engine.
  *
  * Body (JSON): { text, from, to, context? } — from/to are one of
  * hi/te/gu/en, or from is "auto" (detect the spoken language —
@@ -36,8 +21,8 @@ import { translateWithFallback } from "@/lib/translate-chain";
  * mix languages mid-sentence). context is an optional array of
  * recent turn summaries ("heard => translated") so a fragment
  * translates with the sentence and conversation behind it, not in
- * isolation. Returns { translated, via } — via is "groq" or
- * "ernie", so the caller (and the live suite) can see which
+ * isolation. Returns { translated, via } — via is always
+ * "gemini", so the caller (and the live suite) can see which
  * engine served the turn.
  *
  * The prompt is meaning-first (the same bar as the Live
@@ -47,45 +32,28 @@ import { translateWithFallback } from "@/lib/translate-chain";
  * unless the context resolves it; non-speech input returns an
  * empty string.
  *
- * No leg has a key -> 503 { error: "not_configured" }. Rate-limited
- * (any layer) -> 429 { error: "rate_limited" }. Any other
- * upstream failure -> 502.
+ * No key -> 503 { error: "not_configured" }. Rate-limited ->
+ * 429 { error: "rate_limited" }. Any other upstream failure
+ * -> 502. Free tier is thin (reported ~5 RPM / ~20 RPD), so
+ * after Gemini answers 429 its leg is skipped for 60 s — a
+ * throttled leg re-429s on every turn and burns the quota for
+ * nothing. Best-effort per-instance guard (module state
+ * survives across requests on one warm serverless instance).
  */
 export const dynamic = "force-dynamic";
 
-/** Dec 6 UAT: after Gemini answers 429, its leg is skipped for
- * this long — a throttled leg re-429s on every turn and burns
- * the thin free quota (~5 RPM / 20 RPD) for nothing. Best-effort
- * per-instance guard (module state survives across requests on
- * one warm serverless instance); the chain still falls back to
- * Groq + ERNIE in the meantime, and the leg rejoins when the
- * window ends. Only a Gemini 429 cools the Gemini leg — a Groq
- * or ERNIE 429 leaves it alone (the chain reports which leg was
- * throttled). */
 const GEMINI_COOLDOWN_MS = 60_000;
 let geminiCoolUntilMs = 0;
 
 export async function POST(req: Request): Promise<NextResponse> {
-  const apiKey = groqApiKey();
-  // The ERNIE layer is dormant until this is set on the project
-  // (Production + Preview). The key lives in the Vercel env only.
-  const openRouterKey = process.env.OPENROUTER_API_KEY ?? null;
-  // The Gemini leg (Dec 6) reuses the Live session's key — the
-  // same GEMINI_API_KEY the /api/live-token route already reads.
-  // No new key, no user action. A leg with no key is skipped
-  // inside the chain, never called with an empty key. While the
-  // leg cools down from a 429 it is passed as null, so the chain
-  // skips it instead of re-429ing (see GEMINI_COOLDOWN_MS above).
   const geminiKey =
     Date.now() < geminiCoolUntilMs ? null : (process.env.GEMINI_API_KEY ?? null);
-  // UAT only: TRANSLATE_FORCE_GEMINI=1 skips Groq + ERNIE so a
-  // live turn proves via Gemini without waiting for the earlier
-  // legs to fail. Off by default; never leave it on outside a
-  // UAT window — it burns the thin Gemini free quota
-  // (~20 req/day reported) on every turn.
-  const forceGemini = process.env.TRANSLATE_FORCE_GEMINI === "1";
-  // No leg has a key at all — nothing can serve the turn.
-  if (!apiKey && !openRouterKey && !geminiKey) return groqNotConfigured();
+  if (!geminiKey) {
+    return NextResponse.json(
+      { error: "not_configured", reason: "gemini_key_missing" },
+      { status: 503 },
+    );
+  }
 
   let body: unknown;
   try {
@@ -108,9 +76,9 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
   if (
     typeof from !== "string" ||
-    (from !== "auto" && !GROQ_LANGS.has(from)) ||
+    (from !== "auto" && !(from in LANG_NAME)) ||
     typeof to !== "string" ||
-    !GROQ_LANGS.has(to)
+    !(to in LANG_NAME)
   ) {
     return NextResponse.json({ error: "bad_request", reason: "lang_required" }, { status: 400 });
   }
@@ -136,32 +104,36 @@ export async function POST(req: Request): Promise<NextResponse> {
   // caller gets its own text back, exactly as before.
   if (from === to) return NextResponse.json({ translated: text });
 
-  const fromName = from === "auto" ? "whatever language was spoken (it may mix languages)" : GROQ_LANG_NAME[from];
-  const toName = GROQ_LANG_NAME[to];
+  const fromName = from === "auto" ? "whatever language was spoken (it may mix languages)" : LANG_NAME[from as keyof typeof LANG_NAME];
+  const toName = LANG_NAME[to as keyof typeof LANG_NAME];
   const systemPrompt = `You translate spoken ${fromName} into ${toName} for a live phone call. Preserve the meaning and essence of what the speaker is saying — not word-for-word. Keep the speaker's tone and intent. Translate the whole sentence with its meaning — if the input is a fragment, use the conversation context to resolve what it refers to instead of guessing from the fragment alone. Output ONLY the translation: no explanation, no quotes, no preamble. If the input is not speech (noise, a filler sound), output an empty string.${contextBlock}`;
 
   let result;
   try {
-    result = await translateWithFallback({
+    result = await translateViaGemini({
       systemPrompt,
       userText: text,
-      groqKey: apiKey,
-      openRouterKey,
       geminiKey,
-      forceGemini,
       fetchFn: fetch,
     });
   } catch {
-    return groqUnreachable();
+    return NextResponse.json(
+      { error: "gemini_unavailable", reason: "upstream_unreachable" },
+      { status: 502 },
+    );
   }
   if (!result.ok) {
     if (result.error === "rate_limited") {
-      if (result.rateLimitedLeg === "gemini") {
-        geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;
-      }
-      return groqUpstreamError(429);
+      geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;
+      return NextResponse.json(
+        { error: "rate_limited", reason: "gemini_free_tier_unavailable" },
+        { status: 429 },
+      );
     }
-    return groqUpstreamError(502);
+    return NextResponse.json(
+      { error: "gemini_unavailable", reason: "upstream_error" },
+      { status: 502 },
+    );
   }
   return NextResponse.json({ translated: result.translated, via: result.via });
 }

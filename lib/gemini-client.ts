@@ -5,16 +5,13 @@
  * unit-testable with stubbed fetch
  * (tests/unit/gemini-client.test.mjs).
  *
- * Why Gemini exists here: the Dec 6, ~12:23 a.m. outage was the
- * Groq Whisper leg 502ing (three clusters of three 502s in the
- * on-device diag, each ending "groq transcribe failed 3x", with
- * Web Speech refusing on iOS) — and transcribe is a single point
- * of failure: when Whisper dies, no text is ever produced, so
- * the Groq → ERNIE translate chain never runs. Gemini is a
- * genuinely separate provider (Google) with its own rate limits,
- * so one provider going down no longer kills translation. It
- * covers BOTH steps: audio → text (transcribe, when Whisper
- * fails) and text → text (translate, when Groq + ERNIE fail).
+ * V1 (Dec 6, 2026): Gemini is the ONLY provider — the Groq /
+ * ERNIE / Web Speech legs were removed. Gemini covers BOTH
+ * steps: audio → text (transcribe) and text → text
+ * (translate). History: the Dec 6, ~12:23 a.m. outage was the
+ * old Groq Whisper leg 502ing while Web Speech refused on iOS,
+ * which is why Gemini (a separate provider, Google, with its
+ * own rate limits) was added as a leg in the first place.
  *
  * Model: gemini-3.5-flash-lite — NOT gemini-3.8-flash. The
  * 3.8 Flash leg was built first (Dec 6, ~12:45 a.m.) and
@@ -34,11 +31,9 @@
  * the Gemini API free tier (no billing account, no card).
  * Reported limits ~5 RPM / 250K TPM / 20 RPD — the live
  * limits for this project's key are shown in Google AI
- * Studio. 20 requests/day is thin, so Gemini sits LAST
- * in the chain (Groq → ERNIE → Gemini) and only fires
- * when both earlier legs fail; a 429 is reported as
- * rate-limited so the chain advances to Web Speech instead
- * of spinning on a throttled model. An empty answer on
+ * Studio. 20 requests/day is thin, so a 429 is reported as
+ * rate-limited and the caller cools the leg down instead of
+ * spinning on a throttled model. An empty answer on
  * real input is a failure (never a silent empty turn).
  *
  * Reasoning headroom: the Flash series reasons first and
@@ -104,8 +99,8 @@ async function callGemini(
 }
 
 /**
- * Text → text through Gemini (the translate chain's third leg).
- * Same meaning-first, output-only prompt contract as Groq/ERNIE.
+ * Text → text through Gemini (V1: the only translate leg).
+ * Same meaning-first, output-only prompt contract.
  */
 export async function geminiTranslateText(opts: {
   apiKey: string;
@@ -134,13 +129,10 @@ export async function geminiTranslateText(opts: {
 }
 
 /**
- * Audio → text through Gemini (the transcribe fallback when
- * Whisper fails). The prompt mirrors the Whisper contract:
- * non-speech answers empty — but an empty answer on a real
- * turn is a failure, so the caller treats "" as a failure
- * here (Whisper's own empty is the non-speech answer; Gemini
- * only runs when Whisper already failed, so empty on a real
- * sentence is far more likely a model failure than silence).
+ * Audio → text through Gemini (V1: the only transcriber).
+ * The prompt's contract: non-speech answers empty — the
+ * caller treats "" as no speech (the no-speech guard drops
+ * letter-less turns before they are translated).
  * audioBase64 is the raw turn audio (webm from Chrome, mp4
  * from iOS Safari — Gemini accepts both), mimeType rides
  * along so the model decodes it correctly.

@@ -182,22 +182,11 @@ export const RATE_LIMIT_RETRY_DELAYS_MS = [15000, 30000];
  * otherwise the session fails loudly instead of hanging on
  * "Starting translation…" forever with no sound. */
 export const LIVE_CONNECT_TIMEOUT_MS = 15_000;
-/** Stall watchdog (Dec 2, 2026): a Live session that stops
- * producing ANY server output while the peer keeps speaking is
- * dead-but-not-dropped (half-open socket on a mobile network) —
- * the Dec 2 group call sat silent for 91 s and 137 s before
- * anyone noticed. If the peer spoke within the last
- * STALL_NO_OUTPUT_MS but the server produced nothing for that
- * long, the session reconnects proactively via the resumption
- * path. 20 s is long past normal model latency (a turn takes a
- * few seconds) and short against the minutes-long stalls seen
- * live. */
-export const STALL_NO_OUTPUT_MS = 20000;
-/** Grace after a (re)connect before the watchdog may fire — a
- * fresh session needs time for the first turn. */
-export const STALL_GRACE_MS = 30000;
-/** How often the watchdog checks. */
-export const STALL_CHECK_MS = 5000;
+/** V1: the Dec 2 stall watchdog is REMOVED — no proactive
+ * reconnect on server silence. A stalled Live session stays
+ * stalled until the socket drops (one auto-reconnect) or the
+ * 9-minute resumption fires; the Gemini engine's turns fail
+ * plainly instead of being rescued by another engine. */
 
 export type CallLiveState = "connecting" | "listening" | "speaking" | "ended";
 export type CallLiveFailureKind =
@@ -284,10 +273,6 @@ interface TestHook {
   connectTimeoutMs?: number;
   /** Resumption-retry backoff override (tests only) — defaults to RESUMPTION_RETRY_DELAYS_MS. */
   resumptionRetryDelayMs?: number;
-  /** Stall-watchdog override (tests only): no-output threshold — defaults to STALL_NO_OUTPUT_MS. */
-  stallNoOutputMs?: number;
-  /** Stall-watchdog override (tests only): grace after (re)connect — defaults to STALL_GRACE_MS. */
-  stallGraceMs?: number;
 }
 
 function getTestHook(): TestHook | null {
@@ -590,16 +575,8 @@ export class CallLiveSession {
    * + page retries for the whole call (Dec 2: 78 resume-1008s
    * in one call, zero turns). */
   private freshSetupFailures = 0;
-  /** Stall watchdog (Dec 2): when the server last produced any
-   * output (input/output transcription, turnComplete, setup) —
-   * 0 means nothing yet from this session. */
-  private lastServerOutputAt = 0;
-  /** When the current session connected (onopen) — the watchdog
-   * grace reads this. */
-  private sessionConnectedAt = 0;
-  /** Stall watchdog timer (STALL_CHECK_MS tick; started with the
-   * session timers, cleared only at end). */
-  private stallCheckTimer: ReturnType<typeof setInterval> | null = null;
+  /** V1: no stall watchdog — no last-output clock, no stall
+   * timer. (Removed Dec 6, 2026.) */
   private maxSessionTimer: ReturnType<typeof setTimeout> | null = null;
   private heardTranscript = "";
   private translatedTranscript = "";
@@ -960,9 +937,6 @@ export class CallLiveSession {
       },
       get remoteSpeechMsAgo() {
         return Date.now() - self.lastRemoteSpeechAt;
-      },
-      get lastServerOutputMsAgo() {
-        return self.lastServerOutputAt === 0 ? null : Date.now() - self.lastServerOutputAt;
       },
       get queuedSpeech() {
         return self.queuedSpeech.length > 0;
@@ -1412,8 +1386,8 @@ export class CallLiveSession {
         // "listening" here, which reset the page's retry budget
         // on every failed cycle, so a setup that can never
         // succeed retried forever on "Starting translation…"
-        // (Dec 2 outage). The stall grace and the connect
-        // watchdog therefore start at setupComplete, not here.
+        // (Dec 2 outage). The connect watchdog therefore starts
+        // at setupComplete, not here.
         // A reconnect (or a held flush) may have left remote
         // audio buffered — send it now that the socket is open.
         this.flushInputBuffer();
@@ -1595,9 +1569,6 @@ export class CallLiveSession {
 
   private handleMessage(msg: LiveServerMessage) {
     if (this.ended) return;
-    // Stall watchdog: ANY server message proves the socket is
-    // alive and the model side is responding.
-    this.lastServerOutputAt = Date.now();
     const content = msg.serverContent;
     if (msg.setupComplete) {
       // The server accepted the setup: the session is live NOW.
@@ -1605,12 +1576,11 @@ export class CallLiveSession {
       // open (onopen) is not a live session, and a setup that
       // dies must never count as started (Dec 2 outage: the
       // premature flip reset the page's retry budget on every
-      // failed cycle). The stall grace re-arms here, and the
-      // connect watchdog clears with the state change. A live
+      // failed cycle). The connect watchdog clears with the
+      // state change. A live
       // session also clears the fresh-setup-failure count — the
       // server is creating sessions again.
       this.freshSetupFailures = 0;
-      this.sessionConnectedAt = Date.now();
       this.setState("listening");
     }
     if (msg.sessionResumptionUpdate?.newHandle) {
@@ -2027,7 +1997,7 @@ export class CallLiveSession {
     // drop and could fail a session the retry just revived.
     if (this.connectInFlight) return;
     // One loop at a time (Dec 2): a socket drop fires BOTH
-    // onerror and onclose, and the stall watchdog / resumption
+    // onerror and onclose, and the resumption
     // timer can fire while a loop is already running — without
     // this guard two loops fetched tokens at once (the free-tier
     // 429 collision, and retries that looked 0.1 s apart in the
@@ -2191,43 +2161,6 @@ export class CallLiveSession {
       }
       void this.reconnectWithResumption();
     }, maxSessionMs);
-    // Stall watchdog (Dec 2): a session that goes quiet while the
-    // peer keeps talking is reconnected proactively — see
-    // checkStall(). Runs for the life of the session.
-    if (this.stallCheckTimer) clearInterval(this.stallCheckTimer);
-    this.stallCheckTimer = setInterval(() => this.checkStall(), STALL_CHECK_MS);
-  }
-
-  /** Stall watchdog (Dec 2): the server produced nothing while
-   * the peer kept speaking — the session is dead-but-not-dropped
-   * (a half-open socket on a mobile network never fires a close
-   * event). The Dec 2 group call sat silent for 91 s and 137 s;
-   * this reconnects after 20 s of silence instead. Guards: only
-   * while a session is live and not already reconnecting; only
-   * after the post-connect grace; and only while the peer has
-   * spoken recently — a quiet call needs no translation and must
-   * never trigger a reconnect. */
-  private checkStall(): void {
-    if (this.ended || !this.session) return;
-    if (this.state === "connecting") return;
-    if (this.resumptionPending) return;
-    // A reconnect already in flight covers this stall — the
-    // watchdog must not start a second loop beside it.
-    if (this.reconnectInFlight) return;
-    const hook = getTestHook();
-    const noOutputMs = hook?.stallNoOutputMs ?? STALL_NO_OUTPUT_MS;
-    const graceMs = hook?.stallGraceMs ?? STALL_GRACE_MS;
-    const now = Date.now();
-    if (now - this.sessionConnectedAt < graceMs) return;
-    const sinceOutput =
-      this.lastServerOutputAt === 0 ? now - this.sessionConnectedAt : now - this.lastServerOutputAt;
-    if (sinceOutput < noOutputMs) return;
-    if (now - this.lastRemoteSpeechAt >= noOutputMs) return;
-    this.diagEvent("stall-detected", `${Math.round(sinceOutput / 1000)}s without server output`);
-    // The state flips to "connecting" and the grace re-arms on
-    // the new session's open, so the watchdog cannot refire
-    // while this reconnect is in flight.
-    void this.reconnectWithResumption();
   }
 
   /** Hard deadline for a held-back resumption: reconnect regardless
@@ -2547,10 +2480,6 @@ export class CallLiveSession {
     if (this.inputFlushTimer) {
       clearTimeout(this.inputFlushTimer);
       this.inputFlushTimer = null;
-    }
-    if (this.stallCheckTimer) {
-      clearInterval(this.stallCheckTimer);
-      this.stallCheckTimer = null;
     }
     this.inputBuffer = [];
     this.inputBufferSamples = 0;

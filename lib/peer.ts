@@ -722,22 +722,8 @@ export type FloorStateMessage = { type: "floor-state"; holder: string | null };
  * nothing is interrupted, muted, or auto-replayed. `turnId`
  * names the turn that was unclear, for the diagnostics. */
 export type ClarifyMessage = { type: "clarify"; from: string; turnId?: string };
-/** Web Speech fallback (Dec 3): MY speech, transcribed on my
- * phone and translated (or the original, translated=false when
- * the keyless MT failed), sent to ONE peer. The receiver shows
- * it as that peer's turn (translated, or the heard line when
- * untranslated) and voices it in Translated only. Sent on the
- * peer's data channel when it is open, and on the media path
- * (a return call carrying it in metadata) when it is not — the
- * same dual transport as the roster push. */
-export type WsTextMessage = {
-  type: "ws-text";
-  from: string;
-  text: string;
-  translated: boolean;
-  at: number;
-};
-
+/** V1: the ws-text message (the removed Web Speech
+ * fallback's transport) is deleted with the fallback. */
 export type PeerMessage =
   | HelloMessage
   | ByeMessage
@@ -753,7 +739,6 @@ export type PeerMessage =
   | ReturnedMessage
   | ReplacedMessage
   | LeavingMessage
-  | WsTextMessage;
 
 export function isFloorMessage(m: unknown): m is FloorMessage {
   if (!m || typeof m !== "object") return false;
@@ -863,18 +848,6 @@ export function isClarifyMessage(m: unknown): m is ClarifyMessage {
     o.type === "clarify" &&
     typeof o.from === "string" &&
     (o.turnId === undefined || typeof o.turnId === "string")
-  );
-}
-
-export function isWsTextMessage(m: unknown): m is WsTextMessage {
-  if (!m || typeof m !== "object") return false;
-  const o = m as { type?: unknown; from?: unknown; text?: unknown; translated?: unknown; at?: unknown };
-  return (
-    o.type === "ws-text" &&
-    typeof o.from === "string" &&
-    typeof o.text === "string" &&
-    typeof o.translated === "boolean" &&
-    typeof o.at === "number"
   );
 }
 

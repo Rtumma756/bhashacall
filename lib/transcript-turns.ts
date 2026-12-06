@@ -162,8 +162,9 @@ export function applyTranscriptTurnPatch(
     const target = idx < 0 ? newTurn() : next[idx];
     // No repeats (Dec 4): a translated-FINAL whose text was
     // already delivered for DIFFERENT heard text is a late
-    // re-delivery of an already-closed turn — the rescue (Groq)
-    // closed it and Live's slow final is arriving after. It must
+    // re-delivery of an already-closed turn — the rescue
+    // (Gemini) closed it and Live's slow final is arriving
+    // after. It must
     // NOT attach to the next open turn (that is the Dec 4 log's
     // "Say something." x2 / mispaired turns). Drop it; the turn
     // it belongs to already shows the translation. A genuine

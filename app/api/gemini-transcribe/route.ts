@@ -3,24 +3,20 @@ import { geminiTranscribeAudio } from "@/lib/gemini-client";
 
 /**
  * POST /api/gemini-transcribe — Gemini Flash STT (Dec 6, 2026).
- * The transcribe fallback when Groq Whisper fails: the Dec 6,
- * ~12:23 a.m. outage was Whisper 502ing (three clusters of
- * three 502s, each ending "groq transcribe failed 3x") — and
- * transcribe is a single point of failure, so when Whisper
- * dies no text is ever produced and the translate chain never
- * runs. Gemini (a separate provider, Google) transcribes the
- * same turn audio so the call survives a Groq outage.
+ * V1: the ONLY transcriber. Gemini 3.5 Flash-Lite transcribes
+ * the turn audio; when it fails the turn fails plainly (the
+ * page shows the dead-chain banner naming the step) — there
+ * is no fallback transcriber.
  *
  * Body (multipart/form-data): file (audio blob: webm/opus from
  * Chrome, mp4 from iOS Safari — Gemini accepts both), language
  * (one of hi/te/gu/en, or "auto"). Returns { text } — "" when
- * the turn held no speech. Same contract as
- * /api/groq-transcribe, so the client swaps URLs.
+ * the turn held no speech.
  *
  * Model: gemini-3.5-flash-lite, on the Live session's GEMINI_API_KEY
  * (same key, no new key). Free of charge on the Gemini API free
- * tier; reported limits ~5 RPM / 20 RPD, so this route only
- * fires when Whisper already failed.
+ * tier; reported limits ~5 RPM / 20 RPD — thin, so a 429 cools
+ * the leg down for 60 s in the engine instead of re-hitting it.
  *
  * No key -> 503 { error: "not_configured" } (the client chain
  * counts the turn failed and advances). Gemini 429 -> 429
@@ -29,8 +25,8 @@ import { geminiTranscribeAudio } from "@/lib/gemini-client";
  *
  * GET /api/gemini-transcribe — lightweight configured check, no
  * upstream call: { configured: boolean }. The engine calls this
- * at start alongside the Groq check, so a session only fails
- * "no-key" when NEITHER transcriber is configured.
+ * at start, so a session fails "no-key" fast when the key is
+ * missing.
  */
 export const dynamic = "force-dynamic";
 

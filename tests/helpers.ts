@@ -51,14 +51,13 @@ export type Hook = {
   // the injectTurn test seam (FIFO pairing probe).
   engineAttempts: string[];
   injectTurn: (peerId: string, patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean }) => void;
-  // Dec 4 lag rescue: run the shared rescue for one peer (the
-  // watchdog and session-end catch-up use the same path).
+  // Dec 4 catch-up rescue: run the shared rescue for one peer
+  // (V1: the lag watchdog is removed; only the session-end
+  // catch-up uses this path).
   rescueTurns: (peerId: string) => Promise<void>;
   modePending: boolean;
   // Dec 5 round 3: whether the current mode came from the host.
   modeFromHost: boolean;
-  // Dec 6: the transient fallback-leg notice ("…via Gemini").
-  legNotice: string | null;
   injectSpeaking: (from: string, speaking: boolean) => void;
   injectMode: (mode: string) => void;
   injectHostMode: (mode: string, at?: number) => void;
