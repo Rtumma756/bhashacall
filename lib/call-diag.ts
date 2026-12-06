@@ -102,6 +102,9 @@ export type DiagEventKind =
   | "host-handover"
   // Dec 3: the Groq fallback engine failed.
   | "groq-failed"
+  // Dec 6 fix 2: forward-compat — no OpenRouter engine exists
+  // on V2, but the kind must type-check if one ever reports it.
+  | "openrouter-failed"
   // Dec 3: a side backgrounded the app (minimize / WhatsApp
   // share) and told its peers, or a peer stepped away.
   | "backgrounded"
@@ -262,6 +265,10 @@ export type DiagEngineEventKind =
   // Dec 3: the Groq fallback engine failed (no-key /
   // rate-limited / unavailable). The detail names the step.
   | "groq-failed"
+  // Dec 6 fix 2: forward-compat — no OpenRouter engine exists
+  // on V2, but the kind is recorded in failures and shown in the
+  // overlay if one ever reports it.
+  | "openrouter-failed"
   // Dec 3: a side backgrounded the app (minimize / WhatsApp
   // share) and told its peers, or a peer stepped away. The
   // detail names the side / peer.
@@ -675,7 +682,11 @@ export class CallDiag {
       if (kind === "resumption-retry") s.resumptionRetries++;
       if (kind === "session-expired") s.sessionExpired++;
       if (kind === "quiet-note") s.quietNotes++;
-      if (kind === "live-failed" && detail) {
+      // Dec 6 fix 2: engine failures belong in the failures list
+      // the same way live-failed is recorded today — the overlay
+      // used to show only Live failures, so a dead Groq chain
+      // left no trace in s.failures.
+      if ((kind === "live-failed" || kind === "groq-failed" || kind === "openrouter-failed") && detail) {
         s.failures.push(detail);
         const stats = this.peerStats(peer);
         if (stats) stats.failures.push(detail);

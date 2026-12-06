@@ -345,6 +345,11 @@ function shortPeerId(id: string): string {
  * never retries). */
 const LIVE_RETRY_MAX = 3;
 const LIVE_RETRY_DELAYS_MS = [5000, 15000, 30000];
+/** Groq-fallback retry (Dec 6 fix 1): backoff after a failed
+ * Groq session (rate-limited / unavailable only — a missing key
+ * never retries). Mirrors the Live retry pattern. */
+const GROQ_RETRY_MAX = 3;
+const GROQ_RETRY_DELAYS_MS = [30000, 60000, 60000];
 /** Lag-rescue threshold (Dec 4): a heard-final turn with no
  * translation this long is translated by Groq even while the Live
  * session is still up — the Dec 4 call's Live session transcribed
@@ -966,6 +971,20 @@ export default function Home() {
      * untranslated for the whole call. No-key is never retried. */
     liveRetries: number;
     liveRetryTimer: ReturnType<typeof setTimeout> | null;
+    /** Groq-fallback start retries for this peer: a failed Groq
+     * session is retried on a backoff instead of parking forever
+     * on the mic-only Web Speech fallback (which cannot hear this
+     * peer). Mirrors the Live retry pattern. */
+    groqRetries: number;
+    groqRetryTimer: ReturnType<typeof setTimeout> | null;
+    /** Text-only Live fallbacks taken for this peer (Dec 6 fix
+     * 3): the guard that terminates the Groq→Live→Groq loop.
+     * liveRetries alone cannot do it — a Live failure with a
+     * non-retryable kind (no-key) never increments liveRetries,
+     * so without this counter a no-key Live would ping-pong with
+     * Groq forever and never fall through to Web Speech. Reset
+     * whenever an engine reaches "listening" (fresh episode). */
+    liveFallbackTries: number;
     /** The live-started diagnostic for this peer was logged. */
     liveStartedLogged: boolean;
     /** Groq fallback session for this peer (Dec 3) — runs only
@@ -1668,6 +1687,15 @@ export default function Home() {
   // (1..3, 0 = not retrying) — surfaced as "Translation paused
   // — retrying (N/3)" while the backoff runs.
   const [liveRetryCount, setLiveRetryCount] = useState(0);
+  // Dec 6 fix 1: the primary Groq session's current retry
+  // attempt (1..3, 0 = not retrying) — mirrors liveRetryCount.
+  const [groqRetryCount, setGroqRetryCount] = useState(0);
+  // Dec 6 fix 1: the Groq retry budget is exhausted for the
+  // primary peer (no engine left for inbound) — keeps the pill
+  // honest after the timers end. State (render-visible) + a ref
+  // mirror, the way liveFailed / liveFailedRef are mirrored.
+  const [groqDead, setGroqDead] = useState(false);
+  const groqDeadRef = useRef(false);
   // A call was live in this tab when the page went away (reload,
   // discarded background tab) — offer to rejoin it.
   const [restoreSession, setRestoreSession] = useState<SavedSession | null>(null);
@@ -1937,6 +1965,7 @@ export default function Home() {
   liveStateRef.current = liveState;
   liveFailedRef.current = liveFailed;
   chainDeadRef.current = chainDead;
+  groqDeadRef.current = groqDead;
   chainDeadStepRef.current = chainDeadStep;
   mutedRef.current = muted;
   rawFallbackRef.current = rawFallback;
@@ -3799,7 +3828,20 @@ export default function Home() {
       if (rec.live || rec.groq) states.push(rec.liveState);
     }
     if (states.length === 0) {
-      setLiveState("connecting");
+      // Dec 6 retry fix: "connecting" lied when no engine existed at
+      // all (V2 room ZYCT9K: Groq dead, Web Speech mic-only, pill
+      // still read "connecting"). A pending retry or a recorded
+      // failure means translation is off, not starting — report
+      // "ended". Genuine startup (no failure, no retry pending) still
+      // reads "connecting" so "Starting translation…" survives.
+      const anyRetryPending = [...peersRef.current.values()].some(
+        (r) => r.liveRetryTimer || r.groqRetryTimer,
+      );
+      const anyFailure =
+        liveFailedRef.current !== null ||
+        chainDeadRef.current !== null ||
+        groqDeadRef.current;
+      setLiveState(anyRetryPending || anyFailure ? "ended" : "connecting");
       return;
     }
     if (states.includes("speaking")) setLiveState("speaking");
@@ -4384,6 +4426,20 @@ export default function Home() {
       clearTimeout(rec.liveRetryTimer);
       rec.liveRetryTimer = null;
     }
+    // Dec 6 fix 1: clear the Groq retry timer too, and reset
+    // the Groq retry budget / dead flag (mirrors the Live clear
+    // above).
+    if (rec?.groqRetryTimer) {
+      clearTimeout(rec.groqRetryTimer);
+      rec.groqRetryTimer = null;
+    }
+    if (rec) rec.groqRetries = 0;
+    if (rec) rec.liveFallbackTries = 0;
+    if (peerId === primaryPeerIdRef.current) {
+      setGroqRetryCount(0);
+      groqDeadRef.current = false;
+      setGroqDead(false);
+    }
     if (rec?.live) {
       rec.live.end("user");
       rec.live = null;
@@ -4440,6 +4496,19 @@ export default function Home() {
   // the data channel / media path to each peer.
   const endGroqFor = useCallback((peerId: string) => {
     const rec = peersRef.current.get(peerId);
+    // Dec 6 fix 1: a pending Groq retry must not restart Groq
+    // after Live pre-empted it — clear the timer and reset the
+    // budget / dead flag (Live is translating again).
+    if (rec?.groqRetryTimer) {
+      clearTimeout(rec.groqRetryTimer);
+      rec.groqRetryTimer = null;
+    }
+    if (rec) rec.groqRetries = 0;
+    if (peerId === primaryPeerIdRef.current) {
+      setGroqRetryCount(0);
+      groqDeadRef.current = false;
+      setGroqDead(false);
+    }
     if (rec?.groq) {
       rec.groq.end("user");
       rec.groq = null;
@@ -4627,11 +4696,41 @@ export default function Home() {
   // the Groq session fails (any kind — the engine already
   // budgets its own consecutive-turn failures) or cannot start.
   const advanceFallbackFor = useCallback(
-    (peerId: string) => {
+    (peerId: string, groqKind?: GroqFailureKind) => {
       const rec = peersRef.current.get(peerId);
       if (!rec) return;
       if (voiceModeRef.current === "call") return;
       if (rec.live) return; // Live is back — no fallback needed
+      // Dec 6 fix 3: in Text only ("Read translation"), Groq is
+      // primary and Live was never tried — a Groq failure used to
+      // drop straight to the mic-only Web Speech engine, which
+      // cannot hear this peer. Try Live first (text mode:
+      // speakTranslation=false, whole-sentence instruction).
+      // LOOP GUARD: Live's onFailure starts Groq and Groq's
+      // onFailure advances the chain, so an unguarded Live
+      // fallback would ping-pong forever. Guarded two ways: by
+      // kind — no-key / unsupported Groq failures never retry
+      // (their Live failures would not consume the budget, so
+      // without this the no-key pair would loop forever) — and
+      // by a dedicated Live-fallback budget (liveFallbackTries):
+      // liveRetries alone cannot terminate the loop, because a
+      // Live failure with a non-retryable kind (no-key) never
+      // increments it. Once both budgets are exhausted the peer
+      // finally falls through to Web Speech.
+      // startLiveFor is referenced here the way startLiveFor's
+      // onFailure references maybeStartTranslatorFor (defined
+      // later, referenced in the callback body, NOT in the dep
+      // array — adding it would hit a TDZ error).
+      if (
+        voiceModeRef.current === "text" &&
+        (groqKind === "rate-limited" || groqKind === "unavailable") &&
+        rec.liveRetries < LIVE_RETRY_MAX &&
+        rec.liveFallbackTries < LIVE_RETRY_MAX
+      ) {
+        rec.liveFallbackTries++;
+        startLiveFor(peerId);
+        return;
+      }
       if (rec.translatorKind === "webspeech") return;
       rec.translatorKind = "webspeech";
       engineAttemptsRef.current.push("webspeech");
@@ -4646,6 +4745,9 @@ export default function Home() {
       if (voiceModeRef.current === "call") return;
       const rec = peersRef.current.get(peerId);
       if (!rec || rec.live || rec.groq) return;
+      // Dec 6 fix 1: primary-scoped retry state mirrors the Live
+      // onFailure (which computes isPrimary the same way).
+      const isPrimary = peerId === primaryPeerIdRef.current;
       const remote = rec.stream;
       const from = rec.lang;
       if (!remote || !from) return;
@@ -4665,6 +4767,22 @@ export default function Home() {
         speakTranslation: voiceModeRef.current !== "text",
         callbacks: {
           onHeardText: (text, isFinal) => {
+            // Dec 6 fix 1/3: a FINAL heard turn proves the
+            // transcribe legs are alive again — reset the Groq
+            // retry budget and the text-mode Live-fallback budget
+            // so a later failure retries fresh. (This is the
+            // reset the Live "listening" branch does for Live;
+            // Groq's "listening" fires at startup before any leg
+            // has answered, so it cannot carry the reset.)
+            if (isFinal === true) {
+              rec.groqRetries = 0;
+              rec.liveFallbackTries = 0;
+              if (isPrimary) {
+                setGroqRetryCount(0);
+                groqDeadRef.current = false;
+                setGroqDead(false);
+              }
+            }
             if (text.trim() && from && !textMatchesSupportedScripts(text)) return;
             // Dec 6 UAT: "." / "00" is no speech, not a turn —
             // drop it before the diag counts it or the transcript
@@ -4700,7 +4818,46 @@ export default function Home() {
             // next and sets the banner.
             if (step) chainDeadStepRef.current = step;
             aggregateLiveStateRef.current();
-            advanceFallbackFor(peerId);
+            advanceFallbackFor(peerId, kind);
+            // Dec 6 fix 1: a failed Groq session used to park
+            // forever on the mic-only Web Speech fallback (which
+            // cannot hear this peer), so inbound translation
+            // stayed dead after one transcribe outage. Retry the
+            // Groq chain on a backoff (max 3 attempts) instead —
+            // the legs recover within minutes. No-key never
+            // retries. The timer calls startGroqFor directly:
+            // it no-ops if Live came back meanwhile, and going
+            // through the Live-first entry point would consume
+            // Live's retry budget.
+            if (
+              (kind === "rate-limited" || kind === "unavailable") &&
+              rec.groqRetries < GROQ_RETRY_MAX
+            ) {
+              rec.groqRetries++;
+              if (isPrimary) setGroqRetryCount(rec.groqRetries);
+              const delay =
+                GROQ_RETRY_DELAYS_MS[Math.min(rec.groqRetries - 1, GROQ_RETRY_DELAYS_MS.length - 1)];
+              diagRef.current?.noteSessionRetry(shortPeerId(peerId), rec.groqRetries, kind);
+              if (rec.groqRetryTimer) clearTimeout(rec.groqRetryTimer);
+              rec.groqRetryTimer = setTimeout(() => {
+                rec.groqRetryTimer = null;
+                // startGroqFor no-ops if Live came back meanwhile
+                // (rec.live set) or a Groq session already exists;
+                // it also bails in Call-only mode and when the
+                // peer/stream is gone.
+                startGroqFor(peerId);
+              }, delay);
+            } else {
+              // No retry is coming (budget exhausted, or no-key)
+              // — remember it so the pill stays honest (see
+              // aggregateLiveState) instead of falling back to
+              // "connecting" with no engine.
+              if (isPrimary) {
+                groqDeadRef.current = true;
+                setGroqDead(true);
+                setGroqRetryCount(0);
+              }
+            }
           },
           onStateChange: (state) => {
             // Feed the shared pill: the aggregate reads
@@ -4710,6 +4867,13 @@ export default function Home() {
             // the dead-chain banner (Dec 5).
             if (state === "listening") setChainDead(null);
             if (state === "listening") setChainDeadStep(null);
+            // NOTE (Dec 6 fix 1): the retry budgets are NOT reset
+            // here. The Groq session emits "listening" at startup
+            // — before any leg has answered — so resetting here
+            // re-armed the budgets on every failed cycle and the
+            // retry loop never terminated. The reset lives in
+            // onHeardText instead: a final heard turn proves the
+            // transcribe legs are actually alive again.
             rec.liveState = state === "listening" ? "listening" : state === "connecting" ? "connecting" : "ended";
             aggregateLiveStateRef.current();
           },
@@ -4904,6 +5068,9 @@ export default function Home() {
           // retry counter, so a later failure retries fresh.
           if (s === "listening") {
             rec.liveRetries = 0;
+            // Dec 6 fix 3: a listening Live session is a fresh
+            // episode — re-arm the text-mode Live-fallback budget.
+            rec.liveFallbackTries = 0;
             // P0-3: the retry banner clears — translation is back.
             if (isPrimary) setLiveRetryCount(0);
             // Dec 5: a Live session that is LISTENING is a live
@@ -5191,6 +5358,16 @@ export default function Home() {
       // session gets its own 3 attempts instead of inheriting
       // the exhausted one from the failed session.
       if (rec) rec.liveRetries = 0;
+      // Dec 6 fix 1: same re-arm for the Groq retry budget.
+      if (rec?.groqRetryTimer) {
+        clearTimeout(rec.groqRetryTimer);
+        rec.groqRetryTimer = null;
+      }
+      if (rec) rec.groqRetries = 0;
+      if (rec) rec.liveFallbackTries = 0;
+      setGroqRetryCount(0);
+      groqDeadRef.current = false;
+      setGroqDead(false);
       if (rec?.live) {
         rec.live.end("user");
         rec.live = null;
@@ -5289,6 +5466,9 @@ export default function Home() {
         redialAttempts: 0,
         liveRetries: 0,
         liveRetryTimer: null,
+        groqRetries: 0,
+        groqRetryTimer: null,
+        liveFallbackTries: 0,
         liveStartedLogged: false,
         groq: null,
         translatorKind: null,
@@ -9480,6 +9660,7 @@ export default function Home() {
             // reached again).
             updateWebSpeechSession();
             rec.liveRetries = 0;
+            rec.liveFallbackTries = 0;
             if (i === 0) maybeStartTranslatorFor(id);
             else setTimeout(() => maybeStartTranslatorFor(id), i * 800);
           });
@@ -10133,10 +10314,28 @@ export default function Home() {
     const startedAt = snap?.startedAt ?? 0;
     const wall = (at: number) => (startedAt > 0 ? startedAt + at : 0);
     const errEvents = (snap?.events ?? [])
-      .filter((e) =>
-        ["live-failed", "live-close", "session-expired", "session-busy", "groq-failed"].includes(
-          e.kind,
-        ),
+      .filter(
+        (e) =>
+          [
+            "live-failed",
+            "live-close",
+            "session-expired",
+            "session-busy",
+            "groq-failed",
+            // Dec 6 fix 2: forward-compat — V2 has no OpenRouter
+            // engine, but the filter must not drop its failures
+            // if one ever reports them.
+            "openrouter-failed",
+          ].includes(e.kind) ||
+          // Dec 6 fix 2: per-turn failure detail — the Groq
+          // session emits the culprit (429 vs 502 vs timeout)
+          // as a quiet-note ("groq transcribe HTTP 502; gemini
+          // transcribe timeout"), which the errors list used to
+          // drop. Include only transcribe/translate notes, not
+          // all quiet-notes (too noisy).
+          (e.kind === "quiet-note" &&
+            !!e.detail &&
+            /transcribe|translate/i.test(e.detail)),
       )
       .slice(-3)
       .map((e) => ({ code: e.detail ? `${e.kind} ${e.detail}` : e.kind, atMs: wall(e.at) }));
@@ -11439,6 +11638,34 @@ export default function Home() {
           {liveRetryCount > 0 && liveFailed && voiceMode !== "call" && (
             <div className="alert alert-info" role="status" data-testid="live-retrying-note">
               Translation paused — retrying ({liveRetryCount}/3)
+            </div>
+          )}
+
+          {/* Dec 6 fix 1: a Groq retry is pending on its backoff —
+            the call continues, and the retry count is visible.
+            Mirrors the Live retry note above. */}
+          {groqRetryCount > 0 && voiceMode !== "call" && (
+            <div className="alert alert-warning" role="alert" data-testid="groq-retry-note">
+              Her voice can&rsquo;t be transcribed right now — retrying ({groqRetryCount}/3). The
+              call itself still works.
+            </div>
+          )}
+
+          {/* Dec 6 fix 1: the Groq retry budget is exhausted with
+            no engine left for inbound — say so in plain words,
+            with a Retry. */}
+          {groqDead && voiceMode !== "call" && (
+            <div className="alert alert-danger" role="alert" data-testid="groq-dead-note">
+              Transcription stopped — Groq and Gemini both failed. Your voice still reaches them;
+              theirs can&rsquo;t come back right now.{" "}
+              <button
+                type="button"
+                data-testid="retry-translation-groq"
+                className="btn btn-sm btn-danger ms-1"
+                onClick={retryTranslation}
+              >
+                Retry translation
+              </button>
             </div>
           )}
 

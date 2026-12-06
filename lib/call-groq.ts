@@ -117,6 +117,12 @@ export const GROQ_MAX_CONSECUTIVE_TURN_FAILURES = 3;
  * ~0.9 s (Groq) / ~1.9 s (Gemini), so 8 s is generous headroom
  * that still bounds a hang). */
 export const GROQ_TRANSCRIBE_TIMEOUT_MS = 8000;
+/** Dec 6 fix 5: the Gemini transcribe leg gets its own, longer
+ * timeout — Gemini was observed answering in 16.5 s once, so
+ * the shared 8 s budget cut its leg off while it was still
+ * working. 15 s is ~2x headroom that still bounds a hang. The
+ * Whisper leg keeps 8000. */
+export const GEMINI_TRANSCRIBE_TIMEOUT_MS = 15000;
 /** Pause after a Groq transcribe failure before trying Gemini
  * (Dec 6 UAT: turns flushed ~1/s during the outage and every
  * retry hit Gemini at once — 5 RPM — so Gemini 429'd and all
@@ -478,6 +484,9 @@ export class CallGroqSession {
     // re-429ing on every turn.
     const overrides = groqTestOverrides();
     const timeoutMs = overrides.transcribeTimeoutMs ?? GROQ_TRANSCRIBE_TIMEOUT_MS;
+    // Dec 6 fix 5: the Gemini leg gets its own 15 s timeout —
+    // the test override still applies to both legs.
+    const geminiTimeoutMs = overrides.transcribeTimeoutMs ?? GEMINI_TRANSCRIBE_TIMEOUT_MS;
     const backoffMs = overrides.geminiBackoffMs ?? GEMINI_TRANSCRIBE_BACKOFF_MS;
     let groqStatus: number | "network" | "timeout" | null = null;
     try {
@@ -518,7 +527,7 @@ export class CallGroqSession {
       const form2 = new FormData();
       form2.append("file", audio, "turn.webm");
       form2.append("language", "auto");
-      const res = await fetchWithTimeout(this.fetchFn, "/api/gemini-transcribe", { method: "POST", body: form2 }, timeoutMs);
+      const res = await fetchWithTimeout(this.fetchFn, "/api/gemini-transcribe", { method: "POST", body: form2 }, geminiTimeoutMs);
       if (res === null) {
         geminiStatus = "timeout";
       } else if (res.ok) {

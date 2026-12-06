@@ -573,6 +573,10 @@ test("1i. same device rejoining is one roster entry, not a phantom third person 
 });
 
 test("1j. dead chain says so in plain words, with Retry (Dec 5)", async ({ browser }) => {
+  // Dec 6 fix 3 lengthened this chain (three Groq cycles with a
+  // Live attempt between each) — the 60 s suite default is too
+  // short for the dead card to arrive.
+  test.setTimeout(240_000);
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   const host = await ctxA.newPage();
@@ -617,11 +621,19 @@ test("1j. dead chain says so in plain words, with Retry (Dec 5)", async ({ brows
   });
 
   // Text only runs Groq first — the chain starts there, fails 3x,
-  // advances to Web Speech, and that fails too.
+  // and (Dec 6 fix 3) tries Live next instead of dropping straight
+  // to the mic-only Web Speech engine; Live fails too here (no
+  // Gemini key in the VM, so the token fetch fails no-key), Groq
+  // restarts, and after both budgets are exhausted the chain
+  // finally advances to Web Speech, and that fails too.
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.voiceMode === "text", 15_000);
   await waitForHook(host, (h) => h.engineAttempts.includes("groq"), 15_000);
+
+  // Dec 6 fix 3: Live is tried in Text only before Web Speech —
+  // the attempt must be recorded even though Live fails here.
+  await waitForHook(host, (h) => h.engineAttempts.includes("live"), 60_000);
 
   // The mode must SAY it is dead — a visible card with the plain
   // cause and a Retry — never a silent dead mode, and never the
@@ -629,9 +641,12 @@ test("1j. dead chain says so in plain words, with Retry (Dec 5)", async ({ brows
   // (With the constructors removed, Web Speech fails at once with
   // "unsupported" — the card's no-recognition wording.) Dec 6
   // UAT: the stubs fail TRANSCRIBE, so the card names that step
-  // ("Transcription stopped") — translate never ran.
+  // ("Transcription stopped") — translate never ran. The card
+  // takes longer to arrive now: three Groq cycles with a Live
+  // attempt between each, instead of one Groq cycle straight to
+  // Web Speech.
   const card = host.getByTestId("chain-dead-note");
-  await expect(card).toBeVisible({ timeout: 30_000 });
+  await expect(card).toBeVisible({ timeout: 90_000 });
   await expect(card).toContainText("Transcription stopped");
   await expect(card).toContainText("no speech recognition");
   const dead = await waitForHook(host, (h) => h.chainDead !== null, 30_000);
