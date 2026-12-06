@@ -21,7 +21,7 @@ import { translateWithFallback } from "@/lib/translate-chain";
  *      Telugu/Hindi turns at max_tokens 1000. Engages only when
  *      Groq fails AND OPENROUTER_API_KEY is set in the Vercel env
  *      (read from env, never hardcoded, never logged).
- *   3. Gemini 3.8 Flash (Dec 6) — the separate-provider leg, on
+ *   3. Gemini 3.5 Flash-Lite (Dec 6) — the separate-provider leg, on
  *      the Live session's GEMINI_API_KEY (same key, no new key).
  *      Free of charge on the Gemini API free tier; reported
  *      limits ~5 RPM / 20 RPD, so it sits last and only fires

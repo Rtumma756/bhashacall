@@ -8,7 +8,7 @@
  * Pipeline (all server-side, behind /api/groq-* so the key never
  * reaches the browser):
  *   remote audio -> MediaRecorder chunks -> Whisper-large-v3-turbo
- *   (STT, with a Gemini 3.8 Flash transcribe fallback on the same
+ *   (STT, with a Gemini 3.5 Flash-Lite transcribe fallback on the same
  *   audio when Whisper fails — Dec 6) -> gpt-oss-120b (translation,
  *   via the Groq -> ERNIE -> Gemini chain) -> Orpheus TTS for
  *   English voice-over, speechSynthesis for te/hi/gu (Groq's TTS
@@ -30,7 +30,7 @@
  * req/day, 200k tokens/day. A turn is ~1 Whisper + 1 LLM
  * request, so a busy hour of turns is ~700 of each — the
  * fallback is bounded by Live being down, not by a timer.
- * Gemini 3.8 Flash (Dec 6, free tier, reported ~5 RPM /
+ * Gemini 3.5 Flash-Lite (Dec 6, free tier, reported ~5 RPM /
  * 20 RPD) only fires when Groq fails, so it stays a reserve.
  *
  * Requires GROQ_API_KEY in the Vercel env (same key as FusionAI)

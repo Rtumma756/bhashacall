@@ -12,7 +12,7 @@
  *   2. OpenRouter ERNIE 5.5 Flash (free, 1,000/day) — the phase-2
  *      verified base: 6/6 clean meaning-based Telugu/Hindi turns
  *      live at max_tokens 1000, 1.2-3.3 s/turn.
- *   3. Gemini 3.8 Flash (lib/gemini-client.ts) — the Dec 6 leg.
+ *   3. Gemini 3.5 Flash-Lite (lib/gemini-client.ts) — the Dec 6 leg.
  *      A genuinely separate provider (Google) with its own rate
  *      limits, so one provider going down no longer kills
  *      translation. Free of charge on the Gemini API free tier

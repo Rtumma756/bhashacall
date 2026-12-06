@@ -16,22 +16,40 @@
  * covers BOTH steps: audio → text (transcribe, when Whisper
  * fails) and text → text (translate, when Groq + ERNIE fail).
  *
- * Model: gemini-3.8-flash — stable, free of charge on the Gemini
- * API free tier (no billing account, no card; the paid rate is
- * $0.75 / $3.75 per 1M tokens through Dec 31, 2026, then $1.50 /
- * $7.50 — this leg stays on the free tier regardless, so it
- * costs $0). Google does NOT publish per-model free-tier
- * numbers; developers report ~5 RPM / 250K TPM / 20 RPD for
- * 3.8 Flash (Oct 2026) — the live limits for this project's key
- * are shown in Google AI Studio. 20 requests/day is thin, so
- * Gemini sits LAST in the chain (Groq → ERNIE → Gemini) and
- * only fires when both earlier legs fail; a 429 is reported as
- * rate-limited so the chain advances to Web Speech instead of
- * spinning on a throttled model. An empty answer on real input
- * is a failure (never a silent empty turn).
+ * Model: gemini-3.5-flash-lite — NOT gemini-3.8-flash. The
+ * 3.8 Flash leg was built first (Dec 6, ~12:45 a.m.) and
+ * measured live: POST /api/gemini-transcribe took 50.7 s
+ * and 55.0 s for a 1 s tone — the leg could never rescue a
+ * turn (the 6 s watchdog, the 4 s per-leg timeout). That
+ * is a known property of 3.8 Flash on the free tier, not a
+ * bug in this code: an independent Nov 16, 2026 test
+ * measured 1/6 success, 46.9 s to first token, 49.4 s
+ * total, 2x 503 "high demand", 3x timeout; the Flash
+ * series reasons before answering (200+ reasoning tokens)
+ * and the free tier queues it behind paid traffic. The
+ * same sources agree the Flash-Lite models answer in
+ * ~1 s on the free tier — so the leg runs on
+ * gemini-3.5-flash-lite (the current Lite model; 2.5-flash
+ * auto-routes to it since Dec 1, 2026). Free of charge on
+ * the Gemini API free tier (no billing account, no card).
+ * Reported limits ~5 RPM / 250K TPM / 20 RPD — the live
+ * limits for this project's key are shown in Google AI
+ * Studio. 20 requests/day is thin, so Gemini sits LAST
+ * in the chain (Groq → ERNIE → Gemini) and only fires
+ * when both earlier legs fail; a 429 is reported as
+ * rate-limited so the chain advances to Web Speech instead
+ * of spinning on a throttled model. An empty answer on
+ * real input is a failure (never a silent empty turn).
+ *
+ * Reasoning headroom: the Flash series reasons first and
+ * reasoning tokens count against maxOutputTokens (a Nov 16
+ * test saw reasoning eat 904–969 of a 1024 budget, leaving
+ * only a few dozen characters for the answer) — so the
+ * translate budget is 1024 and transcribe 2048, well
+ * above a one-sentence answer plus its reasoning.
  */
 
-export const GEMINI_TRANSLATE_MODEL = "gemini-3.8-flash";
+export const GEMINI_TRANSLATE_MODEL = "gemini-3.5-flash-lite";
 export const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
 export function geminiModelUrl(model: string): string {
@@ -103,7 +121,7 @@ export async function geminiTranslateText(opts: {
     {
       systemInstruction: { parts: [{ text: opts.systemPrompt }] },
       contents: [{ parts: [{ text: opts.userText }] }],
-      generationConfig: { temperature: 0.2, maxOutputTokens: 512 },
+      generationConfig: { temperature: 0.2, maxOutputTokens: 1024 },
     },
     fetchFn,
     opts.signal,
@@ -156,7 +174,7 @@ export async function geminiTranscribeAudio(opts: {
           ],
         },
       ],
-      generationConfig: { temperature: 0, maxOutputTokens: 1024 },
+      generationConfig: { temperature: 0, maxOutputTokens: 2048 },
     },
     fetchFn,
   );

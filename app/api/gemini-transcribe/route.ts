@@ -17,7 +17,7 @@ import { geminiTranscribeAudio } from "@/lib/gemini-client";
  * the turn held no speech. Same contract as
  * /api/groq-transcribe, so the client swaps URLs.
  *
- * Model: gemini-3.8-flash, on the Live session's GEMINI_API_KEY
+ * Model: gemini-3.5-flash-lite, on the Live session's GEMINI_API_KEY
  * (same key, no new key). Free of charge on the Gemini API free
  * tier; reported limits ~5 RPM / 20 RPD, so this route only
  * fires when Whisper already failed.

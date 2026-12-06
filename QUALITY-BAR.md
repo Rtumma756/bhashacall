@@ -549,8 +549,8 @@ Last updated: Dec 6, 2026.
     time. (Dec 5 UAT: rejoining an empty room sat on
     "Still finding the room… (attempt 3 of 3)" for ~15 s.)
 42. **Gemini transcribe fallback (Dec 6)** — when Groq Whisper
-    fails, the SAME audio is transcribed via Gemini 3.8 Flash
-    (`/api/gemini-transcribe`, same contract as
+    fails, the SAME audio is transcribed via Gemini 3.5
+    Flash-Lite (`/api/gemini-transcribe`, same contract as
     `/api/groq-transcribe`); both legs failing counts as ONE
     consecutive failure for the turn, with both legs named in
     the diag. Transcribe was a single point of failure: when
@@ -561,11 +561,22 @@ Last updated: Dec 6, 2026.
     clusters, each ending "groq transcribe failed 3x"; Web
     Speech then refused on iOS. Proven by test 1ac + live
     suite test 11.)
+    **Model correction, same morning:** the leg was first
+    built on gemini-3.8-flash and measured live at 50.7 s
+    and 55.0 s for a 1 s tone — it could never rescue a turn.
+    That is a known property of 3.8 Flash on the free tier
+    (independent Nov 16 test: 1/6 success, 46.9 s to first
+    token, 49.4 s total, 2x 503 "high demand", 3x timeout;
+    the Flash series reasons before answering and the free
+    tier queues behind paid traffic). The leg runs on
+    gemini-3.5-flash-lite instead — the same sources agree
+    the Lite models answer in ~1 s on the free tier, proven
+    by the live probe after the switch.
 43. **Gemini translate leg (Dec 6)** — the chain is Groq →
-    ERNIE → Gemini Flash → Web Speech. Gemini is a genuinely
+    ERNIE → Gemini Flash-Lite → Web Speech. Gemini is a genuinely
     separate provider (Google) with rate limits separate from
     the Gemini Live call's, so one provider going down no
-    longer kills translation. Free tier only: gemini-3.8-flash
+    longer kills translation. Free tier only: gemini-3.5-flash-lite
     is free of charge on the Gemini API free tier (no billing,
     no card; reported limits ~5 RPM / 250K TPM / 20 RPD, thin
     — so Gemini sits LAST and only fires when both earlier

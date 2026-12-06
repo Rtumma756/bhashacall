@@ -216,7 +216,7 @@ function geminiJson(text) {
   });
   assert.deepEqual(r, { ok: true, translated: "శుభోదయం", via: "gemini" });
   assert.equal(calls.length, 3);
-  assert.equal(calls[2].url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent");
+  assert.equal(calls[2].url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent");
   assert.equal(calls[2].body.systemInstruction.parts[0].text, SYSTEM);
   assert.equal(calls[2].body.contents[0].parts[0].text, TEXT);
 }

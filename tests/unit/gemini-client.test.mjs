@@ -5,7 +5,7 @@
  * response parsing for both the translate leg (text -> text)
  * and the transcribe leg (audio -> text), with a stubbed fetch
  * — never a real model call. Live-model behaviour (real key +
- * real gemini-3.8-flash) is covered by the production suite in
+ * real gemini-3.5-flash-lite) is covered by the production suite in
  * tests/translation.spec.ts and by the live probes.
  *
  * Runs in plain node (no browser): compiles lib/gemini-client.ts
@@ -40,10 +40,10 @@ execFileSync(
 const mod = await import(join(outDir, "gemini-client.js"));
 const { geminiTranslateText, geminiTranscribeAudio, GEMINI_TRANSLATE_MODEL, geminiModelUrl } = mod;
 
-assert.equal(GEMINI_TRANSLATE_MODEL, "gemini-3.8-flash");
+assert.equal(GEMINI_TRANSLATE_MODEL, "gemini-3.5-flash-lite");
 assert.equal(
-  geminiModelUrl("gemini-3.8-flash"),
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+  geminiModelUrl("gemini-3.5-flash-lite"),
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
 );
 
 const SYSTEM = "You translate. Output ONLY the translation.";
@@ -82,7 +82,7 @@ function geminiJson(text) {
   assert.equal(calls.length, 1);
   assert.equal(
     calls[0].url,
-    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
   );
   assert.equal(calls[0].headers["x-goog-api-key"], "gem-test-key");
   assert.ok(!calls[0].url.includes("key="), "the key must not ride the URL");
