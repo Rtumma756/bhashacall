@@ -179,6 +179,15 @@ export async function POST(req: Request): Promise<NextResponse> {
             translationLatenciesMs: Array.isArray(summary.translationLatenciesMs)
               ? (summary.translationLatenciesMs as unknown[]).filter((n) => typeof n === "number").slice(0, 100)
               : [],
+            groqLatenciesMs: Array.isArray(summary.groqLatenciesMs)
+              ? (summary.groqLatenciesMs as unknown[]).filter((n) => typeof n === "number").slice(0, 100)
+              : [],
+            liveLatenciesMs: Array.isArray(summary.liveLatenciesMs)
+              ? (summary.liveLatenciesMs as unknown[]).filter((n) => typeof n === "number").slice(0, 100)
+              : [],
+            fastPathLatenciesMs: Array.isArray(summary.fastPathLatenciesMs)
+              ? (summary.fastPathLatenciesMs as unknown[]).filter((n) => typeof n === "number").slice(0, 100)
+              : [],
             speakingLatenciesMs: Array.isArray(summary.speakingLatenciesMs)
               ? (summary.speakingLatenciesMs as unknown[]).filter((n) => typeof n === "number").slice(0, 100)
               : [],

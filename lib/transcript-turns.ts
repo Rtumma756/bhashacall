@@ -41,6 +41,9 @@ export interface TranscriptTurn {
   /** Heard-final: this turn's original is complete. A later
    * heard-final starts a new turn instead of overwriting this one. */
   heardFinal?: boolean;
+  /** Which engine produced the heard side (see the patch source)
+   * — the refinement rule below keys on it. */
+  heardSource?: "live" | "groq" | "rescue" | "ws" | "peer-turn";
   /** When the heard side finalised (ms epoch). The lag watchdog
    * (Dec 4) measures staleness from here, not from turn creation
    * — a long sentence must not be rescued while it is still
@@ -54,6 +57,13 @@ export interface TranscriptTurnPatch {
   heardFinal?: boolean;
   translated?: string;
   translatedFinal?: boolean;
+  /** Which engine produced this patch (Dec 6 V2 near-real-time):
+   * Live's streaming ASR and Groq's Whisper hear the same audio,
+   * so their heard-finals for one sentence must refine one turn
+   * instead of opening two. Two finals from the SAME source are
+   * two utterances (a genuine repeat) and still open a new turn —
+   * the store can only tell them apart by source. */
+  source?: "live" | "groq" | "rescue" | "ws" | "peer-turn";
 }
 
 /** Normalise text for duplicate comparison: case, spacing and
@@ -62,6 +72,31 @@ export interface TranscriptTurnPatch {
  * guard (Dec 6 dedup fix). */
 export function normText(s: string): string {
   return s.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/** Two heard texts are the same sentence heard twice (Dec 6,
+ * V2 near-real-time work): Live's streaming ASR and Groq's
+ * Whisper transcribe the same audio, so their finals differ in
+ * detail but share most words. A refined final updates the turn
+ * in place instead of opening a duplicate turn. Containment, or
+ * strictly more than half the words of the shorter text shared.
+ * Short repeats ("yes" / "yes") also match — but only an OPEN turn
+ * awaiting its translation is ever refined, so a repeat after
+ * the first turn closed still opens its own turn. */
+export function sameSentenceHeard(a: string, b: string): boolean {
+  const na = normText(a);
+  const nb = normText(b);
+  if (!na || !nb) return false;
+  if (na === nb || na.includes(nb) || nb.includes(na)) return true;
+  const wordsA = new Set(na.split(" "));
+  const wordsB = nb.split(" ");
+  let shared = 0;
+  for (const w of wordsB) if (wordsA.has(w)) shared++;
+  const shorter = Math.min(wordsA.size, wordsB.length);
+  // Strictly more than half the words of the shorter text shared:
+  // "Sentence one" vs "Sentence two" share exactly half and are
+  // two sentences — they must NOT refine.
+  return shorter > 0 && shared / shorter > 0.5;
 }
 
 /** Delivered finals, shared by every engine (the page passes its
@@ -147,8 +182,34 @@ export function applyTranscriptTurnPatch(
         break;
       }
     }
+    // Dec 6 V2 near-real-time: two engines hear the same
+    // sentence (Live's streaming ASR + Groq's Whisper). A
+    // heard-FINAL from a DIFFERENT source than the turn's heard
+    // side, for the same sentence, REFINES that turn in place —
+    // Whisper's version replaces the streaming version — instead
+    // of opening a duplicate turn that would then steal (or
+    // duplicate) the translation. Two finals from the SAME source
+    // are two utterances (a genuine repeat) and still open a new
+    // turn; a genuinely new sentence still opens a new turn (see
+    // sameSentenceHeard).
+    if (idx < 0 && patch.heardFinal === true && patch.source !== undefined) {
+      for (let i = open.length - 1; i >= 0; i--) {
+        const t = next[open[i]];
+        if (
+          t.heardFinal &&
+          t.heard.trim() &&
+          t.heardSource !== undefined &&
+          t.heardSource !== patch.source &&
+          sameSentenceHeard(t.heard, patch.heard)
+        ) {
+          idx = open[i];
+          break;
+        }
+      }
+    }
     const target = idx < 0 ? newTurn() : next[idx];
     target.heard = patch.heard;
+    if (patch.source !== undefined) target.heardSource = patch.source;
     if (patch.heardFinal === true) {
       target.heardFinal = true;
       target.heardFinalAt = now;

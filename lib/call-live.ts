@@ -1768,24 +1768,26 @@ export class CallLiveSession {
       // show the empty-heard copy. The flag, when it arrives,
       // precedes turnComplete, so spoken sessions never
       // double-close either.
-      if (this.translatedTranscript.trim() && !this.turnTextFinal) {
-        this.turnTextFinal = true;
-        this.opts.callbacks.onTranslatedText(this.translatedTranscript, true);
-      }
+      // Dec 6 V2 near-real-time: the HEARD side closes FIRST
+      // (below), so a turn that resumes after the Groq text leg
+      // owned it lands heard-first — a translated-final landing
+      // before any heard text would open a translation-only
+      // ghost turn in the store.
       // Heard side, same rule (Dec 3): the turn's heard text
       // arrived as input transcription with no finished flag —
       // turnComplete IS the final signal, so close the heard
-      // turn on the caption now. In every mode (the translated
-      // close above is text-only because spoken sessions close
-      // on the finished flag; the heard side has no such
-      // protection — a turn whose input transcription never
-      // carried `finished` left turnsHeard at 0 and the
-      // per-turn latency unmeasured). Guarded by
-      // heardTextFinal so a turn already closed on its flag
-      // is never double-closed.
+      // turn on the caption now. A turn whose input transcription
+      // never carried `finished` left turnsHeard at 0 and the
+      // per-turn latency unmeasured. Guarded by heardTextFinal
+      // so a turn already closed on its flag is never
+      // double-closed.
       if (this.heardTranscript.trim() && !this.heardTextFinal) {
         this.heardTextFinal = true;
         this.opts.callbacks.onHeardText(this.heardTranscript, true);
+      }
+      if (this.translatedTranscript.trim() && !this.turnTextFinal) {
+        this.turnTextFinal = true;
+        this.opts.callbacks.onTranslatedText(this.translatedTranscript, true);
       }
       // turnComplete is the completion signal: the model finished
       // this turn, so its full text is on screen and its buffered

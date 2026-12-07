@@ -738,6 +738,23 @@ export type WsTextMessage = {
   at: number;
 };
 
+/** Near-real-time send-back (Dec 6, 2026, V2): the LISTENER sends
+ * a completed turn back to the SPEAKER, so the speaker's own phone
+ * shows their own turn — heard (original) + translated (what the
+ * listener heard) — and both sides see both speakers, both sides
+ * of every turn. Sent once per turn, on the peer's data channel
+ * when it is open (best-effort: no media-path fallback — the
+ * turn is already on the listener's feed). The receiver records
+ * it as an own turn and never sends it back (no loop). */
+export type PeerTurnMessage = {
+  type: "peer-turn";
+  from: string;
+  heard: string;
+  translated: string;
+  fromLang: Lang;
+  at: number;
+};
+
 export type PeerMessage =
   | HelloMessage
   | ByeMessage
@@ -753,7 +770,8 @@ export type PeerMessage =
   | ReturnedMessage
   | ReplacedMessage
   | LeavingMessage
-  | WsTextMessage;
+  | WsTextMessage
+  | PeerTurnMessage;
 
 export function isFloorMessage(m: unknown): m is FloorMessage {
   if (!m || typeof m !== "object") return false;
@@ -874,6 +892,26 @@ export function isWsTextMessage(m: unknown): m is WsTextMessage {
     typeof o.from === "string" &&
     typeof o.text === "string" &&
     typeof o.translated === "boolean" &&
+    typeof o.at === "number"
+  );
+}
+
+export function isPeerTurnMessage(m: unknown): m is PeerTurnMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as {
+    type?: unknown;
+    from?: unknown;
+    heard?: unknown;
+    translated?: unknown;
+    fromLang?: unknown;
+    at?: unknown;
+  };
+  return (
+    o.type === "peer-turn" &&
+    typeof o.from === "string" &&
+    typeof o.heard === "string" &&
+    typeof o.translated === "string" &&
+    ["hi", "te", "gu", "en"].includes(o.fromLang as string) &&
     typeof o.at === "number"
   );
 }

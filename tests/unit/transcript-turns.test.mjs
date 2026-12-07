@@ -28,7 +28,7 @@ execFileSync(
   ["tsc", "lib/transcript-turns.ts", "--outDir", outDir, "--module", "nodenext", "--target", "es2022", "--moduleResolution", "nodenext", "--skipLibCheck"],
   { cwd: process.cwd(), stdio: "pipe" },
 );
-const { applyTranscriptTurnPatch } = await import(join(outDir, "transcript-turns.js"));
+const { applyTranscriptTurnPatch, sameSentenceHeard } = await import(join(outDir, "transcript-turns.js"));
 
 let n = 0;
 const makeId = () => `t${++n}`;
@@ -266,5 +266,57 @@ assert.equal(turns[0].heard, "");
 }
 
 console.log("transcript-turns: 14 scenarios pass");
+
+// 15. Dec 6 V2 near-real-time: two engines hear the same sentence
+//     (Live's streaming ASR + Groq's Whisper). A heard-final that
+//     is the same sentence as an open turn's already-final heard
+//     text REFINES that turn in place instead of opening a
+//     duplicate turn; a genuinely new sentence still opens a new
+//     turn; a repeat after the turn closed still opens its own turn.
+{
+  assert.equal(sameSentenceHeard("Nenu intiki veltunnanu", "nenu intiki veltunnanu."), true);
+  assert.equal(sameSentenceHeard("I am going home now", "I am going home"), true);
+  assert.equal(sameSentenceHeard("Nenu intiki veltunnanu", "Ramu intiki veltunnadu"), false);
+  assert.equal(sameSentenceHeard("yes", "no"), false);
+  assert.equal(sameSentenceHeard("", "hello"), false);
+
+  turns = [];
+  // Live's heard-final lands first (streaming ASR).
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Nenu intiki veltunnanu", heardFinal: true, source: "live" }, makeId);
+  turns = r.turns;
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].heardFinal, true);
+  // Groq's Whisper final for the SAME sentence refines in place —
+  // a different source hearing the same audio is one turn.
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Nenu intiki veltunnanu.", heardFinal: true, source: "groq" }, makeId);
+  turns = r.turns;
+  assert.equal(turns.length, 1, "same sentence refines, no duplicate turn");
+  assert.equal(turns[0].heard, "Nenu intiki veltunnanu.");
+  assert.equal(turns[0].heardFinal, true);
+  // The translation then closes that one turn.
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "I am going home.", translatedFinal: true }, makeId);
+  turns = r.turns;
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].final, true);
+  assert.equal(turns[0].translated, "I am going home.");
+  // A new sentence opens a new turn.
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Ramu kuda vastunnadu", heardFinal: true, source: "live" }, makeId);
+  turns = r.turns;
+  assert.equal(turns.length, 2, "a new sentence opens a new turn");
+  // A repeat of the first sentence after it closed opens its own turn.
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Nenu intiki veltunnanu.", heardFinal: true, source: "live" }, makeId);
+  turns = r.turns;
+  assert.equal(turns.length, 3, "a repeat after close is its own turn");
+  // Two finals from the SAME source are two utterances, not a
+  // refinement — the second "Yes" from Live is a second turn.
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Yes", heardFinal: true, source: "live" }, makeId);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Yes", heardFinal: true, source: "live" }, makeId);
+  turns = r.turns;
+  assert.equal(turns.length, 2, "same-source repeat opens a new turn");
+}
+
+console.log("transcript-turns: 15 scenarios pass");
 
 rmSync(outDir, { recursive: true, force: true });

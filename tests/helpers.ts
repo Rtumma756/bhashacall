@@ -30,6 +30,11 @@ export type Hook = {
     maxQueueWaitMs: number | null;
     queuedTurnsMax: number;
     liveState: string;
+    // Dec 6 V2 near-real-time: the Groq text leg alongside Live.
+    groqState: string;
+    hasGroq: boolean;
+    groqSpeakTranslation: boolean | null;
+    groqPendingFragment: string | null;
   }>;
   // Dec 3: the roster version the last applied roster carried.
   rosterVersion: number;
@@ -77,6 +82,16 @@ export type Hook = {
   // Dec 5 round 3: simulate the host's "replaced" message.
   injectReplaced: () => void;
   injectFull: () => void;
+  // Dec 6 V2 near-real-time: simulate receiving a peer-turn
+  // send-back (the data channel never opens in the VM).
+  injectPeerTurn: (msg: {
+    type: "peer-turn";
+    from: string;
+    heard: string;
+    translated: string;
+    fromLang: "hi" | "te" | "gu" | "en";
+    at: number;
+  }) => void;
 };
 
 export async function hook(page: Page): Promise<Hook> {

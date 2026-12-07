@@ -2411,3 +2411,117 @@ test("1aj. the remote-quiet note appears when their voice stops after being hear
   await expect(host.getByTestId("remote-quiet-note")).toBeVisible({ timeout: 15_000 });
   await expect(host.getByTestId("remote-quiet-note")).toContainText("Their voice has gone quiet");
 });
+
+test("1ak. near-real-time (Dec 6): spoken modes run the Groq text leg beside Live; both sides see both", async ({
+  browser,
+}) => {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+
+  // Switch to Hear translation — BOTH engines must attempt: Live
+  // (voice) first, then Groq (fast text leg). The Groq session
+  // cannot stay up in the VM (no keys in the dev env — it fails
+  // fast with no-key by design), so the attempt order is the
+  // assertion here; the text-only flag is asserted in source below.
+  await host.getByTestId("voice-mode-translated").click();
+  await dismissEarphone(host);
+  const after = await waitForHook(
+    host,
+    (h) => h.engineAttempts.includes("live") && h.engineAttempts.includes("groq"),
+    15_000,
+  );
+  expect(after.engineAttempts.indexOf("live")).toBeLessThan(after.engineAttempts.indexOf("groq"));
+
+  // A peer-turn send-back records MY OWN turn on my phone: heard
+  // + translated, final at once — both sides see both speakers.
+  const myId = after.myPeerId as string;
+  const otherId = after.peers[0].id;
+  const injectPeerTurn = async () => {
+    await host.evaluate(
+      ([from]) => {
+        (
+          window as unknown as {
+            __BHASHACALL__?: { injectPeerTurn: (m: unknown) => void };
+          }
+        ).__BHASHACALL__?.injectPeerTurn({
+          type: "peer-turn",
+          from,
+          heard: "Nenu intiki veltunnanu.",
+          translated: "I am going home.",
+          fromLang: "te",
+          at: Date.now(),
+        });
+      },
+      [otherId] as const,
+    );
+  };
+  await injectPeerTurn();
+  const state = await waitForHook(
+    host,
+    (h) =>
+      h.transcriptTurns.some(
+        (t) =>
+          t.peerId === h.myPeerId &&
+          t.heard === "Nenu intiki veltunnanu." &&
+          t.translated === "I am going home." &&
+          t.final === true,
+      ),
+    15_000,
+  );
+  const own = state.transcriptTurns.find((t) => t.peerId === state.myPeerId) as {
+    heard?: string;
+    translated?: string;
+    final?: boolean;
+  };
+  expect(own.heard).toBe("Nenu intiki veltunnanu.");
+  expect(own.translated).toBe("I am going home.");
+  expect(own.final).toBe(true);
+  // A second send-back of the same speech within 10 s is the same
+  // utterance (group: two listeners) — ignored, not a second turn.
+  await injectPeerTurn();
+  await host.waitForTimeout(500);
+  const state2 = await hook(host);
+  expect(state2.transcriptTurns.filter((t) => t.peerId === state2.myPeerId).length).toBe(1);
+
+  // Source wiring (the live engines cannot run in the VM — no keys,
+  // no live sites): the sentence hold, the Live text suppression,
+  // the turnComplete reorder and the send-back call sites.
+  const groq = await readRepoFile("lib/call-groq.ts");
+  expect(groq).toContain("holdFragment");
+  expect(groq).toContain("isSentenceComplete");
+  expect(groq).toContain("setSpeakTranslation");
+  expect(groq).toContain("onTurnLatency");
+  expect(groq).toContain("SENTENCE_HOLD_MS");
+  expect(groq).toContain("SENTENCE_HOLD_MAX_MS");
+  const sentence = await readRepoFile("lib/sentence-buffer.ts");
+  expect(sentence).toContain("isSentenceComplete");
+  expect(sentence).toContain("SENTENCE_HOLD_MS = 1500");
+  const live = await readRepoFile("lib/call-live.ts");
+  // turnComplete closes the heard side BEFORE the translated side,
+  // so a resuming in-flight turn lands heard-first.
+  expect(live.indexOf("onHeardText(this.heardTranscript, true)")).toBeLessThan(
+    live.indexOf("onTranslatedText(this.translatedTranscript, true)"),
+  );
+  const page = await readRepoFile("app/page.tsx");
+  // Live's translated side is suppressed while the Groq text leg runs.
+  expect(page).toContain("if (rec.groq) return;");
+  // Spoken modes start Live (voice) AND Groq (text leg), in that order.
+  expect(page).toContain("startLiveFor(peerId);\n      startGroqFor(peerId);");
+  // Groq is text-only while Live is up (one voice-over per turn).
+  expect(page).toContain('speakTranslation: voiceModeRef.current !== "text" && !rec.live,');
+  // Every completed turn is sent back to the speaker.
+  expect(page).toContain("maybeSendBackTurn(peerId)");
+  expect(page).toContain('type: "peer-turn"');
+  expect(page).toContain("isPeerTurnMessage(data)");
+  // The diag splits latency by path (fast vs Live fallback).
+  const diag = await readRepoFile("lib/call-diag.ts");
+  expect(diag).toContain("groqLatenciesMs");
+  expect(diag).toContain("liveLatenciesMs");
+  expect(diag).toContain("fastPathLatenciesMs");
+  expect(diag).toContain("noteFastPathLatency");
+});

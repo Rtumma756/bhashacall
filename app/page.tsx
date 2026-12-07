@@ -8,7 +8,7 @@ import {
   speakWithSpeechSynthesis,
   type WebSpeechFailureKind,
 } from "@/lib/call-webspeech";
-import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
+import { CallDiag, type DiagEngineEventKind, type DiagTurnPath } from "@/lib/call-diag";
 import DiagOverlay, { type DiagOverlayData } from "@/components/DiagOverlay";
 import {
   applyTranscriptTurnPatch,
@@ -40,6 +40,7 @@ import {
   isHelloMessage,
   isLeavingMessage,
   isModeMessage,
+  isPeerTurnMessage,
   isReplacedMessage,
   isReturnedMessage,
   isRosterMessage,
@@ -65,6 +66,7 @@ import {
   type ModeMessage,
   type PeerConfig,
   type PeerMessage,
+  type PeerTurnMessage,
   type RosterMessage,
   type RosterPeer,
   type SpeakingMessage,
@@ -990,8 +992,15 @@ export default function Home() {
     /** Groq fallback session for this peer (Dec 3) — runs only
      * while the Live session is down; the page pre-empts it the
      * moment Live recovers. Null when Live (or nothing) is the
-     * translator. */
+     * translator. Dec 6 V2 near-real-time: the Groq session now
+     * ALSO runs alongside Live as the fast TEXT leg (Live owns
+     * the voice); see startGroqFor / maybeStartTranslatorFor. */
     groq: CallGroqSession | null;
+    /** This peer's Groq session state (listening / connecting /
+     * ended) — separate from liveState, which is Live's: with
+     * both engines running, one shared field let the last writer
+     * lie about the other (Dec 6 V2 near-real-time). */
+    groqState: CallLiveState;
     /** Which engine is currently translating this peer's speech:
      * "live" (Gemini), "groq" (fallback), "webspeech" (the
      * speaker-side Web Speech fallback, whose text arrives over
@@ -1854,6 +1863,16 @@ export default function Home() {
   // twice. A claim is dropped again when the fetch fails, so a
   // later rescue can retry it.
   const rescueClaimedRef = useRef(new Set<string>());
+  // Dec 6 V2 near-real-time: turn ids whose completed pair was
+  // already sent back to the speaker as a peer-turn — a turn is
+  // sent back exactly once, no matter how many engine callbacks
+  // finalise it (Live + Groq + rescue can all close the same turn).
+  const sentBackTurnIdsRef = useRef(new Set<string>());
+  // Dec 6 V2 near-real-time: my own last heard-final (Web Speech
+  // speaker-side session) — the original sent to the peer
+  // alongside the translation, and the heard half of my own turn
+  // recorded locally.
+  const lastMyHeardRef = useRef<{ text: string; sentTo: Set<string> } | null>(null);
   // Voice-over sources currently playing on this phone (Dec 4):
   // "live" (the model's audio), "groq" (Groq TTS / synth), "synth"
   // (speechSynthesis voice-overs + Repeat). While any source is
@@ -2424,6 +2443,15 @@ export default function Home() {
         speaking: r.speaking,
         peerSpeaking: r.peerSpeaking,
         liveState: r.liveState,
+        // Dec 6 V2 near-real-time: the Groq text leg runs
+        // alongside Live in the spoken modes — the suite reads
+        // these to prove both engines are up and Groq is
+        // text-only (speakTranslation false) while Live owns the
+        // voice.
+        groqState: r.groqState,
+        hasGroq: !!r.groq,
+        groqSpeakTranslation: (r.groq?.debug().speakTranslation as boolean | undefined) ?? null,
+        groqPendingFragment: (r.groq?.debug().pendingFragment as string | null) ?? null,
         // Group fix (Dec 1): the suite reads these to prove a
         // failed peer session retried (liveStarted flips true)
         // and the group queue holds more turns (queuedTurns) at
@@ -2446,6 +2474,11 @@ export default function Home() {
       // data channel never opens in the VM). Goes through the same
       // applyRoster as the wire, including the version check.
       injectRoster: (msg: RosterMessage) => applyRoster(msg),
+      // Test-only (Dec 6 V2 near-real-time): simulate receiving a
+      // peer-turn send-back (the data channel never opens in the
+      // VM). Goes through the same applyPeerTurn as the wire, so
+      // the suite can prove the speaker's own turn appears.
+      injectPeerTurn: (msg: PeerTurnMessage) => applyPeerTurn(msg),
       // Test-only: simulate the host saying the room is full.
       injectFull: () => handleFull(),
       // Test-only (group Moderated): simulate receiving a
@@ -3821,11 +3854,13 @@ export default function Home() {
   const aggregateLiveState = useCallback(() => {
     const states: CallLiveState[] = [];
     for (const rec of peersRef.current.values()) {
-      // A peer with a Live session OR a Groq fallback session
-      // contributes its (shared) liveState — the Groq engine's
-      // onStateChange maintains rec.liveState the same way, so
-      // the pill stays honest while the fallback is translating.
-      if (rec.live || rec.groq) states.push(rec.liveState);
+      // A peer with a Live session OR a Groq session contributes
+      // its own state — the two engines keep separate fields
+      // (rec.liveState / rec.groqState), so one engine's state
+      // never overwrites the other's while both run (Dec 6 V2
+      // near-real-time: Live voice leg + Groq text leg).
+      if (rec.live) states.push(rec.liveState);
+      if (rec.groq) states.push(rec.groqState);
     }
     if (states.length === 0) {
       // Dec 6 retry fix: "connecting" lied when no engine existed at
@@ -4014,9 +4049,12 @@ export default function Home() {
             rescueClaimedRef.current.delete(turn.id);
             continue;
           }
-          const dropped = updateTranscriptTurn(peerId, from, { translated, translatedFinal: true });
+          const dropped = updateTranscriptTurn(peerId, from, { translated, translatedFinal: true, source: "rescue" });
           if (!dropped) {
-            diagRef.current?.noteTranslated(translated, true, shortPeerId(peerId));
+            diagRef.current?.noteTranslated(translated, true, shortPeerId(peerId), "rescue");
+            // Dec 6 V2 near-real-time: a rescued turn is a
+            // completed turn — send it back to the speaker.
+            maybeSendBackTurn(peerId);
             diagRef.current?.noteEngineEvent(
               opts?.reason ?? "catch-up",
               turn.heard.slice(0, 60),
@@ -4029,6 +4067,9 @@ export default function Home() {
         }
       }
     },
+    // maybeSendBackTurn is defined below (after the peer-turn
+    // helpers) — referenced in the body, not the dep array.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [showLegNotice, updateTranscriptTurn],
   );
 
@@ -4467,6 +4508,7 @@ export default function Home() {
       if (rec.groq) {
         rec.groq.end("user");
         rec.groq = null;
+        rec.groqState = "ended";
       }
       rec.translatorKind = null;
     }
@@ -4483,39 +4525,25 @@ export default function Home() {
   }, []);
 
   // --- Dec 3 fallback chain: Live -> Groq -> Web Speech ------
-  // Gemini Live is primary. When a Live session fails with
-  // quota/rate-limit (1011) or a session error, the page starts
-  // the Groq cascaded fallback for that peer IN PARALLEL with
-  // Live's own retry timer — translation resumes in seconds via
-  // Groq instead of after 15 s+ of retries. The moment a Live
-  // session recovers, maybeStartTranslatorFor pre-empts the
-  // fallback (endGroqFor) — Live always wins when it is back.
-  // If Groq fails too (no key, rate-limited, unavailable), the
-  // chain advances to the speaker-side Web Speech fallback (one
-  // session per call, not per peer), whose translated text rides
-  // the data channel / media path to each peer.
-  const endGroqFor = useCallback((peerId: string) => {
-    const rec = peersRef.current.get(peerId);
-    // Dec 6 fix 1: a pending Groq retry must not restart Groq
-    // after Live pre-empted it — clear the timer and reset the
-    // budget / dead flag (Live is translating again).
-    if (rec?.groqRetryTimer) {
-      clearTimeout(rec.groqRetryTimer);
-      rec.groqRetryTimer = null;
-    }
-    if (rec) rec.groqRetries = 0;
-    if (peerId === primaryPeerIdRef.current) {
-      setGroqRetryCount(0);
-      groqDeadRef.current = false;
-      setGroqDead(false);
-    }
-    if (rec?.groq) {
-      rec.groq.end("user");
-      rec.groq = null;
-    }
-    if (rec && rec.translatorKind === "groq") rec.translatorKind = null;
-    aggregateLiveStateRef.current();
-  }, []);
+  // Gemini Live is primary for VOICE. When a Live session fails
+  // with quota/rate-limit (1011) or a session error, the page
+  // starts the Groq cascaded fallback for that peer IN PARALLEL
+  // with Live's own retry timer — translation resumes in seconds
+  // via Groq instead of after 15 s+ of retries. Dec 6 V2
+  // near-real-time: the Groq session ALSO runs alongside Live as
+  // the fast TEXT leg in the spoken modes (see
+  // maybeStartTranslatorFor) — a recovering Live session retakes
+  // the voice leg and demotes Groq to text-only instead of ending
+  // it, and a failing Live session promotes the running Groq leg
+  // to voice. If Groq fails too (no key, rate-limited,
+  // unavailable), the chain advances to the speaker-side Web
+  // Speech fallback (one session per call, not per peer), whose
+  // translated text rides the data channel / media path to each
+  // peer.
+  // (endGroqFor was removed Dec 6 V2 near-real-time: a recovering
+  // Live session no longer ends the Groq session — it demotes it
+  // to the text leg. Teardown still ends Groq inline in
+  // endLiveFor / endLive.)
 
   // Deliver one Web Speech turn to ONE peer: the data channel
   // when it is open, else a short return call carrying it in
@@ -4572,8 +4600,13 @@ export default function Home() {
       const rec = peersRef.current.get(fromId);
       const fromLang = rec?.lang ?? null;
       if (msg.translated) {
-        diagRef.current?.noteTranslated(msg.text, true, shortPeerId(fromId));
-        updateTranscriptTurn(fromId, fromLang, { translated: msg.text, translatedFinal: true });
+        diagRef.current?.noteTranslated(msg.text, true, shortPeerId(fromId), "ws");
+        updateTranscriptTurn(fromId, fromLang, { translated: msg.text, translatedFinal: true, source: "ws" });
+        // Dec 6 V2 near-real-time: a completed peer turn goes
+        // back to the speaker (their own turn) when it carries
+        // both sides — the speaker also sent the original, so a
+        // ws-text turn can now be complete.
+        maybeSendBackTurn(fromId);
         if (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") {
           // Dec 4: the peer-side voice-over mutes the local mic
           // while it plays — same feedback-loop guard as Live
@@ -4590,12 +4623,97 @@ export default function Home() {
         // transcript shows it (the engine guards too; this is
         // the second net for peer-sent Web Speech text).
         if (msg.text.trim() && !hasSpeechText(msg.text)) return;
-        diagRef.current?.noteHeard(msg.text, true, shortPeerId(fromId));
-        updateTranscriptTurn(fromId, fromLang, { heard: msg.text, heardFinal: true });
+        diagRef.current?.noteHeard(msg.text, true, shortPeerId(fromId), "ws");
+        updateTranscriptTurn(fromId, fromLang, { heard: msg.text, heardFinal: true, source: "ws" });
       }
       if (rec) rec.lastTurnActivityAt = Date.now();
     },
+    // maybeSendBackTurn is defined below (after the peer-turn
+    // helpers) — referenced in the body, not the dep array, the
+    // same pattern as the other later-defined callbacks.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [setVoiceOverSource, updateTranscriptTurn],
+  );
+
+  // Dec 6 V2 near-real-time — both sides see both: the listener
+  // sends a completed peer turn back to the speaker, so the
+  // speaker's own phone shows their own turn (heard + translated)
+  // and each side sees both speakers. Data channel only,
+  // best-effort (the turn is already on this phone's feed).
+  const sendPeerTurn = useCallback((peerId: string, turn: TranscriptTurn) => {
+    const rec = peersRef.current.get(peerId);
+    if (!rec) return;
+    const msg: PeerTurnMessage = {
+      type: "peer-turn",
+      from: myPeerIdRef.current ?? "",
+      heard: turn.heard,
+      translated: turn.translated,
+      fromLang: turn.fromLang ?? rec.lang ?? "en",
+      at: Date.now(),
+    };
+    try {
+      if (rec.dataConn?.open) rec.dataConn.send(msg);
+    } catch {
+      /* closed mid-send — best effort */
+    }
+  }, []);
+
+  // Send back the latest final turn for this peer that has not
+  // been sent yet (both sides present). Called after every
+  // translated-final — Live, Groq and rescue all funnel here, so
+  // a turn is sent exactly once even when several engines close
+  // it. Out-of-order closes are fine: the next call picks up the
+  // still-unsent turn.
+  const maybeSendBackTurn = useCallback(
+    (peerId: string) => {
+      if (!peerId || peerId === myPeerIdRef.current) return;
+      const turn = [...transcriptTurnsRef.current]
+        .reverse()
+        .find(
+          (t) =>
+            t.peerId === peerId &&
+            t.final &&
+            (t.heard ?? "").trim() &&
+            (t.translated ?? "").trim() &&
+            !sentBackTurnIdsRef.current.has(t.id),
+        );
+      if (!turn) return;
+      sentBackTurnIdsRef.current.add(turn.id);
+      sendPeerTurn(peerId, turn);
+    },
+    [sendPeerTurn],
+  );
+
+  // Apply a peer-turn send-back: MY speech, completed on the
+  // listener's phone, recorded here as an own turn ("You" in the
+  // feed). No diag notes (the listener's phone already logged
+  // the turn), no voice-over (it is my own speech), and no
+  // send-back in return — the receiver path never re-sends, so
+  // this cannot loop. Group: two listeners send back the same
+  // speech (each in their own language) — only the first is kept.
+  const applyPeerTurn = useCallback(
+    (msg: PeerTurnMessage) => {
+      const myId = myPeerIdRef.current ?? "";
+      if (!myId || msg.from === myId) return;
+      if (!msg.heard.trim() || !msg.translated.trim()) return;
+      const now = Date.now();
+      const dup = transcriptTurnsRef.current.some(
+        (t) =>
+          t.peerId === myId &&
+          t.final &&
+          normText(t.heard) === normText(msg.heard) &&
+          now - t.at < 10_000,
+      );
+      if (dup) return;
+      updateTranscriptTurn(myId, msg.fromLang, {
+        heard: msg.heard,
+        heardFinal: true,
+        translated: msg.translated,
+        translatedFinal: true,
+        source: "peer-turn",
+      });
+    },
+    [updateTranscriptTurn],
   );
 
   const endWebSpeech = useCallback(() => {
@@ -4635,10 +4753,57 @@ export default function Home() {
       myLang: myLangRef.current,
       targetLangs: targets,
       callbacks: {
+        // Dec 6 V2 near-real-time: my own speech is recorded
+        // locally (the heard half of my own turn) and the
+        // original is sent to the peer alongside the translation,
+        // so both sides see both sides of my turn — the peer's
+        // feed shows heard + translated, and my feed shows my
+        // own turn too.
+        onMyHeardText: (text, isFinal) => {
+          if (!isFinal || !text.trim()) return;
+          const myId = myPeerIdRef.current ?? "";
+          if (!myId) return;
+          lastMyHeardRef.current = { text, sentTo: new Set() };
+          updateTranscriptTurn(myId, myLangRef.current, { heard: text, heardFinal: true, source: "ws" });
+        },
         onMyTranslatedText: (text, targetLang, translated) => {
           for (const rec of peersRef.current.values()) {
             if (rec.translatorKind === "webspeech" && rec.lang === targetLang) {
+              // Send the original first (once per peer per turn)
+              // so the peer's feed shows heard + translated.
+              const heard = lastMyHeardRef.current;
+              if (translated && heard && !heard.sentTo.has(rec.id)) {
+                heard.sentTo.add(rec.id);
+                sendWsText(rec.id, heard.text, false);
+              }
               sendWsText(rec.id, text, translated);
+            }
+          }
+          // Record the translated half of my own turn (1:1: the
+          // first target's translation; in a group the first
+          // language wins — one turn holds one translation).
+          // Only the turn this heard text opened, so a failed
+          // turn's translation never lands on the next sentence.
+          if (translated) {
+            const myId = myPeerIdRef.current ?? "";
+            const heard = lastMyHeardRef.current;
+            if (myId && heard) {
+              const own = [...transcriptTurnsRef.current]
+                .reverse()
+                .find(
+                  (t) =>
+                    t.peerId === myId &&
+                    !t.final &&
+                    !(t.translated ?? "").trim() &&
+                    normText(t.heard) === normText(heard.text),
+                );
+              if (own) {
+                updateTranscriptTurn(myId, myLangRef.current, {
+                  translated: text,
+                  translatedFinal: true,
+                  source: "ws",
+                });
+              }
             }
           }
         },
@@ -4689,7 +4854,7 @@ export default function Home() {
     webSpeechRef.current = session;
     webSpeechActiveRef.current = true;
     session.start();
-  }, [sendWsText, showLegNotice]);
+  }, [sendWsText, showLegNotice, updateTranscriptTurn]);
 
   // Advance one peer's chain past Groq: mark it "webspeech" and
   // make sure the speaker-side session is running. Called when
@@ -4744,7 +4909,15 @@ export default function Home() {
     (peerId: string) => {
       if (voiceModeRef.current === "call") return;
       const rec = peersRef.current.get(peerId);
-      if (!rec || rec.live || rec.groq) return;
+      if (!rec) return;
+      if (rec.groq) {
+        // Dec 6 V2 near-real-time: already running as the text
+        // leg — Live just died (or this is a retry): take the
+        // voice over too, unless Live is back. No new session.
+        rec.groq.setSpeakTranslation(voiceModeRef.current !== "text" && !rec.live);
+        if (!rec.live) rec.translatorKind = "groq";
+        return;
+      }
       // Dec 6 fix 1: primary-scoped retry state mirrors the Live
       // onFailure (which computes isPrimary the same way).
       const isPrimary = peerId === primaryPeerIdRef.current;
@@ -4764,7 +4937,12 @@ export default function Home() {
         audioCtx,
         sourceLang: from,
         targetLang: to,
-        speakTranslation: voiceModeRef.current !== "text",
+        // Dec 6 V2 near-real-time: the Groq session is the fast
+        // TEXT leg alongside Live in the spoken modes — it does
+        // NOT speak while Live is up (one voice-over per turn).
+        // It speaks when Live is down (full fallback) and never
+        // in Text only (display only).
+        speakTranslation: voiceModeRef.current !== "text" && !rec.live,
         callbacks: {
           onHeardText: (text, isFinal) => {
             // Dec 6 fix 1/3: a FINAL heard turn proves the
@@ -4790,13 +4968,13 @@ export default function Home() {
             // second net). The script guard above passes
             // letter-less text by design, so this check is separate.
             if (text.trim() && !hasSpeechText(text)) return;
-            diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId));
+            diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId), "groq");
             if (text.trim() && isFinal === true) {
               setHeardAny(true);
               rec.lastTurnActivityAt = Date.now();
               if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
             }
-            updateTranscriptTurn(peerId, from, { heard: text, heardFinal: isFinal === true });
+            updateTranscriptTurn(peerId, from, { heard: text, heardFinal: isFinal === true, source: "groq" });
           },
           onTranslatedText: (text, isFinal) => {
             if (text.trim() && isFinal === true) setSpokeAny(true);
@@ -4806,13 +4984,21 @@ export default function Home() {
               if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
             }
             if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
-            diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
-            updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
+            diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId), "groq");
+            updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true, source: "groq" });
+            // Dec 6 V2 near-real-time: a completed turn goes back
+            // to the speaker (their own turn).
+            if (isFinal === true) maybeSendBackTurn(peerId);
+          },
+          // Dec 6 V2 near-real-time: end-to-end fast-path
+          // latency (pause -> translated-final) for the diag.
+          onTurnLatency: (ms) => {
+            diagRef.current?.noteFastPathLatency(ms);
           },
           onFailure: (kind, step) => {
             rec.groq = null;
             if (rec.translatorKind === "groq") rec.translatorKind = null;
-            rec.liveState = "ended";
+            rec.groqState = "ended";
             // Dec 6 UAT: remember which step died — the
             // dead-chain banner names it when Web Speech fails
             // next and sets the banner.
@@ -4826,9 +5012,10 @@ export default function Home() {
             // Groq chain on a backoff (max 3 attempts) instead —
             // the legs recover within minutes. No-key never
             // retries. The timer calls startGroqFor directly:
-            // it no-ops if Live came back meanwhile, and going
-            // through the Live-first entry point would consume
-            // Live's retry budget.
+            // going through the Live-first entry point would
+            // consume Live's retry budget. (Dec 6 V2
+            // near-real-time: the retry restarts Groq as the
+            // text leg when Live is up, not as a no-op.)
             if (
               (kind === "rate-limited" || kind === "unavailable") &&
               rec.groqRetries < GROQ_RETRY_MAX
@@ -4841,9 +5028,11 @@ export default function Home() {
               if (rec.groqRetryTimer) clearTimeout(rec.groqRetryTimer);
               rec.groqRetryTimer = setTimeout(() => {
                 rec.groqRetryTimer = null;
-                // startGroqFor no-ops if Live came back meanwhile
-                // (rec.live set) or a Groq session already exists;
-                // it also bails in Call-only mode and when the
+                // Dec 6 V2 near-real-time: the timer restarts the
+                // Groq session as the text leg (alongside Live
+                // when it is up) or the full fallback (when Live
+                // is down) — startGroqFor decides by rec.live.
+                // It bails in Call-only mode and when the
                 // peer/stream is gone.
                 startGroqFor(peerId);
               }, delay);
@@ -4861,10 +5050,13 @@ export default function Home() {
           },
           onStateChange: (state) => {
             // Feed the shared pill: the aggregate reads
-            // rec.liveState for any peer with a live OR groq
-            // session (see aggregateLiveState). A Groq session
-            // that is LISTENING is a live engine again — clear
-            // the dead-chain banner (Dec 5).
+            // rec.groqState for any peer with a Groq session (see
+            // aggregateLiveState) — separate from Live's
+            // rec.liveState, so one engine's state never
+            // overwrites the other's while both run (Dec 6 V2
+            // near-real-time). A Groq session that is LISTENING
+            // is a live engine again — clear the dead-chain banner
+            // (Dec 5).
             if (state === "listening") setChainDead(null);
             if (state === "listening") setChainDeadStep(null);
             // NOTE (Dec 6 fix 1): the retry budgets are NOT reset
@@ -4874,7 +5066,7 @@ export default function Home() {
             // retry loop never terminated. The reset lives in
             // onHeardText instead: a final heard turn proves the
             // transcribe legs are actually alive again.
-            rec.liveState = state === "listening" ? "listening" : state === "connecting" ? "connecting" : "ended";
+            rec.groqState = state === "listening" ? "listening" : state === "connecting" ? "connecting" : "ended";
             aggregateLiveStateRef.current();
           },
           onDiagEvent: (kind, detail) => {
@@ -4902,14 +5094,17 @@ export default function Home() {
         },
       });
       rec.groq = session;
-      rec.translatorKind = "groq";
+      // Dec 6 V2 near-real-time: the Groq session owns the
+      // translatorKind only when Live is NOT running — alongside
+      // Live it is the silent text leg and the kind stays "live".
+      if (!rec.live) rec.translatorKind = "groq";
       engineAttemptsRef.current.push("groq");
       while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
-      rec.liveState = "connecting";
+      rec.groqState = "connecting";
       aggregateLiveStateRef.current();
       void session.start();
     },
-    [advanceFallbackFor, setVoiceOverSource, showLegNotice, updateTranscriptTurn],
+    [advanceFallbackFor, maybeSendBackTurn, setVoiceOverSource, showLegNotice, updateTranscriptTurn],
   );
 
   // One Live session per remote peer: each incoming stream feeds
@@ -5129,11 +5324,19 @@ export default function Home() {
           // shows it. The script guard above passes letter-less
           // text by design, so this check is separate.
           if (text.trim() && !hasSpeechText(text)) return;
-          // Silent diagnostics: final heard turns only (interim
-          // updates are cumulative repeats of the same turn) —
-          // attributed to this peer, so a group call's log can
-          // pair each heard turn with its own translation.
-          diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId));
+          // Dec 6 V2 near-real-time: the heard patch ALWAYS lands
+          // (both engines feed the same turn — Groq's Whisper
+          // final refines Live's streaming text in place, see
+          // transcript-turns). The diag note is gated on Live
+          // owning the text (no Groq session): with Groq running,
+          // Groq's own heard-final is the diag's entry, so the
+          // turn is counted and paired exactly once. The heard
+          // patch must still land while Groq owns the text — a
+          // turn Groq's transcribe misses stays visible for the
+          // 6 s lag rescue instead of vanishing.
+          if (!rec.groq) {
+            diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId), "live");
+          }
           // Dec 2 round 3: "Heard them" flips ONLY on a FINAL
           // heard turn. Interim text (a fragment like "mo")
           // flipped it to "yes" with zero translated turns
@@ -5150,9 +5353,18 @@ export default function Home() {
           // its own entry instead of overwriting this one, so a
           // translation is never wiped mid-sentence. The latest
           // turn is mirrored into the legacy caption states.
-          updateTranscriptTurn(peerId, fromLang, { heard: text, heardFinal: isFinal === true });
+          updateTranscriptTurn(peerId, fromLang, { heard: text, heardFinal: isFinal === true, source: "live" });
         },
         onTranslatedText: (text, isFinal) => {
+          // Dec 6 V2 near-real-time: while the Groq text leg runs
+          // for this peer, Live's translated side is suppressed
+          // entirely — the fast REST chain owns the text, Live
+          // owns the voice. A late Live final must never land on
+          // the NEXT open turn as a mis-pairing (the Dec 3
+          // jumble). When the Groq session fails, rec.groq is
+          // null again and Live's text resumes (its in-flight
+          // turn lands heard-first — see call-live turnComplete).
+          if (rec.groq) return;
           // Dec 2 round 3: "Translation spoke" flips ONLY on a
           // FINAL translated turn, in every mode. Interim text
           // (a fragment, or the model's "<no speech detected>"
@@ -5174,8 +5386,11 @@ export default function Home() {
           // Silent diagnostics: the translated-final timestamp is
           // the start of the voice-over delay measurement.
           if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
-          diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
-          updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
+          diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId), "live");
+          updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true, source: "live" });
+          // Dec 6 V2 near-real-time: a completed turn goes back
+          // to the speaker (their own turn).
+          if (isFinal === true) maybeSendBackTurn(peerId);
         },
         onFailure: (kind) => {
           // The ended session must be cleared from the record —
@@ -5284,13 +5499,15 @@ export default function Home() {
         },
       },
     });
-    // Dec 3 fallback chain: Live is back (fresh start or retry)
-    // — pre-empt any Groq fallback still translating for this
-    // peer, or two engines would double-translate the same
-    // speech. Live is primary and always wins when it recovers.
-    // The Web Speech session ends too if no peer needs it
-    // anymore (this peer's kind just moved back to "live").
-    endGroqFor(peerId);
+    // Dec 6 V2 near-real-time: Live is back (fresh start or
+    // retry) — it retakes the VOICE leg, but the Groq session
+    // stays as the fast TEXT leg instead of being pre-empted
+    // (Dec 3's endGroqFor is gone): Groq stops speaking so the
+    // translation is never voiced twice, and keeps translating
+    // text in ~1 s while Live speaks it. The Web Speech session
+    // ends too if no peer needs it anymore (this peer's kind just
+    // moved back to "live").
+    if (rec.groq) rec.groq.setSpeakTranslation(false);
     rec.translatorKind = "live";
     engineAttemptsRef.current.push("live");
     while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
@@ -5305,7 +5522,7 @@ export default function Home() {
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, [catchUpPendingTurns, endGroqFor, localSpeechActive, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
+  }, [catchUpPendingTurns, localSpeechActive, maybeSendBackTurn, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
 
   // Engine dispatch (Dec 3 translation fix) — WHICH engine
   // translates a peer depends on the mode, because the engines
@@ -5321,9 +5538,12 @@ export default function Home() {
   // So Text only runs the Groq TEXT pipeline first (Whisper +
   // gpt-oss: whole sentences in ~1 s), and falls back to Web
   // Speech if Groq is down — never to Live-as-text. The spoken
-  // modes (Translated / Moderated) keep Live primary: the
-  // voice-over IS the product there, and Groq is the fallback
-  // when Live fails, exactly as before.
+  // modes (Translated / Moderated) keep Live primary for VOICE:
+  // the voice-over IS the product there. Dec 6 V2 near-real-time:
+  // the spoken modes ALSO start the Groq TEXT leg alongside Live
+  // (Live first, then Groq — the text lands in ~1 s through the
+  // REST chain while Live speaks it), and Groq is the full
+  // fallback when Live fails, exactly as before.
   const maybeStartTranslatorFor = useCallback(
     (peerId: string) => {
       if (voiceModeRef.current === "call") return;
@@ -5332,6 +5552,7 @@ export default function Home() {
         return;
       }
       startLiveFor(peerId);
+      startGroqFor(peerId);
     },
     [startGroqFor, startLiveFor],
   );
@@ -5444,6 +5665,7 @@ export default function Home() {
         live: null,
         liveState: "ended",
         prevLiveState: "ended",
+        groqState: "ended",
         analyser: null,
         analyserSource: null,
         speaking: false,
@@ -7733,6 +7955,11 @@ export default function Home() {
           // their phone into my language (or the original, when
           // their keyless MT failed).
           applyWsText(data);
+        } else if (isPeerTurnMessage(data)) {
+          // Dec 6 V2 near-real-time: the listener sends my
+          // completed turn back, so my own phone shows my own
+          // speech (heard + translated) — both sides see both.
+          applyPeerTurn(data);
         } else if (isFullMessage(data)) {
           // The host says the room is full.
           handleFull();

@@ -44,6 +44,7 @@
 import { LANG_BCP47, hasSpeechText, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
+import { isSentenceComplete, mergeSentenceParts, SENTENCE_HOLD_MS } from "./sentence-buffer";
 
 export type GroqState = "connecting" | "listening" | "failed" | "ended";
 
@@ -69,6 +70,11 @@ export interface GroqSessionCallbacks {
    * app's own TTS is never picked up and translated again. */
   onVoiceOverPlaying?(playing: boolean): void;
   onDiagEvent?(kind: DiagEngineEventKind, detail: string): void;
+  /** Dec 6 V2 near-real-time: end-to-end fast-path latency for
+   * one turn — the speaker's pause (audio flush) to the
+   * translated text landing, in ms. The page records it in the
+   * diag (fastPathLatenciesMs). */
+  onTurnLatency?(ms: number): void;
   /** Dec 6: which provider served a turn's step — the page
    * shows plainly what failed and what it fell back to
    * ("Groq was unavailable — translating via Gemini"). Fires
@@ -128,6 +134,11 @@ export const GEMINI_TRANSCRIBE_TIMEOUT_MS = 15000;
  * retry hit Gemini at once — 5 RPM — so Gemini 429'd and all
  * legs died together). The pause spaces the Gemini calls out. */
 export const GEMINI_TRANSCRIBE_BACKOFF_MS = 750;
+/** Dec 6 V2 near-real-time: a held fragment waits at most this
+ * long in TOTAL (across merges) for its sentence to complete —
+ * a speaker who pauses mid-sentence every second must not hold
+ * a turn forever. After this the held text translates as-is. */
+export const SENTENCE_HOLD_MAX_MS = 3000;
 /** After Gemini answers 429, the leg is skipped for this long
  * (Dec 6 UAT: retrying a throttled leg only re-429s and burns
  * the thin free quota). The turn still fails over to Web Speech
@@ -143,6 +154,7 @@ function groqTestOverrides(): {
   ttsMaxHoldMs?: number;
   transcribeTimeoutMs?: number;
   geminiBackoffMs?: number;
+  sentenceHoldMs?: number;
 } {
   if (typeof window === "undefined") return {};
   const hook = (
@@ -154,6 +166,7 @@ function groqTestOverrides(): {
         groqTtsMaxHoldMs?: number;
         groqTranscribeTimeoutMs?: number;
         geminiBackoffMs?: number;
+        groqSentenceHoldMs?: number;
       };
     }
   ).__BHASHACALL_TEST__;
@@ -165,6 +178,7 @@ function groqTestOverrides(): {
     ttsMaxHoldMs: hook.groqTtsMaxHoldMs,
     transcribeTimeoutMs: hook.groqTranscribeTimeoutMs,
     geminiBackoffMs: hook.geminiBackoffMs,
+    sentenceHoldMs: hook.groqSentenceHoldMs,
   };
 }
 
@@ -179,7 +193,11 @@ export class CallGroqSession {
   private readonly audioCtx: AudioContext;
   private readonly sourceLang: Lang;
   private readonly targetLang: Lang;
-  private readonly speakTranslation: boolean;
+  /** Dec 6 V2 near-real-time: mutable — the session runs as the
+   * text leg alongside Live (no voice) and takes the voice over
+   * when Live dies (see setSpeakTranslation). Read at voice-over
+   * time, so a flip applies to the turn in flight. */
+  private speakTranslation: boolean;
   private readonly callbacks: GroqSessionCallbacks;
   private readonly fetchFn: typeof fetch;
 
@@ -199,10 +217,19 @@ export class CallGroqSession {
   private turnStartedAt = 0;
   /** ms of trailing silence in the current turn. */
   private silentMs = 0;
+  /** When the current turn's audio closed (flush time) — the
+   * start of the end-to-end latency measurement. */
+  private lastFlushAt = 0;
   /** Turns are processed strictly in order, one at a time. */
   private processChain: Promise<void> = Promise.resolve();
   private processedTurns = 0;
   private consecutiveTurnFailures = 0;
+  /** Dec 6 V2 near-real-time — sentence hold: a flushed fragment
+   * whose sentence is not complete waits here for its
+   * continuation (see processTurn). flushAt is the pause that
+   * ended the first part (the latency start); heldSince bounds
+   * the total hold (SENTENCE_HOLD_MAX_MS). */
+  private pendingFragment: { text: string; flushAt: number; heldSince: number; timer: ReturnType<typeof setTimeout> | null } | null = null;
   /** Dec 6: which provider served the last turn's steps — the
    * page's fallback notice reads these (via onLegUsed), and
    * debug() exposes them to the suite. */
@@ -300,6 +327,11 @@ export class CallGroqSession {
   end(_reason: string): void {
     if (this.ended) return;
     this.ended = true;
+    // A held fragment is a real sentence-in-progress: finalise
+    // its heard side before tearing down, so the turn exists for
+    // the next engine's rescue instead of vanishing with the
+    // session (mode switch / failure mid-sentence).
+    this.flushPendingAsHeardFinal();
     this.stopCapture();
     this.processChain = Promise.resolve();
     try {
@@ -308,6 +340,20 @@ export class CallGroqSession {
       /* ignore */
     }
     this.setState("ended");
+  }
+
+  /** Dec 6 V2 near-real-time: the page flips this session between
+   * text leg (Live owns the voice — no double voice-over) and
+   * full fallback (Live dead — this session speaks too). */
+  setSpeakTranslation(speak: boolean): void {
+    this.speakTranslation = speak;
+  }
+
+  /** True while the session is live — the page's text-ownership
+   * check (Live's translated side is suppressed while this
+   * session is listening). */
+  isListening(): boolean {
+    return this.state === "listening";
   }
 
   debug(): Record<string, unknown> {
@@ -323,6 +369,7 @@ export class CallGroqSession {
       lastTranscribeLeg: this.lastTranscribeLeg,
       lastTranslateLeg: this.lastTranslateLeg,
       geminiCoolingDown: Date.now() < this.geminiCoolUntilMs,
+      pendingFragment: this.pendingFragment ? this.pendingFragment.text : null,
       bcp47: LANG_BCP47[this.sourceLang],
     };
   }
@@ -380,7 +427,7 @@ export class CallGroqSession {
       const turnAgeMs = Date.now() - this.turnStartedAt;
       if (turnAgeMs < minTurnMs) return;
       if ((this.silentMs >= silenceMs && this.turnBlobs.length > 0) || turnAgeMs >= maxTurnMs) {
-        this.flushTurn();
+        this.flushTurn(turnAgeMs >= maxTurnMs);
       }
     }, 100);
   }
@@ -422,19 +469,21 @@ export class CallGroqSession {
     return Math.sqrt(sum / this.analyserData.length) < GROQ_SILENCE_RMS;
   }
 
-  private flushTurn(): void {
+  private flushTurn(forced = false): void {
     const blobs = this.turnBlobs;
     this.turnBlobs = [];
     this.turnStartedAt = Date.now();
     this.silentMs = 0;
     if (blobs.length === 0) return;
+    this.lastFlushAt = Date.now();
+    const flushAt = this.lastFlushAt;
     const audio = new Blob(blobs, { type: this.recorderMime || "audio/webm" });
     // A turn that is only a few hundred ms of audio is noise —
     // the min-turn gate already filtered it at flush time, but a
     // max-turn flush of a silent stretch still reaches here; the
     // transcribe step drops no-speech results, so nothing is shown.
     this.processChain = this.processChain
-      .then(() => this.processTurn(audio))
+      .then(() => this.processTurn(audio, forced, flushAt))
       .catch(() => {
         /* a single turn's failure is handled inside processTurn */
       });
@@ -442,7 +491,7 @@ export class CallGroqSession {
 
   // -- pipeline ---------------------------------------------------
 
-  private async processTurn(audio: Blob): Promise<void> {
+  private async processTurn(audio: Blob, forced = false, flushAt = Date.now()): Promise<void> {
     if (this.ended || this.failed) return;
     const heard = await this.transcribe(audio);
     if (heard === null) return; // session already failed inside transcribe
@@ -454,6 +503,91 @@ export class CallGroqSession {
     // never recorded, never translated, never counted.
     if (!hasSpeechText(heard)) return;
     if (this.ended || this.failed) return;
+    // Dec 6 V2 near-real-time — sentence-boundary finalization:
+    // a flushed fragment whose sentence is not complete is HELD,
+    // not translated (see lib/sentence-buffer.ts). The held text
+    // shows as interim so the caption keeps moving; the next
+    // flush merges into it and re-checks, and the grace timer
+    // below finalises it alone if no continuation arrives. A
+    // forced (max-cap) flush is complete by definition — the
+    // turn was cut at the cap, there is no more sentence to wait
+    // for — and a fragment held past SENTENCE_HOLD_MAX_MS total
+    // translates as-is.
+    let text = heard;
+    let textFlushAt = flushAt;
+    if (this.pendingFragment) {
+      const held = this.pendingFragment;
+      this.clearPendingTimer();
+      this.pendingFragment = null;
+      text = mergeSentenceParts(held.text, heard);
+      textFlushAt = held.flushAt;
+      if (!forced && !isSentenceComplete(text) && Date.now() - held.heldSince < SENTENCE_HOLD_MAX_MS) {
+        this.holdFragment(text, textFlushAt, held.heldSince);
+        return;
+      }
+    } else if (!forced && !isSentenceComplete(heard)) {
+      this.holdFragment(heard, flushAt, Date.now());
+      return;
+    }
+    await this.deliverTurn(text, textFlushAt);
+  }
+
+  /** Hold an incomplete fragment for its continuation: show it
+   * as interim, arm the grace timer, and finalise it alone when
+   * the timer fires (chained onto the turn queue, so order is
+   * preserved even if a later turn is already queued). */
+  private holdFragment(text: string, flushAt: number, heldSince: number): void {
+    this.callbacks.onHeardText(text, false);
+    const overrides = groqTestOverrides();
+    const holdMs = overrides.sentenceHoldMs ?? SENTENCE_HOLD_MS;
+    const timer = setTimeout(() => {
+      this.processChain = this.processChain
+        .then(() => this.finalisePendingFragment())
+        .catch(() => {
+          /* a single turn's failure is handled inside finalise */
+        });
+    }, holdMs);
+    this.pendingFragment = { text, flushAt, heldSince, timer };
+  }
+
+  /** The grace timer fired with no continuation: translate the
+   * held fragment as-is. A newer flush may already have merged
+   * it (pendingFragment null) — then this is a no-op. */
+  private async finalisePendingFragment(): Promise<void> {
+    if (this.ended || this.failed) return;
+    const held = this.pendingFragment;
+    if (!held) return;
+    this.pendingFragment = null;
+    await this.deliverTurn(held.text, held.flushAt);
+  }
+
+  /** Finalise a held fragment's heard side without translating
+   * (session ending / failing): the turn exists for the next
+   * engine's rescue instead of vanishing with the session. */
+  private flushPendingAsHeardFinal(): void {
+    const held = this.pendingFragment;
+    if (!held) return;
+    this.clearPendingTimer();
+    this.pendingFragment = null;
+    try {
+      this.callbacks.onHeardText(held.text, true);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private clearPendingTimer(): void {
+    if (this.pendingFragment?.timer) {
+      clearTimeout(this.pendingFragment.timer);
+      this.pendingFragment.timer = null;
+    }
+  }
+
+  /** Translate one complete sentence and deliver it: heard-final,
+   * translated-final, context, optional voice-over, and the
+   * end-to-end latency (pause -> translated-final) for the diag. */
+  private async deliverTurn(heard: string, flushAt: number): Promise<void> {
+    if (this.ended || this.failed) return;
     this.callbacks.onHeardText(heard, true);
     const translated = await this.translate(heard);
     if (translated === null) return;
@@ -461,7 +595,8 @@ export class CallGroqSession {
     if (this.ended || this.failed) return;
     this.processedTurns++;
     this.callbacks.onTranslatedText(translated, true);
-    this.recentContext.push(`${heard.trim().slice(0, 120)} => ${translated.trim().slice(0, 120)}`);
+    this.callbacks.onTurnLatency?.(Date.now() - flushAt);
+    this.recentContext.push(`${heard.trim().slice(0, 150)} => ${translated.trim().slice(0, 150)}`);
     while (this.recentContext.length > 2) this.recentContext.shift();
     if (this.speakTranslation) {
       await this.voiceOver(translated);
@@ -759,6 +894,9 @@ export class CallGroqSession {
   private fail(kind: GroqFailureKind, detail: string, step?: GroqFailedStep): void {
     if (this.failed || this.ended) return;
     this.failed = true;
+    // A held fragment is a real sentence-in-progress: finalise
+    // its heard side before tearing down (see end()).
+    this.flushPendingAsHeardFinal();
     this.stopCapture();
     this.setState("failed");
     this.callbacks.onDiagEvent?.("groq-failed", detail);

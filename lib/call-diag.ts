@@ -182,6 +182,23 @@ export interface DiagSummary {
    * triage compute the same per peer — this is the at-a-glance
    * summary. Quality bar: p50 < 3 s, p95 < 6 s in a clean call. */
   translationLatenciesMs: number[];
+  /** Dec 6 V2 near-real-time: the same latency split by the path
+   * that served the turn — the fast REST path (Groq session) vs
+   * the Live fallback path — so the fast-path p50 and the Live
+   * p50 are measured separately instead of blended into one
+   * number. A rescue turn counts on the path that heard it
+   * (its translate step is always the Groq route); Web Speech
+   * turns carry no heard-final timestamp on this phone, so they
+   * land in neither split. */
+  groqLatenciesMs: number[];
+  liveLatenciesMs: number[];
+  /** Dec 6 V2 near-real-time: end-to-end fast-path latency per
+   * turn — the speaker's pause (audio flush) to the translated
+   * text landing — in ms. The heard-final -> translated-final
+   * split above excludes the silence wait + Whisper time; this
+   * is the delay the user actually feels. Reported by the Groq
+   * session via noteFastPathLatency. */
+  fastPathLatenciesMs: number[];
   /** Receiver-measured speaking-signal latency (sender's `at` to
    * arrival), in ms — the indicator-lag evidence. */
   speakingLatenciesMs: number[];
@@ -295,6 +312,12 @@ export type DiagEngineEventKind =
   // a turn already voiced/queued. The detail is the skipped text.
   | "voiceover-dup";
 
+/** Which engine served a turn (Dec 6 V2 near-real-time latency
+ * split): "groq" is the fast REST path (Groq session), "live"
+ * the Gemini Live fallback path, "rescue" a lag/catch-up rescue
+ * through the Groq route, "ws" the Web Speech fallback. */
+export type DiagTurnPath = "groq" | "live" | "rescue" | "ws";
+
 function emptySummary(): DiagSummary {
   return {
     turnsHeard: 0,
@@ -316,6 +339,9 @@ function emptySummary(): DiagSummary {
     speakingEvents: 0,
     voiceOverDelaysMs: [],
     translationLatenciesMs: [],
+    groqLatenciesMs: [],
+    liveLatenciesMs: [],
+    fastPathLatenciesMs: [],
     speakingLatenciesMs: [],
     retries: 0,
     repairs: { repeat: 0, showOriginal: 0, askClarify: 0, clarifyReceived: 0 },
@@ -340,7 +366,7 @@ export class CallDiag {
   /** Heard-final turns still awaiting their translation (pairing),
    * per peer — a translated turn pairs with the oldest pending
    * heard turn from the SAME peer, never another peer's. */
-  private pendingHeard: { text: string; at: number; peer?: string }[] = [];
+  private pendingHeard: { text: string; at: number; peer?: string; path?: DiagTurnPath }[] = [];
   /** Last speaking state per source ("me" / peer id) — transitions only. */
   private lastSpeaking = new Map<string, boolean>();
   private finalized = false;
@@ -458,8 +484,10 @@ export class CallDiag {
   /** One Live callback turn. Only FINAL text is stored — interim
    * updates are cumulative repeats of the same turn, not new words.
    * Per-peer: a heard turn pairs with a translated turn from the
-   * SAME peer only. */
-  noteHeard(text: string, isFinal: boolean, peer?: string): void {
+   * SAME peer only. The path says which engine heard it, so the
+   * latency split (groq vs live) pairs correctly when both
+   * engines run. */
+  noteHeard(text: string, isFinal: boolean, peer?: string, path?: DiagTurnPath): void {
     if (!this.log || !isFinal) return;
     try {
       const clean = (text ?? "").trim();
@@ -478,7 +506,7 @@ export class CallDiag {
         this.addEvent("translation-lag", first?.text.slice(0, 120), peer);
       }
       this.log.summary.turnsHeard++;
-      this.pendingHeard.push({ text: clean, at: this.at(), peer });
+      this.pendingHeard.push({ text: clean, at: this.at(), peer, path });
       this.addLine("heard", clean, peer);
       this.persist();
     } catch {
@@ -486,7 +514,7 @@ export class CallDiag {
     }
   }
 
-  noteTranslated(text: string, isFinal: boolean, peer?: string): void {
+  noteTranslated(text: string, isFinal: boolean, peer?: string, path?: DiagTurnPath): void {
     if (!this.log || !isFinal) return;
     try {
       const clean = (text ?? "").trim();
@@ -513,6 +541,14 @@ export class CallDiag {
         const latencyMs = this.at() - this.pendingHeard[idx].at;
         if (latencyMs >= 0 && latencyMs < 600_000) {
           this.log.summary.translationLatenciesMs.push(Math.round(latencyMs));
+          // Dec 6 V2 near-real-time: the same latency on the
+          // path that heard the turn (the translate step's path
+          // is the same engine in practice — the Groq session
+          // translates its own turns, Live its own, the rescue
+          // translates a turn its engine heard).
+          const heardPath = this.pendingHeard[idx].path ?? path;
+          if (heardPath === "groq") this.log.summary.groqLatenciesMs.push(Math.round(latencyMs));
+          else if (heardPath === "live") this.log.summary.liveLatenciesMs.push(Math.round(latencyMs));
         }
         pairedHeard = this.pendingHeard[idx].text;
         this.pendingHeard.splice(idx, 1);
@@ -537,6 +573,22 @@ export class CallDiag {
         turnsTranslated: this.log.summary.turnsTranslated,
         turnsPlayed: this.log.summary.turnsPlayed,
       });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** End-to-end fast-path latency for one turn (Dec 6 V2
+   * near-real-time): the speaker's pause (audio flush) to the
+   * translated text landing, in ms — the delay the user actually
+   * feels, including the silence wait + Whisper time the
+   * heard-final -> translated-final split excludes. */
+  noteFastPathLatency(latencyMs: number): void {
+    if (!this.log) return;
+    try {
+      if (typeof latencyMs !== "number" || latencyMs < 0 || latencyMs >= 600_000) return;
+      this.log.summary.fastPathLatenciesMs.push(Math.round(latencyMs));
+      this.persist();
     } catch {
       /* ignore */
     }
