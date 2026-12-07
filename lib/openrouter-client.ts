@@ -59,6 +59,50 @@ export const OPENROUTER_MODEL = "google/gemini-3.5-flash";
 export const OPENROUTER_TRANSLATE_MAX_TOKENS = 1024;
 /** Transcribe budget (reasoning + answer share it). */
 export const OPENROUTER_TRANSCRIBE_MAX_TOKENS = 2048;
+/** A translate call to /api/openrouter-translate that hasn't
+ * answered in this long is abandoned (Dec 6 stall, room
+ * 5MSEFM): the browser-side translate fetch had NO timeout —
+ * the route bounds only the UPSTREAM OpenRouter call (4 s in
+ * lib/translate-chain.ts), so a hung route / hung Vercel
+ * function / stalled phone↔Vercel connection left the fetch
+ * pending forever, the turn chain behind it blocked, and the
+ * pill stuck on "Translating — please wait…" with no error,
+ * no failure and no retry. 10 s is the Vercel function cap
+ * (see the rescue's 8 s abort): a healthy route answers well
+ * within it (upstream bound 4 s + cold start), a hung one is
+ * abandoned at 10 s and counts toward the 3-failure budget
+ * exactly like a network error. */
+export const OPENROUTER_TRANSLATE_TIMEOUT_MS = 10_000;
+
+/**
+ * One fetch with a hard timeout: the request is aborted at the
+ * deadline AND the race resolves even when the fetch ignores the
+ * signal (a stubbed fetch in tests never settles) — so a hung
+ * leg can never stall the caller past the timeout. Returns null
+ * on timeout. Shared by the OpenRouter session (transcribe +
+ * translate) and the speaker-side Web Speech fan-out, which
+ * hit the same route.
+ */
+export async function fetchWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response | null> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([fetchFn(url, { ...init, signal: controller.signal }), timeout]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
 
 export type OpenRouterResult =
   | { ok: true; text: string; usage?: { promptTokens?: number; completionTokens?: number } }

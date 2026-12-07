@@ -24,7 +24,7 @@ import { createRoom, dismissEarphone, hook, joinRoom, readRepoFile, twoPageCall,
 async function injectTurn(
   page: import("@playwright/test").Page,
   peerId: string,
-  patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean },
+  patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean; forHeard?: string; translateFailed?: boolean },
 ): Promise<void> {
   await page.evaluate(
     ([pid, p]) => {
@@ -33,7 +33,7 @@ async function injectTurn(
           __BHASHACALL__?: {
             injectTurn: (
               id: string,
-              patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean },
+              patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean; forHeard?: string; translateFailed?: boolean },
             ) => void;
           };
         }
@@ -2307,6 +2307,162 @@ test("1ah. a hung OpenRouter transcribe is abandoned at the timeout and the turn
   expect(state.transcriptTurns.length).toBe(0);
   expect(translateCalls).toBe(0);
 });
+test("1ak. a hung OpenRouter translate is abandoned at the timeout, the turn is marked failed, and the NEXT turn pairs with its own translation (Dec 6 stall, room 5MSEFM)", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  // The host-side stall: transcribe answered, onHeardText fired,
+  // and the translate fetch then hung — no error, no failure, no
+  // retry, pill stuck on "Translating — please wait…" for 93 s.
+  // The translate leg had NO timeout (transcribe got one in Dec 6
+  // fix 5; the route bounds only the upstream call, not the
+  // browser→route leg). The proof the timeout fired is the chain
+  // advancing: turn 1's hung translate is abandoned at the
+  // timeout and the turn is marked failed — and when turn 2's
+  // translate answers, it lands on turn 2, NOT on the older
+  // dangling turn 1 (the guest feed showed turn 2's Hindi under
+  // turn 1's Telugu). The pill must leave the wait state once
+  // no turn is genuinely in flight.
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+
+  await host.evaluate(() => {
+    (window as unknown as { __BHASHACALL_TEST__?: unknown }).__BHASHACALL_TEST__ = {
+      openrouterMaxTurnMs: 3000,
+      openrouterMinTurnMs: 500,
+      openrouterSilenceMs: 500,
+      openrouterTranslateTimeoutMs: 800,
+    };
+  });
+
+  // Transcribe answers canned text — a different sentence per
+  // turn, then silence ("" is no speech: no further turns open,
+  // so the pill assertion below cannot race a turn 3).
+  let transcribeCalls = 0;
+  await host.route("**/api/openrouter-transcribe", (route) => {
+    if (route.request().method() === "GET") {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true }),
+      });
+    }
+    transcribeCalls += 1;
+    const text =
+      transcribeCalls === 1 ? "Sentence one in Telugu" : transcribeCalls === 2 ? "Sentence two in Telugu" : "";
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ text }),
+    });
+  });
+  // Translate hangs forever on the FIRST call only, then answers.
+  let translateCalls = 0;
+  await host.route("**/api/openrouter-translate", (route) => {
+    translateCalls += 1;
+    if (translateCalls === 1) return new Promise(() => {});
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ translated: "Translation two", via: "openrouter" }),
+    });
+  });
+
+  await dismissEarphone(host);
+  await host.getByTestId("voice-mode-text").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "text", 15_000);
+
+  const state = await waitForHook(
+    host,
+    (h) =>
+      h.transcriptTurns.length === 2 &&
+      h.transcriptTurns[0].translateFailed === true &&
+      h.transcriptTurns[0].translated === "" &&
+      h.transcriptTurns[1].translated === "Translation two" &&
+      h.transcriptTurns[1].final === true,
+    90_000,
+  );
+  expect(state.transcriptTurns[0].heard).toBe("Sentence one in Telugu");
+  expect(state.transcriptTurns[1].heard).toBe("Sentence two in Telugu");
+  expect(translateCalls).toBeGreaterThanOrEqual(2);
+  // No turn is genuinely in flight any more: turn 1 failed (it
+  // is not pending) and turn 2 closed — the pill must not sit
+  // on "Translating — please wait…" the way room 5MSEFM did.
+  await expect(host.getByTestId("live-pill")).not.toHaveText("Translating — please wait…");
+});
+
+test("1al. a duplicate heard-final opens no turn, and a failed turn never steals the next translation (Dec 6 stall, room 5MSEFM guest feed)", async ({
+  browser,
+}) => {
+  // The guest feed showed the same Telugu line twice, the second
+  // copy carrying the NEXT line's Hindi, and the latest turn with
+  // no Hindi at all. Two defects in one feed: the same speech
+  // heard twice (restart tail / peer ws-text echo / Live re-emit)
+  // opened a duplicate turn, and a turn whose translation failed
+  // stayed open so FIFO handed it the next translation.
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+  const pid = (await hook(host)).peers[0].id;
+  expect(pid).toBeTruthy();
+
+  // Translated only (as in 1d): the default mode is Call only,
+  // whose pill reads "Original voice" and never waits — the
+  // pending-turn pill only exists in a translation mode.
+  await host.getByTestId("voice-mode-translated").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.voiceMode === "translated", 15_000);
+
+  // The same line heard twice in a row is one turn, not two.
+  await injectTurn(host, pid, { heard: "Mari ade kada", heardFinal: true });
+  await injectTurn(host, pid, { heard: "Mari ade kada", heardFinal: true });
+  let state = await waitForHook(host, (h) => h.transcriptTurns.length === 1, 15_000);
+  expect(state.transcriptTurns[0].heard).toBe("Mari ade kada");
+
+  // The next line opens its own turn; the pill waits for it.
+  await injectTurn(host, pid, { heard: "Undaa? Naa bhaasha?", heardFinal: true });
+  state = await waitForHook(host, (h) => h.transcriptTurns.length === 2, 15_000);
+  await expect(host.getByTestId("live-pill")).toHaveText("Translating — please wait…");
+
+  // Turn 1's translation fails — marked failed, still open for
+  // the rescue, but no longer "in flight".
+  await injectTurn(host, pid, { translateFailed: true, forHeard: "Mari ade kada" });
+  state = await waitForHook(
+    host,
+    (h) => h.transcriptTurns[0].translateFailed === true,
+    15_000,
+  );
+  expect(state.transcriptTurns[0].final).toBe(false);
+
+  // Turn 2's translation arrives (paired by source): it must
+  // land on turn 2, never on the failed turn 1 — and once it
+  // does, nothing is pending and the pill leaves the wait state.
+  await injectTurn(host, pid, {
+    translated: "Is there? My language?",
+    translatedFinal: true,
+    forHeard: "Undaa? Naa bhaasha?",
+  });
+  state = await waitForHook(
+    host,
+    (h) => h.transcriptTurns[1].translated === "Is there? My language?",
+    15_000,
+  );
+  expect(state.transcriptTurns[0].translated).toBe("");
+  expect(state.transcriptTurns[1].heard).toBe("Undaa? Naa bhaasha?");
+  expect(state.transcriptTurns[1].final).toBe(true);
+  await expect(host.getByTestId("live-pill")).not.toHaveText("Translating — please wait…");
+});
+
 test("1ai. the 'mic sounds very quiet' suggestion fires only in the AEC gray zone, never for a listener (Dec 6 UAT)", async ({
   browser,
 }) => {

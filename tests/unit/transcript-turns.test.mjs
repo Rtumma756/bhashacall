@@ -125,14 +125,18 @@ assert.equal(turns[0].heard, "");
 // was asserted with no time gap — but a repeat within the 10 s
 // window is now dropped by design, see scenario 14: the
 // mode-flip restart re-delivers the same sentence, and the two
-// cannot be told apart inside the window.)
+// cannot be told apart inside the window. The repeat here is
+// 15 s after the first, at BOTH the heard and the translated
+// stage — a real repeat is late at both, a re-hearing is
+// immediate at both.)
 {
   const delivered = new Map();
   turns = [];
   r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Yes", heardFinal: true }, makeId, delivered, 1_000_000);
   turns = r.turns;
-  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Yes", heardFinal: true }, makeId, delivered, 1_000_000);
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Yes", heardFinal: true }, makeId, delivered, 1_015_000);
   turns = r.turns;
+  assert.equal(r.dropped, undefined, "repeat after the window opens its own turn");
   r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Yes.", translatedFinal: true }, makeId, delivered, 1_000_000);
   turns = r.turns;
   r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Yes.", translatedFinal: true }, makeId, delivered, 1_015_000);
@@ -248,13 +252,15 @@ assert.equal(turns[0].heard, "");
   assert.equal(turns.length, 1);
   r = deliver(peer, "namaste", "Hello", 1_005_000);
   assert.equal(r.dropped, true, "duplicate within the window is dropped");
-  assert.equal(turns.length, 2, "the heard patch still opened the re-heard turn");
-  assert.equal(turns[1].final, true, "the duplicate turn is closed, not left dangling");
-  assert.equal(turns[1].translated, "", "the duplicate turn carries no translation");
+  // Dec 6 stall fix: the re-hearing is dropped at the HEARD
+  // stage now, so no duplicate turn ever opens (before, the
+  // heard patch opened it and only the translated final was
+  // dropped). No phantom empty turn is left behind either.
+  assert.equal(turns.length, 1, "the re-heard turn never opens");
   r = deliver(peer, "phir milenge", "See you again", 1_008_000);
   assert.equal(r.dropped, undefined, "the next turn is not dropped");
-  assert.equal(turns[2].heard, "phir milenge", "the next translation pairs with its own heard text");
-  assert.equal(turns[2].translated, "See you again");
+  assert.equal(turns[1].heard, "phir milenge", "the next translation pairs with its own heard text");
+  assert.equal(turns[1].translated, "See you again");
   // Same text, different peer, within the window — kept.
   r = deliver(other, "namaste", "Hello", 1_009_000);
   assert.equal(r.dropped, undefined, "same text from another peer is kept");
@@ -263,8 +269,101 @@ assert.equal(turns[0].heard, "");
   assert.equal(r.dropped, undefined, "normalised first final kept");
   r = deliver(peer, "namaste", "HELLO WORLD", 2_005_000);
   assert.equal(r.dropped, true, "normalised duplicate is dropped");
+  assert.equal(turns.length, 4, "no phantom turn left by the dropped duplicate");
 }
 
-console.log("transcript-turns: 14 scenarios pass");
+// 15. Dec 6 stall fix (room 5MSEFM): a turn whose translation
+//     FAILED stays open — but the next turn's translation must
+//     NOT land on it. Pairing by source (forHeard): turn 2's
+//     translation lands on turn 2 even though turn 1 is the
+//     oldest open turn with heard text.
+{
+  const delivered = new Map();
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Sentence one", heardFinal: true }, makeId, delivered, 1_000_000);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translateFailed: true, forHeard: "Sentence one" }, makeId, delivered, 1_001_000);
+  turns = r.turns;
+  assert.equal(r.dropped, undefined, "marking a turn failed is not a drop");
+  assert.equal(turns[0].translateFailed, true, "turn 1 is marked failed");
+  assert.equal(turns[0].final, false, "a failed turn stays open for the rescue");
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Sentence two", heardFinal: true }, makeId, delivered, 1_002_000);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(
+    turns, peer, "te",
+    { translated: "Translation two", translatedFinal: true, forHeard: "Sentence two" },
+    makeId, delivered, 1_003_000,
+  );
+  turns = r.turns;
+  assert.equal(turns[0].translated, "", "the failed turn does not steal the next translation");
+  assert.equal(turns[1].translated, "Translation two", "turn 2's translation pairs with turn 2");
+  assert.equal(turns[1].heard, "Sentence two");
+  assert.equal(turns[1].final, true);
+}
+
+// 16. A rescue-style write for a failed turn lands on THAT turn
+//     (by source) and clears the failed flag — the turn can
+//     still be rescued after its engine translate failed.
+{
+  const delivered = new Map();
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Rescue me", heardFinal: true }, makeId, delivered, 1_000_000);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translateFailed: true, forHeard: "Rescue me" }, makeId, delivered, 1_001_000);
+  turns = r.turns;
+  assert.equal(turns[0].translateFailed, true);
+  r = applyTranscriptTurnPatch(
+    turns, peer, "te",
+    { translated: "Rescued", translatedFinal: true, forHeard: "Rescue me" },
+    makeId, delivered, 1_002_000,
+  );
+  turns = r.turns;
+  assert.equal(r.dropped, undefined);
+  assert.equal(turns[0].translated, "Rescued");
+  assert.equal(turns[0].final, true);
+  assert.equal(turns[0].translateFailed, false, "the failed flag clears when a translation lands");
+}
+
+// 17. Dec 6 stall fix (room 5MSEFM): the same speech heard twice
+//     within the window — restart tail, peer ws-text echo, Live
+//     re-emit — opens NO duplicate turn. A different sentence,
+//     and the same sentence after the window, still open turns.
+{
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Mari ade kada", heardFinal: true }, makeId, undefined, 1_000_000);
+  turns = r.turns;
+  assert.equal(turns.length, 1);
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Mari ade kada", heardFinal: true }, makeId, undefined, 1_005_000);
+  turns = r.turns;
+  assert.equal(r.dropped, true, "re-heard within the window is dropped");
+  assert.equal(turns.length, 1, "no duplicate turn opens");
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Undaa? Naa bhaasha?", heardFinal: true }, makeId, undefined, 1_006_000);
+  turns = r.turns;
+  assert.equal(r.dropped, undefined, "a different sentence still opens a turn");
+  assert.equal(turns.length, 2);
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Mari ade kada", heardFinal: true }, makeId, undefined, 1_020_000);
+  turns = r.turns;
+  assert.equal(r.dropped, undefined, "the same sentence after the window is a genuine repeat");
+  assert.equal(turns.length, 3);
+}
+
+// 18. FIFO without a source (Live / peer ws-text carry none)
+//     skips a failed turn — the next translation goes to the
+//     next open turn, not the dangling failed one.
+{
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Sentence one", heardFinal: true }, makeId);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translateFailed: true, forHeard: "Sentence one" }, makeId);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { heard: "Sentence two", heardFinal: true }, makeId);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "te", { translated: "Translation two", translatedFinal: true }, makeId);
+  turns = r.turns;
+  assert.equal(turns[0].translated, "", "FIFO skips the failed turn");
+  assert.equal(turns[1].translated, "Translation two");
+}
+
+console.log("transcript-turns: 18 scenarios pass");
 
 rmSync(outDir, { recursive: true, force: true });

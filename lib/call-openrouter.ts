@@ -41,6 +41,7 @@
 import { LANG_BCP47, hasSpeechText, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
+import { fetchWithTimeout, OPENROUTER_TRANSLATE_TIMEOUT_MS } from "./openrouter-client";
 
 export type OpenRouterState = "connecting" | "listening" | "failed" | "ended";
 
@@ -56,8 +57,19 @@ export type OpenRouterFailedStep = "transcribe" | "translate";
 
 export interface OpenRouterSessionCallbacks {
   onHeardText(text: string, isFinal: boolean): void;
-  onTranslatedText(text: string, isFinal: boolean): void;
+  /** sourceHeard (Dec 6 stall fix): the heard text this
+   * translation was made from — the page pairs by source, not
+   * by queue position, so a translation can never land on an
+   * older dangling turn (see lib/transcript-turns.ts). */
+  onTranslatedText(text: string, isFinal: boolean, sourceHeard?: string): void;
   onFailure(kind: OpenRouterFailureKind, step?: OpenRouterFailedStep): void;
+  /** One turn's translation failed (HTTP error, network error
+   * or timeout — Dec 6 stall fix): the page marks that turn
+   * failed in the feed, so it stops counting as "translation
+   * in flight" (the pill) and stops stealing the NEXT turn's
+   * translation via FIFO. The turn stays open for the lag
+   * rescue, which can still close it. */
+  onTurnTranslateFailed?(heard: string): void;
   onStateChange(state: OpenRouterState): void;
   onInterrupted?(): void;
   onTurnPlayed?(text: string): void;
@@ -120,6 +132,7 @@ function openRouterTestOverrides(): {
   silenceMs?: number;
   minTurnMs?: number;
   transcribeTimeoutMs?: number;
+  translateTimeoutMs?: number;
 } {
   if (typeof window === "undefined") return {};
   const hook = (
@@ -129,6 +142,7 @@ function openRouterTestOverrides(): {
         openrouterSilenceMs?: number;
         openrouterMinTurnMs?: number;
         openrouterTranscribeTimeoutMs?: number;
+        openrouterTranslateTimeoutMs?: number;
       };
     }
   ).__BHASHACALL_TEST__;
@@ -138,6 +152,7 @@ function openRouterTestOverrides(): {
     silenceMs: hook.openrouterSilenceMs,
     minTurnMs: hook.openrouterMinTurnMs,
     transcribeTimeoutMs: hook.openrouterTranscribeTimeoutMs,
+    translateTimeoutMs: hook.openrouterTranslateTimeoutMs,
   };
 }
 
@@ -426,11 +441,21 @@ export class CallOpenRouterSession {
     if (this.ended || this.failed) return;
     this.callbacks.onHeardText(heard, true);
     const translated = await this.translate(heard);
-    if (translated === null) return;
+    if (translated === null) {
+      // Dec 6 stall fix: the turn's translation failed — mark
+      // it failed in the feed (it stays open for the rescue)
+      // instead of leaving it dangling to steal the next
+      // turn's translation and hold the pill on "Translating".
+      this.callbacks.onTurnTranslateFailed?.(heard);
+      return;
+    }
     if (!translated.trim()) return;
     if (this.ended || this.failed) return;
     this.processedTurns++;
-    this.callbacks.onTranslatedText(translated, true);
+    // Dec 6 stall fix: carry the source heard text so the page
+    // pairs this translation to ITS turn, never to an older
+    // dangling turn via FIFO.
+    this.callbacks.onTranslatedText(translated, true, heard);
     this.recentContext.push(`${heard.trim().slice(0, 120)} => ${translated.trim().slice(0, 120)}`);
     while (this.recentContext.length > 2) this.recentContext.shift();
     if (this.speakTranslation) {
@@ -522,16 +547,38 @@ export class CallOpenRouterSession {
   }
 
   private async translate(text: string): Promise<string | null> {
+    // Dec 6 stall fix: this fetch used to have NO timeout — a
+    // hung /api/openrouter-translate (route, function or network
+    // stall) left the await pending forever, the turn chain
+    // behind it blocked, and the pill stuck on "Translating —
+    // please wait…" with no error and no retry (room 5MSEFM).
+    // The route bounds only the upstream call (4 s); the
+    // browser→route leg gets its own bound here (10 s, see
+    // OPENROUTER_TRANSLATE_TIMEOUT_MS). A timeout counts toward
+    // the 3-failure budget exactly like a network error, so
+    // after 3 consecutive failures the session fails and the
+    // Dec 6 fix-1 retry (30/60/60, max 3) re-arms the chain —
+    // a hang retries instead of parking forever.
+    const overrides = openRouterTestOverrides();
+    const timeoutMs = overrides.translateTimeoutMs ?? OPENROUTER_TRANSLATE_TIMEOUT_MS;
     try {
-      const res = await this.fetchFn("/api/openrouter-translate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        // "auto" (Dec 3): the transcript may be in any language
-        // (or mixed) — the route detects it instead of trusting
-        // the peer's declared language. Context is the last two
-        // turns, so a fragment resolves against the conversation.
-        body: JSON.stringify({ text, from: "auto", to: this.targetLang, context: this.recentContext }),
-      });
+      const res = await fetchWithTimeout(
+        this.fetchFn,
+        "/api/openrouter-translate",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          // "auto" (Dec 3): the transcript may be in any language
+          // (or mixed) — the route detects it instead of trusting
+          // the peer's declared language. Context is the last two
+          // turns, so a fragment resolves against the conversation.
+          body: JSON.stringify({ text, from: "auto", to: this.targetLang, context: this.recentContext }),
+        },
+        timeoutMs,
+      );
+      if (res === null) {
+        return this.handleTurnTimeout("translate");
+      }
       if (!res.ok) {
         return this.handleTurnHttpError(res.status, "translate");
       }
@@ -547,6 +594,19 @@ export class CallOpenRouterSession {
     } catch {
       return this.handleTurnError("translate");
     }
+  }
+
+  /** A translate call that never answered (Dec 6 stall fix):
+   * named in the diag (not a bare "network error"), counted
+   * once toward the 3-failure budget, session fails after 3
+   * in a row — the fix-1 retry then re-arms the chain. */
+  private handleTurnTimeout(step: string): null {
+    this.consecutiveTurnFailures++;
+    this.callbacks.onDiagEvent?.("quiet-note", `openrouter ${step} timeout`);
+    if (this.consecutiveTurnFailures >= OPENROUTER_MAX_CONSECUTIVE_TURN_FAILURES) {
+      this.fail("unavailable", `openrouter ${step} timed out ${this.consecutiveTurnFailures}x`, "translate");
+    }
+    return null;
   }
 
   /** A turn-level HTTP failure on the translate chain: no-key /
@@ -618,34 +678,6 @@ export class CallOpenRouterSession {
     this.setState("failed");
     this.callbacks.onDiagEvent?.("openrouter-failed", detail);
     this.callbacks.onFailure(kind, step);
-  }
-}
-
-/**
- * One fetch with a hard timeout: the request is aborted at the
- * deadline AND the race resolves even when the fetch ignores the
- * signal (a stubbed fetch in tests never settles) — so a hung
- * transcribe leg can never stall the turn past the timeout.
- * Returns null on timeout.
- */
-async function fetchWithTimeout(
-  fetchFn: typeof fetch,
-  url: string,
-  init: RequestInit,
-  timeoutMs: number,
-): Promise<Response | null> {
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout>;
-  const timeout = new Promise<null>((resolve) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      resolve(null);
-    }, timeoutMs);
-  });
-  try {
-    return await Promise.race([fetchFn(url, { ...init, signal: controller.signal }), timeout]);
-  } finally {
-    clearTimeout(timer!);
   }
 }
 

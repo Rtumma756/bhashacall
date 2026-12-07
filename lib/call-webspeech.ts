@@ -42,6 +42,7 @@
 import { LANG_BCP47, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { pickVoiceForLang } from "./voice-warmup";
+import { fetchWithTimeout, OPENROUTER_TRANSLATE_TIMEOUT_MS } from "./openrouter-client";
 
 export type WebSpeechState = "connecting" | "listening" | "failed" | "ended";
 /** "service-unavailable" (Dec 5): the recognition SERVICE
@@ -404,15 +405,26 @@ export class CallWebSpeechSession {
     // key, 429 throttled, 502 upstream) returns null — never
     // fail the turn while the caller can still deliver the
     // original text, flagged.
+    // Dec 6 stall fix: this fetch had NO timeout — a hung route
+    // stalled this turn's fan-out forever. Same 10 s bound as
+    // the OpenRouter session's translate leg; a timeout is a
+    // failure like any other (the caller delivers the original,
+    // flagged).
     try {
-      const res = await this.fetchFn("/api/openrouter-translate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        // "auto" (Dec 3): the speaker may slip into another
-        // language mid-sentence — the route detects what was
-        // actually said instead of trusting the declared language.
-        body: JSON.stringify({ text, from: "auto", to: target }),
-      });
+      const res = await fetchWithTimeout(
+        this.fetchFn,
+        "/api/openrouter-translate",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          // "auto" (Dec 3): the speaker may slip into another
+          // language mid-sentence — the route detects what was
+          // actually said instead of trusting the declared language.
+          body: JSON.stringify({ text, from: "auto", to: target }),
+        },
+        OPENROUTER_TRANSLATE_TIMEOUT_MS,
+      );
+      if (res === null) return null;
       if (res.ok) {
         const data = (await res.json()) as { translated?: unknown; via?: string };
         const translated = typeof data?.translated === "string" ? data.translated.trim() : "";

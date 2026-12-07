@@ -3999,7 +3999,16 @@ export default function Home() {
             rescueClaimedRef.current.delete(turn.id);
             continue;
           }
-          const dropped = updateTranscriptTurn(peerId, from, { translated, translatedFinal: true });
+          const dropped = updateTranscriptTurn(peerId, from, {
+            translated,
+            translatedFinal: true,
+            // Dec 6 stall fix: the rescue knows exactly which
+            // turn it translated — pair by source, so the result
+            // can never land on an older dangling turn via FIFO
+            // (the Dec 5 by-ID recheck above only verified the
+            // target was still open, not that FIFO would pick it).
+            forHeard: turn.heard,
+          });
           if (!dropped) {
             diagRef.current?.noteTranslated(translated, true, shortPeerId(peerId));
             diagRef.current?.noteEngineEvent(
@@ -4763,7 +4772,7 @@ export default function Home() {
             }
             updateTranscriptTurn(peerId, from, { heard: text, heardFinal: isFinal === true });
           },
-          onTranslatedText: (text, isFinal) => {
+          onTranslatedText: (text, isFinal, sourceHeard) => {
             if (text.trim() && isFinal === true) setSpokeAny(true);
             if (text.trim()) {
               lastSpokeAtRef.current = Date.now();
@@ -4772,7 +4781,21 @@ export default function Home() {
             }
             if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
             diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
-            updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
+            // Dec 6 stall fix: pair by source heard text, so a
+            // translation can never land on an older dangling
+            // turn via FIFO (room 5MSEFM mis-pairing).
+            updateTranscriptTurn(peerId, from, {
+              translated: text,
+              translatedFinal: isFinal === true,
+              forHeard: sourceHeard,
+            });
+          },
+          onTurnTranslateFailed: (heard) => {
+            // Dec 6 stall fix: this turn's translation failed —
+            // mark it failed (pill stops counting it, FIFO stops
+            // handing it the next translation). It stays open
+            // for the lag rescue.
+            updateTranscriptTurn(peerId, from, { translateFailed: true, forHeard: heard });
           },
           onFailure: (kind, step) => {
             rec.openrouter = null;
@@ -10115,7 +10138,16 @@ export default function Home() {
   const translationPending =
     voiceMode !== "call" &&
     transcriptTurns.some(
-      (t) => t.heardFinal && !t.final && !(t.translated ?? "").trim() && (t.heard ?? "").trim(),
+      (t) =>
+        t.heardFinal &&
+        !t.final &&
+        // Dec 6 stall fix: a turn whose translation FAILED is
+        // not in flight — counting it held the pill on
+        // "Translating — please wait…" forever after a failure
+        // (room 5MSEFM: 93 s, no error, no progress).
+        !t.translateFailed &&
+        !(t.translated ?? "").trim() &&
+        (t.heard ?? "").trim(),
     );
 
   // Dec 5: which engine is actually translating right now, for

@@ -43,16 +43,19 @@ const {
   openRouterTranslateText,
   openRouterTranscribeAudio,
   openRouterAudioFormat,
+  fetchWithTimeout,
   OPENROUTER_MODEL,
   OPENROUTER_CHAT_URL,
   OPENROUTER_TRANSLATE_MAX_TOKENS,
   OPENROUTER_TRANSCRIBE_MAX_TOKENS,
+  OPENROUTER_TRANSLATE_TIMEOUT_MS,
 } = mod;
 
 assert.equal(OPENROUTER_MODEL, "google/gemini-3.5-flash");
 assert.equal(OPENROUTER_CHAT_URL, "https://openrouter.ai/api/v1/chat/completions");
 assert.equal(OPENROUTER_TRANSLATE_MAX_TOKENS, 1024);
 assert.equal(OPENROUTER_TRANSCRIBE_MAX_TOKENS, 2048);
+assert.equal(OPENROUTER_TRANSLATE_TIMEOUT_MS, 10_000);
 
 const SYSTEM = "You translate. Output ONLY the translation.";
 const TEXT = "Good morning, how are you?";
@@ -276,3 +279,33 @@ assert.equal(openRouterAudioFormat(""), "webm");
 }
 
 console.log("openrouter-client: all 12 stubbed-model checks green (translate + transcribe, key header, input_audio webm/m4a, empty-as-failure for translate, empty-as-success for transcribe, mixed-language prompt, context in prompt).");
+
+// 13. fetchWithTimeout (Dec 6 stall fix): a fetch that never
+//     settles resolves null at the deadline — the hung-translate
+//     proof at the unit level (the session's translate leg uses
+//     this; a null is a timeout, counted toward the 3-failure
+//     budget). A fetch that answers in time still returns its
+//     response, and the abort signal is delivered.
+{
+  const never = () => new Promise(() => {});
+  const t0 = Date.now();
+  const r = await fetchWithTimeout(never, "https://example.invalid/x", {}, 100);
+  assert.equal(r, null, "a never-settling fetch resolves null on timeout");
+  assert.ok(Date.now() - t0 < 5000, "the timeout fires promptly, it does not wait forever");
+  assert.ok(Date.now() - t0 >= 90, "the timeout waits the full deadline");
+
+  const fast = async () => ({ status: 200, ok: true });
+  const r2 = await fetchWithTimeout(fast, "https://example.invalid/x", {}, 1000);
+  assert.equal(r2?.status, 200, "a fast fetch still returns its response");
+
+  let sawSignal = null;
+  const hanging = (_url, init) => {
+    sawSignal = init?.signal ?? null;
+    return new Promise(() => {});
+  };
+  await fetchWithTimeout(hanging, "https://example.invalid/x", {}, 50);
+  assert.ok(sawSignal instanceof AbortSignal, "the fetch receives an abort signal");
+  assert.equal(sawSignal.aborted, true, "the signal is aborted at the deadline");
+}
+
+console.log("openrouter-client: fetchWithTimeout check green (never-settling fetch -> null at deadline, fast fetch passes through, abort signal delivered).");

@@ -24,6 +24,17 @@
  *   latest open turn (or opens one) so nothing is dropped.
  * - Only translated-final closes a turn.
  *
+ * Dec 6 stall fix (room 5MSEFM): FIFO alone is NOT enough — a turn
+ * whose translation FAILED stays open, so FIFO hands the NEXT
+ * turn's translation to the failed turn and every pairing after
+ * a failure shifts by one. And the same speech heard twice opens
+ * a duplicate turn that FIFO then treats as the next translation's
+ * home. So: a translated patch that names its source (forHeard)
+ * pairs to the open turn whose heard text matches; a failed turn
+ * is marked translateFailed (pill ignores it, FIFO skips it, the
+ * rescue can still close it); and a heard patch equalling the
+ * peer's latest heard-final within 10 s is a re-hearing, dropped.
+ *
  * Pure function (no React, no DOM) so the discipline is unit-tested
  * in node; app/page.tsx `updateTranscriptTurn` delegates to it.
  */
@@ -46,6 +57,13 @@ export interface TranscriptTurn {
    * — a long sentence must not be rescued while it is still
    * being spoken. */
   heardFinalAt?: number;
+  /** Dec 6 stall fix: this turn's translation FAILED (HTTP
+   * error, network error or timeout) — it is NOT in flight, so
+   * the pill must not count it as pending and FIFO must not
+   * hand it the next turn's translation. It stays OPEN (not
+   * final) so the lag rescue can still close it. Cleared when
+   * a translation finally lands on it. */
+  translateFailed?: boolean;
   at: number;
 }
 
@@ -54,6 +72,15 @@ export interface TranscriptTurnPatch {
   heardFinal?: boolean;
   translated?: string;
   translatedFinal?: boolean;
+  /** Dec 6 stall fix: the heard text the translated text was
+   * made FROM — the translated patch pairs to the open turn
+   * whose heard text matches, not to the oldest open turn.
+   * When absent (Live / peer ws-text carry no source), the
+   * FIFO rule below still applies. */
+  forHeard?: string;
+  /** Dec 6 stall fix: mark the matched turn's translation as
+   * failed (see TranscriptTurn.translateFailed). */
+  translateFailed?: boolean;
 }
 
 /** Normalise text for duplicate comparison: case, spacing and
@@ -137,6 +164,38 @@ export function applyTranscriptTurnPatch(
   const now = nowMs ?? Date.now();
   let patched: TranscriptTurn | null = null;
   if (patch.heard !== undefined) {
+    // Dec 6 stall fix (room 5MSEFM): the SAME speech heard
+    // twice — the mode-flip restart re-hears the tail, the
+    // peer's speaker-side Web Speech re-delivers the original
+    // when its MT fails, a Live session can re-emit a final —
+    // opens a DUPLICATE turn with identical heard text, and
+    // the next translation then FIFO-lands on the duplicate
+    // instead of its own turn (the guest feed showed the same
+    // Telugu line twice, the second carrying the NEXT line's
+    // Hindi). The Dec 6 dedup fix only dropped duplicate
+    // TRANSLATED finals; the heard side had no equivalent. A
+    // heard patch whose text equals the peer's latest
+    // heard-final within the same 10 s window is a re-hearing,
+    // not a new turn — drop it. A genuine repeat after the
+    // window still goes through, exactly like the translated
+    // dedup. Interim chunks are covered too: an interim that
+    // exactly equals the recent final is a re-hear, not a new
+    // sentence starting (a new sentence's later chunks differ
+    // and still form their turn).
+    if (patch.heard.trim() !== "") {
+      const normHeard = normText(patch.heard);
+      for (let i = next.length - 1; i >= 0; i--) {
+        const t = next[i];
+        if (t.peerId !== peerId || !t.heardFinal) continue;
+        if (
+          normText(t.heard) === normHeard &&
+          now - (t.heardFinalAt ?? t.at) < DUPLICATE_FINAL_WINDOW_MS
+        ) {
+          return { turns: next, patched: t, dropped: true };
+        }
+        break; // only the latest heard-final turn counts
+      }
+    }
     // Latest open turn still waiting for its heard-final; a
     // heard-final on an already-final heard side opens a new turn.
     const open = openIndices();
@@ -156,18 +215,58 @@ export function applyTranscriptTurnPatch(
     patched = target;
   }
   if (patch.translated !== undefined) {
-    // FIFO: the oldest open turn with heard text and no
-    // translation yet is the one being translated now.
+    // Dec 6 stall fix: pair by SOURCE, not by queue position.
+    // FIFO (oldest open turn with heard text) is only correct
+    // when every heard turn gets exactly one translation in
+    // order. A turn whose translation FAILED stays open (for
+    // the rescue), so FIFO handed the NEXT turn's translation
+    // to the failed turn — every pairing after a failure
+    // shifted by one (room 5MSEFM: the second Hindi line
+    // matched the NEXT Telugu line, and the latest turn showed
+    // no Hindi at all). When the patch names its source
+    // (forHeard), the oldest open turn whose heard text matches
+    // is the target; only when no turn matches (or no source
+    // is given — Live / peer ws-text carry none) does FIFO
+    // apply, and it skips turns already marked failed.
     const open = openIndices();
     let idx = -1;
-    for (const i of open) {
-      if (next[i].heard.trim()) {
-        idx = i;
-        break;
+    const want = patch.forHeard !== undefined ? normText(patch.forHeard) : "";
+    if (want) {
+      for (const i of open) {
+        if (next[i].heard.trim() && normText(next[i].heard) === want) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx < 0) {
+      for (const i of open) {
+        if (next[i].heard.trim() && !next[i].translateFailed) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx < 0) {
+      for (const i of open) {
+        if (next[i].heard.trim()) {
+          idx = i;
+          break;
+        }
       }
     }
     if (idx < 0 && open.length > 0) idx = open[open.length - 1];
-    const target = idx < 0 ? newTurn() : next[idx];
+    // Dec 6 stall fix: a fresh target created below for a patch
+    // that is then dropped as a duplicate must not stay behind
+    // as a phantom empty turn — with the heard-dedup the
+    // re-heard turn never opens, so a duplicate translated
+    // final can arrive with NO open turn at all.
+    const createdNew = idx < 0;
+    const target = createdNew ? newTurn() : next[idx];
+    const dropDuplicate = (): { turns: TranscriptTurn[]; patched: TranscriptTurn; dropped: boolean } => {
+      if (createdNew) next.pop();
+      return { turns: next, patched: target, dropped: true };
+    };
     // No repeats (Dec 4): a translated-FINAL whose text was
     // already delivered for DIFFERENT heard text is a late
     // re-delivery of an already-closed turn — the rescue
@@ -194,7 +293,8 @@ export function applyTranscriptTurnPatch(
         // open turn would steal the NEXT translation via FIFO and
         // mis-pair it onto the tail fragment. Otherwise the
         // target is some other pending turn — leave it open for
-        // its own translation.
+        // its own translation. A freshly created target has no
+        // heard text, so it is simply removed (dropDuplicate).
         const targetHeard = normText(target.heard);
         if (
           targetHeard &&
@@ -204,13 +304,17 @@ export function applyTranscriptTurnPatch(
         ) {
           target.final = true;
         }
-        return { turns: next, patched: target, dropped: true };
+        return dropDuplicate();
       }
       if (prior && prior.heard !== normText(target.heard) && now - prior.at < DELIVERED_FINAL_TTL_MS) {
-        return { turns: next, patched: target, dropped: true };
+        return dropDuplicate();
       }
     }
     target.translated = patch.translated;
+    // A translation finally landed on this turn — it is no
+    // longer a failed turn (the rescue retry, or the engine's
+    // own late final, closed the gap).
+    if (target.translateFailed) target.translateFailed = false;
     if (patch.translatedFinal === true) {
       target.final = true;
       if (delivered && patch.translated.trim()) {
@@ -222,6 +326,46 @@ export function applyTranscriptTurnPatch(
         delivered.set(normText(patch.translated), { heard: normText(target.heard), peerId, at: now });
       }
     }
+    patched = target;
+  }
+  if (patch.translateFailed === true && patch.translated === undefined) {
+    // Dec 6 stall fix: one turn's translation failed — mark
+    // it so the pill stops counting it as in flight and FIFO
+    // stops handing it the next turn's translation. The turn
+    // stays OPEN (final untouched) so the lag rescue can still
+    // translate it; the rescue's write clears the flag.
+    const open = openIndices();
+    let idx = -1;
+    const want = patch.forHeard !== undefined ? normText(patch.forHeard) : "";
+    if (want) {
+      for (const i of open) {
+        if (next[i].heard.trim() && normText(next[i].heard) === want) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx < 0) {
+      for (const i of open) {
+        if (next[i].heard.trim()) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx < 0) {
+      const last = next[next.length - 1];
+      if (!last) {
+        return {
+          turns: next,
+          patched: { id: "none", peerId, fromLang, heard: "", translated: "", final: false, at: Date.now() },
+          dropped: true,
+        };
+      }
+      return { turns: next, patched: last, dropped: true };
+    }
+    const target = next[idx];
+    target.translateFailed = true;
     patched = target;
   }
   if (!patched) {
