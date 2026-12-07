@@ -47,6 +47,14 @@ export interface DiagOverlayData {
   lastTranslatedMs: number | null;
   lastLatencyMs: number | null;
   p50LatencyMs: number | null;
+  /** Dec 6 V2 near-real-time (QA fix): per-path p50s — the fast
+   * Groq text leg vs the Live fallback vs the end-to-end fast
+   * path (pause -> translated-final). The overlay previously
+   * showed only the blended p50, so a phone test could not tell
+   * whether the fast path was actually fast. */
+  groqP50LatencyMs: number | null;
+  liveP50LatencyMs: number | null;
+  fastPathP50LatencyMs: number | null;
   resumptions: number;
   reconnects: number;
   retries: number;
@@ -184,6 +192,10 @@ export default function DiagOverlay({ read }: { read: () => DiagOverlayData }) {
       <Row
         k="last"
         v={`heard ${diagClock(d.lastHeardMs)} · translated ${diagClock(d.lastTranslatedMs)} · lat ${fmtMs(d.lastLatencyMs)} (p50 ${fmtMs(d.p50LatencyMs)})`}
+      />
+      <Row
+        k="lat-path"
+        v={`groq p50 ${fmtMs(d.groqP50LatencyMs)} · live p50 ${fmtMs(d.liveP50LatencyMs)} · fast p50 ${fmtMs(d.fastPathP50LatencyMs)}`}
       />
       <Row
         k="sess"

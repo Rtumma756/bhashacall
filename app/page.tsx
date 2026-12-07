@@ -10575,6 +10575,14 @@ export default function Home() {
     }
     const latArr = s?.translationLatenciesMs ?? [];
     const latSorted = [...latArr].sort((a, b) => a - b);
+    // Dec 6 V2 near-real-time (QA fix): per-path p50s for the
+    // overlay — the blended p50 above cannot tell the phone test
+    // whether the fast Groq leg is actually fast.
+    const p50Of = (arr: number[] | undefined): number | null => {
+      if (!arr || arr.length === 0) return null;
+      const sorted = [...arr].sort((a, b) => a - b);
+      return sorted[Math.floor(sorted.length / 2)];
+    };
     const startedTotal = Object.values(s?.peerStats ?? {}).reduce((n, p) => n + p.started, 0);
     const failed = liveFailedRef.current;
     const minted = liveTokenCacheRef.current;
@@ -10644,6 +10652,9 @@ export default function Home() {
       lastTranslatedMs,
       lastLatencyMs: latArr.length ? latArr[latArr.length - 1] : null,
       p50LatencyMs: latSorted.length ? latSorted[Math.floor(latSorted.length / 2)] : null,
+      groqP50LatencyMs: p50Of(s?.groqLatenciesMs),
+      liveP50LatencyMs: p50Of(s?.liveLatenciesMs),
+      fastPathP50LatencyMs: p50Of(s?.fastPathLatenciesMs),
       resumptions: s?.resumptions ?? 0,
       reconnects: s?.reconnects ?? 0,
       retries: s?.retries ?? 0,
