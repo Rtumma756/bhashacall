@@ -23,6 +23,18 @@ bench page (184 calls); Arms A/B re-pointed (`gemini-3.5-flash`,
 `openai/gpt-oss-120b`). All three await the browser bench re-run for live proof.
 Gate 4 (Deepgram key) still needs the user's decision.
 
+**Update Dec 8, ~04:45 EST — 184-call bench scored + te/gu audio finding
+(V4-TRIAL-REPORT §15). THE te/gu "failure" was never a model result: the 10
+FLEURS clips were white-noise-like garbage (32-bit float WAVs destroyed by a
+silent int16 fallback in the download script). All te/gu results to date are
+VOID; te/gu STT is UNTESTED on every leg. Fixed audio re-fetched, verified as
+real speech, deployed (commit `b563846`). Translation verdict: Arm B
+(gpt-oss-120b) is the recommended PRIMARY (meaning 1.77, median 600 ms);
+Arm D is fallback (meaning 1.85, 26/26, but 2,513 ms + credit burn); Arm A
+is DISQUALIFIED as primary (20 s median, 3× 429 quota exhaustion in 26 calls).
+Verdict: NOT YET SHIP-level — build does not start until the te/gu re-test
+lands.**
+
 ## The V4 engine (chosen on the evidence so far)
 
 A whole-turn pipeline, NOT a single native-audio model:
@@ -54,6 +66,14 @@ remote audio ──► streaming STT (primary) ──► whole-turn translate (L
   messages in 14–30 s of speech + 6 s wait — with auto-detect
   (`languageCodes: []`). Next probe before any te/gu claim: pinned
   `languageCodes: ["te"]` / `["gu"]` on 2 clips per language.
+- **TRIAL UPDATE (Dec 8, §15 — RETRACTION): the te/gu "total silence"
+  was never a model result. The 10 FLEURS clips were white-noise-like
+  garbage (32-bit float WAVs destroyed by a silent int16 fallback in
+  the download script — ZCR 0.50, flat envelope, ASCII fragments in
+  the data). ALL te/gu results to date are VOID; te/gu STT is
+  UNTESTED on every leg, Live included. Fixed audio (verified real
+  speech, ZCR 0.066–0.192) is re-fetched and deployed (commit
+  `b563846`); the next bench run IS the first real te/gu test.**
 - Free of charge on the Gemini free tier (Google pricing page, read
   Dec 8). Numeric caps (RPM/TPM/RPD) NOT verified — must be read from
   AI Studio before building (a third-party reading lists 20K TPM,
@@ -84,6 +104,13 @@ remote audio ──► streaming STT (primary) ──► whole-turn translate (L
   independent of Google, since both Google legs returned nothing
   usable for te/gu (Live: total silence; OpenRouter: empty — see
   below). Still the first te/gu probe once the key lands.**
+- **TRIAL UPDATE (Dec 8, §15 — RETRACTION of the "Google legs fail
+  te/gu" claim): both Google legs' te/gu results are VOID — the
+  clips were noise, not speech (§15.2). Deepgram remains the only
+  NON-Google te/gu candidate, but it is no longer "the only leg with
+  a plausible te/gu story" — all three legs (Live, OpenRouter,
+  Deepgram) are simply untested on te/gu. The next bench run on the
+  fixed audio tests all of them at once.**
 
 ### Transcription — failover / F5 leg: OpenRouter gemini-3.5-flash
 
@@ -97,6 +124,12 @@ remote audio ──► streaming STT (primary) ──► whole-turn translate (L
   of it. For te/gu it returned empty text on 17/20 clips (tokens
   spent) — leading hypothesis is the `parseContent` gap below, not
   a model failure; re-probe after the fix before judging it.
+- **TRIAL UPDATE (Dec 8, §15 — RETRACTION): the te/gu empties are
+  VOID — the clips were noise (§15.2). The `parseContent` fix is
+  still proven (it recovered the one array-form response, gu-02),
+  and it closed the Arm D codeswitch 502 (§15.3) — but it did NOT
+  "fix te/gu", because there was no te/gu signal to fix. OpenRouter
+  te/gu is UNTESTED, same as every other leg.**
 
 ### Transcription — confirmatory (delayed): Groq Whisper large-v3-turbo
 
@@ -110,19 +143,23 @@ remote audio ──► streaming STT (primary) ──► whole-turn translate (L
 - If primary and confirmatory disagree materially on a turn, flag it
   in the transcript (later iteration: re-translate from confirmatory).
 
-### Translation — primary: Gemini 3.5 Flash direct (Google AI Studio)
-— re-pointed Dec 8; was Gemini 2.5 Flash, which Google retired for
-this key (see trial update below)
+### Translation — primary: Groq `openai/gpt-oss-120b` (Arm B) — PROMOTED Dec 8
 
-- **TRIAL UPDATE (Dec 8): DEAD as configured — the model is gone.**
-  The full bench returned 0/26, all HTTP 502 wrapping a Google 404:
-  *"This model models/gemini-2.5-flash is no longer available to new
-  users. Please update your code to use models/gemini-3.5-flash-lite."*
-  Not an outage (health watch all-up minutes before the run; upstream
-  failed in 55–93 ms). **Re-point Arm A to `gemini-3.5-flash` (or
-  `-flash-lite`) and re-run; no A-vs-anything verdict exists.** The
-  2.5 Flash RPD question below is moot — the RPD read now owed is
-  for `gemini-3.5-transcribe-live` + `gemini-3.5-flash`.
+- **TRIAL UPDATE (Dec 8, §15.3): Arm B is the recommended PRIMARY.**
+  184-call bench: meaning **1.77/2** (hi→en 1.92, en→hi 1.62),
+  **median 600 ms, p95 865 ms** — fastest arm by ~30×, 25/26
+  reliable. Free-tier Groq, no credit burn. Weak side is en→hi
+  idiom-as-idiom and register shifts; one failure (codeswitch turn
+  502 `groq_unavailable`) needs a single re-probe to classify as
+  transient vs systematic.
+- Was: Gemini 3.5 Flash direct (Arm A). **DISQUALIFIED as primary
+  Dec 8 (§15.3):** meaning 1.50 overall, 20 s median latency (p95
+  37.7 s), one 60 s timeout, and **3× 429 RESOURCE_EXHAUSTED in 26
+  calls** — the key's direct-Flash quota is too small for call load.
+  This empirically settles the RPD question: direct Flash cannot be
+  the primary. Arm A is third fallback at most. It also returned a
+  wrong-target-language output on the Romanized-Hinglish codeswitch
+  turn (English instead of Hindi).
 - Whole-turn, LLM with the explicit meaning prompt ("translate meaning,
   never word-for-word"), same prompt discipline as the proven chain.
   Best meaning per free dollar; handles idiom/intent/tone/code-switch.
@@ -140,31 +177,23 @@ this key (see trial update below)
 
 ### Translation — fallback chain
 
-Flash → Flash-Lite (same key, higher RPD) → Groq `openai/gpt-oss-120b`
-(re-pointed Dec 8; was llama-3.3-70b-versatile, decommissioned by
-Groq — 70B quality pick, already proven in the production chain;
-30 RPM / 12K TPM / 1,000 RPD / 100K TPD figures were for the old
-model and must be re-checked for gpt-oss-120b) → Azure Translator F0
-(2M chars/mo, no expiry — needs an Azure account + card; fallback #3,
-defer until needed).
-- OpenRouter-credit Gemini 3.5 Flash (via OpenRouter, the model Arm D
-  already runs — ~$0.00015/turn at 2.5 Flash pricing, re-price for
-  3.5 Flash; ~65,000 turns from $9.80 at the old rate) is the
-  RESERVE: same quality as direct, no RPD gamble, but keep behind
-  direct-free so the credit isn't burned as the default. Balance
-  must be verified before any spend.
-- **TRIAL UPDATE (Dec 8): Arm B is DEAD as configured too — Groq
-  404: *"The model `llama-3.3-70b-versatile` does not exist or you do
-  not have access to it"* (decommissioned). Re-point Arm B to
-  `openai/gpt-oss-120b`, already proven in the production chain via
-  Groq, and re-run; no B verdict exists. And Arm D (OpenRouter
-  credit, gemini-3.5-flash) is PROVEN working — 25/26, median
-  2,177 ms, meaning 1.77/2 (hand-scored, V4-TRIAL-REPORT §13.5),
-  exactly matching the production chain's 1.77 — so D is promoted
-  from reserve to the current best translation evidence. It is
-  ~3.5× slower than the chain (2.18 s vs 0.62 s median) and its one
-  failure is the Romanized-Hinglish codeswitch turn (§13.6), which
-  the `parseContent` fix below may close.**
+OpenRouter-credit Gemini 3.5 Flash (Arm D, the model Arm D already
+runs — ~$0.00015/turn at 2.5 Flash pricing, re-price for 3.5 Flash;
+~65,000 turns from $9.80 at the old rate) is the FALLBACK: best
+meaning measured (**1.85/2**, 26/26, §15.3) and the codeswitch gap
+is closed by the parser fix — but 2,513 ms median (4× slower than B)
+and it burns OpenRouter credit, so it sits behind B. Balance must be
+verified before any spend. Behind D: Flash-Lite direct (same key,
+higher RPD) → Azure Translator F0 (2M chars/mo, no expiry — needs an
+Azure account + card; fallback #3, defer until needed). Arm A
+(gemini-3.5-flash direct) is last: 20 s median + quota exhaustion
+(§15.3).
+- **TRIAL UPDATE (Dec 8, §15.3): Arm D (OpenRouter credit,
+  gemini-3.5-flash) is PROVEN working — 26/26, median 2,513 ms,
+  meaning 1.85/2 (hand-scored), the best meaning of any arm — so D
+  is promoted from reserve to fallback. Its one defect: the fragment
+  turn's output contains literal replacement characters
+  ("पता है न���?") — mojibake in the model output.**
 - NOT building on: OpenRouter `:free` models (lineup rotates, 50 RPD
   without purchase), DeepL (API Free closed to new signups; 1M chars
   once, then dead), Google Cloud Translation (500K chars/mo, billing
@@ -201,6 +230,10 @@ can change a leg choice:**
    The re-run re-probes the te/gu rows and the D codeswitch turn
    — this may close two open questions at once. (V4-TRIAL-REPORT
    §14.1.)
+   **PROVEN in the 184-call bench (§15):** the one array-form
+   response was parsed (gu-02), and the Arm D codeswitch 502 is
+   closed (correct Hindi returned). The fix does what it was built
+   to do.
 2. **Pinned-language live probe — READY Dec 8 (bench page carries
    it; browser re-run owed).** `languageCodes: ["te-IN"]` /
    `["gu-IN"]` on `fleurs-te-01/02` and `fleurs-gu-01/02`, leg
@@ -208,11 +241,18 @@ can change a leg choice:**
    needed — the live route already pinned when asked; the bench
    just never asked. Distinguishes auto-detect failure from model
    inability for the live leg's te/gu total silence. (§14.2.)
+   **VOID — the probe ran on noise (§15.2).** It must be re-run on
+   the fixed audio (deployed, commit `b563846`); the next bench
+   run IS the re-run.
 3. **Arms A/B re-point — DONE Dec 8 (browser re-run owed).**
    A → `gemini-3.5-flash` (verified GA, GenerateContent supported
    — V4-TRIAL-REPORT §14.3); B → `openai/gpt-oss-120b` (proven
    in the production chain). Until the re-run lands no
    A-vs-B-vs-D verdict exists. (§14.3.)
+   **PROVEN in the 184-call bench (§15.3): A 22/26 (meaning 1.50,
+   20 s median, 3× 429 — DISQUALIFIED as primary); B 25/26
+   (meaning 1.77, 600 ms — RECOMMENDED PRIMARY); D 26/26
+   (meaning 1.85 — FALLBACK).**
 4. **Deepgram key** (parent) — still the only te/gu leg independent
    of Google; bench te/gu first when it lands.
 5. **Production WER normalisation:** digits↔words and spelling
@@ -220,6 +260,18 @@ can change a leg choice:**
    scoring, or the bar word-weighted — otherwise 1-word items
    dominate the mean (both legs' Hindi "failures" are artefacts,
    §13.3).
+6. **NEW — te/gu re-test on the fixed audio (V4-TRIAL-REPORT §15).**
+   The next browser bench run (184 calls) scores all legs on REAL
+   te/gu speech for the first time. WER normalisation must also
+   strip `\u200b` (gu-01 reference contains zero-width spaces).
+   This is now the critical path to a build decision.
+7. **NEW — fix `download_fleurs2.py`.** Decode float WAVs properly
+   (ffmpeg or manual RIFF parse) and VERIFY speech stats before
+   saving; delete the silent int16 fallback. (The corrupt-file bug
+   is fixed in the DATA, commit `b563846`; the SCRIPT still
+   contains the bug.)
+8. **NEW — Arm B codeswitch re-probe.** Single 502, transient or
+   systematic unknown; one re-run of that turn settles it.
 
 ### TTS (voice-over)
 
@@ -328,8 +380,9 @@ failure, TURN bytes.
 
 1. Verify OpenRouter balance before any spend (dashboard read). The
    full bench spent 39,399 OpenRouter tokens (prompt 21,829 +
-   completion 17,570); the dollar cost is unverified until the
-   balance is read.
+   completion 17,570); the 184-call gates run spent a further
+   ~40,032 tokens (prompt 21,947 + completion 18,085); the dollar
+   cost is unverified until the balance is read.
 2. Read Gemini free-tier RPD for `gemini-3.5-transcribe-live` and
    `gemini-3.5-flash` in AI Studio (quota page). (2.5 Flash is
    retired for this key — do not read its quota.)

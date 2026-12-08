@@ -799,3 +799,249 @@ egress-blocked; no keys on the VM) — the parent's browser bench
   its outputs were verified on disk; nothing in this report depends
   on an action that did not run. Parent to check whether any
   approval is still outstanding.
+
+## 15. Dec 8 — 184-call bench scored + THE te/gu FINDING: the audio was never speech
+
+**Bench run:** in-browser bench page `public/v4-bench.html` on Preview
+(commit `3513b30` + `fc6a122`, gates 1–3), **DONE — 184/184 calls in
+1,431 s** (Dec 8, 2026, 03:53–04:22 EST). Full per-call JSON:
+`~/workspace/bhashacall/v4-trials/bench-results-2026-12-08-gates.json`
+(178,616 bytes; also the browser-downloaded original). Scored from
+the JSON, not the browser summary.
+
+### 15.1 Headline results (verified against the JSON)
+
+| Leg / lang | n | Mean WER | Median | p95 | TTFT med | Notes |
+|---|---|---|---|---|---|---|
+| OpenRouter / hi | 18* | **0.212** | 2,263 ms | 4,240 ms | — | roundtrip; *18 scored + 8k row; §15.4 |
+| OpenRouter / en | 20 | **0.050** | 2,086 ms | 12,310 ms | — | roundtrip |
+| OpenRouter / te | 10 | **1.000** | 2,554 ms | 3,563 ms | — | **VOID — §15.2** |
+| OpenRouter / gu | 10 | **1.000** | 3,247 ms | 5,326 ms | — | **VOID — §15.2** |
+| Live / hi | 9* | **0.277** | 320 ms† | 374 ms† | 879 ms | †audioEndToFinal; §15.4 |
+| Live / en | 10 | **0.063** | 339 ms† | 418 ms† | 752 ms | †audioEndToFinal |
+| Live / te | 5 | **1.000** | 23,583 ms | 37,158 ms | — | **VOID — §15.2** |
+| Live / gu | 5 | **1.000** | 23,217 ms | 34,479 ms | — | **VOID — §15.2** |
+| Live-pinned / te | 2 | **1.000** | 30,207 ms | — | — | **VOID — §15.2** |
+| Live-pinned / gu | 2 | **1.000** | 29,254 ms | — | — | **VOID — §15.2** |
+| Deepgram / all | 0 | — | — | — | — | skipped, no key |
+
+- **Translation: Arm A 22/26, Arm B 25/26, Arm D 26/26** (§15.3).
+  Arm A median 20,379 ms, p95 37,663 ms; Arm B median 600 ms, p95
+  865 ms; Arm D median 2,513 ms, p95 4,059 ms.
+- **8 kHz:** all four 8 kHz rows WER 0.000 on both legs — robust.
+- **Silence:** live returns `""` on pure 2 s silence (both clips) —
+  honest. OpenRouter hallucinates on pure silence (Telugu/Hindi
+  text, e.g. "तो ये जो है", "అయితే ఈ రోజుల్లో"). Silence-prefixed
+  "Hello" returned correctly by both legs.
+- **Parser fix PROVEN:** the one array-form response in the run
+  (gu-02) was parsed and recovered "one two three..." — but see
+  §15.2: that transcript is the model's reading of noise, not of
+  Gujarati speech.
+- **Spend (this run):** OpenRouter STT prompt 18,953 + completion
+  10,876 (66 calls); Arm D prompt 2,994 + completion 7,209 (26);
+  Arm B prompt 4,702 + completion 2,573 (25). Dollar cost
+  unverified — balance read still owed.
+
+### 15.2 THE te/gu FINDING — the bench audio was never speech (all te/gu results VOID)
+
+**Verdict: BAD AUDIO, not bad models. No STT leg has ever been
+tested on Telugu or Gujarati.** Every te/gu result in all three
+bench runs — Groq's English hallucinations (§3.2), OpenRouter's
+empties (§13.2), Live's total silence (§13.2), pinned-language
+silence (§14.2) — is a response to garbage input, not to
+Telugu/Gujarati speech. The models were never given te/gu speech
+to transcribe.
+
+**The numbers (all 10 FLEURS clips, all formats):**
+
+| Measure | Corrupt te/gu files | Real speech (hi clip, control) |
+|---|---|---|
+| 1 s RMS envelope | **~17,700 CONSTANT, CV 0.004** (no modulation at all) | 2,514–6,535, varying |
+| Zero-crossing rate | **0.50** (white-noise signature) | 0.084 |
+| Spectrum | **flat** 300–7,500 Hz (~300–600 everywhere) | low-pass (341 @300 Hz → 5 @4 kHz) |
+| Lag-1 autocorrelation | **−0.006** | ~0.7+ (speech) |
+| Peak | **32,767** (full-scale clipping) on every clip | 18,970–29,960 |
+| RIFF/WAVE in data | **0 occurrences**; 1,712 ASCII runs ≥4 chars, incl. "QIEF1", "VAUEems ", "eabt", "casa" | n/a |
+
+The mp4/webm derivatives are equally corrupt (mp4-decoded te-01:
+RMS 16,388, ZCR 0.499) — the corruption is in the source WAVs, so
+every format derived from them is noise too.
+
+**Root cause (proven end-to-end, not hypothesised).** FLEURS
+`audio.bytes` are **32-bit float WAVs (WAVE_FORMAT_IEEE_FLOAT,
+format 3)**, 16 kHz mono. Python's stdlib `wave` module rejects
+format 3 (`Error: unknown format: 3` — reproduced on the fresh
+download). `download_fleurs2.py::decode_audio_bytes` caught that
+exception and silently fell through to its fallback:
+`np.frombuffer(b, dtype=np.int16)` on the WHOLE file (header +
+float32 data), then `save_wav` wrote it out as "16-bit PCM". The
+float32 bytes read as int16 pairs are white-noise-like — hence the
+flat envelope, ZCR 0.50, and the ASCII fragments (the RIFF header
+reinterpreted: "RIFF" bytes → int16 18,769 / 17,989 → written back
+as bytes 51 49 45 46 = "QIEF"). The transcription column survived
+(the manifest references are correct FLEURS sentences — verified
+byte-identical against the fresh download), so only the audio was
+destroyed. Two further fingerprints: the corrupt durations are
+exactly 2× the true ones (float32 = 4 bytes/sample read as int16
+= 2 bytes/sample doubles the sample count: te-01 16.56 s corrupt
+vs 8.28 s true), and the OpenRouter reasoning traces were RIGHT —
+"only static/white noise", "no discernible speech".
+
+**The fix (done this session, verified).** Re-downloaded both
+parquets directly (te 331.7 MB, 472 rows; gu 671.8 MB, 1,000 rows;
+files at `v4-trials/fleurs-{te,gu}-test.parquet` — NOT committed),
+decoded the float WAVs properly (ffmpeg float→s16le), and verified
+all 10 clips as real speech before saving:
+
+| Clip | True dur | RMS | ZCR | Env CV | Ref match |
+|---|---|---|---|---|---|
+| te-01 | 8.28 s | 514 | 0.124 | 0.359 | ✓ |
+| te-02 | 11.64 s | 2,004 | 0.066 | 0.283 | ✓ |
+| te-03 | 14.94 s | 226 | 0.192 | 0.332 | ✓ |
+| te-04 | 7.56 s | 3,375 | 0.085 | 0.505 | ✓ |
+| te-05 | 7.02 s | 2,306 | 0.072 | 0.452 | ✓ |
+| gu-01 | 11.16 s | 457 | 0.127 | 0.312 | ✓ |
+| gu-02 | 6.90 s | 1,270 | 0.096 | 0.170 | ✓ |
+| gu-03 | 6.78 s | 1,340 | 0.142 | 0.198 | ✓ |
+| gu-04 | 13.44 s | 1,053 | 0.104 | 0.250 | ✓ |
+| gu-05 | 7.98 s | 1,038 | 0.190 | 0.430 | ✓ |
+
+Manifest `duration_s` corrected (were 2×) in
+`v4-trials/audio/manifest.json` and `public/v4-audio/manifest.json`.
+Fixed `-16k.wav` / `.webm` / `.mp4` derivatives regenerated and
+spot-verified as speech (e.g. te-01 webm ZCR 0.109, mp4 ZCR 0.124).
+**Deployed:** commit `b563846` on `justalk-v4-trial` (pushed, no
+force-push) — 30 fixed audio files + corrected manifest in
+`public/v4-audio/`. One scoring nuance found in the fresh data:
+gu-01's reference contains zero-width spaces (`\u200b`) — WER
+normalisation must strip them or gu-01 scores artificially high.
+
+**What this changes:** §3.2, §13.2 and §14.2's te/gu conclusions
+are RETRACTED as model measurements. The correct statement is:
+**te/gu STT is UNTESTED on every leg** (Groq, OpenRouter, Live,
+Live-pinned). The Chariot same-test-set numbers (Gemini te 27.79%
+/ gu 35.19%, Deepgram te 37.29% / gu 31.78%) are the only te/gu
+evidence in play, and they are someone else's benchmark, not ours.
+A valid te/gu re-test is now one bench run away — the fixed audio
+is deployed; the parent's next browser bench (184 calls) IS the
+re-test. Also owed: fix `download_fleurs2.py` (decode float WAVs
+properly — e.g. via ffmpeg or a manual RIFF parse — and VERIFY
+speech stats before saving; never silently fall back to raw-int16
+reinterpretation).
+
+### 15.3 Translation arms — hand-scored meaning (0–2, same rubric as §4)
+
+All 78 outputs hand-scored against the manifest references
+(failures = 0). The bench publishes no meaning score.
+
+| Arm | Overall | hi→en (13) | en→hi (13) | Median | Failures |
+|---|---|---|---|---|---|
+| **A gemini-3.5-flash** | **1.50** | 1.77 | 1.23 | 20,379 ms | 4 (1 timeout-60s, 3× 429) |
+| **B gpt-oss-120b (Groq)** | **1.77** | 1.92 | 1.62 | **600 ms** | 1 (502 codeswitch) |
+| **D OpenRouter credit** | **1.85** | 1.92 | 1.77 | 2,513 ms | 0 |
+
+- **Arm A — DISQUALIFIED as primary.** Meaning is fine on
+  successes (1.77) but the leg is unusable live: 20 s median
+  latency (p95 37.7 s), one 60 s timeout, and **3× 429
+  RESOURCE_EXHAUSTED in 26 calls** — the key's direct-Flash quota
+  is too small for call load. This empirically answers the RPD
+  question the engine decision left open: direct Flash cannot be
+  the primary. New failure mode: on the Romanized-Hinglish
+  codeswitch turn (en→hi) A returned the translation **in English**
+  ("There is a meeting tomorrow, please send the slides.") instead
+  of Hindi — wrong-target-language output, scored 0. Other
+  en→hi drags: register shifts (blunt "करो" → polite "कर दीजिए").
+- **Arm B — RECOMMENDED PRIMARY.** Fastest by ~30× (600 ms median,
+  p95 865 ms), meaning 1.77 overall / 1.84 on successes, hi→en
+  1.92. Weak side is en→hi idiom-as-idiom ("raining cats and
+  dogs" → "बहुत तेज़ बारिश", 1) and register shifts (1s on
+  fragment + negation). One failure: the codeswitch turn 502'd
+  (`groq_unavailable`, 1,416 ms) — transient-looking, single data
+  point; re-probe owed. Free-tier Groq, no credit burn.
+- **Arm D — RECOMMENDED FALLBACK/RESERVE.** Best meaning (1.85),
+  26/26 reliable, hi→en 1.92, en→hi 1.77 (up from 1.62 in §13.5 —
+  the **codeswitch gap is CLOSED**: D now returns correct Hindi
+  "कल मीटिंग है, कृपया स्लाइड्स भेज दीजिए।", the §13.6 502 fixed
+  by the parser fix). But 4× slower than B (2,513 ms) and burns
+  OpenRouter credit. One defect to note: the fragment turn's output
+  contains literal replacement characters ("पता है न���?") —
+  mojibake in the model output, scored 1.
+- **Net:** B primary → D fallback is the translation shape.
+  A drops to third (emergency fallback only, and only if its
+  quota/latency improve — neither is in our control).
+
+### 15.4 STT hi/en — confirmed (recomputed from the JSON)
+
+Raw means (bar <20%): openrouter hi **0.212** (18 scored, ex-8k;
+0.200 incl. the 8k row), live hi **0.277** (9 scored, ex-8k;
+0.249 incl. 8k). English clean on both (openrouter 0.050, live
+0.063). Same artefact drivers as §13.3, unchanged:
+
+- **OpenRouter hi** (sum 3.809): 2× 1-word "हैलो?" → "Hello"
+  (2.000); numbers-digit row webm 0.714 + mp4 0.429; fragment
+  spelling 0.333; codeswitch 0.222/0.111. **Ex-1-word: 0.106 —
+  PASSES.**
+- **Live hi** (sum 2.491): 1-word "हेलो" vs "हैलो?" spelling
+  1.000; numbers 0.571; codeswitch 0.444 (digits "3:00 बजे");
+  fragment 0.333; hesitation 0.143. **Ex-1-word: 0.166 — PASSES
+  (just under bar). Ex-digits too: 0.068.**
+- No dropped words on either leg. The raw-mean "fail" is the two
+  artefacts (1-word item + digit normalisation), as in §13.3.
+  Production WER must normalise digits↔words and spelling
+  variants before scoring (gate 5 in §13.8, still owed).
+
+### 15.5 Revised pass/fail vs the pass bar (supersedes §13.7)
+
+| Bar | Verdict after 184-call bench + audio fix |
+|---|---|
+| Hindi WER <20% | **FAIL raw, PASS ex-artefacts** — openrouter 0.212 → 0.106; live 0.277 → 0.166. No dropped words. |
+| Telugu/Gujarati WER <35% | **UNTESTED — all prior results VOID (§15.2).** Fixed audio deployed; re-test is the next bench run. |
+| Median final latency <1.5 s | Live TTFT 0.88 s hi / 0.75 s en: PASS. OpenRouter roundtrip 2.3 s hi: FAIL as roundtrip (file leg). Arm B translate 0.60 s: PASS. |
+| p95 <3 s | Live audioEndToFinal p95 0.37 s hi: PASS. Arm B p95 0.87 s: PASS. Arm D p95 4.06 s: FAIL. Arm A p95 37.7 s: FAIL. |
+| Failover <5 s, <1 utterance lost | **NOT TESTED** (needs Deepgram/live + a live call). |
+| Zero silent stalls | Live honest silence on pure silence: PASS as a leg property. |
+| 30-min call, <5% words lost | **NOT TESTED** (Phase 3). |
+| Meaning ≥1.7/2 | B 1.77: PASS. D 1.85: PASS. A 1.50: FAIL (dragged by 4 failures). Chain 1.77: PASS. |
+| Wait-state correct 100% | **NOT TESTED** (no live call). |
+| No spend beyond $9.80 credit | Tokens in §15.1; dollar cost unverified — balance read still owed. |
+
+### 15.6 What is still owed (updates §13.8)
+
+1. **te/gu re-test on the fixed audio** — the parent's next browser
+   bench (184 calls) IS this test. It scores Groq (not in the
+   bench — add if wanted), OpenRouter, Live auto + Live-pinned,
+   and Deepgram if the key lands. The bench must also strip
+   `\u200b` in WER normalisation (gu-01 reference).
+2. **Deepgram Nova-3 key** (parent) — still the only te/gu leg
+   independent of Google; bench te/gu first when it lands.
+3. **Arm B codeswitch re-probe** — single 502, transient or
+   systematic unknown; one re-run of that turn settles it.
+4. **Arm A** — no further work unless its quota/latency change;
+   third fallback at most.
+5. **Production WER normalisation** (digits↔words, spelling
+   variants, `\u200b`) — otherwise 1-word items dominate the mean.
+6. **Fix `download_fleurs2.py`** — decode float WAVs properly and
+   verify speech stats before saving; delete the silent int16
+   fallback. (The corrupt-file bug is fixed in the DATA; the
+   SCRIPT still contains the bug.)
+7. Unchanged: te/gu conversational audio (FLEURS is read speech);
+   Phase 3 live 2-phone calls; Phase 4 chaos; parent Phase-0 reads
+   (AI Studio RPD now for `gemini-3.5-transcribe-live` +
+   `gemini-3.5-flash` — A’s 3× 429 already says direct-Flash quota
+   is small; Groq Dec-14 limits; OpenRouter balance).
+8. **OpenRouter balance read still owed** (browser sign-in card
+   pending since ~02:41 EST; the 184-call run spent a further
+   ~29,829 STT + 10,203 Arm D tokens — dollar cost unverified).
+
+### 15.7 Usage counts (this run)
+
+| Leg / route | Calls | Success | Notes |
+|---|---|---|---|
+| OpenRouter STT (preview) | 66 | 66 × 200 | 58 scored + 8 silence/8k. Tokens: prompt 18,953, completion 10,876. |
+| Gemini Transcribe Live (preview) | 35 | 35 × 200 | 19 hi/en with finals; 10 te/gu VOID; 6 silence/8k. |
+| Live-pinned te/gu (preview) | 4 | 4 × 200 | All VOID (§15.2). |
+| Arm A translate (preview) | 26 | 22 × 200 | 1 timeout, 3× 429. No token counts reported. |
+| Arm B translate (preview) | 26 | 25 × 200 | 1 × 502. Tokens: prompt 4,702, completion 2,573. |
+| Arm D translate (preview) | 26 | 26 × 200 | Tokens: prompt 2,994, completion 7,209. |
+| Deepgram | 0 | — | No key. |
+| **Total** | **183 + 1 config skip = 184** | | **OpenRouter tokens this run: prompt 21,947, completion 18,085.** |
