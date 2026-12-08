@@ -1,0 +1,1050 @@
+{
+  "source": "bench-results-2026-12-08-tetegu-retest.json",
+  "started": "2026-12-08T09:34:29.547Z",
+  "finished": "2026-12-08T09:46:59.534Z",
+  "status": "done",
+  "conventions": {
+    "median": "standard median (mean of the two middle values for even n)",
+    "p95": "nearest-rank (ceil(0.95*n)th smallest value, 1-indexed)",
+    "meanWer": "ex-artefacts (normalised + de-join)",
+    "meanRawWer": "raw (no normalisation) — always alongside meanWer",
+    "subset": "excludes -8k probe rows and silence rows (audit section 4 rule)"
+  },
+  "stt": {
+    "openrouter/hi": {
+      "n": 18,
+      "ok": 18,
+      "http": [
+        200
+      ],
+      "meanWer": 0.193,
+      "meanRawWer": 0.48,
+      "meanWerNoDejoin": 0.193,
+      "meanCer": null,
+      "medianMs": 2192,
+      "p95Ms": 7368,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip",
+      "oldSummaryMeanWer": 0.235,
+      "oldSummaryMedianMs": 2207,
+      "oldSummaryP95Ms": 7368,
+      "perRow": [
+        {
+          "item": "stt-hi-01-greeting",
+          "wer": 0,
+          "rawWer": 0.5,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "नमस्ते आप कैसे हैं"
+        },
+        {
+          "item": "stt-hi-01-greeting",
+          "wer": 0,
+          "rawWer": 0.5,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "नमस्ते आप कैसे हैं"
+        },
+        {
+          "item": "stt-hi-02-fragment",
+          "wer": 0,
+          "rawWer": 0.667,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "हाँ ठीक है"
+        },
+        {
+          "item": "stt-hi-02-fragment",
+          "wer": 0,
+          "rawWer": 0.667,
+          "werNoDejoin": 0,
+          "storedRowWer": 0.333,
+          "text": "हां ठीक है"
+        },
+        {
+          "item": "stt-hi-03-name-place",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "कल हैदराबाद में मीटिंग है क्या?"
+        },
+        {
+          "item": "stt-hi-03-name-place",
+          "wer": 0,
+          "rawWer": 0.167,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "कल हैदराबाद में मीटिंग है क्या"
+        },
+        {
+          "item": "stt-hi-04-numbers",
+          "wer": 0.714,
+          "rawWer": 0.857,
+          "werNoDejoin": 0.714,
+          "storedRowWer": 0.857,
+          "text": "3:15, 15 दिसंबर, ₹5,000"
+        },
+        {
+          "item": "stt-hi-04-numbers",
+          "wer": 0.429,
+          "rawWer": 0.714,
+          "werNoDejoin": 0.429,
+          "storedRowWer": 0.714,
+          "text": "3 बजे, 15 दिसंबर, ₹5000"
+        },
+        {
+          "item": "stt-hi-05-codeswitch",
+          "wer": 0.111,
+          "rawWer": 0.444,
+          "werNoDejoin": 0.111,
+          "storedRowWer": 0.111,
+          "text": "कल मीटिंग है तीन बजे प्लीज कन्फर्म कर देना"
+        },
+        {
+          "item": "stt-hi-05-codeswitch",
+          "wer": 0.222,
+          "rawWer": 0.556,
+          "werNoDejoin": 0.222,
+          "storedRowWer": 0.222,
+          "text": "कल मीटिंग है तीन बजे प्लीज कंफर्म कर देना"
+        },
+        {
+          "item": "stt-hi-06-long",
+          "wer": 0,
+          "rawWer": 0.05,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "मैंने कल रात को सारी रिपोर्ट पढ़ ली और मुझे लगता है कि हमें बजट पर दोबारा बात कर"
+        },
+        {
+          "item": "stt-hi-06-long",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "मैंने कल रात को सारी रिपोर्ट पढ़ ली और मुझे लगता है कि हमें बजट पर दोबारा बात कर"
+        },
+        {
+          "item": "stt-hi-07-hesitation",
+          "wer": 0,
+          "rawWer": 0.429,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "मैं मतलब कल नहीं परसों आता हूँ"
+        },
+        {
+          "item": "stt-hi-07-hesitation",
+          "wer": 0,
+          "rawWer": 0.429,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "मैं मतलब कल नहीं परसों आता हूँ"
+        },
+        {
+          "item": "stt-hi-08-fast",
+          "wer": 0,
+          "rawWer": 0.333,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "जल्दी करो ट्रेन छूट जाएगी सामान उठाओ और चलो"
+        },
+        {
+          "item": "stt-hi-08-fast",
+          "wer": 0,
+          "rawWer": 0.333,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "जल्दी करो ट्रेन छूट जाएगी सामान उठाओ और चलो"
+        },
+        {
+          "item": "stt-hi-09-word",
+          "wer": 1,
+          "rawWer": 1,
+          "werNoDejoin": 1,
+          "storedRowWer": 1,
+          "text": "Hello"
+        },
+        {
+          "item": "stt-hi-09-word",
+          "wer": 1,
+          "rawWer": 1,
+          "werNoDejoin": 1,
+          "storedRowWer": 1,
+          "text": "Hello"
+        }
+      ]
+    },
+    "openrouter/en": {
+      "n": 20,
+      "ok": 20,
+      "http": [
+        200
+      ],
+      "meanWer": 0.069,
+      "meanRawWer": 0.232,
+      "meanWerNoDejoin": 0.069,
+      "meanCer": null,
+      "medianMs": 2051.5,
+      "p95Ms": 3584,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip",
+      "oldSummaryMeanWer": 0.075,
+      "oldSummaryMedianMs": 2054,
+      "oldSummaryP95Ms": 4682,
+      "perRow": [
+        {
+          "item": "stt-en-01-greeting",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Hello, how are you doing today?"
+        },
+        {
+          "item": "stt-en-01-greeting",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Hello, how are you doing today?"
+        },
+        {
+          "item": "stt-en-02-fragment",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Yeah, fine."
+        },
+        {
+          "item": "stt-en-02-fragment",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Yeah, fine."
+        },
+        {
+          "item": "stt-en-03-name-place",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Is there a meeting in Hyderabad tomorrow?"
+        },
+        {
+          "item": "stt-en-03-name-place",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Is there a meeting in Hyderabad tomorrow?"
+        },
+        {
+          "item": "stt-en-04-numbers",
+          "wer": 0.625,
+          "rawWer": 0.714,
+          "werNoDejoin": 0.625,
+          "storedRowWer": 0.625,
+          "text": "3:00, 15 December, 5,000 rupees"
+        },
+        {
+          "item": "stt-en-04-numbers",
+          "wer": 0.25,
+          "rawWer": 0.429,
+          "werNoDejoin": 0.25,
+          "storedRowWer": 0.375,
+          "text": "3 o'clock, 15 December, 5,000 rupees."
+        },
+        {
+          "item": "stt-en-05-codeswitch",
+          "wer": 0.25,
+          "rawWer": 0.25,
+          "werNoDejoin": 0.25,
+          "storedRowWer": 0.25,
+          "text": "The meeting is tomorrow, please slides bhejde."
+        },
+        {
+          "item": "stt-en-05-codeswitch",
+          "wer": 0.25,
+          "rawWer": 0.25,
+          "werNoDejoin": 0.25,
+          "storedRowWer": 0.25,
+          "text": "The meeting is tomorrow, please slides bhejde."
+        },
+        {
+          "item": "stt-en-06-long",
+          "wer": 0,
+          "rawWer": 0.048,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "I read the whole report last night, and I think we should talk about the budget "
+        },
+        {
+          "item": "stt-en-06-long",
+          "wer": 0,
+          "rawWer": 0.048,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "I read the whole report last night, and I think we should talk about the budget "
+        },
+        {
+          "item": "stt-en-07-indian",
+          "wer": 0,
+          "rawWer": 0.2,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "I will revert back by EOD. Kindly do the needful."
+        },
+        {
+          "item": "stt-en-07-indian",
+          "wer": 0,
+          "rawWer": 0.2,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "I will revert back by EOD. Kindly do the needful."
+        },
+        {
+          "item": "stt-en-08-hesitation",
+          "wer": 0,
+          "rawWer": 0.1,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "I mean not tomorrow, I will come the day after."
+        },
+        {
+          "item": "stt-en-08-hesitation",
+          "wer": 0,
+          "rawWer": 0.1,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "I mean not tomorrow, I will come the day after."
+        },
+        {
+          "item": "stt-en-09-fast",
+          "wer": 0,
+          "rawWer": 0.154,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Hurry up, we will miss the train. Grab your bags and let's go."
+        },
+        {
+          "item": "stt-en-09-fast",
+          "wer": 0,
+          "rawWer": 0.154,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Hurry up, we will miss the train. Grab your bags and let's go."
+        },
+        {
+          "item": "stt-en-10-word",
+          "wer": 0,
+          "rawWer": 1,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Hello"
+        },
+        {
+          "item": "stt-en-10-word",
+          "wer": 0,
+          "rawWer": 1,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Hello"
+        }
+      ]
+    },
+    "openrouter/te": {
+      "n": 10,
+      "ok": 10,
+      "http": [
+        200
+      ],
+      "meanWer": 0.172,
+      "meanRawWer": 0.297,
+      "meanWerNoDejoin": 0.245,
+      "meanCer": 0.061,
+      "medianMs": 4124,
+      "p95Ms": 8241,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip",
+      "oldSummaryMeanWer": 0.287,
+      "oldSummaryMedianMs": 4189,
+      "oldSummaryP95Ms": 8241,
+      "perRow": [
+        {
+          "item": "fleurs-te-01",
+          "wer": 0,
+          "rawWer": 0.2,
+          "werNoDejoin": 0.1,
+          "storedRowWer": 0.1,
+          "text": "చిన్న ద్వీపాలలో చాలా వరకు స్వతంత్ర దేశాలు లేదా ఫ్రాన్స్ తో సంబంధం కలిగి ఉన్నాయి."
+        },
+        {
+          "item": "fleurs-te-01",
+          "wer": 0,
+          "rawWer": 0.1,
+          "werNoDejoin": 0.1,
+          "storedRowWer": 0.1,
+          "text": "చిన్న ద్వీపాలలో చాలా వరకు స్వతంత్ర దేశాలు లేదా ఫ్రాన్స్ తో సంబంధం కలిగి ఉన్నాయి "
+        },
+        {
+          "item": "fleurs-te-02",
+          "wer": 0.267,
+          "rawWer": 0.667,
+          "werNoDejoin": 0.533,
+          "storedRowWer": 0.667,
+          "text": "అలాగే ఉత్తర దిక్కున ప్రపంచవ్యాప్తంగా ప్రఖ్యాతి గాంచబడిన మారియన్ అపారిషన్ స్థలమైన"
+        },
+        {
+          "item": "fleurs-te-02",
+          "wer": 0.267,
+          "rawWer": 0.667,
+          "werNoDejoin": 0.533,
+          "storedRowWer": 0.667,
+          "text": "అలాగే ఉత్తర దిక్కున ప్రపంచవ్యాప్తంగా ప్రఖ్యాతి గాంచబడిన మారియన్ అపారిషన్ స్థలమైన"
+        },
+        {
+          "item": "fleurs-te-03",
+          "wer": 0.333,
+          "rawWer": 0.333,
+          "werNoDejoin": 0.333,
+          "storedRowWer": 0.333,
+          "text": "గత అక్టోబర్ నుండి వెల్లువెత్తిన పరిపాలన వ్యతిరేక నిరసనలకు స్పందనగా మార్టెల్లి ఏర"
+        },
+        {
+          "item": "fleurs-te-03",
+          "wer": 0.5,
+          "rawWer": 0.5,
+          "werNoDejoin": 0.5,
+          "storedRowWer": 0.5,
+          "text": "గత అక్టోబర్ నుండి వీళ్ళు ఎత్తిన పరిపాలన వ్యతిరేక నిరసనలకు స్పందనగా మార్టెల్లి ఏర"
+        },
+        {
+          "item": "fleurs-te-04",
+          "wer": 0.077,
+          "rawWer": 0.154,
+          "werNoDejoin": 0.077,
+          "storedRowWer": 0.154,
+          "text": "భూమి మీద ఉన్న నదుల నుండి మహాసముద్రంలోకి పోయే ఇరవై శాతం నీరు అమెజాన్ నుండి వస్తుం"
+        },
+        {
+          "item": "fleurs-te-04",
+          "wer": 0.077,
+          "rawWer": 0.154,
+          "werNoDejoin": 0.077,
+          "storedRowWer": 0.154,
+          "text": "భూమి మీద ఉన్న నదుల నుండి మహాసముద్రంలోకి పోయే ఇరవై శాతం నీరు అమెజాన్ నుండి వస్తుం"
+        },
+        {
+          "item": "fleurs-te-05",
+          "wer": 0.1,
+          "rawWer": 0.1,
+          "werNoDejoin": 0.1,
+          "storedRowWer": 0.1,
+          "text": "మల్డోవా రాజధాని చిసినావు స్థానిక భాష రొమేనియన్ కానీ రష్యన్ విస్తృతంగా ఉపయోగించబడ"
+        },
+        {
+          "item": "fleurs-te-05",
+          "wer": 0.1,
+          "rawWer": 0.1,
+          "werNoDejoin": 0.1,
+          "storedRowWer": 0.1,
+          "text": "మల్డోవా రాజధాని చిసినావు స్థానిక భాష రొమేనియన్ కానీ రష్యన్ విస్తృతంగా ఉపయోగించబడ"
+        }
+      ],
+      "exTe02": {
+        "n": 8,
+        "meanWer": 0.148,
+        "note": "te-02 (and gu-02, same shape) excluded — FLEURS reference artefact"
+      }
+    },
+    "openrouter/gu": {
+      "n": 10,
+      "ok": 10,
+      "http": [
+        200
+      ],
+      "meanWer": 0.082,
+      "meanRawWer": 0.191,
+      "meanWerNoDejoin": 0.127,
+      "meanCer": 0.023,
+      "medianMs": 3046,
+      "p95Ms": 3686,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip",
+      "oldSummaryMeanWer": 0.127,
+      "oldSummaryMedianMs": 3096,
+      "oldSummaryP95Ms": 3686,
+      "perRow": [
+        {
+          "item": "fleurs-gu-01",
+          "wer": 0.077,
+          "rawWer": 0.16,
+          "werNoDejoin": 0.077,
+          "storedRowWer": 0.077,
+          "text": "છોડ ઓક્સિજન બનાવે છે જેનાથી મનુષ્ય શ્વસન લે છે અને તેઓ કાર્બન ડાયોક્સાઇડ લે છે જ"
+        },
+        {
+          "item": "fleurs-gu-01",
+          "wer": 0.077,
+          "rawWer": 0.16,
+          "werNoDejoin": 0.077,
+          "storedRowWer": 0.077,
+          "text": "છોડ ઓક્સિજન બનાવે છે જેનાથી મનુષ્ય શ્વસન લે છે અને તેઓ કાર્બન ડાયોક્સાઇડ લે છે જ"
+        },
+        {
+          "item": "fleurs-gu-02",
+          "wer": 0.227,
+          "rawWer": 0.227,
+          "werNoDejoin": 0.227,
+          "storedRowWer": 0.227,
+          "text": "મહિલાઓ એવી સલાહ છે કે કોઈ પણ મહિલા મુસાફર તે પરણિત છે તેમજ કે ભલે તેઓ પરણેલા હોય"
+        },
+        {
+          "item": "fleurs-gu-02",
+          "wer": 0.238,
+          "rawWer": 0.318,
+          "werNoDejoin": 0.318,
+          "storedRowWer": 0.318,
+          "text": "મહિલાઓ એવી સલાહ છે કે કોઈપણ મહિલા મુસાફર તે પરણિત છે તેમજ કેવું ભલે તેઓ પરણેલા હ"
+        },
+        {
+          "item": "fleurs-gu-03",
+          "wer": 0,
+          "rawWer": 0.214,
+          "werNoDejoin": 0.143,
+          "storedRowWer": 0.143,
+          "text": "પોલીસ અધિક્ષક ચંદ્રશેખર સોલંકીએ કહ્યું કે આરોપી ઢંકાયેલા ચહેરાઓ સાથે કોર્ટમાં હા"
+        },
+        {
+          "item": "fleurs-gu-03",
+          "wer": 0,
+          "rawWer": 0.214,
+          "werNoDejoin": 0.143,
+          "storedRowWer": 0.143,
+          "text": "પોલીસ અધિક્ષક ચંદ્રશેખર સોલંકીએ કહ્યું કે આરોપી ઢંકાયેલા ચહેરાઓ સાથે કોર્ટમાં હા"
+        },
+        {
+          "item": "fleurs-gu-04",
+          "wer": 0.042,
+          "rawWer": 0.25,
+          "werNoDejoin": 0.12,
+          "storedRowWer": 0.12,
+          "text": "તેમનું કામ એટલું માન્ય ગુણવત્તા અને વિગતનું છે કે તે ફિલેટેલિસ્ટ્સમાં ઘરમાં જાણી"
+        },
+        {
+          "item": "fleurs-gu-04",
+          "wer": 0.16,
+          "rawWer": 0.292,
+          "werNoDejoin": 0.16,
+          "storedRowWer": 0.16,
+          "text": "તેમનું કામ એટલું માન્ય ગુણવત્તા અને વિગતનું છે કે તે ફિલેટેલિસ્ટમાં ઘરમાં જાણીતુ"
+        },
+        {
+          "item": "fleurs-gu-05",
+          "wer": 0,
+          "rawWer": 0.077,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "બીજા દક્ષિણ આફ્રિકી રાષ્ટ્રીય ઉદ્યાનોની જેમ ઉદ્યાનમાં દૈનિક સંવર્ધન અને પ્રવેશ શ"
+        },
+        {
+          "item": "fleurs-gu-05",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "બીજા દક્ષિણ આફ્રિકી રાષ્ટ્રીય ઉદ્યાનોની જેમ ઉદ્યાનમાં દૈનિક સંવર્ધન અને પ્રવેશ શ"
+        }
+      ],
+      "exTe02": {
+        "n": 8,
+        "meanWer": 0.044,
+        "note": "te-02 (and gu-02, same shape) excluded — FLEURS reference artefact"
+      }
+    },
+    "live/hi": {
+      "n": 9,
+      "ok": 9,
+      "http": [
+        200
+      ],
+      "meanWer": 0.081,
+      "meanRawWer": 0.349,
+      "meanWerNoDejoin": 0.081,
+      "meanCer": null,
+      "medianMs": 304,
+      "p95Ms": 493,
+      "medianTtftMs": 734.5,
+      "latencyKind": "audioEndToFinal",
+      "oldSummaryMeanWer": 0.277,
+      "oldSummaryMedianMs": 304,
+      "oldSummaryP95Ms": 493,
+      "perRow": [
+        {
+          "item": "stt-hi-01-greeting",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "नमस्ते, आप कैसे हैं?"
+        },
+        {
+          "item": "stt-hi-02-fragment",
+          "wer": 0,
+          "rawWer": 0.333,
+          "werNoDejoin": 0,
+          "storedRowWer": 0.333,
+          "text": "हां, ठीक है।"
+        },
+        {
+          "item": "stt-hi-03-name-place",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "कल हैदराबाद में मीटिंग है क्या?"
+        },
+        {
+          "item": "stt-hi-04-numbers",
+          "wer": 0.286,
+          "rawWer": 0.714,
+          "werNoDejoin": 0.286,
+          "storedRowWer": 0.571,
+          "text": "3 बजे, 15 दिसंबर, 5000 रुपये"
+        },
+        {
+          "item": "stt-hi-05-codeswitch",
+          "wer": 0.444,
+          "rawWer": 0.556,
+          "werNoDejoin": 0.444,
+          "storedRowWer": 0.444,
+          "text": "कल मीटिंग है 3:00 बजे प्लीज कंफर्म कर देना।"
+        },
+        {
+          "item": "stt-hi-06-long",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "मैंने कल रात को सारी रिपोर्ट पढ़ ली और मुझे लगता है कि हमें बजट पर दोबारा बात कर"
+        },
+        {
+          "item": "stt-hi-07-hesitation",
+          "wer": 0,
+          "rawWer": 0.429,
+          "werNoDejoin": 0,
+          "storedRowWer": 0.143,
+          "text": "मैं मतलब कल नहीं परसों आता हूं।"
+        },
+        {
+          "item": "stt-hi-08-fast",
+          "wer": 0,
+          "rawWer": 0.111,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "जल्दी करो, ट्रेन छूट जाएगी। सामान उठाओ और चलो।"
+        },
+        {
+          "item": "stt-hi-09-word",
+          "wer": 0,
+          "rawWer": 1,
+          "werNoDejoin": 0,
+          "storedRowWer": 1,
+          "text": "हेलो"
+        }
+      ]
+    },
+    "live/en": {
+      "n": 10,
+      "ok": 10,
+      "http": [
+        200
+      ],
+      "meanWer": 0.063,
+      "meanRawWer": 0.207,
+      "meanWerNoDejoin": 0.063,
+      "meanCer": null,
+      "medianMs": 309.5,
+      "p95Ms": 344,
+      "medianTtftMs": 733.5,
+      "latencyKind": "audioEndToFinal",
+      "oldSummaryMeanWer": 0.063,
+      "oldSummaryMedianMs": 310,
+      "oldSummaryP95Ms": 344,
+      "perRow": [
+        {
+          "item": "stt-en-01-greeting",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Hello, how are you doing today?"
+        },
+        {
+          "item": "stt-en-02-fragment",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Yeah, fine."
+        },
+        {
+          "item": "stt-en-03-name-place",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Is there a meeting in Hyderabad tomorrow?"
+        },
+        {
+          "item": "stt-en-04-numbers",
+          "wer": 0.625,
+          "rawWer": 0.571,
+          "werNoDejoin": 0.625,
+          "storedRowWer": 0.625,
+          "text": "3:00, 15 December, 5,000 rupees."
+        },
+        {
+          "item": "stt-en-05-codeswitch",
+          "wer": 0,
+          "rawWer": 0,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "The meeting is tomorrow, please slides bhej do."
+        },
+        {
+          "item": "stt-en-06-long",
+          "wer": 0,
+          "rawWer": 0.048,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "I read the whole report last night, and I think we should talk about the budget "
+        },
+        {
+          "item": "stt-en-07-indian",
+          "wer": 0,
+          "rawWer": 0.2,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "I will revert back by EOD. Kindly do the needful."
+        },
+        {
+          "item": "stt-en-08-hesitation",
+          "wer": 0,
+          "rawWer": 0.1,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "I mean not tomorrow, I will come the day after."
+        },
+        {
+          "item": "stt-en-09-fast",
+          "wer": 0,
+          "rawWer": 0.154,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Hurry up, we will miss the train. Grab your bags and let's go."
+        },
+        {
+          "item": "stt-en-10-word",
+          "wer": 0,
+          "rawWer": 1,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "Hello."
+        }
+      ]
+    },
+    "live/te": {
+      "n": 5,
+      "ok": 5,
+      "http": [
+        200
+      ],
+      "meanWer": 0.373,
+      "meanRawWer": 0.5,
+      "meanWerNoDejoin": 0.418,
+      "meanCer": 0.138,
+      "medianMs": 152,
+      "p95Ms": 350,
+      "medianTtftMs": 1517,
+      "latencyKind": "audioEndToFinal",
+      "oldSummaryMeanWer": 0.445,
+      "oldSummaryMedianMs": 152,
+      "oldSummaryP95Ms": 350,
+      "perRow": [
+        {
+          "item": "fleurs-te-01",
+          "wer": 0.105,
+          "rawWer": 0.3,
+          "werNoDejoin": 0.2,
+          "storedRowWer": 0.2,
+          "text": "చిన్న ద్వీపాలలో చాలా వరకు స్వతంత్ర దేశాలు లేదా ఫ్రాన్స్‌తో సంబంధం కలిగి ఉన్నాయి."
+        },
+        {
+          "item": "fleurs-te-02",
+          "wer": 0.4,
+          "rawWer": 0.667,
+          "werNoDejoin": 0.533,
+          "storedRowWer": 0.667,
+          "text": "అలాగే ఉత్తర దిక్కున ప్రపంచవ్యాప్తంగా ప్రఖ్యాతి గాంచిబడిన మారియన్ అప్రీసియోన్ స్థ"
+        },
+        {
+          "item": "fleurs-te-03",
+          "wer": 0.75,
+          "rawWer": 0.75,
+          "werNoDejoin": 0.75,
+          "storedRowWer": 0.75,
+          "text": "గత అక్టోబర్ నుండి ఇల్లు ఎత్తిన పరిపాలన వ్యతిరేక నేరా ఛానల్‌కు స్పందనగా మార్టెల్ల"
+        },
+        {
+          "item": "fleurs-te-04",
+          "wer": 0.308,
+          "rawWer": 0.385,
+          "werNoDejoin": 0.308,
+          "storedRowWer": 0.308,
+          "text": "భూమి మీద ఉన్న నగదు నుండి మహాసముద్రంలోకి పోయే 20% నీరు అమెజాన్ నుండి వస్తుంది."
+        },
+        {
+          "item": "fleurs-te-05",
+          "wer": 0.3,
+          "rawWer": 0.4,
+          "werNoDejoin": 0.3,
+          "storedRowWer": 0.3,
+          "text": "మల్డోవా రాజధాని చిసినావు స్థానిక భాష రోమేనియన్ కానీ రష్యన్ విస్తృతంగ ఉపయోగించబడు"
+        }
+      ],
+      "exTe02": {
+        "n": 4,
+        "meanWer": 0.366,
+        "note": "te-02 (and gu-02, same shape) excluded — FLEURS reference artefact"
+      }
+    },
+    "live/gu": {
+      "n": 5,
+      "ok": 5,
+      "http": [
+        200
+      ],
+      "meanWer": 0.141,
+      "meanRawWer": 0.257,
+      "meanWerNoDejoin": 0.184,
+      "meanCer": 0.048,
+      "medianMs": 235.5,
+      "p95Ms": 360,
+      "medianTtftMs": 1581,
+      "latencyKind": "audioEndToFinal",
+      "oldSummaryMeanWer": 0.184,
+      "oldSummaryMedianMs": 341,
+      "oldSummaryP95Ms": 14633,
+      "perRow": [
+        {
+          "item": "fleurs-gu-01",
+          "wer": 0.154,
+          "rawWer": 0.28,
+          "werNoDejoin": 0.154,
+          "storedRowWer": 0.154,
+          "text": "છોડ ઓક્સિજન બનાવે છે જેનાથી મનુષ્યો શ્વસન લે છે અને તેઓ કાર્બન ડાયોક્સાઇડ લે છે "
+        },
+        {
+          "item": "fleurs-gu-02",
+          "wer": 0.238,
+          "rawWer": 0.364,
+          "werNoDejoin": 0.318,
+          "storedRowWer": 0.318,
+          "text": "મહિલાઓ એવી સલાહ છે કે કોઈપણ મહિલા મુસાફર તે પરણીત છે તેમજ કેવું ભલે તેઓ પરણેલા હ"
+        },
+        {
+          "item": "fleurs-gu-03",
+          "wer": 0.154,
+          "rawWer": 0.357,
+          "werNoDejoin": 0.286,
+          "storedRowWer": 0.286,
+          "text": "પોલીસ અધિક્ષક ચંદ્રશેખર સોલંકીએ કહ્યું કે આરોપી ડંકાયલો ચેરાઓ સાથે કોર્ટમાં હાજર"
+        },
+        {
+          "item": "fleurs-gu-04",
+          "wer": 0.16,
+          "rawWer": 0.208,
+          "werNoDejoin": 0.16,
+          "storedRowWer": 0.16,
+          "text": "તેમનું કામ એટલું માન્ય ગુણવત્તા અને વિગતનું છે કે તે ફિલાડેલ્ફિયામાં ઘરમાં જાણીત"
+        },
+        {
+          "item": "fleurs-gu-05",
+          "wer": 0,
+          "rawWer": 0.077,
+          "werNoDejoin": 0,
+          "storedRowWer": 0,
+          "text": "બીજા દક્ષિણ આફ્રિકી રાષ્ટ્રીય ઉદ્યાનોની જેમ ઉદ્યાનમાં દૈનિક સંવર્ધન અને પ્રવેશ શ"
+        }
+      ],
+      "exTe02": {
+        "n": 4,
+        "meanWer": 0.117,
+        "note": "te-02 (and gu-02, same shape) excluded — FLEURS reference artefact"
+      }
+    },
+    "live-pinned/hi": {
+      "n": 0,
+      "ok": 0,
+      "http": [],
+      "meanWer": null,
+      "meanRawWer": null,
+      "meanWerNoDejoin": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "audioEndToFinal",
+      "oldSummaryMeanWer": null,
+      "oldSummaryMedianMs": null,
+      "oldSummaryP95Ms": null,
+      "perRow": []
+    },
+    "live-pinned/en": {
+      "n": 0,
+      "ok": 0,
+      "http": [],
+      "meanWer": null,
+      "meanRawWer": null,
+      "meanWerNoDejoin": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "audioEndToFinal",
+      "oldSummaryMeanWer": null,
+      "oldSummaryMedianMs": null,
+      "oldSummaryP95Ms": null,
+      "perRow": []
+    },
+    "live-pinned/te": {
+      "n": 2,
+      "ok": 2,
+      "http": [
+        200
+      ],
+      "meanWer": 0.2,
+      "meanRawWer": 0.483,
+      "meanWerNoDejoin": 0.367,
+      "meanCer": 0.033,
+      "medianMs": 144,
+      "p95Ms": 144,
+      "medianTtftMs": 1207.5,
+      "latencyKind": "audioEndToFinal",
+      "oldSummaryMeanWer": 0.433,
+      "oldSummaryMedianMs": 14761,
+      "oldSummaryP95Ms": 14761,
+      "perRow": [
+        {
+          "item": "fleurs-te-01",
+          "wer": 0,
+          "rawWer": 0.3,
+          "werNoDejoin": 0.2,
+          "storedRowWer": 0.2,
+          "text": "చిన్న ద్వీపాలలో చాలా వరకు స్వతంత్ర దేశాలు లేదా ఫ్రాన్స్‌తో సంబంధం కలిగి ఉన్నాయి."
+        },
+        {
+          "item": "fleurs-te-02",
+          "wer": 0.4,
+          "rawWer": 0.667,
+          "werNoDejoin": 0.533,
+          "storedRowWer": 0.667,
+          "text": "అలాగే ఉత్తర దిక్కున ప్రపంచవ్యాప్తంగా ప్రఖ్యాతి గాంచిన మారియన్ అప్పరిసియోన్ స్థలమ"
+        }
+      ],
+      "exTe02": {
+        "n": 1,
+        "meanWer": 0,
+        "note": "te-02 (and gu-02, same shape) excluded — FLEURS reference artefact"
+      }
+    },
+    "live-pinned/gu": {
+      "n": 2,
+      "ok": 2,
+      "http": [
+        200
+      ],
+      "meanWer": 0.196,
+      "meanRawWer": 0.322,
+      "meanWerNoDejoin": 0.236,
+      "meanCer": 0.056,
+      "medianMs": 291,
+      "p95Ms": 436,
+      "medianTtftMs": 1098.5,
+      "latencyKind": "audioEndToFinal",
+      "oldSummaryMeanWer": 0.236,
+      "oldSummaryMedianMs": 436,
+      "oldSummaryP95Ms": 436,
+      "perRow": [
+        {
+          "item": "fleurs-gu-01",
+          "wer": 0.154,
+          "rawWer": 0.28,
+          "werNoDejoin": 0.154,
+          "storedRowWer": 0.154,
+          "text": "છોડ ઓક્સિજન બનાવે છે જેનાથી મનુષ્યોનું શ્વસન લે છે અને તેઓ કાર્બન ડાયોક્સાઇડ લે "
+        },
+        {
+          "item": "fleurs-gu-02",
+          "wer": 0.238,
+          "rawWer": 0.364,
+          "werNoDejoin": 0.318,
+          "storedRowWer": 0.318,
+          "text": "મહિલાઓ એવી સલાહ છે કે કોઈપણ મહિલા મુસાફર તે પરણીત છે તેમજ કેવું ભલે તેઓ પરણેલા હ"
+        }
+      ],
+      "exTe02": {
+        "n": 1,
+        "meanWer": 0.154,
+        "note": "te-02 (and gu-02, same shape) excluded — FLEURS reference artefact"
+      }
+    }
+  },
+  "notes": [],
+  "translateLatency": {
+    "A": {
+      "n": 5,
+      "medianMs": 3920,
+      "p95Ms": 43007,
+      "errors": 21,
+      "oldSummaryMedianMs": 3920,
+      "oldSummaryP95Ms": 43007
+    },
+    "B": {
+      "n": 26,
+      "medianMs": 601,
+      "p95Ms": 777,
+      "errors": 0,
+      "oldSummaryMedianMs": 601,
+      "oldSummaryP95Ms": 777
+    },
+    "D": {
+      "n": 26,
+      "medianMs": 2329.5,
+      "p95Ms": 3768,
+      "errors": 0,
+      "oldSummaryMedianMs": 2379,
+      "oldSummaryP95Ms": 3768
+    }
+  },
+  "usage": {
+    "deepgram:null": 1,
+    "openrouter:200": 66,
+    "openrouter:promptTokens": 14156,
+    "openrouter:completionTokens": 17423,
+    "live:200": 35,
+    "live-pinned:200": 4,
+    "armA:429": 21,
+    "armB:200": 26,
+    "armB:promptTokens": 4889,
+    "armB:completionTokens": 3066,
+    "armD:200": 26,
+    "armD:promptTokens": 2992,
+    "armD:completionTokens": 7312,
+    "armA:200": 5
+  }
+}

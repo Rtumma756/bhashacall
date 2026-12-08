@@ -30,7 +30,15 @@ all 10 te/gu clips), then every translation turn to arms A, B, D (A re-pointed t
 gemini-3.5-flash, B to openai/gpt-oss-120b — both old models retired). Deepgram is skipped
 gracefully while it has no key (see config row). Failures are recorded with
 their error, never silently skipped. Scoring (WER/CER) is computed here
-against the embedded references — same normalisation as <code>v4-trials/score.mjs</code>.</p>
+against the embedded references — same normalisation as <code>v4-trials/score.mjs</code>
+(Phase 3: + de-join, + raw WER alongside, nearest-rank P95 / standard median).</p>
+<p class="muted"><strong>Phase 3 (Dec 8, 2026):</strong> te↔en translation rows (26),
+conversational STT rows (Kokoro hi/en audio; te/gu audio pending — recorded as
+explicit skipped rows, 0 calls), code-switch rows, and client-side LID evaluation
+(8 labelled utterances, 0 provider calls) are all in the manifest. Scope is set by
+URL params — see <code>v4-trials/RERUN-RUNBOOK-V5-PHASE3.md</code>. The rerun URL
+always carries <code>?arms=B,D</code> (Arm A skipped); never open the bare URL.
+<span id="scope-line">Scope: loading…</span></p>
 <div id="status">LOADING…</div>
 <button id="run-btn" type="button">Run bench</button>
 <button id="dl-btn" type="button">Download results JSON</button>
@@ -44,6 +52,20 @@ against the embedded references — same normalisation as <code>v4-trials/score.
 <h2>Full JSON dump (copy this)</h2>
 <pre id="results-json">{}</pre>
 
+<script type="module">
+/* Phase 3 LID: single source of truth is lib/v5-lid.ts; this file is
+ * generated from it (see the header of public/v5-lid.js). Module
+ * scripts run before DOMContentLoaded, so window.__v5lid is set
+ * before runBench starts. If the import fails, LID evaluation records
+ * an error and the bench continues — LID must never abort a run. */
+import * as v5lid from "./v5-lid.js";
+window.__v5lid = v5lid;
+/* Warm up the tagger once at load (untimed): the first call pays
+ * V8 JIT compilation (~70-80 ms in the dry-run) and must not land
+ * on the first real segment's budget measurement. Steady-state
+ * calls measure <2 ms (see tests/unit/v5-lid.test.mjs). */
+try { v5lid.tagStableSegment("warmup", { priorSegments: [] }); } catch (e) { /* LID eval reports the failure itself */ }
+</script>
 <script>
 "use strict";
 /* JusTalk V4 in-browser bench (Dec 8, 2026).
@@ -53,6 +75,12 @@ against the embedded references — same normalisation as <code>v4-trials/score.
  * Groq/Gemini STT legs and the production "chain" arm already ran
  * on MAIN from the VM — this page benches only what was blocked:
  * openrouter (F5), live (Gemini 3.5 Transcribe Live), arms A/B/D.
+ *
+ * Phase 3 (Dec 8, 2026, Worker B): te↔en translation rows,
+ * conversational + code-switch STT rows, client-side LID evaluation,
+ * and scope query params (see RERUN-RUNBOOK-V5-PHASE3.md):
+ *   ?arms=B,D (default A,B,D — the rerun ALWAYS uses B,D)
+ *   ?skipMp4=1 ?skipPinned=1 ?skipArmDHi=1 ?skipLiveConv=1 ?skipArmDTe=1
  */
 const FETCH_TIMEOUT_MS = 60000;
 const $ = (id) => document.getElementById(id);
@@ -62,7 +90,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * Dec 8 (§16.7 gate 3): WER normalisation — digits→words in the
  * reference language, spelling variants (हाँ/हां, हैलो/हेलो),
  * \u200b strip, Telugu U+0C66 "౦"→"ం". Mirrors
- * lib/v4-normalize.ts; keep the three in sync. */
+ * lib/v4-normalize.ts; keep the three in sync.
+ * Phase 3 (F-7): + de-join (exact-concatenation sandhi joins are
+ * not errors), + rawWer (no normalisation — reported ALONGSIDE the
+ * normalised WER, never instead of it), median = standard median,
+ * p95 = nearest-rank (audit §4.5 D5). */
 const PUNCT = /[.,!?;:"'"'।॥…–—\-()[\]]/g;
 const NUMBER_WORDS = {
   hi: { 0: "शून्य", 1: "एक", 2: "दो", 3: "तीन", 4: "चार", 5: "पाँच", 6: "छह", 7: "सात", 8: "आठ", 9: "नौ", 10: "दस", 11: "ग्यारह", 12: "बारह", 13: "तेरह", 14: "चौदह", 15: "पंद्रह", 16: "सोलह", 17: "सत्रह", 18: "अठारह", 19: "उन्नीस", 20: "बीस", 30: "तीस", 40: "चालीस", 50: "पचास", 60: "साठ", 70: "सत्तर", 80: "अस्सी", 90: "नब्बे", 100: "सौ" },
@@ -120,9 +152,41 @@ function lev(a, b) {
   }
   return prev[n];
 }
+function dejoin(r, h) {
+  // Phase 3 (F-7): merge adjacent tokens on one side when their
+  // concatenation equals a single token on the other side. Single
+  // left-to-right greedy pass; exact concatenation only. Ported
+  // from v4-trials/score.mjs — keep in sync.
+  const ref = [...r], hyp = [...h];
+  let i = 0, j = 0;
+  while (i < ref.length && j < hyp.length) {
+    if (ref[i] === hyp[j]) { i++; j++; continue; }
+    if (j + 1 < hyp.length && ref[i] === hyp[j] + hyp[j + 1]) {
+      hyp.splice(j, 2, hyp[j] + hyp[j + 1]);
+      continue;
+    }
+    if (i + 1 < ref.length && hyp[j] === ref[i] + ref[i + 1]) {
+      ref.splice(i, 2, ref[i] + ref[i + 1]);
+      continue;
+    }
+    if (ref[i].length <= hyp[j].length) i++; else j++;
+  }
+  return [ref, hyp];
+}
 function wer(ref, hyp, lang) {
-  const r = norm(ref, lang).split(" ").filter(Boolean);
-  const h = norm(hyp, lang).split(" ").filter(Boolean);
+  const parts = dejoin(
+    norm(ref, lang).split(" ").filter(Boolean),
+    norm(hyp, lang).split(" ").filter(Boolean),
+  );
+  const r = parts[0], h = parts[1];
+  if (r.length === 0) return h.length === 0 ? 0 : 1;
+  return lev(r, h) / r.length;
+}
+function rawWer(ref, hyp) {
+  // Phase 3 (F-7): NO normalisation — whitespace split,
+  // case-sensitive. Reported ALONGSIDE wer(), never instead of it.
+  const r = (ref ?? "").split(/\s+/).filter(Boolean);
+  const h = (hyp ?? "").split(/\s+/).filter(Boolean);
   if (r.length === 0) return h.length === 0 ? 0 : 1;
   return lev(r, h) / r.length;
 }
@@ -133,14 +197,19 @@ function cer(ref, hyp, lang) {
   return lev([...r], [...h]) / [...r].length;
 }
 function median(xs) {
+  // Phase 3 (audit §4.5 D5): STANDARD median — mean of the two
+  // middle values for even n (the old upper median is retired).
   if (!xs.length) return null;
   const s = [...xs].sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)];
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 function p95(xs) {
+  // Phase 3 (audit §4.5 D5): NEAREST-RANK — ceil(0.95*n)th
+  // smallest value. The old floor-based p95 (= max at small n) is retired.
   if (!xs.length) return null;
   const s = [...xs].sort((a, b) => a - b);
-  return s[Math.min(s.length - 1, Math.floor(s.length * 0.95))];
+  return s[Math.min(s.length - 1, Math.ceil(s.length * 0.95) - 1)];
 }
 function mean(xs) {
   return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
@@ -153,13 +222,54 @@ const results = {
   finished: null,
   status: "running",
   config: null,
+  scope: null,
   stt: [],
   translate: [],
+  lid: null,
   summary: null,
 };
 let doneCalls = 0;
 let totalCalls = 0;
 let running = false;
+
+/* --- Phase 3 scope params (see RERUN-RUNBOOK-V5-PHASE3.md) ---
+ * ?arms=B,D (default A,B,D — the rerun ALWAYS uses B,D)
+ * ?skipMp4=1 (C1) ?skipPinned=1 (C2) ?skipArmDHi=1 (C3)
+ * ?skipLiveConv=1 (C4) ?skipArmDTe=1 (C5)
+ * Tier names are descriptive only; the counts are what matter. */
+const SCOPE = (() => {
+  const q = new URLSearchParams(location.search);
+  const arms = (q.get("arms") || "A,B,D").split(",").map((a) => a.trim().toUpperCase()).filter(Boolean);
+  const flags = {
+    arms,
+    skipMp4: q.get("skipMp4") === "1",
+    skipPinned: q.get("skipPinned") === "1",
+    skipArmDHi: q.get("skipArmDHi") === "1",
+    skipLiveConv: q.get("skipLiveConv") === "1",
+    skipArmDTe: q.get("skipArmDTe") === "1",
+  };
+  const cuts = [];
+  if (flags.skipMp4) cuts.push("C1");
+  if (flags.skipPinned) cuts.push("C2");
+  if (flags.skipArmDHi) cuts.push("C3");
+  if (flags.skipLiveConv) cuts.push("C4");
+  if (flags.skipArmDTe) cuts.push("C5");
+  // Runbook tiers are the prefix ladder C1..Ck; anything else is CUSTOM.
+  const ladder = ["C1", "C2", "C3", "C4", "C5"];
+  const isPrefix = cuts.every((c, i) => c === ladder[i]);
+  flags.cuts = cuts;
+  flags.tier = cuts.length === 0 ? "FULL"
+    : (isPrefix ? "T" + cuts.length + " (" + cuts.join("+") + ")"
+                : "CUSTOM (" + cuts.join("+") + ")");
+  return flags;
+})();
+function showScope() {
+  const el = $("scope-line");
+  if (el) {
+    el.textContent = "Scope: arms " + SCOPE.arms.join(",") +
+      " · tier " + SCOPE.tier + " (see RERUN-RUNBOOK-V5-PHASE3.md)";
+  }
+}
 
 function setStatus(text, done) {
   const el = $("status");
@@ -218,10 +328,11 @@ function computeSummary() {
           && !r.item.includes("-sil") && !r.item.includes("-8k");
       });
       const ok = rows.filter((r) => r.http === 200);
-      const wers = [], cers = [], lat = [], ttft = [];
+      const wers = [], rawWers = [], cers = [], lat = [], ttft = [];
       for (const r of ok) {
         const ref = refById[r.item];
         wers.push(wer(ref.reference, r.text ?? "", lang));
+        rawWers.push(rawWer(ref.reference, r.text ?? ""));
         if (lang === "te" || lang === "gu") cers.push(cer(ref.reference, r.text ?? "", lang));
         // §16.4 FIX: p95/median over NON-NULL audioEndToFinalMs
         // only — a null used to fall back to the row's wall-clock
@@ -235,6 +346,8 @@ function computeSummary() {
         n: rows.length, ok: ok.length,
         http: [...new Set(rows.map((r) => r.http))],
         meanWer: mean(wers) === null ? null : +mean(wers).toFixed(3),
+        // Phase 3 (F-7): raw WER alongside ex-artefacts, never instead.
+        meanRawWer: mean(rawWers) === null ? null : +mean(rawWers).toFixed(3),
         meanCer: cers.length ? +mean(cers).toFixed(3) : null,
         medianMs: median(lat), p95Ms: p95(lat),
         medianTtftMs: ttft.length ? median(ttft) : null,
@@ -248,10 +361,11 @@ function computeSummary() {
   for (const lang of ["te", "gu"]) {
     const rows = results.stt.filter((r) => r.leg === "live-pinned" && refById[r.item] && refById[r.item].lang === lang);
     const ok = rows.filter((r) => r.http === 200);
-    const wers = [], cers = [], lat = [], ttft = [];
+    const wers = [], rawWers = [], cers = [], lat = [], ttft = [];
     for (const r of ok) {
       const ref = refById[r.item];
       wers.push(wer(ref.reference, r.text ?? "", lang));
+      rawWers.push(rawWer(ref.reference, r.text ?? ""));
       cers.push(cer(ref.reference, r.text ?? "", lang));
       // §16.4 FIX (same as above): p95/median over non-null
       // audioEndToFinalMs only — no wall-clock fallback.
@@ -262,6 +376,7 @@ function computeSummary() {
       n: rows.length, ok: ok.length,
       http: [...new Set(rows.map((r) => r.http))],
       meanWer: mean(wers) === null ? null : +mean(wers).toFixed(3),
+      meanRawWer: mean(rawWers) === null ? null : +mean(rawWers).toFixed(3),
       meanCer: cers.length ? +mean(cers).toFixed(3) : null,
       medianMs: median(lat), p95Ms: p95(lat),
       medianTtftMs: ttft.length ? median(ttft) : null,
@@ -317,16 +432,68 @@ function computeSummary() {
       usage["arm" + r.arm + ":completionTokens"] = (usage["arm" + r.arm + ":completionTokens"] ?? 0) + (r.usage.completionTokens ?? 0);
     }
   }
-  return { stt, silence, translateLatency, usage };
+  // Phase 3: split STT WER by audio source — FLEURS read speech must
+  // never be averaged silently together with conversational speech.
+  // Legacy Kokoro items have no source field; they group as
+  // "kokoro-bench". Pending-audio items never reach this table.
+  const bySource = {};
+  for (const leg of ["openrouter", "live"]) {
+    for (const lang of ["hi", "en", "te", "gu"]) {
+      const bySrc = {};
+      for (const r of results.stt.filter((x) => {
+        const ref = refById[x.item];
+        return x.leg === leg && x.http === 200 && ref && ref.lang === lang
+          && !x.item.includes("silence") && !x.item.includes("-sil") && !x.item.includes("-8k");
+      })) {
+        const ref = refById[r.item];
+        const src = ref.source || "kokoro-bench";
+        (bySrc[src] ??= []).push(wer(ref.reference, r.text ?? "", lang));
+      }
+      for (const [src, ws] of Object.entries(bySrc)) {
+        bySource[leg + "/" + lang + "/" + src] = {
+          n: ws.length,
+          meanWer: +mean(ws).toFixed(3),
+        };
+      }
+    }
+  }
+  // Phase 3 (audit §4.5 D5): the percentile convention is STATED in
+  // every summary — the old upper-median / effectively-max p95 must
+  // not recur silently.
+  const conventions = {
+    median: "standard median (mean of the two middle values for even n)",
+    p95: "nearest-rank (ceil(0.95*n)th smallest value, 1-indexed)",
+    n: "reported alongside every p95 and every mean WER",
+    meanWer: "ex-artefacts (normalised + de-join)",
+    meanRawWer: "raw (no normalisation) — always alongside meanWer",
+  };
+  return { stt, silence, translateLatency, usage, bySource, conventions, lid: results.lid || null };
 }
 function renderSummary() {
   if (!results.summary) return;
   // Defensive (Dec 8): a scalar http must never throw here again.
   const httpCell = (v) => Array.isArray(v.http) ? v.http.join(",") : (v.http ?? "—");
   const s = results.summary;
-  let h = "<table><thead><tr><th>leg/lang</th><th>n</th><th>ok</th><th>http</th><th>mean WER</th><th>mean CER</th><th>median ms</th><th>p95 ms</th><th>median TTFT ms</th><th>latency</th></tr></thead><tbody>";
+  let h = "";
+  if (s.conventions) {
+    h += "<p class='muted'><strong>Conventions (audit §4.5 D5):</strong> median = " + esc(s.conventions.median) +
+      "; p95 = " + esc(s.conventions.p95) + "; " + esc(s.conventions.n) +
+      ". meanWer = " + esc(s.conventions.meanWer) + "; meanRawWer = " + esc(s.conventions.meanRawWer) + ".</p>";
+  }
+  if (s.lid) {
+    const l = s.lid.summary || {};
+    h += "<p class='muted'><strong>LID (Phase 3, n=" + (l.n ?? "—") + "):</strong> " +
+      "per-span accuracy " + fmt(l.perSpanAccuracy) +
+      " · switches within ±1 word " + (l.switchesWithin1Word ?? "—") + "/" + (l.switchesExpected ?? "—") +
+      " · false switches " + (l.falseSwitches ?? "—") +
+      " · dominant correct " + (l.dominantCorrect ?? "—") + "/" + (l.n ?? "—") +
+      " · entity preservation " + fmt(l.entityPreservationRate) +
+      " · LID P50/P95 " + (l.lidP50Ms ?? "—") + "/" + (l.lidP95Ms ?? "—") + " ms (budget 30/60)" +
+      (s.lid.error ? " · ERROR: " + esc(s.lid.error) : "") + "</p>";
+  }
+  h += "<table><thead><tr><th>leg/lang</th><th>n</th><th>ok</th><th>http</th><th>mean WER</th><th>mean raw WER</th><th>mean CER</th><th>median ms</th><th>p95 ms</th><th>median TTFT ms</th><th>latency</th></tr></thead><tbody>";
   for (const [k, v] of Object.entries(s.stt)) {
-    h += "<tr><td>" + esc(k) + "</td><td class='num'>" + v.n + "</td><td class='num'>" + (v.ok ?? "—") + "</td><td>" + esc(httpCell(v)) + "</td><td class='num'>" + fmt(v.meanWer ?? v.wer) + "</td><td class='num'>" + fmt(v.meanCer) + "</td><td class='num'>" + (v.medianMs ?? "—") + "</td><td class='num'>" + (v.p95Ms ?? "—") + "</td><td class='num'>" + (v.medianTtftMs ?? "—") + "</td><td>" + esc(v.latencyKind || "") + "</td></tr>";
+    h += "<tr><td>" + esc(k) + "</td><td class='num'>" + v.n + "</td><td class='num'>" + (v.ok ?? "—") + "</td><td>" + esc(httpCell(v)) + "</td><td class='num'>" + fmt(v.meanWer ?? v.wer) + "</td><td class='num'>" + fmt(v.meanRawWer) + "</td><td class='num'>" + fmt(v.meanCer) + "</td><td class='num'>" + (v.medianMs ?? "—") + "</td><td class='num'>" + (v.p95Ms ?? "—") + "</td><td class='num'>" + (v.medianTtftMs ?? "—") + "</td><td>" + esc(v.latencyKind || "") + "</td></tr>";
   }
   h += "</tbody></table>";
   h += "<table><thead><tr><th>arm</th><th>n</th><th>median ms</th><th>p95 ms</th><th>errors</th></tr></thead><tbody>";
@@ -334,6 +501,13 @@ function renderSummary() {
     h += "<tr><td>" + esc(k) + "</td><td class='num'>" + v.n + "</td><td class='num'>" + (v.medianMs ?? "—") + "</td><td class='num'>" + (v.p95Ms ?? "—") + "</td><td class='num'>" + v.errors + "</td></tr>";
   }
   h += "</tbody></table>";
+  if (s.bySource && Object.keys(s.bySource).length) {
+    h += "<table><thead><tr><th>leg/lang/source</th><th>n</th><th>mean WER</th></tr></thead><tbody>";
+    for (const [k, v] of Object.entries(s.bySource)) {
+      h += "<tr><td>" + esc(k) + "</td><td class='num'>" + v.n + "</td><td class='num'>" + fmt(v.meanWer) + "</td></tr>";
+    }
+    h += "</tbody></table>";
+  }
   h += "<p class='muted'>Silence probes: " + esc(JSON.stringify(s.silence)) + "</p>";
   h += "<p class='muted'>Usage: " + esc(JSON.stringify(s.usage)) + "</p>";
   $("summary").innerHTML = h;
@@ -396,6 +570,7 @@ async function callLeg(leg, item, variant, language) {
         row.wer = null; row.cer = null;
       } else {
         row.wer = +wer(item.reference, text, item.lang).toFixed(3);
+        row.rawWer = +rawWer(item.reference, text).toFixed(3);
         row.cer = (item.lang === "te" || item.lang === "gu") ? +cer(item.reference, text, item.lang).toFixed(3) : null;
       }
     } else {
@@ -445,11 +620,97 @@ function record(row) {
   setStatus("RUNNING — " + doneCalls + "/" + totalCalls + " calls · last: " + (row.leg || row.arm) + " " + row.item + " → http " + row.http + " " + row.ms + "ms", false);
 }
 
+/* --- Phase 3 LID evaluation (client-side, 0 provider calls) ---
+ * Tags each manifest `lid` row with the generated v5-lid module
+ * (lib/v5-lid.ts, single source of truth). Input text prefers the
+ * STT transcript of the linked STT item (live first, then
+ * openrouter webm) and falls back to the reference text — the input
+ * source is recorded per row, so a score on reference text is never
+ * mistaken for a score on recognised speech. Entity preservation is
+ * checked on the linked translation row's Arm B output (else D).
+ * Never throws: on any failure it returns {error} and the bench
+ * continues — LID must never abort a run. */
+function computeLid() {
+  const rows = manifest.lid || [];
+  const mod = window.__v5lid;
+  if (!mod) return { error: "v5-lid.js failed to load (window.__v5lid missing)", rows: [], summary: null };
+  if (!rows.length) return { error: null, rows: [], summary: { n: 0 } };
+  function transcriptFor(itemId) {
+    const cands = results.stt.filter((r) => r.item === itemId && r.http === 200 && r.text);
+    const live = cands.find((r) => r.leg === "live");
+    if (live) return { text: live.text, source: "live-transcript" };
+    const or = cands.find((r) => r.leg === "openrouter" && r.variant === "webm/opus");
+    if (or) return { text: or.text, source: "openrouter-transcript" };
+    const any = cands[0];
+    if (any) return { text: any.text, source: "openrouter-transcript" };
+    return { text: null, source: null };
+  }
+  try {
+    const out = [];
+    let wordsTotal = 0, wordsCorrect = 0, switchesExpected = 0, switchesOk = 0,
+      falseSwitches = 0, dominantOk = 0, entityTotal = 0, entityFound = 0;
+    const timings = [];
+    for (const row of rows) {
+      let inputText = row.text, inputSource = "reference-text";
+      if (row.linkedStt) {
+        const t = transcriptFor(row.linkedStt);
+        if (t.text) { inputText = t.text; inputSource = t.source; }
+      }
+      const predicted = mod.tagStableSegment(inputText, { priorSegments: [] });
+      timings.push(predicted.elapsedMs);
+      const s = mod.scoreLid(predicted, row.expectedSpans, row.switchWordIndices);
+      wordsTotal += s.wordsTotal; wordsCorrect += s.wordsCorrect;
+      switchesExpected += s.switchesExpected; switchesOk += s.switchesWithin1Word;
+      falseSwitches += s.falseSwitches;
+      if (s.dominantCorrect) dominantOk++;
+      let entity = null;
+      if (row.entities && row.entities.length && row.linkedTranslation) {
+        const tr = results.translate.find((r) => r.item === row.linkedTranslation && r.arm === "B" && r.http === 200)
+          || results.translate.find((r) => r.item === row.linkedTranslation && r.arm === "D" && r.http === 200);
+        if (tr && tr.translated) {
+          entity = mod.checkEntityPreservation(row.entities, tr.translated);
+          entityTotal += row.entities.length;
+          entityFound += entity.checks.filter((c) => c.found).length;
+        } else {
+          entity = { checks: [], rate: null, lowConfidence: null, note: "linked translation not run (no Arm B/D row)" };
+        }
+      }
+      out.push({
+        id: row.id, inputSource, inputText: inputText.slice(0, 120),
+        predictedSpans: predicted.spans, dominant: predicted.dominant,
+        codeSwitch: predicted.codeSwitch, switchWordIndices: predicted.switchWordIndices,
+        elapsedMs: predicted.elapsedMs, perWordAccuracy: +s.perWordAccuracy.toFixed(3),
+        switchesWithin1Word: s.switchesWithin1Word, switchesExpected: s.switchesExpected,
+        falseSwitches: s.falseSwitches, dominantCorrect: s.dominantCorrect, entity,
+      });
+    }
+    const sorted = [...timings].sort((a, b) => a - b);
+    return {
+      error: null, rows: out,
+      summary: {
+        n: rows.length,
+        perSpanAccuracy: wordsTotal ? +(wordsCorrect / wordsTotal).toFixed(3) : null,
+        wordsCorrect, wordsTotal,
+        switchesWithin1Word: switchesOk, switchesExpected,
+        falseSwitches, dominantCorrect: dominantOk,
+        entityPreservationRate: entityTotal ? +(entityFound / entityTotal).toFixed(3) : null,
+        lidP50Ms: sorted.length ? sorted[Math.floor((sorted.length - 1) / 2)] : null,
+        lidP95Ms: sorted.length ? sorted[Math.min(sorted.length - 1, Math.ceil(0.95 * sorted.length) - 1)] : null,
+      },
+    };
+  } catch (e) {
+    return { error: "LID evaluation failed: " + String(e).slice(0, 200), rows: [], summary: null };
+  }
+}
+
 /* --- plan + run --- */
 function buildPlan() {
   // Returns ordered steps; F5 probes are the first two rows.
+  // Phase 3 scope flags (SCOPE) cut steps per the runbook tiers;
+  // items with no audio file (audioStatus "pending") are NOT planned
+  // here — runBench records one explicit skipped row per item.
   const steps = [];
-  const sttItems = [...manifest.stt, ...manifest.silence];
+  const sttItems = [...manifest.stt, ...manifest.silence].filter((i) => i.file);
   const hi01 = sttItems.find((i) => i.id === "stt-hi-01-greeting");
   const v01 = variantsFor(hi01);
   steps.push({ leg: "openrouter", item: hi01, variant: v01.find((v) => v.key === "webm") }); // F5 row 1
@@ -461,24 +722,37 @@ function buildPlan() {
     const wav16 = vs.find((v) => v.key === "wav16");
     if (item.id !== "stt-hi-01-greeting") {
       if (webm) steps.push({ leg: "openrouter", item, variant: webm });
-      if (mp4) steps.push({ leg: "openrouter", item, variant: mp4 });
+      // C1: drop the mp4 variant (F5 pair above is always kept).
+      if (mp4 && !SCOPE.skipMp4) steps.push({ leg: "openrouter", item, variant: mp4 });
     }
-    if (wav16) steps.push({ leg: "live", item, variant: wav16 });
+    // C4: drop Live-leg rows for synthetic-conversational items.
+    if (wav16 && !(SCOPE.skipLiveConv && item.source === "synthetic-conversational")) {
+      steps.push({ leg: "live", item, variant: wav16 });
+    }
   }
   // GATE 2 (Dec 8): pinned-language live probe — auto-detect
   // returned total silence on all 10 te/gu clips. 2 clips per
   // language with the language pinned (route pins languageCodes
   // ["te-IN"] / ["gu-IN"]) distinguishes an auto-detect failure
   // from a model inability.
-  for (const [lang, ids] of [["te", ["fleurs-te-01", "fleurs-te-02"]], ["gu", ["fleurs-gu-01", "fleurs-gu-02"]]]) {
-    for (const id of ids) {
-      const item = sttItems.find((i) => i.id === id);
-      const wav16 = item && variantsFor(item).find((v) => v.key === "wav16");
-      if (wav16) steps.push({ leg: "live-pinned", item, variant: wav16, language: lang });
+  // C2: drop the pinned probe (Gate 2 was answered Dec 8).
+  if (!SCOPE.skipPinned) {
+    for (const [lang, ids] of [["te", ["fleurs-te-01", "fleurs-te-02"]], ["gu", ["fleurs-gu-01", "fleurs-gu-02"]]]) {
+      for (const id of ids) {
+        const item = sttItems.find((i) => i.id === id);
+        const wav16 = item && variantsFor(item).find((v) => v.key === "wav16");
+        if (wav16) steps.push({ leg: "live-pinned", item, variant: wav16, language: lang });
+      }
     }
   }
   for (const item of manifest.translation) {
-    for (const arm of ["A", "B", "D"]) steps.push({ arm, item });
+    for (const arm of SCOPE.arms) {
+      // C3: drop Arm D hi<->en (measured 3x already; B untouched).
+      if (arm === "D" && SCOPE.skipArmDHi && ((item.from === "hi" && item.to === "en") || (item.from === "en" && item.to === "hi"))) continue;
+      // C5: drop Arm D te<->en (Arm B te<->en still runs).
+      if (arm === "D" && SCOPE.skipArmDTe && (item.from === "te" || item.to === "te")) continue;
+      steps.push({ arm, item });
+    }
   }
   return steps;
 }
@@ -486,11 +760,13 @@ async function runBench() {
   if (running) return;
   running = true;
   $("run-btn").disabled = true;
+  showScope();
   try {
     setStatus("LOADING manifest…", false);
     const mr = await fetch("v4-audio/manifest.json");
     if (!mr.ok) throw new Error("manifest fetch " + mr.status);
     manifest = await mr.json();
+    results.scope = SCOPE;
     setStatus("READING config…", false);
     let config = { groq: null, gemini: null, openrouter: null, deepgram: false };
     try {
@@ -505,6 +781,15 @@ async function runBench() {
     // then one explicit skipped row documents the state.
     if (!config.deepgram) {
       results.stt.push({ kind: "stt", leg: "deepgram", item: "(config)", lang: null, variant: null, file: null, http: null, ms: null, text: "", skipped: true, reason: "no_deepgram_account", detail: "DEEPGRAM_API_KEY not set; route returns 503. Not probed per-item.", body: null, wer: null, cer: null });
+      totalCalls += 1;
+      doneCalls += 1;
+      addRow(results.stt[results.stt.length - 1]);
+    }
+    // Phase 3: audio-pending items (no file — no local te/gu TTS
+    // voice) get ONE explicit skipped row each: 0 provider calls,
+    // recorded as "not run", never as a pass.
+    for (const item of [...(manifest.stt || []), ...(manifest.silence || [])].filter((i) => !i.file)) {
+      results.stt.push({ kind: "stt", leg: "stt", item: item.id, lang: item.lang, variant: null, file: null, http: null, ms: null, text: "", skipped: true, reason: "audio_pending", detail: "No local te/gu TTS voice; capture via the speechSynthesis procedure in the rerun runbook (not yet executed). 0 provider calls.", body: null, wer: null, cer: null, rawWer: null });
       totalCalls += 1;
       doneCalls += 1;
       addRow(results.stt[results.stt.length - 1]);
@@ -526,6 +811,12 @@ async function runBench() {
     }
     results.finished = new Date().toISOString();
     results.status = "done";
+    try {
+      results.lid = computeLid();
+    } catch (e) {
+      console.error("LID evaluation failed (run continues):", e);
+      results.lid = { error: "computeLid threw: " + String(e).slice(0, 200), rows: [], summary: null };
+    }
     try {
       results.summary = computeSummary();
     } catch (e) {

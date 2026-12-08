@@ -18,6 +18,29 @@
  * for spoken "तीन" no longer counts as an error — digits↔words
  * are display, not meaning loss. Times ("3:00") stay digits: a
  * known residual artefact, not silently fixed.
+ *
+ * Phase 3 (Dec 8, 2026, Worker B — audit §9.1 F-7):
+ * - DE-JOIN: before the word Levenshtein, a reference token that
+ *   equals the concatenation of two adjacent hypothesis tokens (or
+ *   vice versa) is merged, so a sandhi join ("స్థలం"+"ను" vs
+ *   "స్థలంను") is not scored as two errors. Pure concatenation
+ *   only — joins that change the boundary letters (sound-change
+ *   sandhi) are NOT handled; that is a known residual.
+ * - RAW WER alongside: every mean WER is reported twice — the
+ *   normalised ("ex-artefacts") figure AND the raw figure (no
+ *   normalisation at all: whitespace split, case-sensitive, no
+ *   punctuation strip, no digit expansion, no spelling fixes).
+ *   Ex-artefacts is NEVER reported instead of raw.
+ * - PERCENTILE CONVENTION (audit §4.5 D5): median is the STANDARD
+ *   median (mean of the two middle values for even n — the old
+ *   upper median is gone); P95 is NEAREST-RANK (ceil(0.95*n)th
+ *   smallest value, 1-indexed); n is reported alongside every P95.
+ *   The old "p95 = effectively max at small n" must not recur.
+ *
+ * This module is importable: `node score.mjs` runs the scorer on
+ * results-phase1.json; `import { wer, rawWer, ... } from "./score.mjs"`
+ * runs nothing (main is guarded). The bench page (public/v4-bench.html)
+ * ports these functions — keep the three in sync.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -25,8 +48,8 @@ import { fileURLToPath } from "node:url";
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 const AUDIO = join(DIR, "audio");
-const manifest = JSON.parse(readFileSync(join(AUDIO, "manifest.json"), "utf-8"));
-const results = JSON.parse(readFileSync(join(DIR, "results-phase1.json"), "utf-8"));
+// (manifest + results are read inside the main guard below, so
+// importing this module for its scorer functions reads no files.)
 
 const PUNCT = /[.,!?;:"'"'।॥…–—\-()[\]]/g;
 /**
@@ -52,7 +75,7 @@ const SCRIPT_DIGITS = {
   "౦": "0", "౧": "1", "౨": "2", "౩": "3", "౪": "4", "౫": "5", "౬": "6", "౭": "7", "౮": "8", "౯": "9",
   "૦": "0", "૧": "1", "૨": "2", "૩": "3", "૪": "4", "૫": "5", "૬": "6", "૭": "7", "૮": "8", "૯": "9",
 };
-function normalizeSpelling(s) {
+export function normalizeSpelling(s) {
   return (s ?? "")
     .replace(/[\u200b\u200c\u200d\ufeff]/g, "")
     .replace(/[ँ]/g, "ं")
@@ -64,7 +87,7 @@ function normalizeSpelling(s) {
     .replace(/([\u0c00-\u0c7f])\u0c66/g, "$1\u0c02")
     .replace(/\u0c66([\u0c00-\u0c7f])/g, "\u0c02$1");
 }
-function norm(s, lang = "en") {
+export function norm(s, lang = "en") {
   const table = NUMBER_WORDS[lang] ?? NUMBER_WORDS.en;
   // Spelling first, then per-token digit conversion (whole-token
   // match, so digits inside words never convert).
@@ -85,7 +108,7 @@ function norm(s, lang = "en") {
     .trim()
     .toLowerCase();
 }
-function lev(a, b) {
+export function lev(a, b) {
   const m = a.length, n = b.length;
   if (m === 0) return n;
   if (n === 0) return m;
@@ -99,29 +122,79 @@ function lev(a, b) {
   }
   return prev[n];
 }
-function wer(ref, hyp, lang = "en") {
-  const r = norm(ref, lang).split(" ").filter(Boolean);
-  const h = norm(hyp, lang).split(" ").filter(Boolean);
+/**
+ * De-join (Phase 3, F-7): merge adjacent tokens on one side when
+ * their concatenation equals a single token on the other side.
+ * Single left-to-right greedy pass; exact concatenation only.
+ * Returns [refTokens, hypTokens] (new arrays).
+ */
+export function dejoin(r, h) {
+  const ref = [...r], hyp = [...h];
+  let i = 0, j = 0;
+  while (i < ref.length && j < hyp.length) {
+    if (ref[i] === hyp[j]) { i++; j++; continue; }
+    if (j + 1 < hyp.length && ref[i] === hyp[j] + hyp[j + 1]) {
+      hyp.splice(j, 2, hyp[j] + hyp[j + 1]);
+      continue;
+    }
+    if (i + 1 < ref.length && hyp[j] === ref[i] + ref[i + 1]) {
+      ref.splice(i, 2, ref[i] + ref[i + 1]);
+      continue;
+    }
+    // No join applies: advance the shorter side (standard alignment
+    // fallback — the Levenshtein below still scores the mismatch).
+    if (ref[i].length <= hyp[j].length) i++; else j++;
+  }
+  return [ref, hyp];
+}
+export function wer(ref, hyp, lang = "en") {
+  const [r, h] = dejoin(
+    norm(ref, lang).split(" ").filter(Boolean),
+    norm(hyp, lang).split(" ").filter(Boolean),
+  );
   if (r.length === 0) return h.length === 0 ? 0 : 1;
   return lev(r, h) / r.length;
 }
-function cer(ref, hyp, lang = "en") {
+/**
+ * Raw WER (Phase 3, F-7): NO normalisation — whitespace split,
+ * case-sensitive, no punctuation strip, no digit expansion, no
+ * spelling fixes, no de-join. Reported ALONGSIDE the normalised
+ * (ex-artefacts) WER, never instead of it.
+ */
+export function rawWer(ref, hyp) {
+  const r = (ref ?? "").split(/\s+/).filter(Boolean);
+  const h = (hyp ?? "").split(/\s+/).filter(Boolean);
+  if (r.length === 0) return h.length === 0 ? 0 : 1;
+  return lev(r, h) / r.length;
+}
+export function cer(ref, hyp, lang = "en") {
   const r = norm(ref, lang).replace(/\s+/g, "");
   const h = norm(hyp, lang).replace(/\s+/g, "");
   if (r.length === 0) return h.length === 0 ? 0 : 1;
   return lev([...r], [...h]) / [...r].length;
 }
-function median(xs) {
+/**
+ * Percentile convention (Phase 3, audit §4.5 D5): STANDARD median
+ * (mean of the two middle values for even n) and NEAREST-RANK P95
+ * (ceil(0.95*n)th smallest value). The pre-Phase 3 upper median /
+ * floor-based p95 (effectively the max at small n) is retired.
+ */
+export function median(xs) {
   if (!xs.length) return null;
   const s = [...xs].sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)];
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
-function p95(xs) {
+export function p95(xs) {
   if (!xs.length) return null;
   const s = [...xs].sort((a, b) => a - b);
-  return s[Math.min(s.length - 1, Math.floor(s.length * 0.95))];
+  return s[Math.min(s.length - 1, Math.ceil(s.length * 0.95) - 1)];
 }
 
+// --- Main: runs ONLY when executed directly, never on import. ------
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+const manifest = JSON.parse(readFileSync(join(AUDIO, "manifest.json"), "utf-8"));
+const results = JSON.parse(readFileSync(join(DIR, "results-phase1.json"), "utf-8"));
 const refById = Object.fromEntries(
   [...manifest.stt, ...manifest.silence].map((i) => [i.id, i]),
 );
@@ -136,11 +209,12 @@ for (const leg of legs) {
       return r.leg === leg && ref && ref.lang === lang && !r.item.includes("silence") && !r.item.includes("-sil") && !r.item.includes("-8k");
     });
     const ok = rows.filter((r) => r.http === 200);
-    const wers = [], cers = [], lat = [], ttft = [];
+    const wers = [], rawWers = [], cers = [], lat = [], ttft = [];
     for (const r of ok) {
       const ref = refById[r.item];
       const text = leg === "live" ? (r.body?.finalText ?? "") : (r.body?.text ?? "");
       wers.push(wer(ref.reference, text, lang));
+      rawWers.push(rawWer(ref.reference, text));
       if (lang === "te" || lang === "gu") cers.push(cer(ref.reference, text, lang));
       // audio-end -> final: live leg reports it directly; other
       // legs report whole-call ms (upload + inference) — kept
@@ -159,7 +233,11 @@ for (const leg of legs) {
       n: rows.length,
       ok: ok.length,
       http: [...new Set(rows.map((r) => r.http))],
+      // meanWer is EX-ARTEFACTS (normalised + de-joined); meanRawWer
+      // is the same rows with NO normalisation. Always read them as
+      // a pair — ex-artefacts is never reported instead of raw (F-7).
       meanWer: mean(wers) === null ? null : +mean(wers).toFixed(3),
+      meanRawWer: mean(rawWers) === null ? null : +mean(rawWers).toFixed(3),
       meanCer: cers.length ? +mean(cers).toFixed(3) : null,
       medianMs: median(lat),
       p95Ms: p95(lat),
@@ -193,7 +271,7 @@ for (const lang of ["hi", "en"]) {
     for (const r of rows) {
       const ref = refById[r.item];
       const text = leg === "live" ? (r.body?.finalText ?? "") : (r.body?.text ?? "");
-      out.stt[`${leg}/${lang}-8k`] = { n: rows.length, http: r.http, wer: +wer(ref.reference, text, lang).toFixed(3) };
+      out.stt[`${leg}/${lang}-8k`] = { n: rows.length, http: r.http, wer: +wer(ref.reference, text, lang).toFixed(3), rawWer: +rawWer(ref.reference, text).toFixed(3) };
     }
   }
 }
@@ -229,5 +307,17 @@ for (const r of results.translate) {
 }
 out.usage = usage;
 
+// Percentile + WER conventions (Phase 3, audit §4.5 D5) — stated in
+// every scored output so the old "p95 = effectively max" can never
+// recur silently. n is reported alongside every P95.
+out.conventions = {
+  median: "standard median (mean of the two middle values for even n)",
+  p95: "nearest-rank (ceil(0.95*n)th smallest value, 1-indexed)",
+  n: "reported alongside every p95 and every mean WER",
+  meanWer: "ex-artefacts (normalised: spelling + digits-to-words + Telugu 0c66->0c02 + zero-width strip + de-join)",
+  meanRawWer: "raw (no normalisation at all) — always reported alongside meanWer, never replaced by it",
+};
+
 console.log(JSON.stringify(out, null, 2));
 writeFileSync(join(DIR, "results-phase1-scored.json"), JSON.stringify(out, null, 2));
+} // end main guard

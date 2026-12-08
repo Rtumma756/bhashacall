@@ -27,6 +27,15 @@
  * Usage: node bench.mjs [--legs groq,gemini,openrouter,live]
  *        [--arms A,B,D,chain] [--only a,b] [--skip-translate]
  *        [--skip-stt]
+ *
+ * Phase 3 (Dec 8, 2026, Worker B): the manifest now also carries
+ * 26 te<->en translation rows, conversational + code-switch STT
+ * rows, and a client-side `lid` section. This VM harness CANNOT run
+ * the rerun (egress blocks POST to Preview) — the rerun is a
+ * live-browser task, see v4-trials/RERUN-RUNBOOK-V5-PHASE3.md for
+ * the exact procedure, scope tiers, and the balance-read-first rule.
+ * This file's translate loop picks up the new te<->en rows
+ * automatically (text-only); its STT loop skips audio-pending items.
  */
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -166,6 +175,14 @@ async function main() {
 
   if (!opts.skipStt) {
     for (const item of [...sttItems, ...silenceItems]) {
+      // Phase 3: audio-pending items (file null — no local te/gu TTS
+      // voice) have no audio to send. Skip with an explicit log line,
+      // 0 provider calls; the in-browser bench records one skipped
+      // row per item instead. Never score them as passes.
+      if (!item.file) {
+        console.log(`${item.id}: audio pending, skip (0 calls)`);
+        continue;
+      }
       const variants = variantsFor(item);
       const webm = variants.find((v) => v.key === "webm");
       const mp4 = variants.find((v) => v.key === "mp4");

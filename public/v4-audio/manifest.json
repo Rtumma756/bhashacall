@@ -352,6 +352,113 @@
       "reference": "બીજા દક્ષિણ આફ્રિકી રાષ્ટ્રીય ઉદ્યાનોની જેમ ઉદ્યાનમાં દૈનિક સંવર્ધન અને પ્રવેશ શુલ્ક છે",
       "duration_s": 7.98,
       "file": "fleurs-gu-05.wav"
+    },
+    {
+      "id": "conv-hi-01",
+      "lang": "hi",
+      "voice": "hm_omega",
+      "kokoro_lang": "hi",
+      "speed": 1.0,
+      "text": "कल की मीटिंग में क्या हुआ? मैं देर से आया था।",
+      "reference": "कल की मीटिंग में क्या हुआ? मैं देर से आया था।",
+      "duration_s": 3.24,
+      "file": "conv-hi-01.wav",
+      "source": "synthetic-conversational",
+      "audioStatus": "ready"
+    },
+    {
+      "id": "conv-hi-02",
+      "lang": "hi",
+      "voice": "hm_psi",
+      "kokoro_lang": "hi",
+      "speed": 1.0,
+      "text": "मैं मतलब, कल नहीं, परसों आता हूँ, ठीक है?",
+      "reference": "मैं मतलब, कल नहीं, परसों आता हूँ, ठीक है?",
+      "duration_s": 3.09,
+      "file": "conv-hi-02.wav",
+      "source": "synthetic-conversational",
+      "audioStatus": "ready"
+    },
+    {
+      "id": "conv-en-01",
+      "lang": "en",
+      "voice": "af_heart",
+      "kokoro_lang": "en-us",
+      "speed": 1.0,
+      "text": "So what happened at yesterday's meeting? I was late — did I miss anything important?",
+      "reference": "So what happened at yesterday's meeting? I was late — did I miss anything important?",
+      "duration_s": 4.69,
+      "file": "conv-en-01.wav",
+      "source": "synthetic-conversational",
+      "audioStatus": "ready"
+    },
+    {
+      "id": "conv-en-02",
+      "lang": "en",
+      "voice": "am_adam",
+      "kokoro_lang": "en-us",
+      "speed": 1.0,
+      "text": "I mean, not tomorrow — the day after. Is that okay with you?",
+      "reference": "I mean, not tomorrow — the day after. Is that okay with you?",
+      "duration_s": 3.29,
+      "file": "conv-en-02.wav",
+      "source": "synthetic-conversational",
+      "audioStatus": "ready"
+    },
+    {
+      "id": "conv-te-01",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1.0,
+      "text": "నిన్న మీటింగ్‌లో ఏం జరిగింది? నేను ఆలస్యంగా వచ్చాను.",
+      "reference": "నిన్న మీటింగ్‌లో ఏం జరిగింది? నేను ఆలస్యంగా వచ్చాను.",
+      "duration_s": null,
+      "file": null,
+      "source": "synthetic-conversational",
+      "audioStatus": "pending",
+      "audioGeneration": "pending — no local te/gu TTS voice; capture via browser speechSynthesis procedure (rerun runbook appendix), not yet executed"
+    },
+    {
+      "id": "conv-gu-01",
+      "lang": "gu",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1.0,
+      "text": "ગઈકાલની મીટિંગમાં શું થયું? હું મોડો આવ્યો હતો.",
+      "reference": "ગઈકાલની મીટિંગમાં શું થયું? હું મોડો આવ્યો હતો.",
+      "duration_s": null,
+      "file": null,
+      "source": "synthetic-conversational",
+      "audioStatus": "pending",
+      "audioGeneration": "pending — no local te/gu TTS voice; capture via browser speechSynthesis procedure (rerun runbook appendix), not yet executed"
+    },
+    {
+      "id": "cs-hi-en-01",
+      "lang": "hi",
+      "voice": "hm_omega",
+      "kokoro_lang": "hi",
+      "speed": 1.0,
+      "text": "कल मीटिंग है, but I won't be able to attend.",
+      "reference": "कल मीटिंग है, but I won't be able to attend.",
+      "duration_s": 3.41,
+      "file": "cs-hi-en-01.wav",
+      "source": "synthetic-codeswitch",
+      "audioStatus": "ready"
+    },
+    {
+      "id": "cs-te-en-01",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1.0,
+      "text": "రేపు వస్తాను, but I might be a little late.",
+      "reference": "రేపు వస్తాను, but I might be a little late.",
+      "duration_s": null,
+      "file": null,
+      "source": "synthetic-codeswitch",
+      "audioStatus": "pending",
+      "audioGeneration": "pending — no local te/gu TTS voice; capture via browser speechSynthesis procedure (rerun runbook appendix), not yet executed"
     }
   ],
   "translation": [
@@ -692,6 +799,370 @@
       "file": "tr-en-hi-12-interrupt.wav",
       "from": "en",
       "to": "hi"
+    },
+    {
+      "id": "tr-te-en-01-plain",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "నేను రేపు ఉదయం పది గంటలకు వస్తాను.",
+      "reference": "I will come tomorrow at ten in the morning.",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-02-idiom",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "ఈ పని నా తలకు మించింది.",
+      "reference": "This work is beyond me.",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-03-sarcasm",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "వాహ్, మరో మీటింగ్. చాలా బాగుంది.",
+      "reference": "Oh great, another meeting. Wonderful.",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-04-fragment",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "ఆ తర్వాత, నీకు తెలుసా?",
+      "reference": "And then — you know?",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-05-codeswitch",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "రేపు మీటింగ్ ఉంది, ప్లీజ్ స్లైడ్స్ పంపించు.",
+      "reference": "There is a meeting tomorrow, please send the slides.",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-06-numbers",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "మంగళవారం తొమ్మిదో తేదీన నాలుగు వేల ఐదు వందల రూపాయలు.",
+      "reference": "Four thousand five hundred rupees on Tuesday the 9th.",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-07a-polite",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "దయచేసి తలుపు మూస్తారా?",
+      "reference": "Could you please close the door?",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-07b-blunt",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "తలుపు మూసెయ్.",
+      "reference": "Close the door.",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-08-negation",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "ఇప్పుడు పంపొద్దు.",
+      "reference": "Don't send it yet.",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-09-question",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "నీకు ఏమనిపిస్తోంది, అతను వస్తాడా?",
+      "reference": "What do you think — will he actually come?",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-10-long",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "నేను అతనికి ఫైల్ పంపించాను. అతను ఈ రోజు దాన్ని చూస్తానని చెప్పాడు. ఏదైనా అర్థం కాకపోతే నాకు ఫోన్ చేస్తాడు.",
+      "reference": "I had sent him the file. He said he would look at it today. If anything is unclear, he will call me.",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-11-names",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "రాహుల్ రేపు ఢిల్లీ నుండి ముంబై వెళ్తున్నాడు.",
+      "reference": "Rahul is going from Delhi to Mumbai tomorrow.",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-te-en-12-interrupt",
+      "lang": "te",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "ఆగు, ఆగు, నేను ఇప్పుడే చెప్తున్నాను.",
+      "reference": "Wait, wait — I am telling you right now.",
+      "duration_s": null,
+      "file": null,
+      "from": "te",
+      "to": "en",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-01-plain",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "I will come tomorrow at ten in the morning.",
+      "reference": "నేను రేపు ఉదయం పది గంటలకు వస్తాను.",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-02-idiom",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "It's raining cats and dogs.",
+      "reference": "కుండపోతగా వర్షం పడుతోంది.",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-03-sarcasm",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "Oh great, another meeting.",
+      "reference": "వాహ్, మరో మీటింగ్.",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-04-fragment",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "And then, you know?",
+      "reference": "ఆ తర్వాత, నీకు తెలుసా?",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-05-codeswitch",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "Repu meeting undi, please slides pampinchu.",
+      "reference": "రేపు మీటింగ్ ఉంది, ప్లీజ్ స్లైడ్స్ పంపించు.",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-06-numbers",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "Four thousand five hundred rupees on Tuesday the 9th.",
+      "reference": "మంగళవారం తొమ్మిదో తేదీన నాలుగు వేల ఐదు వందల రూపాయలు.",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-07a-polite",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "Could you please close the door?",
+      "reference": "దయచేసి తలుపు మూస్తారా?",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-07b-blunt",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "Close the door.",
+      "reference": "తలుపు మూసెయ్.",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-08-negation",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "Don't send it yet.",
+      "reference": "ఇప్పుడు పంపొద్దు.",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-09-question",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "Do you think he will actually come?",
+      "reference": "నీకు ఏమనిపిస్తోంది, అతను వస్తాడా?",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-10-long",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "I sent him the file. He said he would look at it today. If anything is unclear, he will call me.",
+      "reference": "నేను అతనికి ఫైల్ పంపించాను. అతను ఈ రోజు దాన్ని చూస్తానని చెప్పాడు. ఏదైనా అర్థం కాకపోతే నాకు ఫోన్ చేస్తాడు.",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-11-names",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "Rahul is going from Delhi to Mumbai tomorrow.",
+      "reference": "రాహుల్ రేపు ఢిల్లీ నుండి ముంబై వెళ్తున్నాడు.",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
+    },
+    {
+      "id": "tr-en-te-12-interrupt",
+      "lang": "en",
+      "voice": null,
+      "kokoro_lang": null,
+      "speed": 1,
+      "text": "Wait, wait, I am telling you right now.",
+      "reference": "ఆగు, ఆగు, నేను ఇప్పుడే చెప్తున్నాను.",
+      "duration_s": null,
+      "file": null,
+      "from": "en",
+      "to": "te",
+      "source": "synthetic-translation-te-en"
     }
   ],
   "phase2": [
@@ -776,5 +1247,208 @@
       "reference": "2s silence then no speech",
       "file": "stt-en-11-silence.wav"
     }
-  ]
+  ],
+  "lid": [
+    {
+      "id": "lid-hi-en-01",
+      "text": "कल मीटिंग है, but I won't be able to attend.",
+      "expectedDominant": "hi",
+      "expectedSpans": [
+        {
+          "text": "कल मीटिंग है,",
+          "lang": "hi"
+        },
+        {
+          "text": "but I won't be able to attend.",
+          "lang": "en"
+        }
+      ],
+      "switchWordIndices": [
+        3
+      ],
+      "entities": [],
+      "linkedStt": "cs-hi-en-01",
+      "linkedTranslation": null,
+      "note": "Borrowed word 'मीटिंग' inside the hi span must NOT flip the language."
+    },
+    {
+      "id": "lid-hi-en-02",
+      "text": "मुझे इस काम में हाथ बँटाना होगा, and please send the slides by tomorrow",
+      "expectedDominant": "hi",
+      "expectedSpans": [
+        {
+          "text": "मुझे इस काम में हाथ बँटाना होगा,",
+          "lang": "hi"
+        },
+        {
+          "text": "and please send the slides by tomorrow",
+          "lang": "en"
+        }
+      ],
+      "switchWordIndices": [
+        7
+      ],
+      "entities": [],
+      "linkedStt": null,
+      "linkedTranslation": null,
+      "note": ""
+    },
+    {
+      "id": "lid-hi-en-03",
+      "text": "कल मीटिंग है, प्लीज़ स्लाइड्स भेज दो",
+      "expectedDominant": "hi",
+      "expectedSpans": [
+        {
+          "text": "कल मीटिंग है, प्लीज़ स्लाइड्स भेज दो",
+          "lang": "hi"
+        }
+      ],
+      "switchWordIndices": [],
+      "entities": [],
+      "linkedStt": null,
+      "linkedTranslation": "tr-hi-en-05-codeswitch",
+      "note": "NO-SWITCH trap: borrowed 'मीटिंग'/'स्लाइड्स' must not flip the language."
+    },
+    {
+      "id": "lid-te-en-01",
+      "text": "రేపు వస్తాను, but I might be a little late.",
+      "expectedDominant": "te",
+      "expectedSpans": [
+        {
+          "text": "రేపు వస్తాను,",
+          "lang": "te"
+        },
+        {
+          "text": "but I might be a little late.",
+          "lang": "en"
+        }
+      ],
+      "switchWordIndices": [
+        2
+      ],
+      "entities": [],
+      "linkedStt": "cs-te-en-01",
+      "linkedTranslation": null,
+      "note": "Architecture section 3.4 worked example."
+    },
+    {
+      "id": "lid-te-en-02",
+      "text": "నేను ఫైల్ పంపించాను, please check it and let me know",
+      "expectedDominant": "te",
+      "expectedSpans": [
+        {
+          "text": "నేను ఫైల్ పంపించాను,",
+          "lang": "te"
+        },
+        {
+          "text": "please check it and let me know",
+          "lang": "en"
+        }
+      ],
+      "switchWordIndices": [
+        3
+      ],
+      "entities": [],
+      "linkedStt": null,
+      "linkedTranslation": null,
+      "note": ""
+    },
+    {
+      "id": "lid-te-en-03",
+      "text": "రేపు మీటింగ్ ఉంది, ప్లీజ్ స్లైడ్స్ పంపించు",
+      "expectedDominant": "te",
+      "expectedSpans": [
+        {
+          "text": "రేపు మీటింగ్ ఉంది, ప్లీజ్ స్లైడ్స్ పంపించు",
+          "lang": "te"
+        }
+      ],
+      "switchWordIndices": [],
+      "entities": [],
+      "linkedStt": null,
+      "linkedTranslation": "tr-te-en-05-codeswitch",
+      "note": "NO-SWITCH trap: borrowed 'మీటింగ్'/'స్లైడ్స్' must not flip the language."
+    },
+    {
+      "id": "lid-gu-en-01",
+      "text": "કાલે મીટિંગ છે, please slides મોકલી દો",
+      "expectedDominant": "gu",
+      "expectedSpans": [
+        {
+          "text": "કાલે મીટિંગ છે,",
+          "lang": "gu"
+        },
+        {
+          "text": "please slides",
+          "lang": "en"
+        },
+        {
+          "text": "મોકલી દો",
+          "lang": "gu"
+        }
+      ],
+      "switchWordIndices": [
+        3,
+        5
+      ],
+      "entities": [],
+      "linkedStt": null,
+      "linkedTranslation": null,
+      "note": "Two switches in one turn."
+    },
+    {
+      "id": "lid-te-en-04",
+      "text": "రాహుల్ రేపు ఢిల్లీ నుండి ముంబై వెళ్తున్నాడు, his flight is at 3 pm",
+      "expectedDominant": "te",
+      "expectedSpans": [
+        {
+          "text": "రాహుల్ రేపు ఢిల్లీ నుండి ముంబై వెళ్తున్నాడు,",
+          "lang": "te"
+        },
+        {
+          "text": "his flight is at 3 pm",
+          "lang": "en"
+        }
+      ],
+      "switchWordIndices": [
+        6
+      ],
+      "entities": [
+        {
+          "text": "రాహుల్",
+          "forms": [
+            "రాహుల్",
+            "Rahul"
+          ]
+        },
+        {
+          "text": "ఢిల్లీ",
+          "forms": [
+            "ఢిల్లీ",
+            "Delhi"
+          ]
+        },
+        {
+          "text": "ముంబై",
+          "forms": [
+            "ముంబై",
+            "Mumbai"
+          ]
+        },
+        {
+          "text": "3 pm",
+          "forms": [
+            "3 pm",
+            "3pm",
+            "3 p.m."
+          ]
+        }
+      ],
+      "linkedStt": null,
+      "linkedTranslation": "tr-te-en-11-names",
+      "note": "Entities + time must be preserved verbatim (or established transliteration)."
+    }
+  ],
+  "translation_rubric": "Hand-scored meaning 0-2 per turn, same rubric as hi<->en (audit section 4.2): 2 = full meaning carried with natural target phrasing, entities/numbers preserved; 1 = meaning mostly carried with a material gap (dropped clause, wrong entity/number, wrong polarity or register); 0 = meaning lost or wrong. Bar: mean >=1.7 per direction. Scores are hand-scored from the transcripts in the report — the scorer does arithmetic, not judgement; scores are NOT stored in the bench JSONs.",
+  "phase3_notes": "Phase 3 (Dec 8, 2026, Worker B): te<->en translation rows are text-only (no Kokoro te/gu voice exists). Conversational STT rows are synthetic/consented utterances written for the bench (no real personal conversations); hi/en audio is Kokoro TTS (local, free), same method as Dec 8; te/gu conversational + te+en codeswitch audio is PENDING — no local te/gu TTS voice; capture via the in-browser speechSynthesis procedure in v4-trials/RERUN-RUNBOOK-V5-PHASE3.md appendix (not yet executed). Pending-audio items are recorded as explicit skipped rows (0 provider calls), never as passes."
 }

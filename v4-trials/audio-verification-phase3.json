@@ -1,0 +1,2463 @@
+{
+  "files": [
+    {
+      "file": "conv-en-01-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 75094,
+      "duration_s": 4.69,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.5431,
+        "rms": 0.0763,
+        "zcr": 0.08,
+        "active_frac": 0.891
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "conv-en-01.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 112640,
+      "duration_s": 4.69,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.5525,
+        "rms": 0.078,
+        "zcr": 0.0681,
+        "active_frac": 0.891
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "conv-en-02-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 52566,
+      "duration_s": 3.29,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8314,
+        "rms": 0.1212,
+        "zcr": 0.0709,
+        "active_frac": 0.906
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "conv-en-02.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 78848,
+      "duration_s": 3.29,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.844,
+        "rms": 0.1215,
+        "zcr": 0.0561,
+        "active_frac": 0.906
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "conv-hi-01-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 51883,
+      "duration_s": 3.24,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1679,
+        "zcr": 0.0405,
+        "active_frac": 0.875
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "conv-hi-01.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 77824,
+      "duration_s": 3.24,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1681,
+        "zcr": 0.0324,
+        "active_frac": 0.875
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "conv-hi-02-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 49494,
+      "duration_s": 3.09,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9542,
+        "rms": 0.1353,
+        "zcr": 0.0389,
+        "active_frac": 0.9
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "conv-hi-02.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 74240,
+      "duration_s": 3.09,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9534,
+        "rms": 0.1353,
+        "zcr": 0.0322,
+        "active_frac": 0.9
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "cs-hi-en-01-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 54614,
+      "duration_s": 3.41,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1668,
+        "zcr": 0.0348,
+        "active_frac": 0.853
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "cs-hi-en-01.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 81920,
+      "duration_s": 3.41,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1668,
+        "zcr": 0.0283,
+        "active_frac": 0.853
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-gu-01-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 178560,
+      "duration_s": 11.16,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.1315,
+        "rms": 0.014,
+        "zcr": 0.0634,
+        "active_frac": 0.676
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-gu-01.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 178560,
+      "duration_s": 11.16,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.1315,
+        "rms": 0.014,
+        "zcr": 0.0634,
+        "active_frac": 0.676
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-gu-02-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 110400,
+      "duration_s": 6.9,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.2686,
+        "rms": 0.0388,
+        "zcr": 0.048,
+        "active_frac": 0.768
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-gu-02.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 110400,
+      "duration_s": 6.9,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.2686,
+        "rms": 0.0388,
+        "zcr": 0.048,
+        "active_frac": 0.768
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-gu-03-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 108480,
+      "duration_s": 6.78,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.2614,
+        "rms": 0.0409,
+        "zcr": 0.0712,
+        "active_frac": 0.851
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-gu-03.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 108480,
+      "duration_s": 6.78,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.2614,
+        "rms": 0.0409,
+        "zcr": 0.0712,
+        "active_frac": 0.851
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-gu-04-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 215040,
+      "duration_s": 13.44,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.1983,
+        "rms": 0.0322,
+        "zcr": 0.052,
+        "active_frac": 0.791
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-gu-04.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 215040,
+      "duration_s": 13.44,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.1983,
+        "rms": 0.0322,
+        "zcr": 0.052,
+        "active_frac": 0.791
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-gu-05-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 127680,
+      "duration_s": 7.98,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.2733,
+        "rms": 0.0317,
+        "zcr": 0.0952,
+        "active_frac": 0.646
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-gu-05.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 127680,
+      "duration_s": 7.98,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.2733,
+        "rms": 0.0317,
+        "zcr": 0.0952,
+        "active_frac": 0.646
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-te-01-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 132480,
+      "duration_s": 8.28,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.1264,
+        "rms": 0.0157,
+        "zcr": 0.0621,
+        "active_frac": 0.707
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-te-01.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 132480,
+      "duration_s": 8.28,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.1264,
+        "rms": 0.0157,
+        "zcr": 0.0621,
+        "active_frac": 0.707
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-te-02-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 186240,
+      "duration_s": 11.64,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4281,
+        "rms": 0.0612,
+        "zcr": 0.0329,
+        "active_frac": 0.836
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-te-02.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 186240,
+      "duration_s": 11.64,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4281,
+        "rms": 0.0612,
+        "zcr": 0.0329,
+        "active_frac": 0.836
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-te-03-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 239040,
+      "duration_s": 14.94,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.0793,
+        "rms": 0.0069,
+        "zcr": 0.0958,
+        "active_frac": 0.128
+      },
+      "verdict": "REJECT: active windows 0.13 < 0.20 (no speech)"
+    },
+    {
+      "file": "fleurs-te-03.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 239040,
+      "duration_s": 14.94,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.0793,
+        "rms": 0.0069,
+        "zcr": 0.0958,
+        "active_frac": 0.128
+      },
+      "verdict": "REJECT: active windows 0.13 < 0.20 (no speech)"
+    },
+    {
+      "file": "fleurs-te-04-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 120960,
+      "duration_s": 7.56,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.7997,
+        "rms": 0.103,
+        "zcr": 0.0425,
+        "active_frac": 0.76
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-te-04.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 120960,
+      "duration_s": 7.56,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.7997,
+        "rms": 0.103,
+        "zcr": 0.0425,
+        "active_frac": 0.76
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-te-05-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 112320,
+      "duration_s": 7.02,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4448,
+        "rms": 0.0704,
+        "zcr": 0.0362,
+        "active_frac": 0.857
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "fleurs-te-05.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 112320,
+      "duration_s": 7.02,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4448,
+        "rms": 0.0704,
+        "zcr": 0.0362,
+        "active_frac": 0.857
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "p2-01-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 52907,
+      "duration_s": 3.31,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.853,
+        "rms": 0.1676,
+        "zcr": 0.0419,
+        "active_frac": 0.909
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "p2-01.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 79360,
+      "duration_s": 3.31,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.855,
+        "rms": 0.1676,
+        "zcr": 0.0369,
+        "active_frac": 0.909
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "p2-02-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 57003,
+      "duration_s": 3.56,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9204,
+        "rms": 0.1339,
+        "zcr": 0.0424,
+        "active_frac": 0.943
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "p2-02.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 85504,
+      "duration_s": 3.56,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9203,
+        "rms": 0.1339,
+        "zcr": 0.035,
+        "active_frac": 0.943
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "p2-03-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 63488,
+      "duration_s": 3.97,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.942,
+        "rms": 0.1593,
+        "zcr": 0.0529,
+        "active_frac": 0.923
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "p2-03.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 95232,
+      "duration_s": 3.97,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9413,
+        "rms": 0.1594,
+        "zcr": 0.0441,
+        "active_frac": 0.923
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "p2-04-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 49494,
+      "duration_s": 3.09,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8364,
+        "rms": 0.1313,
+        "zcr": 0.0309,
+        "active_frac": 0.933
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "p2-04.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 74240,
+      "duration_s": 3.09,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8457,
+        "rms": 0.1313,
+        "zcr": 0.0247,
+        "active_frac": 0.933
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "p2-05-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 40278,
+      "duration_s": 2.52,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8643,
+        "rms": 0.1724,
+        "zcr": 0.0314,
+        "active_frac": 0.92
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "p2-05.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 60416,
+      "duration_s": 2.52,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.871,
+        "rms": 0.1724,
+        "zcr": 0.0247,
+        "active_frac": 0.92
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-01-greeting-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 28331,
+      "duration_s": 1.77,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.498,
+        "rms": 0.0758,
+        "zcr": 0.0662,
+        "active_frac": 0.824
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-01-greeting.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 42496,
+      "duration_s": 1.77,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.5789,
+        "rms": 0.0767,
+        "zcr": 0.0521,
+        "active_frac": 0.824
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-02-fragment-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 14336,
+      "duration_s": 0.9,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1426,
+        "zcr": 0.0769,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-02-fragment.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 21504,
+      "duration_s": 0.9,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1429,
+        "zcr": 0.0656,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-03-name-place-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 37888,
+      "duration_s": 2.37,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4208,
+        "rms": 0.0737,
+        "zcr": 0.0655,
+        "active_frac": 0.913
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-03-name-place.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 56832,
+      "duration_s": 2.37,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.5362,
+        "rms": 0.0765,
+        "zcr": 0.058,
+        "active_frac": 0.913
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-04-numbers-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 49835,
+      "duration_s": 3.11,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1281,
+        "zcr": 0.0839,
+        "active_frac": 0.935
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-04-numbers.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 74752,
+      "duration_s": 3.11,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1284,
+        "zcr": 0.0686,
+        "active_frac": 0.935
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-05-codeswitch-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 42667,
+      "duration_s": 2.67,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4003,
+        "rms": 0.0768,
+        "zcr": 0.0862,
+        "active_frac": 0.846
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-05-codeswitch.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 64000,
+      "duration_s": 2.67,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4121,
+        "rms": 0.0788,
+        "zcr": 0.0755,
+        "active_frac": 0.846
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-06-long-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 88064,
+      "duration_s": 5.5,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1222,
+        "zcr": 0.0706,
+        "active_frac": 0.891
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-06-long.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 132096,
+      "duration_s": 5.5,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1225,
+        "zcr": 0.0555,
+        "active_frac": 0.891
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-07-indian-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 51542,
+      "duration_s": 3.22,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4946,
+        "rms": 0.0757,
+        "zcr": 0.0628,
+        "active_frac": 0.844
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-07-indian.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 77312,
+      "duration_s": 3.22,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.5051,
+        "rms": 0.0761,
+        "zcr": 0.0568,
+        "active_frac": 0.844
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-08-hesitation-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 41643,
+      "duration_s": 2.6,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8184,
+        "rms": 0.12,
+        "zcr": 0.0656,
+        "active_frac": 0.885
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-08-hesitation.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 62464,
+      "duration_s": 2.6,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8354,
+        "rms": 0.1204,
+        "zcr": 0.0507,
+        "active_frac": 0.885
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-09-fast-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 45398,
+      "duration_s": 2.84,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.5629,
+        "rms": 0.0739,
+        "zcr": 0.0751,
+        "active_frac": 0.893
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-09-fast-8k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 45398,
+      "duration_s": 2.84,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.5577,
+        "rms": 0.0731,
+        "zcr": 0.0479,
+        "active_frac": 0.857
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-09-fast.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 68096,
+      "duration_s": 2.84,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.5547,
+        "rms": 0.0759,
+        "zcr": 0.0664,
+        "active_frac": 0.893
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-10-word-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 11264,
+      "duration_s": 0.7,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9972,
+        "rms": 0.14,
+        "zcr": 0.0538,
+        "active_frac": 0.857
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-10-word-sil.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 43264,
+      "duration_s": 2.7,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9972,
+        "rms": 0.0714,
+        "zcr": 0.014,
+        "active_frac": 0.222
+      },
+      "verdict": "PASS",
+      "note": "silence probe by construction — a REJECT here is EXPECTED, not a defect"
+    },
+    {
+      "file": "stt-en-10-word.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 16896,
+      "duration_s": 0.7,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1401,
+        "zcr": 0.0422,
+        "active_frac": 0.857
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-en-11-silence.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 32000,
+      "duration_s": 2.0,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.0,
+        "rms": 0.0,
+        "zcr": 0.0,
+        "active_frac": 0.0
+      },
+      "verdict": "EXPECTED-SILENCE",
+      "note": "silence probe by construction — a REJECT here is EXPECTED, not a defect"
+    },
+    {
+      "file": "stt-hi-01-greeting-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 27990,
+      "duration_s": 1.75,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9163,
+        "rms": 0.1993,
+        "zcr": 0.0502,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-01-greeting.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 41984,
+      "duration_s": 1.75,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9143,
+        "rms": 0.1995,
+        "zcr": 0.042,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-02-fragment-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 17067,
+      "duration_s": 1.07,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8796,
+        "rms": 0.1664,
+        "zcr": 0.032,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-02-fragment.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 25600,
+      "duration_s": 1.07,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8793,
+        "rms": 0.1664,
+        "zcr": 0.0259,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-03-name-place-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 39254,
+      "duration_s": 2.45,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9024,
+        "rms": 0.1738,
+        "zcr": 0.0349,
+        "active_frac": 0.917
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-03-name-place.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 58880,
+      "duration_s": 2.45,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9072,
+        "rms": 0.1738,
+        "zcr": 0.0282,
+        "active_frac": 0.917
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-04-numbers-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 50176,
+      "duration_s": 3.14,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1342,
+        "zcr": 0.0405,
+        "active_frac": 0.839
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-04-numbers.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 75264,
+      "duration_s": 3.14,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1343,
+        "zcr": 0.0344,
+        "active_frac": 0.839
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-05-codeswitch-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 53248,
+      "duration_s": 3.33,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1668,
+        "zcr": 0.035,
+        "active_frac": 0.909
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-05-codeswitch.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 79872,
+      "duration_s": 3.33,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.167,
+        "zcr": 0.0296,
+        "active_frac": 0.909
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-06-long-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 119467,
+      "duration_s": 7.47,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8669,
+        "rms": 0.1203,
+        "zcr": 0.0388,
+        "active_frac": 0.851
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-06-long.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 179200,
+      "duration_s": 7.47,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.871,
+        "rms": 0.1203,
+        "zcr": 0.0321,
+        "active_frac": 0.851
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-07-hesitation-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 41643,
+      "duration_s": 2.6,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9418,
+        "rms": 0.1702,
+        "zcr": 0.0373,
+        "active_frac": 0.885
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-07-hesitation.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 62464,
+      "duration_s": 2.6,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9475,
+        "rms": 0.1704,
+        "zcr": 0.0309,
+        "active_frac": 0.885
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-08-fast-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 50859,
+      "duration_s": 3.18,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.997,
+        "rms": 0.1279,
+        "zcr": 0.0431,
+        "active_frac": 0.903
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-08-fast-8k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 50858,
+      "duration_s": 3.18,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.977,
+        "rms": 0.1278,
+        "zcr": 0.0308,
+        "active_frac": 0.903
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-08-fast.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 76288,
+      "duration_s": 3.18,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.128,
+        "zcr": 0.0344,
+        "active_frac": 0.903
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-09-word-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 12630,
+      "duration_s": 0.79,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.2327,
+        "zcr": 0.0373,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-09-word-sil.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 44630,
+      "duration_s": 2.79,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1238,
+        "zcr": 0.0106,
+        "active_frac": 0.259
+      },
+      "verdict": "PASS",
+      "note": "silence probe by construction — a REJECT here is EXPECTED, not a defect"
+    },
+    {
+      "file": "stt-hi-09-word.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 18944,
+      "duration_s": 0.79,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.2327,
+        "zcr": 0.031,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "stt-hi-10-silence.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 32000,
+      "duration_s": 2.0,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.0,
+        "rms": 0.0,
+        "zcr": 0.0,
+        "active_frac": 0.0
+      },
+      "verdict": "EXPECTED-SILENCE",
+      "note": "silence probe by construction — a REJECT here is EXPECTED, not a defect"
+    },
+    {
+      "file": "tr-en-hi-01-plain-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 33110,
+      "duration_s": 2.07,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.5535,
+        "rms": 0.0725,
+        "zcr": 0.0664,
+        "active_frac": 0.9
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-01-plain.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 49664,
+      "duration_s": 2.07,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.5542,
+        "rms": 0.074,
+        "zcr": 0.0542,
+        "active_frac": 0.9
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-02-idiom-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 27648,
+      "duration_s": 1.73,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9017,
+        "rms": 0.1293,
+        "zcr": 0.0857,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-02-idiom.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 41472,
+      "duration_s": 1.73,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.914,
+        "rms": 0.1299,
+        "zcr": 0.0649,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-03-sarcasm-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 24576,
+      "duration_s": 1.54,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.427,
+        "rms": 0.0783,
+        "zcr": 0.0708,
+        "active_frac": 0.933
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-03-sarcasm.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 36864,
+      "duration_s": 1.54,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4289,
+        "rms": 0.0789,
+        "zcr": 0.0593,
+        "active_frac": 0.933
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-04-fragment-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 15360,
+      "duration_s": 0.96,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8895,
+        "rms": 0.1372,
+        "zcr": 0.054,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-04-fragment.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 23040,
+      "duration_s": 0.96,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8845,
+        "rms": 0.1374,
+        "zcr": 0.0402,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-05-codeswitch-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 39595,
+      "duration_s": 2.47,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4147,
+        "rms": 0.0759,
+        "zcr": 0.0811,
+        "active_frac": 0.833
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-05-codeswitch.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 59392,
+      "duration_s": 2.47,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.43,
+        "rms": 0.0784,
+        "zcr": 0.0711,
+        "active_frac": 0.833
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-06-numbers-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 49835,
+      "duration_s": 3.11,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9605,
+        "rms": 0.1255,
+        "zcr": 0.0774,
+        "active_frac": 0.968
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-06-numbers.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 74752,
+      "duration_s": 3.11,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9801,
+        "rms": 0.1258,
+        "zcr": 0.0635,
+        "active_frac": 0.968
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-07a-polite-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 23894,
+      "duration_s": 1.49,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4245,
+        "rms": 0.076,
+        "zcr": 0.0885,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-07a-polite.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 35840,
+      "duration_s": 1.49,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4276,
+        "rms": 0.0779,
+        "zcr": 0.081,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-07b-blunt-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 16384,
+      "duration_s": 1.02,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.7849,
+        "rms": 0.1402,
+        "zcr": 0.0782,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-07b-blunt.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 24576,
+      "duration_s": 1.02,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.7916,
+        "rms": 0.1411,
+        "zcr": 0.0639,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-08-negation-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 17750,
+      "duration_s": 1.11,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4044,
+        "rms": 0.0818,
+        "zcr": 0.0893,
+        "active_frac": 0.909
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-08-negation.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 26624,
+      "duration_s": 1.11,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.422,
+        "rms": 0.0844,
+        "zcr": 0.0778,
+        "active_frac": 0.909
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-09-question-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 25600,
+      "duration_s": 1.6,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8435,
+        "rms": 0.1357,
+        "zcr": 0.0688,
+        "active_frac": 0.938
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-09-question.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 38400,
+      "duration_s": 1.6,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.852,
+        "rms": 0.1359,
+        "zcr": 0.053,
+        "active_frac": 0.938
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-10-long-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 84992,
+      "duration_s": 5.31,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.7186,
+        "rms": 0.0764,
+        "zcr": 0.0789,
+        "active_frac": 0.868
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-10-long.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 127488,
+      "duration_s": 5.31,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.7696,
+        "rms": 0.0787,
+        "zcr": 0.0687,
+        "active_frac": 0.868
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-11-names-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 42326,
+      "duration_s": 2.65,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8961,
+        "rms": 0.1237,
+        "zcr": 0.0625,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-11-names.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 63488,
+      "duration_s": 2.65,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8985,
+        "rms": 0.1241,
+        "zcr": 0.0489,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-12-interrupt-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 34475,
+      "duration_s": 2.15,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.452,
+        "rms": 0.0779,
+        "zcr": 0.0683,
+        "active_frac": 0.905
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-en-hi-12-interrupt.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 51712,
+      "duration_s": 2.15,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.4541,
+        "rms": 0.0785,
+        "zcr": 0.0562,
+        "active_frac": 0.905
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-01-plain-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 38230,
+      "duration_s": 2.39,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9113,
+        "rms": 0.1748,
+        "zcr": 0.0501,
+        "active_frac": 0.957
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-01-plain.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 57344,
+      "duration_s": 2.39,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9096,
+        "rms": 0.175,
+        "zcr": 0.0408,
+        "active_frac": 0.957
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-02-idiom-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 44374,
+      "duration_s": 2.77,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9395,
+        "rms": 0.1437,
+        "zcr": 0.0383,
+        "active_frac": 0.889
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-02-idiom.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 66560,
+      "duration_s": 2.77,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9453,
+        "rms": 0.1438,
+        "zcr": 0.0311,
+        "active_frac": 0.889
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-03-sarcasm-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 38230,
+      "duration_s": 2.39,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9995,
+        "rms": 0.1764,
+        "zcr": 0.0396,
+        "active_frac": 0.913
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-03-sarcasm.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 57344,
+      "duration_s": 2.39,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1765,
+        "zcr": 0.031,
+        "active_frac": 0.913
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-04-fragment-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 26624,
+      "duration_s": 1.66,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8826,
+        "rms": 0.1603,
+        "zcr": 0.0334,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-04-fragment.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 39936,
+      "duration_s": 1.66,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8786,
+        "rms": 0.1603,
+        "zcr": 0.0262,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-05-codeswitch-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 41643,
+      "duration_s": 2.6,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.178,
+        "zcr": 0.046,
+        "active_frac": 0.885
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-05-codeswitch.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 62464,
+      "duration_s": 2.6,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1781,
+        "zcr": 0.0398,
+        "active_frac": 0.885
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-06-numbers-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 59051,
+      "duration_s": 3.69,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.934,
+        "rms": 0.1307,
+        "zcr": 0.0386,
+        "active_frac": 0.889
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-06-numbers.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 88576,
+      "duration_s": 3.69,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9306,
+        "rms": 0.1308,
+        "zcr": 0.0316,
+        "active_frac": 0.889
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-07a-polite-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 48128,
+      "duration_s": 3.01,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9454,
+        "rms": 0.1616,
+        "zcr": 0.035,
+        "active_frac": 0.9
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-07a-polite.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 72192,
+      "duration_s": 3.01,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9589,
+        "rms": 0.1617,
+        "zcr": 0.0287,
+        "active_frac": 0.9
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-07b-blunt-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 26283,
+      "duration_s": 1.64,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9156,
+        "rms": 0.1531,
+        "zcr": 0.0228,
+        "active_frac": 0.875
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-07b-blunt.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 39424,
+      "duration_s": 1.64,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.926,
+        "rms": 0.1531,
+        "zcr": 0.0189,
+        "active_frac": 0.875
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-08-negation-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 23552,
+      "duration_s": 1.47,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9898,
+        "rms": 0.1972,
+        "zcr": 0.0255,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-08-negation.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 35328,
+      "duration_s": 1.47,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9948,
+        "rms": 0.1972,
+        "zcr": 0.0208,
+        "active_frac": 1.0
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-09-question-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 37547,
+      "duration_s": 2.35,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8641,
+        "rms": 0.1443,
+        "zcr": 0.0323,
+        "active_frac": 0.826
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-09-question.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 56320,
+      "duration_s": 2.35,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.8557,
+        "rms": 0.1443,
+        "zcr": 0.0266,
+        "active_frac": 0.826
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-10-long-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 148139,
+      "duration_s": 9.26,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9411,
+        "rms": 0.1385,
+        "zcr": 0.0517,
+        "active_frac": 0.859
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-10-long.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 222208,
+      "duration_s": 9.26,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9423,
+        "rms": 0.1386,
+        "zcr": 0.0452,
+        "active_frac": 0.859
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-11-names-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 43350,
+      "duration_s": 2.71,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1406,
+        "zcr": 0.0375,
+        "active_frac": 0.852
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-11-names.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 65024,
+      "duration_s": 2.71,
+      "decode": "ok",
+      "stats": {
+        "peak": 1.0,
+        "rms": 0.1407,
+        "zcr": 0.0299,
+        "active_frac": 0.852
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-12-interrupt-16k.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 16000,
+      "frames": 40960,
+      "duration_s": 2.56,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9329,
+        "rms": 0.174,
+        "zcr": 0.028,
+        "active_frac": 0.96
+      },
+      "verdict": "PASS"
+    },
+    {
+      "file": "tr-hi-en-12-interrupt.wav",
+      "format_tag": 1,
+      "format": "PCM",
+      "channels": 1,
+      "sampwidth": 2,
+      "framerate": 24000,
+      "frames": 61440,
+      "duration_s": 2.56,
+      "decode": "ok",
+      "stats": {
+        "peak": 0.9529,
+        "rms": 0.174,
+        "zcr": 0.0216,
+        "active_frac": 0.96
+      },
+      "verdict": "PASS"
+    }
+  ],
+  "summary": {
+    "total_wav": 136,
+    "pass": 132,
+    "reject": 2,
+    "expected_silence": 2,
+    "verdict": "FAIL — see REJECT entries"
+  }
+}

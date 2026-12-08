@@ -7,8 +7,9 @@
         200
       ],
       "meanWer": 0.262,
+      "meanRawWer": 0.407,
       "meanCer": null,
-      "medianMs": 409,
+      "medianMs": 408.5,
       "p95Ms": 1770,
       "medianTtftMs": null,
       "latencyKind": "roundtrip"
@@ -19,9 +20,10 @@
       "http": [
         200
       ],
-      "meanWer": 0.063,
+      "meanWer": 0.05,
+      "meanRawWer": 0.195,
       "meanCer": null,
-      "medianMs": 358,
+      "medianMs": 357.5,
       "p95Ms": 489,
       "medianTtftMs": null,
       "latencyKind": "roundtrip"
@@ -33,6 +35,7 @@
         200
       ],
       "meanWer": 1,
+      "meanRawWer": 1,
       "meanCer": 1,
       "medianMs": 608,
       "p95Ms": 919,
@@ -46,6 +49,7 @@
         200
       ],
       "meanWer": 1,
+      "meanRawWer": 1,
       "meanCer": 1,
       "medianMs": 534,
       "p95Ms": 807,
@@ -59,8 +63,9 @@
         200
       ],
       "meanWer": 0.659,
+      "meanRawWer": 0.73,
       "meanCer": null,
-      "medianMs": 2178,
+      "medianMs": 1767,
       "p95Ms": 10435,
       "medianTtftMs": null,
       "latencyKind": "roundtrip"
@@ -72,8 +77,9 @@
         200
       ],
       "meanWer": 0.167,
+      "meanRawWer": 0.207,
       "meanCer": null,
-      "medianMs": 979,
+      "medianMs": 958,
       "p95Ms": 4061,
       "medianTtftMs": null,
       "latencyKind": "roundtrip"
@@ -83,6 +89,7 @@
       "ok": 0,
       "http": [],
       "meanWer": null,
+      "meanRawWer": null,
       "meanCer": null,
       "medianMs": null,
       "p95Ms": null,
@@ -94,6 +101,7 @@
       "ok": 0,
       "http": [],
       "meanWer": null,
+      "meanRawWer": null,
       "meanCer": null,
       "medianMs": null,
       "p95Ms": null,
@@ -107,6 +115,7 @@
         0
       ],
       "meanWer": null,
+      "meanRawWer": null,
       "meanCer": null,
       "medianMs": null,
       "p95Ms": null,
@@ -118,6 +127,7 @@
       "ok": 0,
       "http": [],
       "meanWer": null,
+      "meanRawWer": null,
       "meanCer": null,
       "medianMs": null,
       "p95Ms": null,
@@ -129,6 +139,7 @@
       "ok": 0,
       "http": [],
       "meanWer": null,
+      "meanRawWer": null,
       "meanCer": null,
       "medianMs": null,
       "p95Ms": null,
@@ -140,6 +151,7 @@
       "ok": 0,
       "http": [],
       "meanWer": null,
+      "meanRawWer": null,
       "meanCer": null,
       "medianMs": null,
       "p95Ms": null,
@@ -153,6 +165,7 @@
         0
       ],
       "meanWer": null,
+      "meanRawWer": null,
       "meanCer": null,
       "medianMs": null,
       "p95Ms": null,
@@ -164,6 +177,7 @@
       "ok": 0,
       "http": [],
       "meanWer": null,
+      "meanRawWer": null,
       "meanCer": null,
       "medianMs": null,
       "p95Ms": null,
@@ -175,6 +189,7 @@
       "ok": 0,
       "http": [],
       "meanWer": null,
+      "meanRawWer": null,
       "meanCer": null,
       "medianMs": null,
       "p95Ms": null,
@@ -186,6 +201,7 @@
       "ok": 0,
       "http": [],
       "meanWer": null,
+      "meanRawWer": null,
       "meanCer": null,
       "medianMs": null,
       "p95Ms": null,
@@ -195,12 +211,14 @@
     "groq/hi-8k": {
       "n": 1,
       "http": 200,
-      "wer": 0.111
+      "wer": 0.111,
+      "rawWer": 0.222
     },
     "groq/en-8k": {
       "n": 1,
       "http": 200,
-      "wer": 0
+      "wer": 0,
+      "rawWer": 0.154
     }
   },
   "silence": {
@@ -244,7 +262,7 @@
     },
     "chain": {
       "n": 26,
-      "medianMs": 620,
+      "medianMs": 607.5,
       "p95Ms": 1547,
       "errors": 0
     }
@@ -255,5 +273,12 @@
     "openrouter:0": 2,
     "live:0": 2,
     "armchain:200": 26
+  },
+  "conventions": {
+    "median": "standard median (mean of the two middle values for even n)",
+    "p95": "nearest-rank (ceil(0.95*n)th smallest value, 1-indexed)",
+    "n": "reported alongside every p95 and every mean WER",
+    "meanWer": "ex-artefacts (normalised: spelling + digits-to-words + Telugu 0c66->0c02 + zero-width strip + de-join)",
+    "meanRawWer": "raw (no normalisation at all) — always reported alongside meanWer, never replaced by it"
   }
 }

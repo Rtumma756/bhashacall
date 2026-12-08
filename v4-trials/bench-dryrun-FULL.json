@@ -1,0 +1,5095 @@
+{
+  "started": "2026-12-08T22:19:23.714Z",
+  "finished": "2026-12-08T22:23:41.012Z",
+  "status": "done",
+  "config": {
+    "groq": null,
+    "gemini": null,
+    "openrouter": "stub",
+    "deepgram": false
+  },
+  "scope": {
+    "arms": [
+      "B",
+      "D"
+    ],
+    "skipMp4": false,
+    "skipPinned": false,
+    "skipArmDHi": false,
+    "skipLiveConv": false,
+    "skipArmDTe": false,
+    "cuts": [],
+    "tier": "FULL"
+  },
+  "stt": [
+    {
+      "kind": "stt",
+      "leg": "deepgram",
+      "item": "(config)",
+      "lang": null,
+      "variant": null,
+      "file": null,
+      "http": null,
+      "ms": null,
+      "text": "",
+      "skipped": true,
+      "reason": "no_deepgram_account",
+      "detail": "DEEPGRAM_API_KEY not set; route returns 503. Not probed per-item.",
+      "body": null,
+      "wer": null,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "stt",
+      "item": "conv-te-01",
+      "lang": "te",
+      "variant": null,
+      "file": null,
+      "http": null,
+      "ms": null,
+      "text": "",
+      "skipped": true,
+      "reason": "audio_pending",
+      "detail": "No local te/gu TTS voice; capture via the speechSynthesis procedure in the rerun runbook (not yet executed). 0 provider calls.",
+      "body": null,
+      "wer": null,
+      "cer": null,
+      "rawWer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "stt",
+      "item": "conv-gu-01",
+      "lang": "gu",
+      "variant": null,
+      "file": null,
+      "http": null,
+      "ms": null,
+      "text": "",
+      "skipped": true,
+      "reason": "audio_pending",
+      "detail": "No local te/gu TTS voice; capture via the speechSynthesis procedure in the rerun runbook (not yet executed). 0 provider calls.",
+      "body": null,
+      "wer": null,
+      "cer": null,
+      "rawWer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "stt",
+      "item": "cs-te-en-01",
+      "lang": "te",
+      "variant": null,
+      "file": null,
+      "http": null,
+      "ms": null,
+      "text": "",
+      "skipped": true,
+      "reason": "audio_pending",
+      "detail": "No local te/gu TTS voice; capture via the speechSynthesis procedure in the rerun runbook (not yet executed). 0 provider calls.",
+      "body": null,
+      "wer": null,
+      "cer": null,
+      "rawWer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-01-greeting",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-01-greeting.webm",
+      "http": 200,
+      "ms": 304,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-01-greeting",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "stt-hi-01-greeting.mp4",
+      "http": 200,
+      "ms": 117,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-01-greeting",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "stt-hi-01-greeting-16k.wav",
+      "http": 200,
+      "ms": 172,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-02-fragment",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-02-fragment.webm",
+      "http": 200,
+      "ms": 214,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-02-fragment",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "stt-hi-02-fragment.mp4",
+      "http": 200,
+      "ms": 387,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-02-fragment",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "stt-hi-02-fragment-16k.wav",
+      "http": 200,
+      "ms": 139,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-03-name-place",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-03-name-place.webm",
+      "http": 200,
+      "ms": 217,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-03-name-place",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "stt-hi-03-name-place.mp4",
+      "http": 200,
+      "ms": 118,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-03-name-place",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "stt-hi-03-name-place-16k.wav",
+      "http": 200,
+      "ms": 295,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-04-numbers",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-04-numbers.webm",
+      "http": 200,
+      "ms": 194,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-04-numbers",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "stt-hi-04-numbers.mp4",
+      "http": 200,
+      "ms": 102,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-04-numbers",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "stt-hi-04-numbers-16k.wav",
+      "http": 200,
+      "ms": 266,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-05-codeswitch",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-05-codeswitch.webm",
+      "http": 200,
+      "ms": 225,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-05-codeswitch",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "stt-hi-05-codeswitch.mp4",
+      "http": 200,
+      "ms": 124,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-05-codeswitch",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "stt-hi-05-codeswitch-16k.wav",
+      "http": 200,
+      "ms": 176,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-06-long",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-06-long.webm",
+      "http": 200,
+      "ms": 98,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-06-long",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "stt-hi-06-long.mp4",
+      "http": 200,
+      "ms": 212,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-06-long",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "stt-hi-06-long-16k.wav",
+      "http": 200,
+      "ms": 381,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-07-hesitation",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-07-hesitation.webm",
+      "http": 200,
+      "ms": 488,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-07-hesitation",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "stt-hi-07-hesitation.mp4",
+      "http": 200,
+      "ms": 215,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-07-hesitation",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "stt-hi-07-hesitation-16k.wav",
+      "http": 200,
+      "ms": 217,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-08-fast",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-08-fast.webm",
+      "http": 200,
+      "ms": 195,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-08-fast",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "stt-hi-08-fast.mp4",
+      "http": 200,
+      "ms": 183,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-08-fast",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "stt-hi-08-fast-16k.wav",
+      "http": 200,
+      "ms": 211,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-09-word",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-09-word.webm",
+      "http": 200,
+      "ms": 235,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 2,
+      "rawWer": 2,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-09-word",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "stt-hi-09-word.mp4",
+      "http": 200,
+      "ms": 103,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 2,
+      "rawWer": 2,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-09-word",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "stt-hi-09-word-16k.wav",
+      "http": 200,
+      "ms": 84,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 2,
+      "rawWer": 2,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-01-greeting",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-01-greeting.webm",
+      "http": 200,
+      "ms": 105,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 0.833,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-01-greeting",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "stt-en-01-greeting.mp4",
+      "http": 200,
+      "ms": 188,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 0.833,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-01-greeting",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "stt-en-01-greeting-16k.wav",
+      "http": 200,
+      "ms": 201,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 0.833,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-02-fragment",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-02-fragment.webm",
+      "http": 200,
+      "ms": 142,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-02-fragment",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "stt-en-02-fragment.mp4",
+      "http": 200,
+      "ms": 215,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-02-fragment",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "stt-en-02-fragment-16k.wav",
+      "http": 200,
+      "ms": 29,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-03-name-place",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-03-name-place.webm",
+      "http": 200,
+      "ms": 128,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-03-name-place",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "stt-en-03-name-place.mp4",
+      "http": 200,
+      "ms": 302,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-03-name-place",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "stt-en-03-name-place-16k.wav",
+      "http": 200,
+      "ms": 90,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-04-numbers",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-04-numbers.webm",
+      "http": 200,
+      "ms": 110,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-04-numbers",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "stt-en-04-numbers.mp4",
+      "http": 200,
+      "ms": 104,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-04-numbers",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "stt-en-04-numbers-16k.wav",
+      "http": 200,
+      "ms": 101,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-05-codeswitch",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-05-codeswitch.webm",
+      "http": 200,
+      "ms": 99,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-05-codeswitch",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "stt-en-05-codeswitch.mp4",
+      "http": 200,
+      "ms": 87,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-05-codeswitch",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "stt-en-05-codeswitch-16k.wav",
+      "http": 200,
+      "ms": 111,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-06-long",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-06-long.webm",
+      "http": 200,
+      "ms": 290,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-06-long",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "stt-en-06-long.mp4",
+      "http": 200,
+      "ms": 171,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-06-long",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "stt-en-06-long-16k.wav",
+      "http": 200,
+      "ms": 186,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-07-indian",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-07-indian.webm",
+      "http": 200,
+      "ms": 287,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-07-indian",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "stt-en-07-indian.mp4",
+      "http": 200,
+      "ms": 104,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-07-indian",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "stt-en-07-indian-16k.wav",
+      "http": 200,
+      "ms": 101,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-08-hesitation",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-08-hesitation.webm",
+      "http": 200,
+      "ms": 112,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-08-hesitation",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "stt-en-08-hesitation.mp4",
+      "http": 200,
+      "ms": 143,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-08-hesitation",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "stt-en-08-hesitation-16k.wav",
+      "http": 200,
+      "ms": 130,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-09-fast",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-09-fast.webm",
+      "http": 200,
+      "ms": 231,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-09-fast",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "stt-en-09-fast.mp4",
+      "http": 200,
+      "ms": 179,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-09-fast",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "stt-en-09-fast-16k.wav",
+      "http": 200,
+      "ms": 122,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-10-word",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-10-word.webm",
+      "http": 200,
+      "ms": 121,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 2,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-10-word",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "stt-en-10-word.mp4",
+      "http": 200,
+      "ms": 94,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 2,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-10-word",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "stt-en-10-word-16k.wav",
+      "http": 200,
+      "ms": 194,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 2,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-08-fast-8k",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-08-fast-8k.webm",
+      "http": 200,
+      "ms": 217,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-08-fast-8k",
+      "lang": "hi",
+      "variant": "wav-source",
+      "file": "stt-hi-08-fast-8k.wav",
+      "http": 200,
+      "ms": 139,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-09-fast-8k",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-09-fast-8k.webm",
+      "http": 200,
+      "ms": 324,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-09-fast-8k",
+      "lang": "en",
+      "variant": "wav-source",
+      "file": "stt-en-09-fast-8k.wav",
+      "http": 200,
+      "ms": 229,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-09-word-sil",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-09-word-sil.webm",
+      "http": 200,
+      "ms": 138,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "hallucinated": true,
+      "wer": null,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-09-word-sil",
+      "lang": "hi",
+      "variant": "wav-source",
+      "file": "stt-hi-09-word-sil.wav",
+      "http": 200,
+      "ms": 266,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "hallucinated": true,
+      "wer": null,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-10-word-sil",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-10-word-sil.webm",
+      "http": 200,
+      "ms": 188,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "hallucinated": true,
+      "wer": null,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-10-word-sil",
+      "lang": "en",
+      "variant": "wav-source",
+      "file": "stt-en-10-word-sil.wav",
+      "http": 200,
+      "ms": 226,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "hallucinated": true,
+      "wer": null,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-te-01",
+      "lang": "te",
+      "variant": "webm/opus",
+      "file": "fleurs-te-01.webm",
+      "http": 200,
+      "ms": 572,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-te-01",
+      "lang": "te",
+      "variant": "mp4/aac",
+      "file": "fleurs-te-01.mp4",
+      "http": 200,
+      "ms": 306,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "fleurs-te-01",
+      "lang": "te",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-te-01-16k.wav",
+      "http": 200,
+      "ms": 382,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-te-02",
+      "lang": "te",
+      "variant": "webm/opus",
+      "file": "fleurs-te-02.webm",
+      "http": 200,
+      "ms": 414,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-te-02",
+      "lang": "te",
+      "variant": "mp4/aac",
+      "file": "fleurs-te-02.mp4",
+      "http": 200,
+      "ms": 133,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "fleurs-te-02",
+      "lang": "te",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-te-02-16k.wav",
+      "http": 200,
+      "ms": 316,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-te-03",
+      "lang": "te",
+      "variant": "webm/opus",
+      "file": "fleurs-te-03.webm",
+      "http": 200,
+      "ms": 218,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 0.965
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-te-03",
+      "lang": "te",
+      "variant": "mp4/aac",
+      "file": "fleurs-te-03.mp4",
+      "http": 200,
+      "ms": 180,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 0.965
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "fleurs-te-03",
+      "lang": "te",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-te-03-16k.wav",
+      "http": 200,
+      "ms": 526,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 0.965
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-te-04",
+      "lang": "te",
+      "variant": "webm/opus",
+      "file": "fleurs-te-04.webm",
+      "http": 200,
+      "ms": 217,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-te-04",
+      "lang": "te",
+      "variant": "mp4/aac",
+      "file": "fleurs-te-04.mp4",
+      "http": 200,
+      "ms": 102,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "fleurs-te-04",
+      "lang": "te",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-te-04-16k.wav",
+      "http": 200,
+      "ms": 247,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-te-05",
+      "lang": "te",
+      "variant": "webm/opus",
+      "file": "fleurs-te-05.webm",
+      "http": 200,
+      "ms": 59,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-te-05",
+      "lang": "te",
+      "variant": "mp4/aac",
+      "file": "fleurs-te-05.mp4",
+      "http": 200,
+      "ms": 159,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "fleurs-te-05",
+      "lang": "te",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-te-05-16k.wav",
+      "http": 200,
+      "ms": 287,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-gu-01",
+      "lang": "gu",
+      "variant": "webm/opus",
+      "file": "fleurs-gu-01.webm",
+      "http": 200,
+      "ms": 130,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-gu-01",
+      "lang": "gu",
+      "variant": "mp4/aac",
+      "file": "fleurs-gu-01.mp4",
+      "http": 200,
+      "ms": 241,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "fleurs-gu-01",
+      "lang": "gu",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-gu-01-16k.wav",
+      "http": 200,
+      "ms": 577,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-gu-02",
+      "lang": "gu",
+      "variant": "webm/opus",
+      "file": "fleurs-gu-02.webm",
+      "http": 200,
+      "ms": 294,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-gu-02",
+      "lang": "gu",
+      "variant": "mp4/aac",
+      "file": "fleurs-gu-02.mp4",
+      "http": 200,
+      "ms": 159,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "fleurs-gu-02",
+      "lang": "gu",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-gu-02-16k.wav",
+      "http": 200,
+      "ms": 285,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-gu-03",
+      "lang": "gu",
+      "variant": "webm/opus",
+      "file": "fleurs-gu-03.webm",
+      "http": 200,
+      "ms": 298,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-gu-03",
+      "lang": "gu",
+      "variant": "mp4/aac",
+      "file": "fleurs-gu-03.mp4",
+      "http": 200,
+      "ms": 329,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "fleurs-gu-03",
+      "lang": "gu",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-gu-03-16k.wav",
+      "http": 200,
+      "ms": 500,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-gu-04",
+      "lang": "gu",
+      "variant": "webm/opus",
+      "file": "fleurs-gu-04.webm",
+      "http": 200,
+      "ms": 608,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-gu-04",
+      "lang": "gu",
+      "variant": "mp4/aac",
+      "file": "fleurs-gu-04.mp4",
+      "http": 200,
+      "ms": 209,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "fleurs-gu-04",
+      "lang": "gu",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-gu-04-16k.wav",
+      "http": 200,
+      "ms": 521,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-gu-05",
+      "lang": "gu",
+      "variant": "webm/opus",
+      "file": "fleurs-gu-05.webm",
+      "http": 200,
+      "ms": 723,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "fleurs-gu-05",
+      "lang": "gu",
+      "variant": "mp4/aac",
+      "file": "fleurs-gu-05.mp4",
+      "http": 200,
+      "ms": 234,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "fleurs-gu-05",
+      "lang": "gu",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-gu-05-16k.wav",
+      "http": 200,
+      "ms": 336,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "conv-hi-01",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "conv-hi-01.webm",
+      "http": 200,
+      "ms": 480,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "conv-hi-01",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "conv-hi-01.mp4",
+      "http": 200,
+      "ms": 219,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "conv-hi-01",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "conv-hi-01-16k.wav",
+      "http": 200,
+      "ms": 282,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "conv-hi-02",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "conv-hi-02.webm",
+      "http": 200,
+      "ms": 867,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "conv-hi-02",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "conv-hi-02.mp4",
+      "http": 200,
+      "ms": 240,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "conv-hi-02",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "conv-hi-02-16k.wav",
+      "http": 200,
+      "ms": 209,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "conv-en-01",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "conv-en-01.webm",
+      "http": 200,
+      "ms": 496,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "conv-en-01",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "conv-en-01.mp4",
+      "http": 200,
+      "ms": 274,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "conv-en-01",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "conv-en-01-16k.wav",
+      "http": 200,
+      "ms": 412,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "conv-en-02",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "conv-en-02.webm",
+      "http": 200,
+      "ms": 645,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "conv-en-02",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "conv-en-02.mp4",
+      "http": 200,
+      "ms": 179,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "conv-en-02",
+      "lang": "en",
+      "variant": "wav-16k-pcm",
+      "file": "conv-en-02-16k.wav",
+      "http": 200,
+      "ms": 297,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "cs-hi-en-01",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "cs-hi-en-01.webm",
+      "http": 200,
+      "ms": 370,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "cs-hi-en-01",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "cs-hi-en-01.mp4",
+      "http": 200,
+      "ms": 84,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "cs-hi-en-01",
+      "lang": "hi",
+      "variant": "wav-16k-pcm",
+      "file": "cs-hi-en-01-16k.wav",
+      "http": 200,
+      "ms": 386,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-10-silence",
+      "lang": "hi",
+      "variant": "webm/opus",
+      "file": "stt-hi-10-silence.webm",
+      "http": 200,
+      "ms": 230,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "hallucinated": true,
+      "wer": null,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-hi-10-silence",
+      "lang": "hi",
+      "variant": "mp4/aac",
+      "file": "stt-hi-10-silence.mp4",
+      "http": 200,
+      "ms": 98,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "hallucinated": true,
+      "wer": null,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-hi-10-silence",
+      "lang": "hi",
+      "variant": "wav-source",
+      "file": "stt-hi-10-silence.wav",
+      "http": 200,
+      "ms": 220,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "hallucinated": true,
+      "wer": null,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-11-silence",
+      "lang": "en",
+      "variant": "webm/opus",
+      "file": "stt-en-11-silence.webm",
+      "http": 200,
+      "ms": 285,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "hallucinated": true,
+      "wer": null,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "openrouter",
+      "item": "stt-en-11-silence",
+      "lang": "en",
+      "variant": "mp4/aac",
+      "file": "stt-en-11-silence.mp4",
+      "http": 200,
+      "ms": 96,
+      "text": "hello world",
+      "body": {
+        "text": "hello world"
+      },
+      "usage": null,
+      "timeToFirstPartialMs": null,
+      "audioEndToFinalMs": null,
+      "hallucinated": true,
+      "wer": null,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live",
+      "item": "stt-en-11-silence",
+      "lang": "en",
+      "variant": "wav-source",
+      "file": "stt-en-11-silence.wav",
+      "http": 200,
+      "ms": 296,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "hallucinated": true,
+      "wer": null,
+      "cer": null
+    },
+    {
+      "kind": "stt",
+      "leg": "live-pinned",
+      "item": "fleurs-te-01",
+      "lang": "te",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-te-01-16k.wav",
+      "http": 200,
+      "ms": 1479,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live-pinned",
+      "item": "fleurs-te-02",
+      "lang": "te",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-te-02-16k.wav",
+      "http": 200,
+      "ms": 1322,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live-pinned",
+      "item": "fleurs-gu-01",
+      "lang": "gu",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-gu-01-16k.wav",
+      "http": 200,
+      "ms": 801,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    },
+    {
+      "kind": "stt",
+      "leg": "live-pinned",
+      "item": "fleurs-gu-02",
+      "lang": "gu",
+      "variant": "wav-16k-pcm",
+      "file": "fleurs-gu-02-16k.wav",
+      "http": 200,
+      "ms": 1392,
+      "text": "hello world",
+      "body": {
+        "finalText": "hello world",
+        "timeToFirstPartialMs": 120,
+        "audioEndToFinalMs": 210
+      },
+      "usage": null,
+      "timeToFirstPartialMs": 120,
+      "audioEndToFinalMs": 210,
+      "wer": 1,
+      "rawWer": 1,
+      "cer": 1
+    }
+  ],
+  "translate": [
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-01-plain",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 503,
+      "translated": "stub translation",
+      "reference": "I will come tomorrow at ten in the morning.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-01-plain",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 66,
+      "translated": "stub translation",
+      "reference": "I will come tomorrow at ten in the morning.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-02-idiom",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 256,
+      "translated": "stub translation",
+      "reference": "I will have to lend a hand with this work.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-02-idiom",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 81,
+      "translated": "stub translation",
+      "reference": "I will have to lend a hand with this work.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-03-sarcasm",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 20,
+      "translated": "stub translation",
+      "reference": "Oh great, another meeting. Wonderful.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-03-sarcasm",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 62,
+      "translated": "stub translation",
+      "reference": "Oh great, another meeting. Wonderful.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-04-fragment",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 25,
+      "translated": "stub translation",
+      "reference": "And then — you know?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-04-fragment",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 208,
+      "translated": "stub translation",
+      "reference": "And then — you know?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-05-codeswitch",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 87,
+      "translated": "stub translation",
+      "reference": "There is a meeting tomorrow, please send the slides.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-05-codeswitch",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 18,
+      "translated": "stub translation",
+      "reference": "There is a meeting tomorrow, please send the slides.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-06-numbers",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 76,
+      "translated": "stub translation",
+      "reference": "Four thousand five hundred rupees on Tuesday the 9th.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-06-numbers",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 188,
+      "translated": "stub translation",
+      "reference": "Four thousand five hundred rupees on Tuesday the 9th.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-07a-polite",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 15,
+      "translated": "stub translation",
+      "reference": "Could you please close the door?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-07a-polite",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 18,
+      "translated": "stub translation",
+      "reference": "Could you please close the door?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-07b-blunt",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 12,
+      "translated": "stub translation",
+      "reference": "Close the door.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-07b-blunt",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 82,
+      "translated": "stub translation",
+      "reference": "Close the door.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-08-negation",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 108,
+      "translated": "stub translation",
+      "reference": "Don't send it yet.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-08-negation",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 22,
+      "translated": "stub translation",
+      "reference": "Don't send it yet.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-09-question",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 96,
+      "translated": "stub translation",
+      "reference": "What do you think — will he actually come?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-09-question",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 64,
+      "translated": "stub translation",
+      "reference": "What do you think — will he actually come?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-10-long",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 112,
+      "translated": "stub translation",
+      "reference": "I had sent him the file. He said he would look at it today. If anything is unclear, he will call me.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-10-long",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 122,
+      "translated": "stub translation",
+      "reference": "I had sent him the file. He said he would look at it today. If anything is unclear, he will call me.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-11-names",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 18,
+      "translated": "stub translation",
+      "reference": "Rahul is going from Delhi to Mumbai tomorrow.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-11-names",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 17,
+      "translated": "stub translation",
+      "reference": "Rahul is going from Delhi to Mumbai tomorrow.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-hi-en-12-interrupt",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 94,
+      "translated": "stub translation",
+      "reference": "Wait, wait — I am telling you right now.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-hi-en-12-interrupt",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 38,
+      "translated": "stub translation",
+      "reference": "Wait, wait — I am telling you right now.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-01-plain",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 21,
+      "translated": "stub translation",
+      "reference": "मैं कल सुबह दस बजे आऊँगा।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-01-plain",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 12,
+      "translated": "stub translation",
+      "reference": "मैं कल सुबह दस बजे आऊँगा।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-02-idiom",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 16,
+      "translated": "stub translation",
+      "reference": "मूसलाधार बारिश हो रही है।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-02-idiom",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 16,
+      "translated": "stub translation",
+      "reference": "मूसलाधार बारिश हो रही है।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-03-sarcasm",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 82,
+      "translated": "stub translation",
+      "reference": "वाह, एक और मीटिंग।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-03-sarcasm",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 90,
+      "translated": "stub translation",
+      "reference": "वाह, एक और मीटिंग।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-04-fragment",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 90,
+      "translated": "stub translation",
+      "reference": "और फिर, तुम जानते हो?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-04-fragment",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 11,
+      "translated": "stub translation",
+      "reference": "और फिर, तुम जानते हो?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-05-codeswitch",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 7,
+      "translated": "stub translation",
+      "reference": "कल मीटिंग है, कृपया स्लाइड्स भेज दो।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-05-codeswitch",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 14,
+      "translated": "stub translation",
+      "reference": "कल मीटिंग है, कृपया स्लाइड्स भेज दो।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-06-numbers",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 72,
+      "translated": "stub translation",
+      "reference": "मंगलवार नौ तारीख़ को साढ़े चार हज़ार रुपये।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-06-numbers",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 80,
+      "translated": "stub translation",
+      "reference": "मंगलवार नौ तारीख़ को साढ़े चार हज़ार रुपये।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-07a-polite",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 90,
+      "translated": "stub translation",
+      "reference": "क्या आप कृपया दरवाज़ा बंद कर देंगे?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-07a-polite",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 90,
+      "translated": "stub translation",
+      "reference": "क्या आप कृपया दरवाज़ा बंद कर देंगे?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-07b-blunt",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 90,
+      "translated": "stub translation",
+      "reference": "दरवाज़ा बंद करो।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-07b-blunt",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 23,
+      "translated": "stub translation",
+      "reference": "दरवाज़ा बंद करो।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-08-negation",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 19,
+      "translated": "stub translation",
+      "reference": "अभी मत भेजो।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-08-negation",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 24,
+      "translated": "stub translation",
+      "reference": "अभी मत भेजो।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-09-question",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 19,
+      "translated": "stub translation",
+      "reference": "तुम्हें क्या लगता है, क्या वह आएगा?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-09-question",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 68,
+      "translated": "stub translation",
+      "reference": "तुम्हें क्या लगता है, क्या वह आएगा?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-10-long",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 70,
+      "translated": "stub translation",
+      "reference": "मैंने उसे फ़ाइल भेज दी थी। उसने कहा कि वह उसे आज देखेगा। अगर उसे कुछ समझ न आए तो वह मुझे फ़ोन करेगा।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-10-long",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 179,
+      "translated": "stub translation",
+      "reference": "मैंने उसे फ़ाइल भेज दी थी। उसने कहा कि वह उसे आज देखेगा। अगर उसे कुछ समझ न आए तो वह मुझे फ़ोन करेगा।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-11-names",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 11,
+      "translated": "stub translation",
+      "reference": "राहुल कल दिल्ली से मुंबई जा रहा है।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-11-names",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 63,
+      "translated": "stub translation",
+      "reference": "राहुल कल दिल्ली से मुंबई जा रहा है।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-hi-12-interrupt",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 72,
+      "translated": "stub translation",
+      "reference": "रुको, रुको, मैं अभी बता रहा हूँ।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-hi-12-interrupt",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 16,
+      "translated": "stub translation",
+      "reference": "रुको, रुको, मैं अभी बता रहा हूँ।",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-01-plain",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 7,
+      "translated": "stub translation",
+      "reference": "I will come tomorrow at ten in the morning.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-01-plain",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 12,
+      "translated": "stub translation",
+      "reference": "I will come tomorrow at ten in the morning.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-02-idiom",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 11,
+      "translated": "stub translation",
+      "reference": "This work is beyond me.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-02-idiom",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 32,
+      "translated": "stub translation",
+      "reference": "This work is beyond me.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-03-sarcasm",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 21,
+      "translated": "stub translation",
+      "reference": "Oh great, another meeting. Wonderful.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-03-sarcasm",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 100,
+      "translated": "stub translation",
+      "reference": "Oh great, another meeting. Wonderful.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-04-fragment",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 75,
+      "translated": "stub translation",
+      "reference": "And then — you know?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-04-fragment",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 85,
+      "translated": "stub translation",
+      "reference": "And then — you know?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-05-codeswitch",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 13,
+      "translated": "stub translation",
+      "reference": "There is a meeting tomorrow, please send the slides.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-05-codeswitch",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 20,
+      "translated": "stub translation",
+      "reference": "There is a meeting tomorrow, please send the slides.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-06-numbers",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 13,
+      "translated": "stub translation",
+      "reference": "Four thousand five hundred rupees on Tuesday the 9th.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-06-numbers",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 17,
+      "translated": "stub translation",
+      "reference": "Four thousand five hundred rupees on Tuesday the 9th.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-07a-polite",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 10,
+      "translated": "stub translation",
+      "reference": "Could you please close the door?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-07a-polite",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 86,
+      "translated": "stub translation",
+      "reference": "Could you please close the door?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-07b-blunt",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 78,
+      "translated": "stub translation",
+      "reference": "Close the door.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-07b-blunt",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 12,
+      "translated": "stub translation",
+      "reference": "Close the door.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-08-negation",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 26,
+      "translated": "stub translation",
+      "reference": "Don't send it yet.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-08-negation",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 8,
+      "translated": "stub translation",
+      "reference": "Don't send it yet.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-09-question",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 15,
+      "translated": "stub translation",
+      "reference": "What do you think — will he actually come?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-09-question",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 11,
+      "translated": "stub translation",
+      "reference": "What do you think — will he actually come?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-10-long",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 73,
+      "translated": "stub translation",
+      "reference": "I had sent him the file. He said he would look at it today. If anything is unclear, he will call me.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-10-long",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 77,
+      "translated": "stub translation",
+      "reference": "I had sent him the file. He said he would look at it today. If anything is unclear, he will call me.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-11-names",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 26,
+      "translated": "stub translation",
+      "reference": "Rahul is going from Delhi to Mumbai tomorrow.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-11-names",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 24,
+      "translated": "stub translation",
+      "reference": "Rahul is going from Delhi to Mumbai tomorrow.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-te-en-12-interrupt",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 20,
+      "translated": "stub translation",
+      "reference": "Wait, wait — I am telling you right now.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-te-en-12-interrupt",
+      "from": "te",
+      "to": "en",
+      "http": 200,
+      "ms": 15,
+      "translated": "stub translation",
+      "reference": "Wait, wait — I am telling you right now.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-01-plain",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 43,
+      "translated": "stub translation",
+      "reference": "నేను రేపు ఉదయం పది గంటలకు వస్తాను.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-01-plain",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 126,
+      "translated": "stub translation",
+      "reference": "నేను రేపు ఉదయం పది గంటలకు వస్తాను.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-02-idiom",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 106,
+      "translated": "stub translation",
+      "reference": "కుండపోతగా వర్షం పడుతోంది.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-02-idiom",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 16,
+      "translated": "stub translation",
+      "reference": "కుండపోతగా వర్షం పడుతోంది.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-03-sarcasm",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 78,
+      "translated": "stub translation",
+      "reference": "వాహ్, మరో మీటింగ్.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-03-sarcasm",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 13,
+      "translated": "stub translation",
+      "reference": "వాహ్, మరో మీటింగ్.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-04-fragment",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 82,
+      "translated": "stub translation",
+      "reference": "ఆ తర్వాత, నీకు తెలుసా?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-04-fragment",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 19,
+      "translated": "stub translation",
+      "reference": "ఆ తర్వాత, నీకు తెలుసా?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-05-codeswitch",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 15,
+      "translated": "stub translation",
+      "reference": "రేపు మీటింగ్ ఉంది, ప్లీజ్ స్లైడ్స్ పంపించు.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-05-codeswitch",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 31,
+      "translated": "stub translation",
+      "reference": "రేపు మీటింగ్ ఉంది, ప్లీజ్ స్లైడ్స్ పంపించు.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-06-numbers",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 76,
+      "translated": "stub translation",
+      "reference": "మంగళవారం తొమ్మిదో తేదీన నాలుగు వేల ఐదు వందల రూపాయలు.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-06-numbers",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 10,
+      "translated": "stub translation",
+      "reference": "మంగళవారం తొమ్మిదో తేదీన నాలుగు వేల ఐదు వందల రూపాయలు.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-07a-polite",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 77,
+      "translated": "stub translation",
+      "reference": "దయచేసి తలుపు మూస్తారా?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-07a-polite",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 109,
+      "translated": "stub translation",
+      "reference": "దయచేసి తలుపు మూస్తారా?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-07b-blunt",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 90,
+      "translated": "stub translation",
+      "reference": "తలుపు మూసెయ్.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-07b-blunt",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 26,
+      "translated": "stub translation",
+      "reference": "తలుపు మూసెయ్.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-08-negation",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 15,
+      "translated": "stub translation",
+      "reference": "ఇప్పుడు పంపొద్దు.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-08-negation",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 86,
+      "translated": "stub translation",
+      "reference": "ఇప్పుడు పంపొద్దు.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-09-question",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 35,
+      "translated": "stub translation",
+      "reference": "నీకు ఏమనిపిస్తోంది, అతను వస్తాడా?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-09-question",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 83,
+      "translated": "stub translation",
+      "reference": "నీకు ఏమనిపిస్తోంది, అతను వస్తాడా?",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-10-long",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 80,
+      "translated": "stub translation",
+      "reference": "నేను అతనికి ఫైల్ పంపించాను. అతను ఈ రోజు దాన్ని చూస్తానని చెప్పాడు. ఏదైనా అర్థం కాకపోతే నాకు ఫోన్ చేస్తాడు.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-10-long",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 18,
+      "translated": "stub translation",
+      "reference": "నేను అతనికి ఫైల్ పంపించాను. అతను ఈ రోజు దాన్ని చూస్తానని చెప్పాడు. ఏదైనా అర్థం కాకపోతే నాకు ఫోన్ చేస్తాడు.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-11-names",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 23,
+      "translated": "stub translation",
+      "reference": "రాహుల్ రేపు ఢిల్లీ నుండి ముంబై వెళ్తున్నాడు.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-11-names",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 30,
+      "translated": "stub translation",
+      "reference": "రాహుల్ రేపు ఢిల్లీ నుండి ముంబై వెళ్తున్నాడు.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "B",
+      "item": "tr-en-te-12-interrupt",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 33,
+      "translated": "stub translation",
+      "reference": "ఆగు, ఆగు, నేను ఇప్పుడే చెప్తున్నాను.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    },
+    {
+      "kind": "translate",
+      "arm": "D",
+      "item": "tr-en-te-12-interrupt",
+      "from": "en",
+      "to": "te",
+      "http": 200,
+      "ms": 11,
+      "translated": "stub translation",
+      "reference": "ఆగు, ఆగు, నేను ఇప్పుడే చెప్తున్నాను.",
+      "body": {
+        "translated": "stub translation"
+      },
+      "usage": null
+    }
+  ],
+  "lid": {
+    "error": null,
+    "rows": [
+      {
+        "id": "lid-hi-en-01",
+        "inputSource": "live-transcript",
+        "inputText": "hello world",
+        "predictedSpans": [
+          {
+            "text": "hello world",
+            "lang": "en",
+            "confidence": 0.725,
+            "startWord": 0,
+            "endWord": 2
+          }
+        ],
+        "dominant": "en",
+        "codeSwitch": false,
+        "switchWordIndices": [],
+        "elapsedMs": 0.6,
+        "perWordAccuracy": 0,
+        "switchesWithin1Word": 0,
+        "switchesExpected": 1,
+        "falseSwitches": 0,
+        "dominantCorrect": true,
+        "entity": null
+      },
+      {
+        "id": "lid-hi-en-02",
+        "inputSource": "reference-text",
+        "inputText": "मुझे इस काम में हाथ बँटाना होगा, and please send the slides by tomorrow",
+        "predictedSpans": [
+          {
+            "text": "मुझे इस काम में हाथ बँटाना होगा,",
+            "lang": "hi",
+            "confidence": 0.95,
+            "startWord": 0,
+            "endWord": 7
+          },
+          {
+            "text": "and please send the slides by tomorrow",
+            "lang": "en",
+            "confidence": 0.9,
+            "startWord": 7,
+            "endWord": 14
+          }
+        ],
+        "dominant": "hi",
+        "codeSwitch": true,
+        "switchWordIndices": [
+          7
+        ],
+        "elapsedMs": 0.9,
+        "perWordAccuracy": 1,
+        "switchesWithin1Word": 1,
+        "switchesExpected": 1,
+        "falseSwitches": 0,
+        "dominantCorrect": true,
+        "entity": null
+      },
+      {
+        "id": "lid-hi-en-03",
+        "inputSource": "reference-text",
+        "inputText": "कल मीटिंग है, प्लीज़ स्लाइड्स भेज दो",
+        "predictedSpans": [
+          {
+            "text": "कल मीटिंग है, प्लीज़ स्लाइड्स भेज दो",
+            "lang": "hi",
+            "confidence": 0.95,
+            "startWord": 0,
+            "endWord": 7
+          }
+        ],
+        "dominant": "hi",
+        "codeSwitch": false,
+        "switchWordIndices": [],
+        "elapsedMs": 0.1,
+        "perWordAccuracy": 1,
+        "switchesWithin1Word": 0,
+        "switchesExpected": 0,
+        "falseSwitches": 0,
+        "dominantCorrect": true,
+        "entity": null
+      },
+      {
+        "id": "lid-te-en-01",
+        "inputSource": "reference-text",
+        "inputText": "రేపు వస్తాను, but I might be a little late.",
+        "predictedSpans": [
+          {
+            "text": "రేపు వస్తాను,",
+            "lang": "te",
+            "confidence": 0.95,
+            "startWord": 0,
+            "endWord": 2
+          },
+          {
+            "text": "but I might be a little late.",
+            "lang": "en",
+            "confidence": 0.9,
+            "startWord": 2,
+            "endWord": 9
+          }
+        ],
+        "dominant": "en",
+        "codeSwitch": true,
+        "switchWordIndices": [
+          2
+        ],
+        "elapsedMs": 0.1,
+        "perWordAccuracy": 1,
+        "switchesWithin1Word": 1,
+        "switchesExpected": 1,
+        "falseSwitches": 0,
+        "dominantCorrect": true,
+        "entity": null
+      },
+      {
+        "id": "lid-te-en-02",
+        "inputSource": "reference-text",
+        "inputText": "నేను ఫైల్ పంపించాను, please check it and let me know",
+        "predictedSpans": [
+          {
+            "text": "నేను ఫైల్ పంపించాను,",
+            "lang": "te",
+            "confidence": 0.95,
+            "startWord": 0,
+            "endWord": 3
+          },
+          {
+            "text": "please check it and let me know",
+            "lang": "en",
+            "confidence": 0.85,
+            "startWord": 3,
+            "endWord": 10
+          }
+        ],
+        "dominant": "en",
+        "codeSwitch": true,
+        "switchWordIndices": [
+          3
+        ],
+        "elapsedMs": 0.1,
+        "perWordAccuracy": 1,
+        "switchesWithin1Word": 1,
+        "switchesExpected": 1,
+        "falseSwitches": 0,
+        "dominantCorrect": true,
+        "entity": null
+      },
+      {
+        "id": "lid-te-en-03",
+        "inputSource": "reference-text",
+        "inputText": "రేపు మీటింగ్ ఉంది, ప్లీజ్ స్లైడ్స్ పంపించు",
+        "predictedSpans": [
+          {
+            "text": "రేపు మీటింగ్ ఉంది, ప్లీజ్ స్లైడ్స్ పంపించు",
+            "lang": "te",
+            "confidence": 0.95,
+            "startWord": 0,
+            "endWord": 6
+          }
+        ],
+        "dominant": "te",
+        "codeSwitch": false,
+        "switchWordIndices": [],
+        "elapsedMs": 0,
+        "perWordAccuracy": 1,
+        "switchesWithin1Word": 0,
+        "switchesExpected": 0,
+        "falseSwitches": 0,
+        "dominantCorrect": true,
+        "entity": null
+      },
+      {
+        "id": "lid-gu-en-01",
+        "inputSource": "reference-text",
+        "inputText": "કાલે મીટિંગ છે, please slides મોકલી દો",
+        "predictedSpans": [
+          {
+            "text": "કાલે મીટિંગ છે,",
+            "lang": "gu",
+            "confidence": 0.95,
+            "startWord": 0,
+            "endWord": 3
+          },
+          {
+            "text": "please slides",
+            "lang": "en",
+            "confidence": 0.9,
+            "startWord": 3,
+            "endWord": 5
+          },
+          {
+            "text": "મોકલી દો",
+            "lang": "gu",
+            "confidence": 0.95,
+            "startWord": 5,
+            "endWord": 7
+          }
+        ],
+        "dominant": "gu",
+        "codeSwitch": true,
+        "switchWordIndices": [
+          3,
+          5
+        ],
+        "elapsedMs": 0.1,
+        "perWordAccuracy": 1,
+        "switchesWithin1Word": 2,
+        "switchesExpected": 2,
+        "falseSwitches": 0,
+        "dominantCorrect": true,
+        "entity": null
+      },
+      {
+        "id": "lid-te-en-04",
+        "inputSource": "reference-text",
+        "inputText": "రాహుల్ రేపు ఢిల్లీ నుండి ముంబై వెళ్తున్నాడు, his flight is at 3 pm",
+        "predictedSpans": [
+          {
+            "text": "రాహుల్ రేపు ఢిల్లీ నుండి ముంబై వెళ్తున్నాడు,",
+            "lang": "te",
+            "confidence": 0.95,
+            "startWord": 0,
+            "endWord": 6
+          },
+          {
+            "text": "his flight is at 3 pm",
+            "lang": "en",
+            "confidence": 0.9,
+            "startWord": 6,
+            "endWord": 12
+          }
+        ],
+        "dominant": "te",
+        "codeSwitch": true,
+        "switchWordIndices": [
+          6
+        ],
+        "elapsedMs": 0.1,
+        "perWordAccuracy": 1,
+        "switchesWithin1Word": 1,
+        "switchesExpected": 1,
+        "falseSwitches": 0,
+        "dominantCorrect": true,
+        "entity": {
+          "checks": [
+            {
+              "entity": "రాహుల్",
+              "found": false,
+              "matchedForm": null
+            },
+            {
+              "entity": "ఢిల్లీ",
+              "found": false,
+              "matchedForm": null
+            },
+            {
+              "entity": "ముంబై",
+              "found": false,
+              "matchedForm": null
+            },
+            {
+              "entity": "3 pm",
+              "found": false,
+              "matchedForm": null
+            }
+          ],
+          "rate": 0,
+          "lowConfidence": true
+        }
+      }
+    ],
+    "summary": {
+      "n": 8,
+      "perSpanAccuracy": 0.867,
+      "wordsCorrect": 65,
+      "wordsTotal": 75,
+      "switchesWithin1Word": 6,
+      "switchesExpected": 7,
+      "falseSwitches": 0,
+      "dominantCorrect": 8,
+      "entityPreservationRate": 0,
+      "lidP50Ms": 0.1,
+      "lidP95Ms": 0.9
+    }
+  },
+  "summary": {
+    "stt": {
+      "openrouter/hi": {
+        "n": 24,
+        "ok": 24,
+        "http": [
+          200
+        ],
+        "meanWer": 1.083,
+        "meanRawWer": 1.083,
+        "meanCer": null,
+        "medianMs": 214.5,
+        "p95Ms": 488,
+        "medianTtftMs": null,
+        "latencyKind": "roundtrip"
+      },
+      "openrouter/en": {
+        "n": 24,
+        "ok": 24,
+        "http": [
+          200
+        ],
+        "meanWer": 0.986,
+        "meanRawWer": 1.083,
+        "meanCer": null,
+        "medianMs": 157,
+        "p95Ms": 496,
+        "medianTtftMs": null,
+        "latencyKind": "roundtrip"
+      },
+      "openrouter/te": {
+        "n": 10,
+        "ok": 10,
+        "http": [
+          200
+        ],
+        "meanWer": 1,
+        "meanRawWer": 1,
+        "meanCer": 0.993,
+        "medianMs": 198.5,
+        "p95Ms": 572,
+        "medianTtftMs": null,
+        "latencyKind": "roundtrip"
+      },
+      "openrouter/gu": {
+        "n": 10,
+        "ok": 10,
+        "http": [
+          200
+        ],
+        "meanWer": 1,
+        "meanRawWer": 1,
+        "meanCer": 1,
+        "medianMs": 267.5,
+        "p95Ms": 723,
+        "medianTtftMs": null,
+        "latencyKind": "roundtrip"
+      },
+      "live/hi": {
+        "n": 12,
+        "ok": 12,
+        "http": [
+          200
+        ],
+        "meanWer": 1.083,
+        "meanRawWer": 1.083,
+        "meanCer": null,
+        "medianMs": 210,
+        "p95Ms": 210,
+        "medianTtftMs": 120,
+        "latencyKind": "audioEndToFinal"
+      },
+      "live/en": {
+        "n": 12,
+        "ok": 12,
+        "http": [
+          200
+        ],
+        "meanWer": 0.986,
+        "meanRawWer": 1.083,
+        "meanCer": null,
+        "medianMs": 210,
+        "p95Ms": 210,
+        "medianTtftMs": 120,
+        "latencyKind": "audioEndToFinal"
+      },
+      "live/te": {
+        "n": 5,
+        "ok": 5,
+        "http": [
+          200
+        ],
+        "meanWer": 1,
+        "meanRawWer": 1,
+        "meanCer": 0.993,
+        "medianMs": 210,
+        "p95Ms": 210,
+        "medianTtftMs": 120,
+        "latencyKind": "audioEndToFinal"
+      },
+      "live/gu": {
+        "n": 5,
+        "ok": 5,
+        "http": [
+          200
+        ],
+        "meanWer": 1,
+        "meanRawWer": 1,
+        "meanCer": 1,
+        "medianMs": 210,
+        "p95Ms": 210,
+        "medianTtftMs": 120,
+        "latencyKind": "audioEndToFinal"
+      },
+      "deepgram/hi": {
+        "n": 0,
+        "ok": 0,
+        "http": [],
+        "meanWer": null,
+        "meanRawWer": null,
+        "meanCer": null,
+        "medianMs": null,
+        "p95Ms": null,
+        "medianTtftMs": null,
+        "latencyKind": "roundtrip"
+      },
+      "deepgram/en": {
+        "n": 0,
+        "ok": 0,
+        "http": [],
+        "meanWer": null,
+        "meanRawWer": null,
+        "meanCer": null,
+        "medianMs": null,
+        "p95Ms": null,
+        "medianTtftMs": null,
+        "latencyKind": "roundtrip"
+      },
+      "deepgram/te": {
+        "n": 0,
+        "ok": 0,
+        "http": [],
+        "meanWer": null,
+        "meanRawWer": null,
+        "meanCer": null,
+        "medianMs": null,
+        "p95Ms": null,
+        "medianTtftMs": null,
+        "latencyKind": "roundtrip"
+      },
+      "deepgram/gu": {
+        "n": 0,
+        "ok": 0,
+        "http": [],
+        "meanWer": null,
+        "meanRawWer": null,
+        "meanCer": null,
+        "medianMs": null,
+        "p95Ms": null,
+        "medianTtftMs": null,
+        "latencyKind": "roundtrip"
+      },
+      "live-pinned/te": {
+        "n": 2,
+        "ok": 2,
+        "http": [
+          200
+        ],
+        "meanWer": 1,
+        "meanRawWer": 1,
+        "meanCer": 1,
+        "medianMs": 210,
+        "p95Ms": 210,
+        "medianTtftMs": 120,
+        "latencyKind": "audioEndToFinal"
+      },
+      "live-pinned/gu": {
+        "n": 2,
+        "ok": 2,
+        "http": [
+          200
+        ],
+        "meanWer": 1,
+        "meanRawWer": 1,
+        "meanCer": 1,
+        "medianMs": 210,
+        "p95Ms": 210,
+        "medianTtftMs": 120,
+        "latencyKind": "audioEndToFinal"
+      },
+      "openrouter/hi-8k": {
+        "n": 1,
+        "http": [
+          200
+        ],
+        "wer": 1
+      },
+      "live/hi-8k": {
+        "n": 1,
+        "http": [
+          200
+        ],
+        "wer": 1
+      },
+      "openrouter/en-8k": {
+        "n": 1,
+        "http": [
+          200
+        ],
+        "wer": 1
+      },
+      "live/en-8k": {
+        "n": 1,
+        "http": [
+          200
+        ],
+        "wer": 1
+      }
+    },
+    "silence": {
+      "openrouter/stt-hi-09-word-sil": {
+        "http": [
+          200
+        ],
+        "text": "hello world",
+        "hallucinated": true
+      },
+      "live/stt-hi-09-word-sil": {
+        "http": [
+          200
+        ],
+        "text": "hello world",
+        "hallucinated": true
+      },
+      "openrouter/stt-en-10-word-sil": {
+        "http": [
+          200
+        ],
+        "text": "hello world",
+        "hallucinated": true
+      },
+      "live/stt-en-10-word-sil": {
+        "http": [
+          200
+        ],
+        "text": "hello world",
+        "hallucinated": true
+      },
+      "openrouter/stt-hi-10-silence": {
+        "http": [
+          200
+        ],
+        "text": "hello world",
+        "hallucinated": true
+      },
+      "live/stt-hi-10-silence": {
+        "http": [
+          200
+        ],
+        "text": "hello world",
+        "hallucinated": true
+      },
+      "openrouter/stt-en-11-silence": {
+        "http": [
+          200
+        ],
+        "text": "hello world",
+        "hallucinated": true
+      },
+      "live/stt-en-11-silence": {
+        "http": [
+          200
+        ],
+        "text": "hello world",
+        "hallucinated": true
+      }
+    },
+    "translateLatency": {
+      "A": {
+        "n": 0,
+        "medianMs": null,
+        "p95Ms": null,
+        "errors": 0
+      },
+      "B": {
+        "n": 52,
+        "medianMs": 39,
+        "p95Ms": 112,
+        "errors": 0
+      },
+      "D": {
+        "n": 52,
+        "medianMs": 28,
+        "p95Ms": 179,
+        "errors": 0
+      }
+    },
+    "usage": {
+      "deepgram:null": 1,
+      "stt:null": 3,
+      "openrouter:200": 76,
+      "live:200": 40,
+      "live-pinned:200": 4,
+      "armB:200": 52,
+      "armD:200": 52
+    },
+    "bySource": {
+      "openrouter/hi/kokoro-bench": {
+        "n": 18,
+        "meanWer": 1.111
+      },
+      "openrouter/hi/synthetic-conversational": {
+        "n": 4,
+        "meanWer": 1
+      },
+      "openrouter/hi/synthetic-codeswitch": {
+        "n": 2,
+        "meanWer": 1
+      },
+      "openrouter/en/kokoro-bench": {
+        "n": 20,
+        "meanWer": 0.983
+      },
+      "openrouter/en/synthetic-conversational": {
+        "n": 4,
+        "meanWer": 1
+      },
+      "openrouter/te/fleurs-test": {
+        "n": 10,
+        "meanWer": 1
+      },
+      "openrouter/gu/fleurs-test": {
+        "n": 10,
+        "meanWer": 1
+      },
+      "live/hi/kokoro-bench": {
+        "n": 9,
+        "meanWer": 1.111
+      },
+      "live/hi/synthetic-conversational": {
+        "n": 2,
+        "meanWer": 1
+      },
+      "live/hi/synthetic-codeswitch": {
+        "n": 1,
+        "meanWer": 1
+      },
+      "live/en/kokoro-bench": {
+        "n": 10,
+        "meanWer": 0.983
+      },
+      "live/en/synthetic-conversational": {
+        "n": 2,
+        "meanWer": 1
+      },
+      "live/te/fleurs-test": {
+        "n": 5,
+        "meanWer": 1
+      },
+      "live/gu/fleurs-test": {
+        "n": 5,
+        "meanWer": 1
+      }
+    },
+    "conventions": {
+      "median": "standard median (mean of the two middle values for even n)",
+      "p95": "nearest-rank (ceil(0.95*n)th smallest value, 1-indexed)",
+      "n": "reported alongside every p95 and every mean WER",
+      "meanWer": "ex-artefacts (normalised + de-join)",
+      "meanRawWer": "raw (no normalisation) — always alongside meanWer"
+    },
+    "lid": {
+      "error": null,
+      "rows": [
+        {
+          "id": "lid-hi-en-01",
+          "inputSource": "live-transcript",
+          "inputText": "hello world",
+          "predictedSpans": [
+            {
+              "text": "hello world",
+              "lang": "en",
+              "confidence": 0.725,
+              "startWord": 0,
+              "endWord": 2
+            }
+          ],
+          "dominant": "en",
+          "codeSwitch": false,
+          "switchWordIndices": [],
+          "elapsedMs": 0.6,
+          "perWordAccuracy": 0,
+          "switchesWithin1Word": 0,
+          "switchesExpected": 1,
+          "falseSwitches": 0,
+          "dominantCorrect": true,
+          "entity": null
+        },
+        {
+          "id": "lid-hi-en-02",
+          "inputSource": "reference-text",
+          "inputText": "मुझे इस काम में हाथ बँटाना होगा, and please send the slides by tomorrow",
+          "predictedSpans": [
+            {
+              "text": "मुझे इस काम में हाथ बँटाना होगा,",
+              "lang": "hi",
+              "confidence": 0.95,
+              "startWord": 0,
+              "endWord": 7
+            },
+            {
+              "text": "and please send the slides by tomorrow",
+              "lang": "en",
+              "confidence": 0.9,
+              "startWord": 7,
+              "endWord": 14
+            }
+          ],
+          "dominant": "hi",
+          "codeSwitch": true,
+          "switchWordIndices": [
+            7
+          ],
+          "elapsedMs": 0.9,
+          "perWordAccuracy": 1,
+          "switchesWithin1Word": 1,
+          "switchesExpected": 1,
+          "falseSwitches": 0,
+          "dominantCorrect": true,
+          "entity": null
+        },
+        {
+          "id": "lid-hi-en-03",
+          "inputSource": "reference-text",
+          "inputText": "कल मीटिंग है, प्लीज़ स्लाइड्स भेज दो",
+          "predictedSpans": [
+            {
+              "text": "कल मीटिंग है, प्लीज़ स्लाइड्स भेज दो",
+              "lang": "hi",
+              "confidence": 0.95,
+              "startWord": 0,
+              "endWord": 7
+            }
+          ],
+          "dominant": "hi",
+          "codeSwitch": false,
+          "switchWordIndices": [],
+          "elapsedMs": 0.1,
+          "perWordAccuracy": 1,
+          "switchesWithin1Word": 0,
+          "switchesExpected": 0,
+          "falseSwitches": 0,
+          "dominantCorrect": true,
+          "entity": null
+        },
+        {
+          "id": "lid-te-en-01",
+          "inputSource": "reference-text",
+          "inputText": "రేపు వస్తాను, but I might be a little late.",
+          "predictedSpans": [
+            {
+              "text": "రేపు వస్తాను,",
+              "lang": "te",
+              "confidence": 0.95,
+              "startWord": 0,
+              "endWord": 2
+            },
+            {
+              "text": "but I might be a little late.",
+              "lang": "en",
+              "confidence": 0.9,
+              "startWord": 2,
+              "endWord": 9
+            }
+          ],
+          "dominant": "en",
+          "codeSwitch": true,
+          "switchWordIndices": [
+            2
+          ],
+          "elapsedMs": 0.1,
+          "perWordAccuracy": 1,
+          "switchesWithin1Word": 1,
+          "switchesExpected": 1,
+          "falseSwitches": 0,
+          "dominantCorrect": true,
+          "entity": null
+        },
+        {
+          "id": "lid-te-en-02",
+          "inputSource": "reference-text",
+          "inputText": "నేను ఫైల్ పంపించాను, please check it and let me know",
+          "predictedSpans": [
+            {
+              "text": "నేను ఫైల్ పంపించాను,",
+              "lang": "te",
+              "confidence": 0.95,
+              "startWord": 0,
+              "endWord": 3
+            },
+            {
+              "text": "please check it and let me know",
+              "lang": "en",
+              "confidence": 0.85,
+              "startWord": 3,
+              "endWord": 10
+            }
+          ],
+          "dominant": "en",
+          "codeSwitch": true,
+          "switchWordIndices": [
+            3
+          ],
+          "elapsedMs": 0.1,
+          "perWordAccuracy": 1,
+          "switchesWithin1Word": 1,
+          "switchesExpected": 1,
+          "falseSwitches": 0,
+          "dominantCorrect": true,
+          "entity": null
+        },
+        {
+          "id": "lid-te-en-03",
+          "inputSource": "reference-text",
+          "inputText": "రేపు మీటింగ్ ఉంది, ప్లీజ్ స్లైడ్స్ పంపించు",
+          "predictedSpans": [
+            {
+              "text": "రేపు మీటింగ్ ఉంది, ప్లీజ్ స్లైడ్స్ పంపించు",
+              "lang": "te",
+              "confidence": 0.95,
+              "startWord": 0,
+              "endWord": 6
+            }
+          ],
+          "dominant": "te",
+          "codeSwitch": false,
+          "switchWordIndices": [],
+          "elapsedMs": 0,
+          "perWordAccuracy": 1,
+          "switchesWithin1Word": 0,
+          "switchesExpected": 0,
+          "falseSwitches": 0,
+          "dominantCorrect": true,
+          "entity": null
+        },
+        {
+          "id": "lid-gu-en-01",
+          "inputSource": "reference-text",
+          "inputText": "કાલે મીટિંગ છે, please slides મોકલી દો",
+          "predictedSpans": [
+            {
+              "text": "કાલે મીટિંગ છે,",
+              "lang": "gu",
+              "confidence": 0.95,
+              "startWord": 0,
+              "endWord": 3
+            },
+            {
+              "text": "please slides",
+              "lang": "en",
+              "confidence": 0.9,
+              "startWord": 3,
+              "endWord": 5
+            },
+            {
+              "text": "મોકલી દો",
+              "lang": "gu",
+              "confidence": 0.95,
+              "startWord": 5,
+              "endWord": 7
+            }
+          ],
+          "dominant": "gu",
+          "codeSwitch": true,
+          "switchWordIndices": [
+            3,
+            5
+          ],
+          "elapsedMs": 0.1,
+          "perWordAccuracy": 1,
+          "switchesWithin1Word": 2,
+          "switchesExpected": 2,
+          "falseSwitches": 0,
+          "dominantCorrect": true,
+          "entity": null
+        },
+        {
+          "id": "lid-te-en-04",
+          "inputSource": "reference-text",
+          "inputText": "రాహుల్ రేపు ఢిల్లీ నుండి ముంబై వెళ్తున్నాడు, his flight is at 3 pm",
+          "predictedSpans": [
+            {
+              "text": "రాహుల్ రేపు ఢిల్లీ నుండి ముంబై వెళ్తున్నాడు,",
+              "lang": "te",
+              "confidence": 0.95,
+              "startWord": 0,
+              "endWord": 6
+            },
+            {
+              "text": "his flight is at 3 pm",
+              "lang": "en",
+              "confidence": 0.9,
+              "startWord": 6,
+              "endWord": 12
+            }
+          ],
+          "dominant": "te",
+          "codeSwitch": true,
+          "switchWordIndices": [
+            6
+          ],
+          "elapsedMs": 0.1,
+          "perWordAccuracy": 1,
+          "switchesWithin1Word": 1,
+          "switchesExpected": 1,
+          "falseSwitches": 0,
+          "dominantCorrect": true,
+          "entity": {
+            "checks": [
+              {
+                "entity": "రాహుల్",
+                "found": false,
+                "matchedForm": null
+              },
+              {
+                "entity": "ఢిల్లీ",
+                "found": false,
+                "matchedForm": null
+              },
+              {
+                "entity": "ముంబై",
+                "found": false,
+                "matchedForm": null
+              },
+              {
+                "entity": "3 pm",
+                "found": false,
+                "matchedForm": null
+              }
+            ],
+            "rate": 0,
+            "lowConfidence": true
+          }
+        }
+      ],
+      "summary": {
+        "n": 8,
+        "perSpanAccuracy": 0.867,
+        "wordsCorrect": 65,
+        "wordsTotal": 75,
+        "switchesWithin1Word": 6,
+        "switchesExpected": 7,
+        "falseSwitches": 0,
+        "dominantCorrect": 8,
+        "entityPreservationRate": 0,
+        "lidP50Ms": 0.1,
+        "lidP95Ms": 0.9
+      }
+    }
+  }
+}

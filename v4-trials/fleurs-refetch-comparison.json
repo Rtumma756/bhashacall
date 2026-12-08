@@ -1,0 +1,294 @@
+{
+  "rows": [
+    {
+      "item": "fleurs-te-01",
+      "row_no": 0,
+      "transcription_matches_manifest": null,
+      "fresh": {
+        "sr": 16000,
+        "duration_s": 8.28,
+        "stats": {
+          "peak": 0.1264,
+          "rms": 0.0157,
+          "zcr": 0.0623,
+          "active_frac": 0.707
+        },
+        "verdict": "PASS",
+        "sha256": "0b12f7fc45e6db60",
+        "text": "చిన్న ద్వీపాలలో చాలా వరకు స్వతంత్ర దేశాలు లేదా ఫ్రాన్స్ తో సంబంధం కలిగి ఉన్నాయి ఇంకా వీటిని లగ్జరీ బీచ్ రిసార్ట్ స్ అని పిలుస్తారు"
+      },
+      "existing": {
+        "peak": 0.1264,
+        "rms": 0.0157,
+        "zcr": 0.0621,
+        "active_frac": 0.707,
+        "decode": "ok",
+        "verdict": "PASS",
+        "sha256": "89e1df04ec772ad2"
+      },
+      "bytes_identical": false,
+      "recommendation": "REVIEW — fresh fetch differs; see stats"
+    },
+    {
+      "item": "fleurs-te-02",
+      "row_no": 50,
+      "transcription_matches_manifest": null,
+      "fresh": {
+        "sr": 16000,
+        "duration_s": 11.64,
+        "stats": {
+          "peak": 0.4281,
+          "rms": 0.0612,
+          "zcr": 0.0329,
+          "active_frac": 0.836
+        },
+        "verdict": "PASS",
+        "sha256": "f550466a5c5d0eec",
+        "text": "అలాగే ఉత్తరదిక్కున ప్రప౦చవ్యాప్త౦గా ప్రఖ్యాతిగా౦చబడిన మారియన్ అప్రిసియోన్స్ స్థలమైన అవర్ లేడీ ఆఫ్ ఫాతిమా ప్రార్థనా స్థల౦ ను స౦దర్శి౦చ౦డి"
+      },
+      "existing": {
+        "peak": 0.4281,
+        "rms": 0.0612,
+        "zcr": 0.0329,
+        "active_frac": 0.836,
+        "decode": "ok",
+        "verdict": "PASS",
+        "sha256": "cd7ca64b2780735f"
+      },
+      "bytes_identical": false,
+      "recommendation": "REVIEW — fresh fetch differs; see stats"
+    },
+    {
+      "item": "fleurs-te-03",
+      "row_no": 120,
+      "transcription_matches_manifest": null,
+      "fresh": {
+        "sr": 16000,
+        "duration_s": 14.94,
+        "stats": {
+          "peak": 0.0793,
+          "rms": 0.0069,
+          "zcr": 0.0959,
+          "active_frac": 0.128
+        },
+        "verdict": "REJECT: active windows 0.13 < 0.20 (no speech)",
+        "sha256": "6780a1fc88ac3252",
+        "text": "గత అక్టోబర్ నుండి వెల్లువెత్తిన పరిపాలనా వ్యతిరేక నిరసనలకు స్పందనగా martelly ఏర్పరచినదే ఈ కమీషన్"
+      },
+      "existing": {
+        "peak": 0.0793,
+        "rms": 0.0069,
+        "zcr": 0.0958,
+        "active_frac": 0.128,
+        "decode": "ok",
+        "verdict": "REJECT: active windows 0.13 < 0.20 (no speech)",
+        "sha256": "3dd4755f786f9661"
+      },
+      "bytes_identical": false,
+      "recommendation": "REVIEW — fresh fetch differs; see stats"
+    },
+    {
+      "item": "fleurs-te-04",
+      "row_no": 200,
+      "transcription_matches_manifest": null,
+      "fresh": {
+        "sr": 16000,
+        "duration_s": 7.56,
+        "stats": {
+          "peak": 0.7997,
+          "rms": 0.103,
+          "zcr": 0.0426,
+          "active_frac": 0.76
+        },
+        "verdict": "PASS",
+        "sha256": "af6bccfbdd0154df",
+        "text": "భూమి మీద ఉన్న నదుల నుండి మహాసముద్రాలలోకి పోయే 20 శాతం నీరు అమెజాన్ నుండి వస్తుంది"
+      },
+      "existing": {
+        "peak": 0.7997,
+        "rms": 0.103,
+        "zcr": 0.0425,
+        "active_frac": 0.76,
+        "decode": "ok",
+        "verdict": "PASS",
+        "sha256": "5cd579924d60019f"
+      },
+      "bytes_identical": false,
+      "recommendation": "REVIEW — fresh fetch differs; see stats"
+    },
+    {
+      "item": "fleurs-te-05",
+      "row_no": 310,
+      "transcription_matches_manifest": null,
+      "fresh": {
+        "sr": 16000,
+        "duration_s": 7.02,
+        "stats": {
+          "peak": 0.4448,
+          "rms": 0.0704,
+          "zcr": 0.0363,
+          "active_frac": 0.857
+        },
+        "verdict": "PASS",
+        "sha256": "fc23a585bfeef3cd",
+        "text": "మోల్డోవా రాజధాని చిసినావు స్థానిక భాష రొమేనియన్ కానీ రష్యన్ విస్తృతంగా ఉపయోగించబడుతుంది"
+      },
+      "existing": {
+        "peak": 0.4448,
+        "rms": 0.0704,
+        "zcr": 0.0362,
+        "active_frac": 0.857,
+        "decode": "ok",
+        "verdict": "PASS",
+        "sha256": "b346c08636e4e0bc"
+      },
+      "bytes_identical": false,
+      "recommendation": "REVIEW — fresh fetch differs; see stats"
+    },
+    {
+      "item": "fleurs-gu-01",
+      "row_no": 0,
+      "transcription_matches_manifest": null,
+      "fresh": {
+        "sr": 16000,
+        "duration_s": 11.16,
+        "stats": {
+          "peak": 0.1315,
+          "rms": 0.014,
+          "zcr": 0.0636,
+          "active_frac": 0.676
+        },
+        "verdict": "PASS",
+        "sha256": "de5b20c921d0c0c3",
+        "text": "છોડ ઓક્સિજન બનાવે છે જેનેથી મનુષ્ય શ્વાસ લે છે અને તેઓ કાર્બન-ડાયોક્સાઇડ લે છે જેને મનુષ્ય શ્વાસથી બહાર કાઢે છે એટલે ​​કે શ્વાસ બહાર કાઢે "
+      },
+      "existing": {
+        "peak": 0.1315,
+        "rms": 0.014,
+        "zcr": 0.0634,
+        "active_frac": 0.676,
+        "decode": "ok",
+        "verdict": "PASS",
+        "sha256": "51fe0d583eab145d"
+      },
+      "bytes_identical": false,
+      "recommendation": "REVIEW — fresh fetch differs; see stats"
+    },
+    {
+      "item": "fleurs-gu-02",
+      "row_no": 40,
+      "transcription_matches_manifest": null,
+      "fresh": {
+        "sr": 16000,
+        "duration_s": 6.9,
+        "stats": {
+          "peak": 0.2687,
+          "rms": 0.0388,
+          "zcr": 0.0481,
+          "active_frac": 0.768
+        },
+        "verdict": "PASS",
+        "sha256": "1c1a7f749e2c1096",
+        "text": "મહિલાઓ એવી સલાહ છે કે કોઈ પણ મહિલા મુસાફરે તે પરિણીત છે તેમ જ કહેવું ભલે તેઓ પરણેલા હોય કે ન હોય"
+      },
+      "existing": {
+        "peak": 0.2686,
+        "rms": 0.0388,
+        "zcr": 0.048,
+        "active_frac": 0.768,
+        "decode": "ok",
+        "verdict": "PASS",
+        "sha256": "0c120941b9ab8644"
+      },
+      "bytes_identical": false,
+      "recommendation": "REVIEW — fresh fetch differs; see stats"
+    },
+    {
+      "item": "fleurs-gu-03",
+      "row_no": 110,
+      "transcription_matches_manifest": null,
+      "fresh": {
+        "sr": 16000,
+        "duration_s": 6.78,
+        "stats": {
+          "peak": 0.2613,
+          "rms": 0.0409,
+          "zcr": 0.0713,
+          "active_frac": 0.851
+        },
+        "verdict": "PASS",
+        "sha256": "2f8d41f8d70ec4a6",
+        "text": "પોલીસ અધિક્ષક ચંદ્ર શેખર સોલંકીએ કહ્યું કે આરોપી ઢંકાયેલા ચહેરાઓ સાથે કોર્ટમાં હાજર થયા"
+      },
+      "existing": {
+        "peak": 0.2614,
+        "rms": 0.0409,
+        "zcr": 0.0712,
+        "active_frac": 0.851,
+        "decode": "ok",
+        "verdict": "PASS",
+        "sha256": "3dbfc5cb2b64ae21"
+      },
+      "bytes_identical": false,
+      "recommendation": "REVIEW — fresh fetch differs; see stats"
+    },
+    {
+      "item": "fleurs-gu-04",
+      "row_no": 190,
+      "transcription_matches_manifest": null,
+      "fresh": {
+        "sr": 16000,
+        "duration_s": 13.44,
+        "stats": {
+          "peak": 0.1983,
+          "rms": 0.0322,
+          "zcr": 0.0521,
+          "active_frac": 0.791
+        },
+        "verdict": "PASS",
+        "sha256": "d976f6e2965083a6",
+        "text": "\"તેમનું કામ એટલું માન્ય ગુણવત્તા અને વિગતનું છે કે તે ફિલેટેલિસ્ટ્સમાં \"ઘરમાં જાણીતું નામ\"\"માંનું એક છે. કેટલાક તેના એકલા હાથે કામ લેવામાં નિષ્ણાત છે."
+      },
+      "existing": {
+        "peak": 0.1983,
+        "rms": 0.0322,
+        "zcr": 0.052,
+        "active_frac": 0.791,
+        "decode": "ok",
+        "verdict": "PASS",
+        "sha256": "41381eae57383d6a"
+      },
+      "bytes_identical": false,
+      "recommendation": "REVIEW — fresh fetch differs; see stats"
+    },
+    {
+      "item": "fleurs-gu-05",
+      "row_no": 280,
+      "transcription_matches_manifest": null,
+      "fresh": {
+        "sr": 16000,
+        "duration_s": 7.98,
+        "stats": {
+          "peak": 0.2732,
+          "rms": 0.0317,
+          "zcr": 0.0954,
+          "active_frac": 0.646
+        },
+        "verdict": "PASS",
+        "sha256": "f148ec2db3425d55",
+        "text": "બીજા દક્ષિણ આફ્રિકી રાષ્ટ્રીય ઉદ્યાનોની જેમ ઉદ્યાનમાં દૈનિક સંવર્ધન અને પ્રવેશ શુલ્ક છે"
+      },
+      "existing": {
+        "peak": 0.2733,
+        "rms": 0.0317,
+        "zcr": 0.0952,
+        "active_frac": 0.646,
+        "decode": "ok",
+        "verdict": "PASS",
+        "sha256": "e35f8ac014a965f3"
+      },
+      "bytes_identical": false,
+      "recommendation": "REVIEW — fresh fetch differs; see stats"
+    }
+  ]
+}

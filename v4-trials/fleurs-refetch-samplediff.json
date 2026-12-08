@@ -1,0 +1,106 @@
+{
+  "method": "decode both files with the fixed decoder (float-aware) and compare float32 samples",
+  "verdict": "KEEP all 10 files — samples identical within 1 LSB (1/32768); no replacement",
+  "rows": [
+    {
+      "item": "fleurs-te-01",
+      "sr_existing": 16000,
+      "sr_fresh": 16000,
+      "samples_existing": 132480,
+      "samples_fresh": 132480,
+      "max_abs_diff": 3.1e-05,
+      "correlation": 0.999999,
+      "verdict": "KEEP"
+    },
+    {
+      "item": "fleurs-te-02",
+      "sr_existing": 16000,
+      "sr_fresh": 16000,
+      "samples_existing": 186240,
+      "samples_fresh": 186240,
+      "max_abs_diff": 3.1e-05,
+      "correlation": 1.0,
+      "verdict": "KEEP"
+    },
+    {
+      "item": "fleurs-te-03",
+      "sr_existing": 16000,
+      "sr_fresh": 16000,
+      "samples_existing": 239040,
+      "samples_fresh": 239040,
+      "max_abs_diff": 3.1e-05,
+      "correlation": 0.999996,
+      "verdict": "KEEP"
+    },
+    {
+      "item": "fleurs-te-04",
+      "sr_existing": 16000,
+      "sr_fresh": 16000,
+      "samples_existing": 120960,
+      "samples_fresh": 120960,
+      "max_abs_diff": 6.1e-05,
+      "correlation": 1.0,
+      "verdict": "KEEP"
+    },
+    {
+      "item": "fleurs-te-05",
+      "sr_existing": 16000,
+      "sr_fresh": 16000,
+      "samples_existing": 112320,
+      "samples_fresh": 112320,
+      "max_abs_diff": 3.1e-05,
+      "correlation": 1.0,
+      "verdict": "KEEP"
+    },
+    {
+      "item": "fleurs-gu-01",
+      "sr_existing": 16000,
+      "sr_fresh": 16000,
+      "samples_existing": 178560,
+      "samples_fresh": 178560,
+      "max_abs_diff": 3.1e-05,
+      "correlation": 0.999999,
+      "verdict": "KEEP"
+    },
+    {
+      "item": "fleurs-gu-02",
+      "sr_existing": 16000,
+      "sr_fresh": 16000,
+      "samples_existing": 110400,
+      "samples_fresh": 110400,
+      "max_abs_diff": 3.1e-05,
+      "correlation": 1.0,
+      "verdict": "KEEP"
+    },
+    {
+      "item": "fleurs-gu-03",
+      "sr_existing": 16000,
+      "sr_fresh": 16000,
+      "samples_existing": 108480,
+      "samples_fresh": 108480,
+      "max_abs_diff": 3.1e-05,
+      "correlation": 1.0,
+      "verdict": "KEEP"
+    },
+    {
+      "item": "fleurs-gu-04",
+      "sr_existing": 16000,
+      "sr_fresh": 16000,
+      "samples_existing": 215040,
+      "samples_fresh": 215040,
+      "max_abs_diff": 3.1e-05,
+      "correlation": 1.0,
+      "verdict": "KEEP"
+    },
+    {
+      "item": "fleurs-gu-05",
+      "sr_existing": 16000,
+      "sr_fresh": 16000,
+      "samples_existing": 127680,
+      "samples_fresh": 127680,
+      "max_abs_diff": 3.1e-05,
+      "correlation": 1.0,
+      "verdict": "KEEP"
+    }
+  ]
+}
