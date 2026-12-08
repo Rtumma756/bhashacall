@@ -1,0 +1,259 @@
+{
+  "stt": {
+    "groq/hi": {
+      "n": 10,
+      "ok": 10,
+      "http": [
+        200
+      ],
+      "meanWer": 0.276,
+      "meanCer": null,
+      "medianMs": 409,
+      "p95Ms": 1770,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "groq/en": {
+      "n": 10,
+      "ok": 10,
+      "http": [
+        200
+      ],
+      "meanWer": 0.075,
+      "meanCer": null,
+      "medianMs": 358,
+      "p95Ms": 489,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "groq/te": {
+      "n": 5,
+      "ok": 5,
+      "http": [
+        200
+      ],
+      "meanWer": 1,
+      "meanCer": 1,
+      "medianMs": 608,
+      "p95Ms": 919,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "groq/gu": {
+      "n": 5,
+      "ok": 5,
+      "http": [
+        200
+      ],
+      "meanWer": 1,
+      "meanCer": 1,
+      "medianMs": 534,
+      "p95Ms": 807,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "gemini/hi": {
+      "n": 10,
+      "ok": 10,
+      "http": [
+        200
+      ],
+      "meanWer": 0.688,
+      "meanCer": null,
+      "medianMs": 2178,
+      "p95Ms": 10435,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "gemini/en": {
+      "n": 6,
+      "ok": 6,
+      "http": [
+        200
+      ],
+      "meanWer": 0.167,
+      "meanCer": null,
+      "medianMs": 979,
+      "p95Ms": 4061,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "gemini/te": {
+      "n": 0,
+      "ok": 0,
+      "http": [],
+      "meanWer": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "gemini/gu": {
+      "n": 0,
+      "ok": 0,
+      "http": [],
+      "meanWer": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "openrouter/hi": {
+      "n": 2,
+      "ok": 0,
+      "http": [
+        0
+      ],
+      "meanWer": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "openrouter/en": {
+      "n": 0,
+      "ok": 0,
+      "http": [],
+      "meanWer": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "openrouter/te": {
+      "n": 0,
+      "ok": 0,
+      "http": [],
+      "meanWer": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "openrouter/gu": {
+      "n": 0,
+      "ok": 0,
+      "http": [],
+      "meanWer": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "roundtrip"
+    },
+    "live/hi": {
+      "n": 2,
+      "ok": 0,
+      "http": [
+        0
+      ],
+      "meanWer": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "audioEndToFinal"
+    },
+    "live/en": {
+      "n": 0,
+      "ok": 0,
+      "http": [],
+      "meanWer": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "audioEndToFinal"
+    },
+    "live/te": {
+      "n": 0,
+      "ok": 0,
+      "http": [],
+      "meanWer": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "audioEndToFinal"
+    },
+    "live/gu": {
+      "n": 0,
+      "ok": 0,
+      "http": [],
+      "meanWer": null,
+      "meanCer": null,
+      "medianMs": null,
+      "p95Ms": null,
+      "medianTtftMs": null,
+      "latencyKind": "audioEndToFinal"
+    },
+    "groq/hi-8k": {
+      "n": 1,
+      "http": 200,
+      "wer": 0.111
+    },
+    "groq/en-8k": {
+      "n": 1,
+      "http": 200,
+      "wer": 0
+    }
+  },
+  "silence": {
+    "groq/stt-hi-10-silence": {
+      "http": 200,
+      "text": " Thank you.",
+      "hallucinated": true
+    },
+    "groq/stt-en-11-silence": {
+      "http": 200,
+      "text": " Thank you.",
+      "hallucinated": true
+    },
+    "groq/stt-hi-09-word-sil": {
+      "http": 200,
+      "text": " Hello"
+    },
+    "groq/stt-en-10-word-sil": {
+      "http": 200,
+      "text": " Hello."
+    }
+  },
+  "translateLatency": {
+    "A": {
+      "n": 0,
+      "medianMs": null,
+      "p95Ms": null,
+      "errors": 0
+    },
+    "B": {
+      "n": 0,
+      "medianMs": null,
+      "p95Ms": null,
+      "errors": 0
+    },
+    "D": {
+      "n": 0,
+      "medianMs": null,
+      "p95Ms": null,
+      "errors": 0
+    },
+    "chain": {
+      "n": 26,
+      "medianMs": 620,
+      "p95Ms": 1547,
+      "errors": 0
+    }
+  },
+  "usage": {
+    "groq:200": 36,
+    "gemini:200": 16,
+    "openrouter:0": 2,
+    "live:0": 2,
+    "armchain:200": 26
+  }
+}

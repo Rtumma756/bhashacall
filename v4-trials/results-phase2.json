@@ -1,0 +1,136 @@
+{
+  "started": "2026-12-08T07:26:04.214Z",
+  "turns": [
+    {
+      "id": "p2-01",
+      "sourceText": "मैंने राहुल को बजट वाली फ़ाइल भेज दी है।",
+      "referenceTranslation": "I have sent the budget file to Rahul.",
+      "stt": {
+        "http": 200,
+        "ms": 1118,
+        "text": " मैंने राहुल को बजट वाली फाइल भेज दी है।",
+        "body": {
+          "text": " मैंने राहुल को बजट वाली फाइल भेज दी है।",
+          "detectedLanguage": "Hindi"
+        }
+      },
+      "translate": {
+        "http": 200,
+        "ms": 372,
+        "translated": "I’ve sent the budget file to Rahul.",
+        "via": "groq",
+        "body": {
+          "translated": "I’ve sent the budget file to Rahul.",
+          "via": "groq"
+        }
+      }
+    },
+    {
+      "id": "p2-02",
+      "sourceText": "उसने कहा कि वह उसे आज शाम तक देख लेगा।",
+      "referenceTranslation": "He said he will look at it by this evening.",
+      "stt": {
+        "http": 200,
+        "ms": 434,
+        "text": " उसने कहा कि वे है, उसे आज शाम तक देख लेगा।",
+        "body": {
+          "text": " उसने कहा कि वे है, उसे आज शाम तक देख लेगा।",
+          "detectedLanguage": "Hindi"
+        }
+      },
+      "translate": {
+        "http": 200,
+        "ms": 1150,
+        "translated": "He said that it is, and he'll look at it by this evening.",
+        "via": "groq",
+        "body": {
+          "translated": "He said that it is, and he'll look at it by this evening.",
+          "via": "groq"
+        }
+      }
+    },
+    {
+      "id": "p2-03",
+      "sourceText": "अगर उसको कुछ समझ न आए तो उसको फ़ोन कर देना।",
+      "referenceTranslation": "If he doesn't understand something, call him.",
+      "stt": {
+        "http": 200,
+        "ms": 469,
+        "text": " अगर उसको कुछ समझ ना आए तो उसको फोन कर देना.",
+        "body": {
+          "text": " अगर उसको कुछ समझ ना आए तो उसको फोन कर देना.",
+          "detectedLanguage": "Hindi"
+        }
+      },
+      "translate": {
+        "http": 200,
+        "ms": 586,
+        "translated": "If he doesn’t understand anything, give him a call.",
+        "via": "groq",
+        "body": {
+          "translated": "If he doesn’t understand anything, give him a call.",
+          "via": "groq"
+        }
+      }
+    },
+    {
+      "id": "p2-04",
+      "sourceText": "वह वाला काम पहले कर लो, दूसरा बाद में।",
+      "referenceTranslation": "Do that one first, the other one later.",
+      "stt": {
+        "http": 200,
+        "ms": 389,
+        "text": " वहेवाला काम पहले कर लो, दूसरा बाद में.",
+        "body": {
+          "text": " वहेवाला काम पहले कर लो, दूसरा बाद में.",
+          "detectedLanguage": "Hindi"
+        }
+      },
+      "translate": {
+        "http": 200,
+        "ms": 699,
+        "translated": "Do that work first, and the other one later.",
+        "via": "groq",
+        "body": {
+          "translated": "Do that work first, and the other one later.",
+          "via": "groq"
+        }
+      }
+    },
+    {
+      "id": "p2-05",
+      "sourceText": "कल वाली बात पर भी ध्यान देना।",
+      "referenceTranslation": "Also pay attention to what we discussed yesterday.",
+      "stt": {
+        "http": 200,
+        "ms": 400,
+        "text": " कल वाली बात पर भी ध्यान देना.",
+        "body": {
+          "text": " कल वाली बात पर भी ध्यान देना.",
+          "detectedLanguage": "Hindi"
+        }
+      },
+      "translate": {
+        "http": 200,
+        "ms": 721,
+        "translated": "Also pay attention to tomorrow's matter.",
+        "via": "groq",
+        "body": {
+          "translated": "Also pay attention to tomorrow's matter.",
+          "via": "groq"
+        }
+      }
+    }
+  ],
+  "finished": "2026-12-08T07:26:31.626Z",
+  "reprobeEnHi05": {
+    "http": 200,
+    "ms": 522,
+    "translated": "There's a meeting tomorrow, please send the slides.",
+    "via": "groq",
+    "body": {
+      "translated": "There's a meeting tomorrow, please send the slides.",
+      "via": "groq"
+    }
+  }
+}

@@ -1,0 +1,908 @@
+{
+  "started": "2026-12-08T06:55:31.726Z",
+  "stt": [
+    {
+      "leg": "groq",
+      "item": "stt-hi-01-greeting",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 1754,
+      "body": {
+        "text": " नमस्ते आप कैसे हैं?",
+        "detectedLanguage": "Hindi"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-hi-01-greeting",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 10435,
+      "body": {
+        "text": "नमस्ते, आप कैसे हैं?"
+      }
+    },
+    {
+      "leg": "openrouter",
+      "item": "stt-hi-01-greeting",
+      "variant": "webm/opus",
+      "http": 0,
+      "ms": 60002,
+      "error": "timeout-60s"
+    },
+    {
+      "leg": "live",
+      "item": "stt-hi-01-greeting",
+      "variant": "wav-16k-pcm",
+      "http": 0,
+      "ms": 60002,
+      "error": "timeout-60s"
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-01-greeting",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 1650,
+      "body": {
+        "text": " नमस्ते आप कैसे हैं?",
+        "detectedLanguage": "Hindi"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-hi-01-greeting",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 797,
+      "body": {
+        "text": "नमस्ते आप कैसे हैं?"
+      }
+    },
+    {
+      "leg": "openrouter",
+      "item": "stt-hi-01-greeting",
+      "variant": "webm/opus",
+      "http": 0,
+      "ms": 60002,
+      "error": "timeout-60s"
+    },
+    {
+      "leg": "live",
+      "item": "stt-hi-01-greeting",
+      "variant": "wav-16k-pcm",
+      "http": 0,
+      "ms": 60002,
+      "error": "timeout-60s"
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-02-fragment",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 1770,
+      "body": {
+        "text": " Haan, TK.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-hi-02-fragment",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 871,
+      "body": {
+        "text": "Haan, theek hai."
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-03-name-place",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 408,
+      "body": {
+        "text": " कल हैदराबाद में मीटिंग है क्या?",
+        "detectedLanguage": "Hindi"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-hi-03-name-place",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 1095,
+      "body": {
+        "text": "Kal Hyderabad mein meeting hai kya?"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-04-numbers",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 382,
+      "body": {
+        "text": " तीन बजे, पंद्रह दिसंबर, पांच हजार रुपिये.",
+        "detectedLanguage": "Hindi"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-hi-04-numbers",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 1356,
+      "body": {
+        "text": "3 बजे 15 दिसंबर ₹5000"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-05-codeswitch",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 368,
+      "body": {
+        "text": " कल मीटिंग है, तीन बजे प्लीज कंफर्म कर देना.",
+        "detectedLanguage": "Hindi"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-hi-05-codeswitch",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 2178,
+      "body": {
+        "text": "Kal meeting hai, 3:00 baje please confirm kar dena."
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-06-long",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 475,
+      "body": {
+        "text": " मैंने कल रात को सारी रिपोर्ट पढ़ ली और मुझे लगता है कि हमें बजट पर दोबारा बात करनी चाहिए.",
+        "detectedLanguage": "Hindi"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-hi-06-long",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 1070,
+      "body": {
+        "text": "मैंने कल रात को सारी रिपोर्ट पढ़ ली और मुझे लगता है कि हमें बजट पर दोबारा बात करनी चाहिए।"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-07-hesitation",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 288,
+      "body": {
+        "text": " मैं मतलब कल नहीं परसों आता हूँ.",
+        "detectedLanguage": "Hindi"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-hi-07-hesitation",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 3516,
+      "body": {
+        "text": "Main matlab kal nahi parso aata hu."
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-08-fast",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 402,
+      "body": {
+        "text": " जल्दी करो, त्रेन छूट जाएगी, सामान उठाओ और चलो.",
+        "detectedLanguage": "Hindi"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-hi-08-fast",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 6374,
+      "body": {
+        "text": "Jaldi karo. Train chhoot jayegi. Saaman uthao aur chalo."
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-09-word",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 409,
+      "body": {
+        "text": " Hello.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-hi-09-word",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 6865,
+      "body": {
+        "text": "hello"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-01-greeting",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 475,
+      "body": {
+        "text": " Hello, how are you doing today?",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-en-01-greeting",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 4061,
+      "body": {
+        "text": "Hello, how are you doing today?"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-02-fragment",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 338,
+      "body": {
+        "text": " Yeah, fine.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-en-02-fragment",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 937,
+      "body": {
+        "text": "Yeah, fine."
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-03-name-place",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 316,
+      "body": {
+        "text": " Is there a meeting in Hyderabad tomorrow?",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-en-03-name-place",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 900,
+      "body": {
+        "text": "Is there a meeting in Hyderabad tomorrow?"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-04-numbers",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 346,
+      "body": {
+        "text": " 3 o'clock, 15 December, 5,000 rupees.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-en-04-numbers",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 1009,
+      "body": {
+        "text": "3:00, 15 December, 5,000 rupees."
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-05-codeswitch",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 357,
+      "body": {
+        "text": " The meeting is tomorrow, please slide's Bejdu.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-en-05-codeswitch",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 933,
+      "body": {
+        "text": "The meeting is tomorrow. Please slide sledge due."
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-06-long",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 489,
+      "body": {
+        "text": " I read the whole report last night, and I think we should talk about the budget again before we decide anything.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "gemini",
+      "item": "stt-en-06-long",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 979,
+      "body": {
+        "text": "I read the whole report last night, and I think we should talk about the budget again before we decide anything."
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-07-indian",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 478,
+      "body": {
+        "text": " I will revert back by EOD, kindly do the needful.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-08-hesitation",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 335,
+      "body": {
+        "text": " I mean not tomorrow, I will come the day after.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-09-fast",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 358,
+      "body": {
+        "text": " Hurry up, we will miss the train, grab your bags and let's go.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-10-word",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 373,
+      "body": {
+        "text": " Hello.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-08-fast-8k",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 716,
+      "body": {
+        "text": " जल्दी करो, त्रेन छूट जाएगी, सामान उठाओ और चलो.",
+        "detectedLanguage": "Hindi"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-09-fast-8k",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 379,
+      "body": {
+        "text": " Hurry up, we will miss the train. Grab your bags and let's go.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-09-word-sil",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 299,
+      "body": {
+        "text": " Hello",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-10-word-sil",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 310,
+      "body": {
+        "text": " Hello.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "fleurs-te-01",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 608,
+      "body": {
+        "text": " This is the first time I am going to be able to do the same thing.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "fleurs-te-02",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 788,
+      "body": {
+        "text": " .",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "fleurs-te-03",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 919,
+      "body": {
+        "text": " So,",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "fleurs-te-04",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 570,
+      "body": {
+        "text": " so",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "fleurs-te-05",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 465,
+      "body": {
+        "text": " .",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "fleurs-gu-01",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 807,
+      "body": {
+        "text": " so",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "fleurs-gu-02",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 467,
+      "body": {
+        "text": " This is the first time I was going to be able to get a new car.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "fleurs-gu-03",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 484,
+      "body": {
+        "text": " so",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "fleurs-gu-04",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 633,
+      "body": {
+        "text": " The",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "fleurs-gu-05",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 534,
+      "body": {
+        "text": " so",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-hi-10-silence",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 260,
+      "body": {
+        "text": " Thank you.",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "leg": "groq",
+      "item": "stt-en-11-silence",
+      "variant": "webm/opus",
+      "http": 200,
+      "ms": 270,
+      "body": {
+        "text": " Thank you.",
+        "detectedLanguage": "English"
+      }
+    }
+  ],
+  "translate": [
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-01-plain",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 1750,
+      "body": {
+        "translated": "I'll be there at ten tomorrow morning.",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-02-idiom",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 526,
+      "body": {
+        "translated": "I’ll have to help with this work.",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-03-sarcasm",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 595,
+      "body": {
+        "translated": "Wow, another meeting. That's great.",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-04-fragment",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 455,
+      "body": {
+        "translated": "And then, you know?",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-05-codeswitch",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 708,
+      "body": {
+        "translated": "There's a meeting tomorrow, please send the slides.",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-06-numbers",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 1547,
+      "body": {
+        "translated": "On Tuesday the 9th, four thousand five hundred rupees.",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-07a-polite",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 495,
+      "body": {
+        "translated": "Could you please close the door?",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-07b-blunt",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 648,
+      "body": {
+        "translated": "Close the door.",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-08-negation",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 620,
+      "body": {
+        "translated": "Don't send it now.",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-09-question",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 441,
+      "body": {
+        "translated": "What do you think, will he/she come?",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-10-long",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 636,
+      "body": {
+        "translated": "I sent him the file. He said he'll review it today, and if he doesn't understand anything, he'll call me.",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-11-names",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 588,
+      "body": {
+        "translated": "Rahul is traveling from Delhi to Mumbai tomorrow.",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-hi-en-12-interrupt",
+      "from": "hi",
+      "to": "en",
+      "http": 200,
+      "ms": 577,
+      "body": {
+        "translated": "Wait, wait, I'm telling you right now.",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-01-plain",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 705,
+      "body": {
+        "translated": "मैं कल सुबह दस बजे आऊँगा।",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-02-idiom",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 573,
+      "body": {
+        "translated": "मूसलाधार बारिश हो रही है।",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-03-sarcasm",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 864,
+      "body": {
+        "translated": "ओह, बढ़िया, एक और मीटिंग।",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-04-fragment",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 740,
+      "body": {
+        "translated": "और फिर, समझ रहे हो?",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-05-codeswitch",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 897,
+      "body": {
+        "translated": "",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-06-numbers",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 814,
+      "body": {
+        "translated": "मंगलवार, 9 तारीख को चार हज़ार पाँच सौ रुपये।",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-07a-polite",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 523,
+      "body": {
+        "translated": "क्या आप कृपया दरवाज़ा बंद कर देंगे?",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-07b-blunt",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 406,
+      "body": {
+        "translated": "दरवाज़ा बंद करो।",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-08-negation",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 708,
+      "body": {
+        "translated": "इसे अभी मत भेजो।",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-09-question",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 577,
+      "body": {
+        "translated": "क्या तुम्हें लगता है कि वह वाकई आएगा?",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-10-long",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 681,
+      "body": {
+        "translated": "मैंने उसे फ़ाइल भेजी। उसने कहा कि वह आज इसे देखेगा। अगर कुछ भी स्पष्ट नहीं रहा, तो वह मुझे कॉल करेगा।",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-11-names",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 414,
+      "body": {
+        "translated": "राहुल कल दिल्ली से मुंबई जा रहा है।",
+        "via": "groq"
+      }
+    },
+    {
+      "arm": "chain",
+      "item": "tr-en-hi-12-interrupt",
+      "from": "en",
+      "to": "hi",
+      "http": 200,
+      "ms": 516,
+      "body": {
+        "translated": "रुको, रुको, मैं अभी तुम्हें बता रहा हूँ।",
+        "via": "groq"
+      }
+    }
+  ],
+  "finished": "2026-12-08T07:25:35.270Z"
+}
