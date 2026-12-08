@@ -164,8 +164,13 @@ remote audio ──► streaming STT (primary) ──► whole-turn translate (L
   confirmatory leg on overlapping chunks, prompt-seeded with the
   rolling transcript: catches primary-leg errors/hallucinations and
   backfills words lost during a failover gap. Cheapest, fastest chunked
-  leg; free 20 RPM / 2,000 RPD / 8 audio-hrs/day (verify the Dec 14
-  tightening in the Groq console before relying on it).
+  leg; **VERIFIED Dec 8, 2026, ~04:56 EST (console.groq.com/settings/limits,
+  org "Personal", Free plan): 20 req/min, 2,000 req/day, 7,200 audio-sec/hour,
+  28,800 audio-sec/day.** The Dec 14 free-tier drop to 100 req/day is NOT
+  confirmed anywhere — no banner/notice on Limits, Billing, docs Rate Limits,
+  or Changelog (latest entry Sep 21, 2026); treat it as unconfirmed, current
+  limits stand. Developer tier upgrades "temporarily unavailable due to high
+  demand."
 - If primary and confirmatory disagree materially on a turn, flag it
   in the transcript (later iteration: re-translate from confirmatory).
 
@@ -184,6 +189,11 @@ remote audio ──► streaming STT (primary) ──► whole-turn translate (L
   translation primary. Scores vary ±~0.1 run to run on identical
   inputs (model nondeterminism) — the ranking, not the second
   decimal, is the finding.**
+- **VERIFIED LIMITS Dec 8, 2026, ~04:56 EST (console.groq.com/settings/limits,
+  org "Personal", Free plan): openai/gpt-oss-120b — 30 req/min, 1,000 req/day,
+  8,000 tokens/min, 200,000 tokens/day. Plenty of headroom for call load.**
+  The Dec 14 free-tier drop to 100 req/day is NOT confirmed anywhere (see
+  the Whisper section above) — treat it as unconfirmed; current limits stand.
 - Was: Gemini 3.5 Flash direct (Arm A). **DISQUALIFIED as primary
   Dec 8 (§15.3):** meaning 1.50 overall, 20 s median latency (p95
   37.7 s), one 60 s timeout, and **3× 429 RESOURCE_EXHAUSTED in 26
@@ -299,7 +309,10 @@ tokens spent across the three bench runs, dollar cost
 unverified; pre-build); WER normalisation + fleurs script fix
 (trial branch, pre-build); AI Studio RPD for
 `gemini-3.5-transcribe-live` (parent — direct-Flash RPD is now
-moot, A is dead); Groq Dec-14 limits (parent); transport
+moot, A is dead); Groq Dec-14 limits — **VERIFIED Dec 8, ~04:56 EST,
+see the Whisper + Arm B sections above (gpt-oss-120b 30 RPM / 1,000 RPD /
+8K TPM / 200K TPD; Whisper 20 RPM / 2,000 RPD / 7,200 audio-sec/hr;
+Dec 14 drop to 100/day UNCONFIRMED)**; transport
 Phase-0 gates (parent); Phase 3 live 2-phone calls + Phase 4
 chaos (parent + user's phones — post-build, pre-release).
 
@@ -423,7 +436,9 @@ failure, TURN bytes.
 3. Create a Deepgram account (free, no card, $200 credit) and put its
    API key in the Vercel project env (Preview + Production) — never in
    chat or files.
-4. Check the Groq console Limits page for the Dec 14 tightening.
+4. ~~Check the Groq console Limits page for the Dec 14 tightening.~~
+   DONE Dec 8, ~04:56 EST — verified numbers recorded in the Whisper +
+   Arm B sections above; Dec 14 drop to 100 req/day UNCONFIRMED.
 5. Cloudflare dashboard: attempt to mint a TURN key (is a card
    required?); if yes, coturn-on-Oracle becomes primary TURN.
 6. Oracle Cloud signup: attempt an Always Free A1 VM
