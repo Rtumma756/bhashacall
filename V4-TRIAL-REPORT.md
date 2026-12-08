@@ -1045,3 +1045,325 @@ Raw means (bar <20%): openrouter hi **0.212** (18 scored, ex-8k;
 | Arm D translate (preview) | 26 | 26 × 200 | Tokens: prompt 2,994, completion 7,209. |
 | Deepgram | 0 | — | No key. |
 | **Total** | **183 + 1 config skip = 184** | | **OpenRouter tokens this run: prompt 21,947, completion 18,085.** |
+
+## 16. Dec 8 — te/gu re-test on FIXED audio (184/184) + FINAL build verdict
+
+**Bench run:** in-browser bench page `public/v4-bench.html` on Preview
+(commit `b563846`, fixed te/gu audio + corrected manifest durations),
+**DONE — 184/184 calls in 750 s** (Dec 8, 2026, 04:34–04:50 EST).
+Full per-call JSON:
+`~/workspace/bhashacall/v4-trials/bench-results-2026-12-08-tetegu-retest.json`
+(271,107 bytes; also the browser-downloaded original). Scored from
+the JSON, not the browser summary — the summary's headline numbers
+were verified against the JSON and match (one reporting quirk noted
+in §16.4). This is the FIRST real te/gu test on any leg: every
+te/gu row returned a real Telugu/Gujarati transcript in the correct
+script, HTTP 200, no empty rows, no English.
+
+### 16.1 Headline results (verified against the JSON)
+
+| Leg / lang | n | Mean WER | Mean CER | Median | p95 | TTFT med | Notes |
+|---|---|---|---|---|---|---|---|
+| OpenRouter / hi | 18* | **0.235** | — | 2,207 ms | 7,368 ms | — | roundtrip; *ex-8k row (0.223 incl.); §16.3 |
+| OpenRouter / en | 20 | **0.075** | — | 2,054 ms | 4,682 ms | — | roundtrip |
+| OpenRouter / te | 10 | **0.287** | 0.083 | 4,189 ms | 8,241 ms | — | roundtrip; §16.2 |
+| OpenRouter / gu | 10 | **0.127** | 0.023 | 3,096 ms | 3,686 ms | — | roundtrip; §16.2 |
+| Live / hi | 9* | **0.277** | — | 304 ms† | 493 ms† | 735 ms | †audioEndToFinal; §16.3 |
+| Live / en | 10 | **0.063** | — | 310 ms† | 344 ms† | 737 ms | †audioEndToFinal |
+| Live / te | 5 | **0.445** | 0.152 | 152 ms† | 350 ms† | 1,517 ms | †audioEndToFinal; §16.2 |
+| Live / gu | 5 | **0.184** | 0.048 | 341 ms† | 14,633 ms†‡ | 1,581 ms | ‡see §16.4 |
+| Live-pinned / te | 2 | **0.433** | 0.062 | 14,761 ms | — | 1,679 ms | pinning: no accuracy gain |
+| Live-pinned / gu | 2 | **0.236** | 0.056 | 436 ms | — | 1,109 ms | pinning: no accuracy gain |
+| Deepgram / all | 0 | — | — | — | — | — | skipped, no key |
+
+- **Translation: Arm A 5/26, Arm B 26/26, Arm D 26/26** (§16.5).
+  Arm A median 3,920 ms (on 5 successes), p95 43,007 ms; Arm B
+  median 601 ms, p95 777 ms; Arm D median 2,379 ms, p95 3,768 ms.
+- **8 kHz:** all four 8 kHz rows WER 0.000 on both legs — robust.
+- **Silence:** live returns `""` on pure 2 s silence (both clips) —
+  honest. OpenRouter hallucinates on pure silence (Telugu/Hindi
+  text, e.g. "तो फिर आप क्या कर रहे हैं", "అయితే ఈరోజు మనం").
+  Silence-prefixed "Hello" returned correctly by both legs.
+- **Failures: exactly 21, all Arm A HTTP 429** (RESOURCE_EXHAUSTED,
+  §16.5). Zero STT failures (all 106 STT rows HTTP 200).
+- **Spend (this run):** OpenRouter STT prompt 14,156 + completion
+  17,423 (66 calls); Arm D prompt 2,992 + completion 7,312 (26).
+  **Cumulative across the three browser bench runs: 121,314
+  OpenRouter tokens** (prompt 60,924 + completion 60,390) — dollar
+  cost unverified; balance read still owed (§16.7).
+
+### 16.2 Telugu/Gujarati verdicts per leg vs the <35% bar
+
+| Leg / lang | Raw mean | Ex-te-02 | Verdict |
+|---|---|---|---|
+| OpenRouter / te | **0.287** | 0.193 | **PASS** (raw and ex-artefact) |
+| OpenRouter / gu | **0.127** | 0.127 | **PASS** |
+| Live / te | **0.445** | 0.390 | **FAIL** (raw and ex-artefact) |
+| Live / gu | **0.184** | 0.184 | **PASS** |
+| Live-pinned / te | 0.433 | 0.200 (te-01 only) | **FAIL** — pinning does not rescue te |
+| Live-pinned / gu | 0.236 | 0.236 | **PASS** |
+
+Per-row (from the JSON; references from `audio/manifest.json`):
+
+- **te-01** (0.100 / 0.100 openrouter; 0.200 live; 0.200 pinned):
+  near-perfect on all legs.
+- **te-02 — 0.667 on ALL THREE legs, and it is mostly a REFERENCE
+  artefact, not a model error.** The FLEURS reference uses U+0C66
+  DIGIT ZERO "౦" where anusvara "ం" belongs — 7 occurrences in
+  this one reference (`ప్రప౦చవ్యాప్త౦గా`,
+  `ప్రఖ్యాతిగా౦చబడిన`, `స్థల౦`, `స౦దర్శి౦చ౦డి`) — plus
+  sandhi-joined words the models split (`ఉత్తరదిక్కున` vs
+  `ఉత్తర దిక్కున`, `ప్రఖ్యాతిగా౦చబడిన` vs `ప్రఖ్యాతి
+  గాంచబడిన`) and a reference word the audio does not support:
+  reference `అప్రిసియోన్స్` vs all three legs' `అపారిషన్`
+  (apparition — the audio is about the Marian apparition site of
+  Our Lady of Fatima; all three legs independently heard the same
+  word). All three legs produced essentially identical
+  transcripts, which is strong evidence the audio was heard
+  correctly and the reference is the odd one. With
+  ౦→ం normalisation + de-joining, te-02's errors fall to ~2–3
+  words. **The scorer must normalise Telugu ౦→ం (§16.7).**
+- **te-03 — the genuine Live-te failure (0.750).** OpenRouter
+  scored 0.333 / 0.500 on the same clip; Live returned
+  "గత అక్టోబర్ నుండి ఇల్లు ఎత్తిన పరిపాలన వ్యతిరేక నేరా
+  ఛానల్‌కు స్పందనగా మార్టెల్లిಪರಿಶೀಲಿಸದೆ ಈ ಕಮಿಷನ್" — it
+  garbled the middle ("వెల్లువెత్తిన" → "ఇల్లు ఎత్తిన",
+  "నిరసనలకు" → "నేరా ఛానల్‌కు") and **switched scripts
+  mid-sentence**, ending in Kannada
+  ("ಪರಿಶೀಲಿಸದೆ ಈ ಕಮಿಷನ್" for reference "ఏర్పరచినదే ఈ
+  కమీషన్"). A real Live-specific defect: script-switching on
+  Telugu. OpenRouter did not switch scripts on any te/gu row.
+- **te-04** (0.154 / 0.154 openrouter; 0.308 live): Live wrote
+  "నగదు" (cash) for "నదుల" (rivers) and "20%" for "ఇరవై శాతం"
+  — digit rendering again.
+- **te-05** (0.100 / 0.100 openrouter; 0.300 live): clean on
+  openrouter; Live dropped one word ("విస్తృతంగ" vs
+  "విస్తృతంగా" spelling + one dropped word).
+- **gu rows:** all five pass on both legs. Best: gu-05 WER 0.000
+  on all three legs. Worst: gu-02 (0.227 / 0.318 openrouter;
+  0.318 live) — reference "પરણેલા" vs transcript "પરણિત/પરણીત"
+  spelling + "કહેવું" dropped. gu-01's reference contains
+  `\u200b` zero-width spaces (noted §15.2) — normalisation must
+  strip them; its 0.077/0.154 scores are already low despite
+  that. Live gu-04 wrote "ફિલાડેલ્ફિયા" (Philadelphia) for
+  "ફિલેટેલિસ્ટ" (philatelist) — a real word error, WER still
+  only 0.160.
+
+**Live-te's 0.445 is driven by two clips, not broad failure:**
+ex-te-02 it is 0.390 (still above the 0.35 bar), ex-te-02 AND
+te-03 it is 0.269 (passes). But with n=5 clips, one clip swings
+the mean by ~0.09 — the te sample is thin and the honest verdict
+is **Live-te FAILS the <35% bar on this set**, on one genuine
+garble (te-03, Kannada script-switch) plus one reference
+artefact (te-02). OpenRouter-te PASSES on the same set (0.287
+raw, 0.193 ex-te-02). **Pinning does not help Live-te:**
+pinned te-02 is still 0.667 and pinned te-01 is 0.200, identical
+to unpinned — the pinned mean (0.433) is the same failure as
+auto (0.445). (One curiosity: pinned te-01's TTFT was 736 ms
+vs 1,512 ms unpinned — n=1, do not overclaim.)
+
+**Live te/gu TTFT is ~2× hi/en** (te 1,517 ms, gu 1,581 ms vs
+hi 735 ms, en 737 ms) — still near the 1.5 s bar, but te/gu
+first partials arrive measurably later.
+
+### 16.3 Hindi/English ex-artefact recompute (this run, from the JSON)
+
+Raw means (bar <20%): openrouter hi 0.235 (18 scored, ex-8k;
+0.223 incl. the 8k row), live hi 0.277 (9 scored, ex-8k; 0.249
+incl. 8k). English clean (openrouter 0.075, live 0.063).
+
+- **OpenRouter hi:** sum 4.235 over 18. Drivers unchanged from
+  §13.3/§15.4: 2× 1-word "हैलो?" → "Hello" (2.000); numbers-digit
+  rows webm 0.857 + mp4 0.714 (this run's mp4 digit rendering was
+  worse than last run's 0.429 — digit rendering varies run to
+  run, i.e. nondeterministic); fragment spelling 0.333;
+  codeswitch 0.111/0.222. **Ex-1-word: 0.140 — PASSES.
+  Ex-digits too: 0.047.**
+- **Live hi:** sum 2.491 over 9. Drivers: 1-word "हेलो" vs
+  "हैलो?" spelling 1.000; numbers 0.571; codeswitch 0.444
+  (digits "3:00 बजे"); fragment 0.333; hesitation 0.143.
+  **Ex-1-word: 0.166 — PASSES (just under bar). Ex-digits too:
+  0.115.** (Live hi rows are identical to the §15.4 run —
+  deterministic on the same clips; openrouter hi is not.)
+- No dropped words on either leg. The raw-mean "fail" is the same
+  two artefacts (1-word item + digit normalisation) as §13.3/
+  §15.4. Production WER must normalise digits↔words and spelling
+  variants before scoring (gate in §16.7).
+
+### 16.4 Method note — one bench reporting quirk
+
+The summary's live/gu **p95 audioEndToFinal of 14,633 ms is a
+reporting artefact, not a leg problem**: the gu-05 row's
+`audioEndToFinal` is `null` in the JSON body (its transcript is
+perfect, WER 0.000, TTFT 2,084 ms) and the summary's p95 falls
+back to that row's wall-clock `ms` (14,633). The real
+audioEndToFinal values on live te/gu are 20–436 ms. The bench
+should record p95 over non-null values only.
+
+### 16.5 Translation arms — hand-scored meaning (0–2, same rubric as §4)
+
+All 78 outputs hand-scored against the manifest references
+(failures = 0). The bench publishes no meaning score. Scores
+vary ±~0.1 run to run on identical inputs (model
+nondeterminism) — the ranking, not the second decimal, is the
+finding.
+
+| Arm | Overall | hi→en (13) | en→hi (13) | Median | Failures |
+|---|---|---|---|---|---|
+| **A gemini-3.5-flash** | **0.31** | 0.62 (5 succ.) | 0.31 (5 succ.) | 3,920 ms* | **21 (all 429)** |
+| **B gpt-oss-120b (Groq)** | **1.85** | 1.92 | 1.77 | **601 ms** | 0 |
+| **D OpenRouter credit** | **1.92** | 1.92 | 1.92 | 2,379 ms | 0 |
+
+\*Arm A median is over its 5 successes only; p95 43,007 ms.
+
+- **Arm A — DISQUALIFIED OUTRIGHT.** 21/26 HTTP 429
+  `RESOURCE_EXHAUSTED` (all with empty output, ~200 ms each —
+  the quota is exhausted before the call starts, not
+  mid-call). Worse than last run (3× 429 → 21× 429): the key's
+  direct-Flash quota is now effectively zero for this load —
+  likely consumed by the earlier runs' calls plus the bench's
+  own traffic. Its 5 successes include a 43,007 ms latency
+  (Q9) and a 10,359 ms one (07b-blunt) — even when it answers,
+  it is too slow for a live turn. Meaning on successes 1.60
+  (Q9 1, interrupt 1, the rest 2). **No further work on A
+  unless its quota/latency change; it is not a fallback, it is
+  a dead leg. The RPD question for direct Flash is answered
+  empirically: the quota cannot carry call load.**
+- **Arm B — CONFIRMED PRIMARY.** 26/26, median 601 ms, p95
+  777 ms, meaning **1.85/2** (up from 1.77 in §15.3 — the
+  codeswitch 502 is now a 2: "कल मीटिंग है, कृपया स्लाइड्स भेज
+  दें।", 1,412 ms). hi→en 1.92 (twelve 2s; one 1: Q9 drops the
+  "actually" doubt emphasis). en→hi 1.77 (ten 2s; three 1s:
+  idiom "raining cats and dogs" → "बहुत तेज़ बारिश" — meaning
+  right, idiom-as-idiom lost; fragment तुम→आप register shift;
+  negation "इसे अभी मत भेजो" — "इसे" added, scored 1 for the
+  shift). Free-tier Groq, no credit burn.
+- **Arm D — CONFIRMED FALLBACK.** 26/26, median 2,379 ms, p95
+  3,768 ms, meaning **1.92/2 — best of any arm** (up from 1.85
+  in §15.3: idiom now renders "मूसलाधार बारिश हो रही है।"
+  (2) and the fragment is a clean "और फिर, पता है?" (2) this
+  run; the only 1 is the interrupt register shift
+  रुको→रुकिए). hi→en 1.92 (twelve 2s; one 1: Q9 merges "What
+  do you think" + drops "actually"). en→hi 1.92. Codeswitch
+  correct Hindi both directions. Burns OpenRouter credit and is
+  4× slower than B, so it stays behind B. No mojibake this run
+  (the §15.3 fragment replacement characters did not recur).
+- **Codeswitch gap CLOSED on both live arms.** The §4 /
+  §13.6 Romanized-Hinglish gap ("Kal meeting hai, please
+  slides bhej do." → empty/502) now returns correct Hindi on B
+  ("कल मीटिंग है, कृपया स्लाइड्स भेज दें।") and D ("कल मीटिंग
+  है, कृपया स्लाइड्स भेज दीजिए।"). A 429'd on it, as on
+  everything else.
+- **Arm B codeswitch 502 from §15.3: CLOSED.** Single data
+  point then; clean 200 this run. No re-probe owed.
+
+### 16.6 Revised pass/fail vs the pass bar (supersedes §15.5)
+
+| Bar | Verdict after te/gu re-test |
+|---|---|
+| Hindi WER <20% | **FAIL raw, PASS ex-artefacts** — openrouter 0.235 → 0.140 ex-1-word; live 0.277 → 0.166 ex-1-word. No dropped words. |
+| Telugu/Gujarati WER <35% | **MIXED — first real measurement.** OpenRouter te 0.287 PASS, gu 0.127 PASS. Live gu 0.184 PASS, **Live te 0.445 FAIL** (one genuine garble + one reference artefact; n=5). Pinning does not rescue Live-te. |
+| Median final latency <1.5 s | Live TTFT 0.74–0.88 s hi/en, 1.52–1.58 s te/gu: PASS hi/en, marginal te/gu. OpenRouter roundtrip 2.1–4.2 s: FAIL as roundtrip (file leg). Arm B translate 0.60 s: PASS. |
+| p95 <3 s | Live audioEndToFinal p95 0.34–0.49 s hi/en: PASS (gu p95 is the §16.4 reporting artefact). Arm B p95 0.78 s: PASS. Arm D p95 3.77 s: FAIL. Arm A: dead. |
+| Failover <5 s, <1 utterance lost | **NOT TESTED** (needs a live call — Phase 3/4). |
+| Zero silent stalls | Live honest silence on pure silence: PASS as a leg property. OpenRouter hallucinates on silence — silence gate required in front of it. |
+| 30-min call, <5% words lost | **NOT TESTED** (Phase 3). |
+| Meaning ≥1.7/2 | B 1.85: PASS. D 1.92: PASS. A 0.31: FAIL (quota, not meaning). Chain 1.77: PASS. |
+| Wait-state correct 100% | **NOT TESTED** (no live call). |
+| No spend beyond $9.80 credit | **121,314 OpenRouter tokens across the three bench runs**; dollar cost unverified — balance read still owed and now more urgent. |
+
+### 16.7 BUILD VERDICT — SHIP-level for BUILD (not for release)
+
+**The V4 engine is now SHIP-level for build.** The trials have
+answered every question that can be answered on recorded audio,
+and the remaining unknowns (hold, failover, phone) can only be
+measured on a built V4 — waiting longer buys nothing. The build
+scope is fixed by the evidence below; the release still needs
+Phases 3–4 live-call proof and the user's phone test, and nothing
+in this verdict claims otherwise.
+
+**The engine to build:**
+
+- **STT primary: Gemini 3.5 Transcribe Live** — streaming,
+  TTFT 0.74 s hi / 0.74 s en / 1.52 s te / 1.58 s gu,
+  audio-end→final ~0.1–0.4 s, honest on silence. Passes hi
+  (0.166 ex-artefact), en (0.063), gu (0.184). **Fails te
+  (0.445)** — see routing below.
+- **STT per-language routing for te:** Telugu turns route to
+  **OpenRouter (gemini-3.5-flash) as the te primary** — it is
+  the only leg under the te bar (0.287 raw, 0.193 ex-te-02),
+  and it never switched scripts. Cost: 4.2 s median roundtrip
+  for te turns (file leg, not streaming). Live still streams
+  te first-pass (partials visible fast) and OpenRouter confirms
+  / corrects the te turn with a short delay; where they
+  disagree on te, OpenRouter wins. For gu the gap is small
+  (Live 0.184 vs OpenRouter 0.127) — Live stays primary with
+  OpenRouter confirmation. **Do not make Live the sole te leg.**
+- **STT failover / confirmatory: OpenRouter** (proven hi/en/gu/
+  te, F5 closed) behind a silence gate (it hallucinates on pure
+  silence; Live does not). Groq Whisper stays as the delayed
+  confirmatory leg for hi/en only — it cannot do te/gu at all
+  (§3.2) and must never be the te/gu fallback.
+- **Translation primary: Arm B (Groq gpt-oss-120b)** — 26/26,
+  600 ms median, meaning 1.85/2, free tier, no credit burn.
+- **Translation fallback: Arm D (OpenRouter credit)** — 26/26,
+  2,379 ms median, meaning 1.92/2 (best), codeswitch closed.
+  Balance must be verified before further spend.
+- **Arm A (gemini-3.5-flash direct): DEAD — do not build on
+  it.** 21/26 429s this run, successes up to 43 s. Remove from
+  the fallback chain; re-add only if its quota/latency change,
+  neither of which is in our control.
+- **Transport: hybrid P2P as decided** (engine doc) — unchanged
+  by this bench; its gates are Phase-0 items below.
+
+**What is still owed (exact gates, owners):**
+
+1. **Deepgram Nova-3 key** (owner: user/parent decision — NOT a
+   build blocker). It is the only non-Google streaming te/gu
+   leg; if the key lands it becomes the te hot failover
+   (replacing OpenRouter's slow file leg for te) and the first
+   te/gu probe on it. Without it, the build proceeds with
+   OpenRouter as the te failover. It remains a pre-RELEASE
+   gate, not a pre-build gate.
+2. **OpenRouter balance read** (owner: parent/browser — sign-in
+   card pending since ~02:41 EST; 121,314 tokens spent across
+   the three bench runs). Verify before any further spend.
+   Pre-build gate.
+3. **WER normalisation in the scorer** (owner: trial branch,
+   small): digits↔words, spelling variants (हाँ/हां,
+   हैलो/हेलो), `\u200b` strip, Telugu U+0C66 "౦"→"ం"
+   normalisation. Also fix the §16.4 p95 null-handling quirk.
+   Pre-build (cheap; stops future benches re-litigating
+   artefacts).
+4. **Fix `download_fleurs2.py`** (owner: trial branch): decode
+   float WAVs properly and verify speech stats before saving;
+   delete the silent int16 fallback. (Data fixed in `b563846`;
+   the script still contains the bug.)
+5. **AI Studio RPD for `gemini-3.5-transcribe-live`** (owner:
+   parent): call-load quota unknown. (Direct-Flash RPD is now
+   moot for translation — A is dead — but Live RPD decides
+   whether the primary can carry call load.)
+6. **Groq Dec-14 limits check** (owner: parent).
+7. **Transport Phase-0 gates** (owner: parent): Cloudflare TURN
+   key/card question, Oracle A1 VM, Metered quota.
+8. **Phase 3 live 2-phone calls + Phase 4 chaos** (owner:
+   parent + user's phones) — post-build, pre-release: failover
+   <5 s, zero silent stalls, 30-min hold <5% words lost,
+   wait-state correctness, real-phone proof. Nothing here
+   substitutes for them.
+9. Unchanged: te/gu conversational audio (FLEURS is read
+   speech; n=5 clips per Live language is thin — one clip
+   swings the mean ~0.09); TTS option decision (engine doc).
+
+### 16.8 Usage counts (this run)
+
+| Leg / route | Calls | Success | Notes |
+|---|---|---|---|
+| OpenRouter STT (preview) | 66 | 66 × 200 | 58 scored + 8 silence/8k. Tokens: prompt 14,156, completion 17,423. |
+| Gemini Transcribe Live (preview) | 35 | 35 × 200 | 19 hi/en with finals; 10 te/gu real transcripts; 6 silence/8k. |
+| Live-pinned te/gu (preview) | 4 | 4 × 200 | No accuracy gain vs unpinned. |
+| Arm A translate (preview) | 26 | 5 × 200 | 21 × 429 RESOURCE_EXHAUSTED. No token counts reported. |
+| Arm B translate (preview) | 26 | 26 × 200 | Tokens: prompt 4,889, completion 3,066. |
+| Arm D translate (preview) | 26 | 26 × 200 | Tokens: prompt 2,992, completion 7,312. |
+| Deepgram | 0 | — | No key. |
+| **Total** | **183 + 1 config skip = 184** | | **OpenRouter tokens this run: prompt 17,148, completion 24,735 (41,883). Cumulative 3 runs: 121,314.** |
