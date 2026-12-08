@@ -3,11 +3,14 @@
  * justalk-v4-trial ONLY — never merge to main without a trial
  * verdict). Pure helpers for the /api/v4-trial/* probe routes:
  * direct-Gemini translate with an explicit model (Arm A uses
- * gemini-2.5-flash), Groq llama-3.3-70b-versatile translate
- * (Arm B), and a minimal WAV parser for the Gemini Transcribe
- * Live route (the Live API takes 16-bit PCM; the bench harness
- * converts bench audio to 16 kHz mono WAV with ffmpeg on the VM,
- * so the serverless route never needs an audio decoder).
+ * gemini-3.5-flash — re-pointed Dec 8; gemini-2.5-flash was
+ * retired by Google for this key), Groq openai/gpt-oss-120b
+ * translate (Arm B — re-pointed Dec 8; llama-3.3-70b-versatile
+ * was decommissioned by Groq), and a minimal WAV parser for
+ * the Gemini Transcribe Live route (the Live API takes 16-bit
+ * PCM; the bench harness converts bench audio to 16 kHz mono
+ * WAV with ffmpeg on the VM, so the serverless route never
+ * needs an audio decoder).
  *
  * No key material is ever logged or returned. Callers pass keys
  * read from process.env inside the routes only.
@@ -16,9 +19,16 @@
 export const GEMINI_API_BASE =
   "https://generativelanguage.googleapis.com/v1beta/models";
 export const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
-export const GROQ_LLAMA_MODEL = "llama-3.3-70b-versatile";
-/** Arm A model (V4-ENGINE-DECISION.md). */
-export const GEMINI_FLASH_MODEL = "gemini-2.5-flash";
+/** Arm B model — re-pointed Dec 8, 2026 (llama-3.3-70b-versatile
+ * decommissioned; Groq 404). gpt-oss-120b is already proven in
+ * the production chain via Groq (lib/translate-chain.ts). */
+export const GROQ_LLAMA_MODEL = "openai/gpt-oss-120b";
+/** Arm A model (V4-ENGINE-DECISION.md) — re-pointed Dec 8, 2026
+ * (gemini-2.5-flash retired for this key; Google 404). Verified
+ * Dec 8 against Google's docs: `gemini-3.5-flash` is GA, Model
+ * ID `gemini-3.5-flash`, GenerateContent API supported at
+ * v1beta/models/gemini-3.5-flash:generateContent. */
+export const GEMINI_FLASH_MODEL = "gemini-3.5-flash";
 
 export type TrialLlmResult =
   | { ok: true; text: string; usage?: { promptTokens?: number; completionTokens?: number } }
@@ -44,7 +54,25 @@ function parseChatContent(data: unknown): string | null {
       ? (data as { choices?: Array<{ message?: { content?: unknown } }> }).choices?.[0]?.message
           ?.content
       : undefined;
-  return typeof content === "string" ? content.trim() : null;
+  if (typeof content === "string") {
+    const text = content.trim();
+    return text || null;
+  }
+  // Same class as lib/openrouter-client.ts parseContent (Dec 8):
+  // a reasoning model may return content as an array of parts;
+  // join the text parts instead of dropping the answer.
+  if (Array.isArray(content)) {
+    const joined = content
+      .filter(
+        (p): p is { text: string } =>
+          !!p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string",
+      )
+      .map((p) => p.text)
+      .join("")
+      .trim();
+    return joined || null;
+  }
+  return null;
 }
 
 function parseUsage(data: unknown): { promptTokens?: number; completionTokens?: number } | undefined {
@@ -79,8 +107,9 @@ function errorDetail(data: unknown): string | undefined {
 
 /**
  * Direct Gemini text -> text with an explicit model (Arm A:
- * gemini-2.5-flash). Same meaning-first, output-only prompt
- * contract as the production chain.
+ * gemini-3.5-flash, re-pointed Dec 8 — 2.5-flash retired).
+ * Same meaning-first, output-only prompt contract as the
+ * production chain.
  */
 export async function geminiTranslateWithModel(opts: {
   apiKey: string;
@@ -126,8 +155,12 @@ export async function geminiTranslateWithModel(opts: {
 }
 
 /**
- * Groq text -> text via llama-3.3-70b-versatile (Arm B). Same
- * prompt contract as Arm A so the arms are comparable.
+ * Groq text -> text via openai/gpt-oss-120b (Arm B, re-pointed
+ * Dec 8 — llama-3.3-70b-versatile decommissioned). Same prompt
+ * contract as Arm A so the arms are comparable. Budget 512
+ * max_completion_tokens matches the production chain's proven
+ * Groq leg (lib/translate-chain.ts); gpt-oss reasoning tokens
+ * share the budget, as they do there.
  */
 export async function groqTranslateLlama(opts: {
   apiKey: string;

@@ -92,6 +92,11 @@ export async function POST(req: Request): Promise<NextResponse> {
   return NextResponse.json({
     text: result.text,
     ...(result.usage ? { usage: result.usage } : {}),
+    // Gate 1 (Dec 8): contentShape/rawMessage diagnose an empty
+    // on real speech (genuinely-empty vs parser-dropped). The
+    // bench stores the whole body, so these land in the JSON.
+    ...(result.contentShape ? { contentShape: result.contentShape } : {}),
+    ...(result.rawMessage ? { rawMessage: result.rawMessage } : {}),
     ms,
     format: file.type || "audio/webm",
     bytes: file.size,

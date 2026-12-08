@@ -105,7 +105,19 @@ export async function fetchWithTimeout(
 }
 
 export type OpenRouterResult =
-  | { ok: true; text: string; usage?: { promptTokens?: number; completionTokens?: number } }
+  | {
+      ok: true;
+      text: string;
+      usage?: { promptTokens?: number; completionTokens?: number };
+      /** Shape of choices[0].message.content ("string" |
+       * "array:N:types" | "null" | "missing" | "other:<typeof>") —
+       * diagnostic, so a null/empty result is provable as
+       * genuinely-empty vs parser-dropped. */
+      contentShape?: string;
+      /** Truncated raw choices[0].message when content parsed
+       * null — key-free (model output only), for diagnosis. */
+      rawMessage?: string;
+    }
   | {
       ok: false;
       rateLimited: boolean;
@@ -114,6 +126,8 @@ export type OpenRouterResult =
        * instead of a collapsed "unavailable". Never a key. */
       status?: number;
       errorDetail?: string;
+      contentShape?: string;
+      rawMessage?: string;
     };
 
 /** Short, key-free error detail from an upstream JSON body. */
@@ -154,13 +168,70 @@ export function openRouterAudioFormat(mimeType: string): string {
   return "webm";
 }
 
-function parseContent(data: unknown): string | null {
-  const content =
+/**
+ * Extract the text of choices[0].message.content. OpenRouter
+ * providers may return content as a plain string (usual) OR as
+ * an array of parts (e.g. [{type:"text",text:"…"}] — Gemini
+ * through OpenRouter does this for some inputs). The old
+ * string-only parse silently dropped array-form content: the
+ * transcribe path turned it into an empty success (17/20 te/gu
+ * rows empty with tokens spent, V4 full bench §13.2) and the
+ * translate path into a 502 (the D codeswitch failure, §13.6).
+ * Array parts with a string `text` field are joined (they are
+ * contiguous fragments of one answer). A null result also
+ * carries the raw message (truncated, key-free — model output
+ * only) and a shape descriptor, so the next empty is provable
+ * as genuinely-empty vs parser-dropped.
+ */
+function parseContent(data: unknown): {
+  text: string | null;
+  contentShape: string;
+  rawMessage?: string;
+} {
+  const message =
     data && typeof data === "object" && "choices" in data
-      ? (data as { choices?: Array<{ message?: { content?: unknown } }> }).choices?.[0]?.message
-          ?.content
+      ? (data as { choices?: Array<{ message?: unknown }> }).choices?.[0]?.message
       : undefined;
-  return typeof content === "string" ? content.trim() : null;
+  const content =
+    message && typeof message === "object" && "content" in message
+      ? (message as { content?: unknown }).content
+      : undefined;
+  if (typeof content === "string") {
+    const text = content.trim();
+    return { text: text || null, contentShape: "string" };
+  }
+  if (Array.isArray(content)) {
+    const kinds = content
+      .map((p) =>
+        p && typeof p === "object" && typeof (p as { type?: unknown }).type === "string"
+          ? (p as { type: string }).type
+          : "?",
+      )
+      .join(",");
+    const joined = content
+      .filter(
+        (p): p is { text: string } =>
+          !!p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string",
+      )
+      .map((p) => p.text)
+      .join("")
+      .trim();
+    if (joined) return { text: joined, contentShape: `array:${content.length}:${kinds}` };
+    const raw = JSON.stringify(message).slice(0, 500);
+    console.warn("[openrouter] array content with no text parts; raw message:", raw);
+    return { text: null, contentShape: `array:${content.length}:${kinds}`, rawMessage: raw };
+  }
+  // Null / missing / non-string, non-array content: log the raw
+  // message so the next empty is diagnosable from the server log
+  // as well as the route response.
+  const raw = message === undefined ? undefined : JSON.stringify(message).slice(0, 500);
+  if (raw !== undefined) console.warn("[openrouter] null content; raw message:", raw);
+  return {
+    text: null,
+    contentShape:
+      content === null ? "null" : content === undefined ? "missing" : `other:${typeof content}`,
+    ...(raw ? { rawMessage: raw } : {}),
+  };
 }
 
 function parseUsage(data: unknown): { promptTokens?: number; completionTokens?: number } | undefined {
@@ -240,9 +311,16 @@ export async function openRouterTranslateText(opts: {
       status: r.status,
       errorDetail: openRouterErrorDetail(r.data),
     };
-  const text = parseContent(r.data);
-  if (!text) return { ok: false, rateLimited: false, status: r.status };
-  return { ok: true, text, usage: parseUsage(r.data) };
+  const parsed = parseContent(r.data);
+  if (!parsed.text)
+    return {
+      ok: false,
+      rateLimited: false,
+      status: r.status,
+      contentShape: parsed.contentShape,
+      ...(parsed.rawMessage ? { rawMessage: parsed.rawMessage } : {}),
+    };
+  return { ok: true, text: parsed.text, usage: parseUsage(r.data), contentShape: parsed.contentShape };
 }
 
 /**
@@ -314,8 +392,16 @@ export async function openRouterTranscribeAudio(opts: {
       status: r.status,
       errorDetail: openRouterErrorDetail(r.data),
     };
-  const text = parseContent(r.data);
+  const parsed = parseContent(r.data);
   // Empty = no speech in the clip (the prompt's contract) —
   // returned as an empty success, exactly like Whisper's "".
-  return { ok: true, text: text ?? "", usage: parseUsage(r.data) };
+  // contentShape/rawMessage ride along so an empty on real
+  // speech is diagnosable (genuinely-empty vs parser-dropped).
+  return {
+    ok: true,
+    text: parsed.text ?? "",
+    usage: parseUsage(r.data),
+    contentShape: parsed.contentShape,
+    ...(parsed.rawMessage ? { rawMessage: parsed.rawMessage } : {}),
+  };
 }

@@ -430,6 +430,358 @@ the transcribe model (unlikely — connect/setup succeed), (b) the
 model needs a different API version, (c) the session needs the
 audio sent as `media` chunks instead of `audio`.
 
+## 13. Dec 8 — FULL bench run (180/180) + verdict update
+
+**Bench run:** in-browser bench page `public/v4-bench.html` on Preview
+(commit `f13c8f5`, fixes from §12.2/§12.3), **DONE — 180/180 calls in
+775 s** (Dec 8, 2026, 03:27–03:43 EST). Full per-call JSON:
+`~/workspace/bhashacall/v4-trials/bench-results-2026-12-08.json`
+(171,177 bytes; also the browser-downloaded original). Both repaired
+bugs held: the run passed the 59th call, and the live leg returned
+real transcripts. This section is scored from the JSON, not from the
+browser summary — two of the summary's claims were wrong on the raw
+data (see §13.1).
+
+### 13.1 Headline results (verified against the JSON)
+
+| Leg / lang | n | Mean WER | Median | p95 | TTFT med | Notes |
+|---|---|---|---|---|---|---|
+| OpenRouter / hi | 18 | **0.204** | 2,124 ms | 3,911 ms | — | roundtrip; §13.3 |
+| OpenRouter / en | 20 | **0.075** | 1,924 ms | 3,612 ms | — | roundtrip |
+| OpenRouter / te | 10 | **1.000** | 3,325 ms | 3,814 ms | — | CER 1.000; §13.2 |
+| OpenRouter / gu | 10 | **1.000** | 3,271 ms | 5,015 ms | — | CER 1.000; §13.2 |
+| Live / hi | 9 | **0.277** | 309 ms* | 413 ms* | 866 ms | *audioEndToFinal; §13.3 |
+| Live / en | 10 | **0.063** | 352 ms* | 518 ms* | 737 ms | *audioEndToFinal |
+| Live / te | 5 | **1.000** | 24,128 ms | 37,833 ms | — | CER 1.000; §13.2 |
+| Live / gu | 5 | **1.000** | 23,348 ms | 34,811 ms | — | CER 1.000; §13.2 |
+| Deepgram / all | 0 | — | — | — | — | skipped, no key |
+
+- **F5: PROVEN — OpenRouter STT works** (supersedes §7). Both probes
+  HTTP 200, transcript "नमस्ते, आप कैसे हैं?" (webm 2,124 ms, mp4
+  1,801 ms), WER 0.000. V3's "not transcribing" was NOT OpenRouter.
+- **Live leg fix PROVEN for hi/en** (supersedes §12.4). All 19 hi/en
+  calls returned non-empty finals with real partials, e.g. hi-01
+  "नमस्ते, आप कैसे हैं?" (WER 0.000, first partial at 1,209 ms,
+  audio-end→final 294 ms), en-06 long sentence with 11 progressive
+  partials and a correct final. TTFT medians 866 ms (hi) / 737 ms (en);
+  audio-end→final 309/352 ms. Total roundtrip is dominated by the
+  clip itself (audio is streamed at real-time pace, e.g. 2,264 ms
+  for a 1.75 s clip).
+- **Translation: Arm A 0/26, Arm B 0/26, Arm D 25/26.** Arm D median
+  2,177 ms, p95 3,221 ms; meaning **1.77/2** (hand-scored, §13.5).
+  Arms A/B failed on model retirement, not outage (§13.4).
+- **8 kHz:** all four 8 kHz rows WER 0.000 on both legs — robust.
+- **Silence:** live returns `""` on pure 2 s silence (both clips) —
+  honest. OpenRouter hallucinates on pure silence: Telugu
+  ("అయితే ఈ రోజుల్లో" / "అయితే ఈరోజు మనం") on the Hindi-silence
+  clip and Hindi ("तो फिर आप क्या करेंगे") on the English-silence
+  clip. Silence-prefixed "Hello" is returned correctly by both
+  legs (the bench's `hallucinated: true` flag on those rows is a
+  labelling artefact — the word is really in the clip).
+- **Spend (this run):** OpenRouter tokens — STT prompt 18,952 +
+  completion 10,519 (66 calls); Arm D prompt 2,877 + completion
+  7,051 (25 calls). Dollar cost not computed here; balance
+  verification still owed (browser sign-in pending).
+
+### 13.2 Telugu/Gujarati WER 1.000 — real failure, TWO different modes
+
+The references are correct native-script FLEURS sentences (verified
+in `audio/manifest.json`, e.g. te-01 "చిన్న ద్వీపాలలో చాలా వరకు
+స్వతంత్ర దేశాలు…", gu-02 "મહિલાઓ એવી સલાહ છે કે…"). The 1.000 is
+NOT a scoring mismatch. But the browser summary's claim that "live
+te/gu rows returned Telugu/Gujarati text" is **wrong on the JSON**:
+no live te/gu row returned any text at all. The two legs fail
+differently:
+
+**OpenRouter (gemini-3.5-flash via `input_audio`): mostly EMPTY
+with tokens spent.** 17/20 te/gu rows returned `text: ""` (HTTP 200)
+while spending 63–189 completion tokens each — the model ran and
+generated tokens, but the route surfaced an empty string. The other
+3 rows returned English text: gu-02 → "one two three four five six
+seven eight nine ten" (both formats), gu-04 webm → "An empty
+string." Root-cause hypothesis (§13.6): the shared `parseContent`
+in `lib/openrouter-client.ts` returns `null` unless
+`choices[0].message.content` is a plain string — array-form content
+is dropped. The transcribe path turns that `null` into an empty
+success (`text ?? ""`); the translate path turns it into a 502.
+The raw upstream body was not logged, so whether the model returned
+array-form content or genuinely empty content is **unproven** — a
+one-probe raw-response capture settles it.
+
+**Live (Gemini 3.5 Transcribe Live): TOTAL silence.** All 10 te/gu
+rows: `finalText ""`, `timeToFirstPartialMs null`, events exactly
+`[open, setupComplete]` — **zero serverContent messages in 14–30 s
+of streamed speech + the 6 s post-audio wait** (route waits
+`waitUntil = +6000 ms` after `audioStreamEnd`). The event logging
+is proven working by the hi/en rows (partials, finals,
+`generationComplete` all logged), so this is a genuine model-side
+silence, not a logging gap. Frames were sent (136–299 per clip),
+audio is verified healthy speech (Groq returned English
+hallucinations on the same files in Phase 1, proving audio reaches
+a model). Hypotheses, in order: (a) auto-detect (`languageCodes:
+[]`) never locks onto te/gu and the model stays silent instead of
+mis-transcribing; (b) the model cannot transcribe these long read-
+speech clips at all. Discriminator: a pinned-language probe
+(`languageCodes: ["te"]` / `["gu"]`) on 2 FLEURS clips per language.
+
+**Net: NO leg passes te/gu on current evidence.** This is now a
+narrow, testable question, not a blanket model gap: Chariot's
+same-test-set benchmark has Gemini te 27.79% / gu 35.19% and
+Deepgram te 37.29% / gu 31.78% — both around the <35% bar — so the
+models can in principle do te/gu. The three probes owed: (1)
+`parseContent` array handling + raw-response capture (openrouter);
+(2) pinned-language live probe; (3) Deepgram (still no key).
+
+### 13.3 Hindi WER drivers — both legs fail the raw bar on artefacts
+
+Raw means (bar <20%): openrouter 0.204, live 0.277 — both FAIL,
+but neither fails on dropped words. The drivers, from the JSON:
+
+**OpenRouter hi (18 scored, sum 3.666):**
+- `stt-hi-09-word` ("हैलो?") → "Hello" in BOTH formats: 2 × 1.000.
+  The model translated the single-word greeting instead of
+  transcribing it — the same behaviour Groq showed in Phase 1.
+- `stt-hi-04-numbers` webm 0.857: "3:15, 15 दिसंबर, ₹5,000" vs
+  Devanagari-word reference "तीन बजे, पंद्रह दिसंबर, पाँच हज़ार
+  रुपये" — digits vs words. The mp4 of the same item scored 0.143
+  ("तीन बजे, 15 दिसंबर, पाँच हज़ार रुपये"), so digit rendering is
+  format-dependent, not systematic.
+- `stt-hi-02-fragment` mp4 0.333: "हां" vs "हाँ" (chandrabindu) —
+  spelling normalisation.
+- `stt-hi-05-codeswitch` 0.111 / 0.222.
+- **Excluding the two 1-word "Hello" rows: mean 0.104 — PASSES.**
+  Excluding the numbers-digit row too: 0.054.
+
+**Live hi (9 scored, sum 2.491):**
+- `stt-hi-09-word` 1.000: "हेलो" vs "हैलो?" — a one-letter
+  spelling variant (ए vs ऐ) on a 1-word item scores as total
+  failure.
+- `stt-hi-04-numbers` 0.571 and `stt-hi-05-codeswitch` 0.444:
+  both digit rendering ("3 बजे", "3:00 बजे" vs "तीन बजे").
+- `stt-hi-02-fragment` 0.333, `stt-hi-07-hesitation` 0.143.
+- **Excluding hi-09-word: mean 0.186 — just under the bar.**
+  Excluding the two digit rows too: 0.079.
+
+**English is clean on both legs** (openrouter 0.075, live 0.063);
+the only >0.2 rows are numbers-as-digits (en-04-numbers 0.625
+both legs) and one codeswitch 0.25 (openrouter). Digits vs words
+is a display difference, not a meaning loss — "3:15" and "तीन बजे"
+mean the same thing and downstream translation handles both. The
+honest statement: **Hindi word accuracy is good on both legs; the
+raw mean WER fails the bar on two artefacts (1-word item +
+digit normalisation), not on lost words.** A production WER should
+normalise digits↔words before scoring; the bar itself is unchanged.
+
+### 13.4 Arms A/B 502s — model retirement, NOT an outage
+
+All 53 failures are HTTP 502 with `upstream 502` and empty output,
+but the error bodies name the cause exactly — and it is not
+downtime. Health watch at 07:45Z, minutes before the run, had all
+legs up (`gemini-transcribe`, `groq-transcribe`, `groq-translate`,
+homepage all `up`), and both arms failed fast (upstream 55–93 ms),
+identically on all 26 turns:
+
+- **Arm A (Gemini 2.5 Flash direct):** Google 404
+  `gemini_unavailable` — *"This model models/gemini-2.5-flash is no
+  longer available to new users. Please update your code to use
+  models/gemini-3.5-flash-lite for the latest features and
+  improvements."* The model was retired/renamed between the
+  research and the trial. The route wraps the 404 as a 502.
+  Consequence: the Arm A RPD question for 2.5 Flash is now moot;
+  the arm must be re-pointed to `gemini-3.5-flash` (or
+  `-flash-lite`) and re-run. **No A-vs-anything verdict exists.**
+- **Arm B (Groq llama-3.3-70b-versatile):** Groq 404
+  `groq_unavailable` — *"The model `llama-3.3-70b-versatile` does
+  not exist or you do not have access to it."* Groq decommissioned
+  the model. Re-point to `openai/gpt-oss-120b` (already proven in
+  the production chain via Groq) and re-run. **No B verdict
+  exists.**
+
+### 13.5 Arm D meaning score — 1.77/2 (hand-scored, same rubric as §4)
+
+The bench did not store meaning scores in the JSON, so all 25
+successful Arm D outputs were hand-scored 0–2 against the manifest
+references (2 = meaning fully preserved, natural; 1 = mostly
+preserved with a shift; 0 = lost/empty).
+
+| Direction | Mean | Notes |
+|---|---|---|
+| hi→en (13) | **1.92** | Twelve 2s. One 1: Q9 "Do you think he will come?" drops the "actually" doubt emphasis. Idiom, sarcasm, codeswitch, numbers, names all 2. |
+| en→hi (13) | **1.62** | Nine 2s, three 1s, one 0. 1s: idiom "raining cats and dogs" → "बहुत तेज़ बारिश" (meaning right, idiom-as-idiom lost — the chain scored 2 here with "मूसलाधार बारिश"); fragment "तुम"→"आप" register shift; interrupt "रुको"→"रुकिए" register shift. 0: codeswitch 502 (§13.6). |
+| **Overall** | **1.77/2** | Bar ≥1.7: **PASS, barely** — exactly the production chain's 1.77 (§4). |
+
+Arm D is ~3.5× slower than the production chain (median 2,177 ms
+vs 620 ms; p95 3,221 ms vs 1,547 ms) but matches it on meaning.
+The hi→en direction is strong (1.92); en→hi is the weaker side
+(1.62), dragged by register shifts and the codeswitch failure.
+
+### 13.6 The Romanized-Hinglish gap persists — in a new form
+
+The §4 gap was: input `"Kal meeting hai, please slides bhej do."`
+(en→hi) → production chain returns **empty, 3/3**. Arm D on the
+identical input now returns **HTTP 502 `openrouter_unavailable`,
+3,040 ms** (upstream status 200, `ms: 2817`) — a different symptom
+for the same input. The reverse direction (Devanagari codeswitch
+hi→en, `tr-hi-en-05`) translated fine through D (score 2). The
+shared `parseContent` gap (§13.2) is the leading explanation for
+both the D failure and the te/gu empties: if the model returns
+non-string `content`, the translate path reports failure and the
+STT path reports empty. Whether the codeswitch 502 is input-
+triggered or transient is unproven from one data point — re-probe
+after the parser fix. **V4 must still not lose Romanized Hinglish.**
+
+### 13.7 Revised pass/fail vs the pass bar (supersedes §3.3)
+
+| Bar | Verdict after full bench |
+|---|---|
+| Hindi WER <20% | **FAIL on raw mean, PASS ex-artefacts** — openrouter 0.204 → 0.104 ex-1-word; live 0.277 → 0.186 ex-1-word, 0.079 ex-digits too. No dropped words. |
+| Telugu/Gujarati WER <35% | **FAIL — no leg passes.** OpenRouter empty/hallucinated; live total silence; Groq 100% (§3). Parser + pinned-language probes owed. |
+| Median final latency <1.5 s | Live TTFT 0.87 s hi / 0.74 s en: PASS. OpenRouter roundtrip 2.1 s hi: FAIL as roundtrip (but it is a file leg, not streaming). Arm D median 2.18 s: slow. |
+| p95 <3 s | Live audioEndToFinal p95 0.41 s hi: PASS. OpenRouter p95 3.9 s hi: FAIL. Arm D p95 3.22 s: marginal fail. |
+| Failover <5 s, <1 utterance lost | **NOT TESTED** (needs Deepgram/live + a live call). |
+| Zero silent stalls | Live: honest silence on pure silence (PASS as a leg property); te/gu silence is a model gap, not a stall. |
+| 30-min call, <5% words lost | **NOT TESTED** (Phase 3). |
+| Meaning ≥1.7/2 | Arm D 1.77: PASS (barely). Chain 1.77: PASS (barely). Arms A/B: no data. |
+| Wait-state correct 100% | **NOT TESTED** (no live call). |
+| No spend beyond $9.80 credit | Tokens in §13.1; dollar cost unverified — balance read still owed. |
+
+### 13.8 What is still owed (updates §8)
+
+1. **`parseContent` fix (one place, `lib/openrouter-client.ts`):
+   join array-form `content` parts instead of returning `null`;
+   log the raw `choices[0].message` on null-content so the next
+   empty is diagnosable.** Then re-probe: one openrouter te clip,
+   one gu clip, and the D codeswitch turn. This single fix may
+   close both the te/gu-empty and the codeswitch-502 questions.
+2. **Pinned-language live probe:** `languageCodes: ["te"]` /
+   `["gu"]` on 2 FLEURS clips per language (bench page or route
+   flag). Distinguishes auto-detect failure from model inability.
+3. **Arms A/B re-point + re-run:** A → `gemini-3.5-flash` (or
+   `-flash-lite`); B → `openai/gpt-oss-120b`. Then the A-vs-B-vs-D
+   verdict exists.
+4. **Deepgram Nova-3:** still the only leg with a plausible te/gu
+   story independent of Google; needs account + key (parent).
+5. **Production WER normalisation:** digits↔words and the
+   chandrabindu/spelling variants should be normalised before
+   scoring, or the bar should be word-weighted; otherwise the
+   1-word items dominate the mean.
+6. Unchanged from §8: te/gu conversational audio; Phase 3 live
+   2-phone calls; Phase 4 chaos; parent Phase-0 reads (AI Studio
+   RPD is now for `gemini-3.5-transcribe-live` + `gemini-3.5-flash`,
+   not 2.5 Flash; Groq Dec-14 limits; OpenRouter balance).
+
+### 13.9 Usage counts (this run)
+
+| Leg / route | Calls | Success | Notes |
+|---|---|---|---|
+| OpenRouter STT (preview) | 66 | 66 × 200 | 58 scored + 8 silence/8k. Tokens: prompt 18,952, completion 10,519. |
+| Gemini Transcribe Live (preview) | 35 | 35 × 200 | 19 hi/en with finals; 10 te/gu empty; 6 silence/8k. |
+| Arm A translate (preview) | 26 | 0 | All 502, model 404 (§13.4). |
+| Arm B translate (preview) | 26 | 0 | All 502, model 404 (§13.4). |
+| Arm D translate (preview) | 26 | 25 × 200 | 1 × 502 codeswitch (§13.6). Tokens: prompt 2,877, completion 7,051. |
+| Deepgram | 0 | — | No key. |
+| **Total** | **179 + 1 config skip = 180** | | **OpenRouter tokens this run: prompt 21,829, completion 17,570.** |
+
+## 14. Dec 8 — pre-build gates 1–3 done (code), browser proof owed
+
+**Branch:** `justalk-v4-trial`. Changes below are committed on the
+branch (commit id in §14.5); the Preview redeploy serves them.
+No live proof was possible from the VM (POST to Preview still
+egress-blocked; no keys on the VM) — the parent's browser bench
+(184 calls) is the proof for all three gates.
+
+### 14.1 Gate 1 — parseContent fix (DONE, unit-proven)
+
+- `lib/openrouter-client.ts` `parseContent` now handles array-form
+  `choices[0].message.content`: parts with a string `text` field
+  are joined (contiguous fragments of one answer); reasoning-only
+  parts are skipped. A null result returns a shape descriptor
+  (`contentShape`: `"string"` | `"array:N:types"` | `"null"` |
+  `"missing"` | `"other:<typeof>"`) plus the truncated raw
+  `choices[0].message` (`rawMessage`, key-free — model output
+  only), logged server-side via `console.warn` as well.
+  `OpenRouterResult` carries both fields on the ok and failure
+  variants. The trial routes pass them through so the bench JSON
+  records them: `stt-openrouter` 200 body, `translate-arm` Arm D
+  failure body.
+- Same array-join hardening applied to `parseChatContent` in
+  `lib/v4-trial.ts` (Arm B path — gpt-oss-120b is a reasoning
+  model, so non-string content is plausible there).
+- Unit proof (stubbed fetch, TS compiled to /tmp, ad hoc — no
+  `openrouter-client` unit test file exists on disk despite the
+  header comment referencing one): **8/8** parseContent cases
+  (string trimmed; array joined incl. Telugu text; reasoning
+  parts skipped; array-with-no-text → failure with shape+raw;
+  null content → failure with shape+raw; transcribe array →
+  real text; transcribe empty-string → empty ok; transcribe
+  null → empty ok WITH diagnostics) and **3/3** Groq parser
+  cases (string; array joined; 404 detail preserved).
+- What the re-run must show: openrouter te/gu rows with non-empty
+  text and `contentShape` starting `"array:"` (proves the empties
+  were parser-dropped), OR `contentShape` `"string"`/`"null"`
+  with `rawMessage` (proves genuinely-empty model output). D
+  codeswitch turn: HTTP 200 with a translation (proves the 502
+  was parser-caused) or a 502 carrying `contentShape`/`rawMessage`
+  naming the cause.
+
+### 14.2 Gate 2 — pinned-language live probe (READY, browser proof owed)
+
+- No route change needed: `stt-gemini-live` already pins
+  `languageCodes: ["te-IN"]` / `["gu-IN"]` when `language` is
+  te/gu — the bench just never sent anything but `"auto"`.
+- Bench page (`public/v4-bench.html`): `postForm`/`callLeg` take
+  a language (default `"auto"`); `buildPlan` adds 4 pinned steps
+  after the STT loop — live + `fleurs-te-01`, `fleurs-te-02`
+  (language `te`) and `fleurs-gu-01`, `fleurs-gu-02` (language
+  `gu`), 16 kHz WAV, leg label `"live-pinned"`; `computeSummary`
+  gains `live-pinned/te` and `live-pinned/gu` entries (same shape
+  as the live leg: WER/CER, audioEndToFinal, TTFT). Bench total:
+  180 → **184 calls**.
+- Discriminator: non-empty finals with WER near the Chariot
+  numbers (te ~28% / gu ~35%) → auto-detect failure, and the
+  live leg becomes a te/gu candidate with pinning; still total
+  silence (zero serverContent) → model inability on these clips.
+
+### 14.3 Gate 3 — Arms A/B re-point + re-run (READY, browser proof owed)
+
+- Arm A: `gemini-2.5-flash` → **`gemini-3.5-flash`**
+  (`lib/v4-trial.ts` `GEMINI_FLASH_MODEL`). Verified Dec 8
+  against Google's docs: Model ID `gemini-3.5-flash`, GA,
+  GenerateContent API supported at
+  `v1beta/models/gemini-3.5-flash:generateContent` — the exact
+  shape the route uses (`GEMINI_API_BASE` + `:generateContent`
+  with `x-goog-api-key`).
+- Arm B: `llama-3.3-70b-versatile` → **`openai/gpt-oss-120b`**
+  (`GROQ_LLAMA_MODEL`). Model id proven by the production chain
+  (`lib/translate-chain.ts` `GROQ_TRANSLATE_MODEL`); budget 512
+  `max_completion_tokens` unchanged — matches the chain's proven
+  Groq leg, and gpt-oss reasoning tokens share that budget
+  there too.
+- Re-run: the full bench re-run covers all 26 turns per arm (and
+  re-proves Gate 1 on the te/gu rows). **No A-vs-B-vs-D verdict
+  exists until it lands.**
+
+### 14.4 Proof status — HONEST
+
+- Bench JS: `node --check` clean (script extracted from the HTML).
+  `npx tsc --noEmit` clean. Existing unit suite 6/6 green
+  (`node --test tests/unit/*.test.mjs`).
+- The fixes follow the evidence exactly (Google's own 404 message
+  named `gemini-3.5-flash-lite`; the re-point uses `gemini-3.5-flash`
+  per the engine decision, verified GA above — if the key's access
+  differs, the bench will surface the provider 404 in the row's
+  `detail`, as it did for 2.5-flash).
+- Gate 4 (Deepgram key) untouched — needs the user's decision.
+
+### 14.5 Commit / deployment
+
+- Commit: `8968431` on `justalk-v4-trial` (pushed, no force-push).
+- Files: `lib/openrouter-client.ts`, `lib/v4-trial.ts`,
+  `app/api/v4-trial/stt-openrouter/route.ts`,
+  `app/api/v4-trial/translate-arm/route.ts`,
+  `public/v4-bench.html`, this report (§14),
+  `V4-ENGINE-DECISION.md` (gates section).
+
 ## 11. Incidents during the trial (for the record)
 
 - **Harness bug, found and fixed:** the first translation run sent

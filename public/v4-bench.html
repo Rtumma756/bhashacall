@@ -24,7 +24,10 @@
 <h1>JusTalk V4 trial bench (in-browser)</h1>
 <p class="muted">Runs the Phase 1 bench from this deployment's own origin: F5 probes first,
 then every STT clip to <code>stt-openrouter</code> (webm + mp4) and <code>stt-gemini-live</code>
-(16 kHz WAV), then every translation turn to arms A, B, D. Deepgram is skipped
+(16 kHz WAV), then a pinned-language live probe (Gate 2, Dec 8: 2 Telugu + 2 Gujarati
+FLEURS clips with the language pinned, since auto-detect returned total silence on
+all 10 te/gu clips), then every translation turn to arms A, B, D (A re-pointed to
+gemini-3.5-flash, B to openai/gpt-oss-120b — both old models retired). Deepgram is skipped
 gracefully while it has no key (see config row). Failures are recorded with
 their error, never silently skipped. Scoring (WER/CER) is computed here
 against the embedded references — same normalisation as <code>v4-trials/score.mjs</code>.</p>
@@ -192,6 +195,31 @@ function computeSummary() {
       };
     }
   }
+  // GATE 2 (Dec 8): pinned-language live probe rows (leg
+  // "live-pinned") get their own summary entries, same shape as
+  // the live leg (audioEndToFinal latency + TTFT).
+  for (const lang of ["te", "gu"]) {
+    const rows = results.stt.filter((r) => r.leg === "live-pinned" && refById[r.item] && refById[r.item].lang === lang);
+    const ok = rows.filter((r) => r.http === 200);
+    const wers = [], cers = [], lat = [], ttft = [];
+    for (const r of ok) {
+      const ref = refById[r.item];
+      wers.push(wer(ref.reference, r.text ?? ""));
+      cers.push(cer(ref.reference, r.text ?? ""));
+      if (typeof r.audioEndToFinalMs === "number") lat.push(r.audioEndToFinalMs);
+      else lat.push(r.ms);
+      if (typeof r.timeToFirstPartialMs === "number") ttft.push(r.timeToFirstPartialMs);
+    }
+    stt["live-pinned/" + lang] = {
+      n: rows.length, ok: ok.length,
+      http: [...new Set(rows.map((r) => r.http))],
+      meanWer: mean(wers) === null ? null : +mean(wers).toFixed(3),
+      meanCer: cers.length ? +mean(cers).toFixed(3) : null,
+      medianMs: median(lat), p95Ms: p95(lat),
+      medianTtftMs: ttft.length ? median(ttft) : null,
+      latencyKind: "audioEndToFinal",
+    };
+  }
   const silence = {};
   for (const r of results.stt.filter((x) => {
     const ref = refById[x.item];
@@ -287,13 +315,13 @@ function variantsFor(item) {
   }
   return out;
 }
-async function postForm(path, buf, filename, mime) {
+async function postForm(path, buf, filename, mime, language) {
   const form = new FormData();
   form.append("file", new Blob([buf], { type: mime }), filename);
-  form.append("language", "auto");
+  form.append("language", language || "auto");
   return fetch(path, { method: "POST", body: form, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
 }
-async function callLeg(leg, item, variant) {
+async function callLeg(leg, item, variant, language) {
   const t0 = performance.now();
   let buf;
   try {
@@ -305,12 +333,14 @@ async function callLeg(leg, item, variant) {
   }
   try {
     let res;
-    if (leg === "openrouter") res = await postForm("/api/v4-trial/stt-openrouter", buf, "turn", variant.mime);
-    else if (leg === "live") res = await postForm("/api/v4-trial/stt-gemini-live", buf, "turn.wav", variant.mime);
-    else if (leg === "deepgram") res = await postForm("/api/v4-trial/stt-deepgram", buf, "turn.wav", variant.mime);
+    // "live-pinned" is the same route as "live" — only the
+    // language form field differs (pinned te/gu, Gate 2).
+    if (leg === "openrouter") res = await postForm("/api/v4-trial/stt-openrouter", buf, "turn", variant.mime, language);
+    else if (leg === "live" || leg === "live-pinned") res = await postForm("/api/v4-trial/stt-gemini-live", buf, "turn.wav", variant.mime, language);
+    else if (leg === "deepgram") res = await postForm("/api/v4-trial/stt-deepgram", buf, "turn.wav", variant.mime, language);
     const ms = Math.round(performance.now() - t0);
     const body = await res.json().catch(() => null);
-    const text = leg === "live" ? (body?.finalText ?? "") : (body?.text ?? "");
+    const text = (leg === "live" || leg === "live-pinned") ? (body?.finalText ?? "") : (body?.text ?? "");
     const row = { kind: "stt", leg, item: item.id, lang: item.lang, variant: variant.note, file: variant.file, http: res.status, ms, text, body, usage: body?.usage ?? null, timeToFirstPartialMs: body?.timeToFirstPartialMs ?? null, audioEndToFinalMs: body?.audioEndToFinalMs ?? null };
     if (res.status === 200) {
       if (item.id.includes("silence") || item.id.includes("-sil")) {
@@ -387,6 +417,18 @@ function buildPlan() {
     }
     if (wav16) steps.push({ leg: "live", item, variant: wav16 });
   }
+  // GATE 2 (Dec 8): pinned-language live probe — auto-detect
+  // returned total silence on all 10 te/gu clips. 2 clips per
+  // language with the language pinned (route pins languageCodes
+  // ["te-IN"] / ["gu-IN"]) distinguishes an auto-detect failure
+  // from a model inability.
+  for (const [lang, ids] of [["te", ["fleurs-te-01", "fleurs-te-02"]], ["gu", ["fleurs-gu-01", "fleurs-gu-02"]]]) {
+    for (const id of ids) {
+      const item = sttItems.find((i) => i.id === id);
+      const wav16 = item && variantsFor(item).find((v) => v.key === "wav16");
+      if (wav16) steps.push({ leg: "live-pinned", item, variant: wav16, language: lang });
+    }
+  }
   for (const item of manifest.translation) {
     for (const arm of ["A", "B", "D"]) steps.push({ arm, item });
   }
@@ -429,7 +471,7 @@ async function runBench() {
         record(row);
         await sleep(1200);
       } else {
-        row = await callLeg(s.leg, s.item, s.variant);
+        row = await callLeg(s.leg, s.item, s.variant, s.language);
         record(row);
         if (s.leg === "openrouter") await sleep(1000);
       }

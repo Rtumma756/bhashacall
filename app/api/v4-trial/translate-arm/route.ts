@@ -11,8 +11,10 @@ import {
  * POST /api/v4-trial/translate-arm — V4 trial, translation arms
  * (Dec 8, 2026). One route, three arms, same prompt contract so
  * the arms are comparable:
- *   A = Gemini 2.5 Flash direct (Google AI Studio free tier)
- *   B = Groq llama-3.3-70b-versatile (Groq free tier)
+ *   A = Gemini 3.5 Flash direct (Google AI Studio free tier;
+ *       re-pointed Dec 8 — gemini-2.5-flash retired by Google)
+ *   B = Groq openai/gpt-oss-120b (Groq free tier; re-pointed
+ *       Dec 8 — llama-3.3-70b-versatile decommissioned by Groq)
  *   D = OpenRouter google/gemini-3.5-flash (existing credit only;
  *       runs ONLY when the caller asks for arm D — never the
  *       default, so the credit is not burned as the default)
@@ -170,6 +172,11 @@ export async function POST(req: Request): Promise<NextResponse> {
         ms: Date.now() - started,
         ...(r.status ? { status: r.status } : {}),
         ...(r.errorDetail ? { detail: r.errorDetail } : {}),
+        // Gate 1 (Dec 8): a null-content failure carries the
+        // shape + raw message so the codeswitch question is
+        // diagnosable from the bench JSON.
+        ...(r.contentShape ? { contentShape: r.contentShape } : {}),
+        ...(r.rawMessage ? { rawMessage: r.rawMessage } : {}),
       },
       { status: r.rateLimited ? 429 : 502 },
     );
