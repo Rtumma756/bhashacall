@@ -93,9 +93,16 @@ remote audio ──► streaming STT (primary) ──► whole-turn translate (L
   where they disagree on te, OpenRouter wins. Do not make Live the
   sole te leg.**
 - Free of charge on the Gemini free tier (Google pricing page, read
-  Dec 8). Numeric caps (RPM/TPM/RPD) NOT verified — must be read from
-  AI Studio before building (a third-party reading lists 20K TPM,
-  unverified). Same key as the existing GEMINI_API_KEY.
+  Dec 8). **VERIFIED Dec 8, 2026, ~04:57 EST (AI Studio, signed in as
+  tumma.rakesh@gmail.com, project gen-lang-client-0091142341, Free tier):
+  gemini-3.5-transcribe-live — RPM UNLIMITED, RPD UNLIMITED; input-token
+  limit 20,000 TPM (the third-party 20K TPM reading was right); current
+  usage 132/day. Limits are per-project, RPD resets midnight Pacific.
+  This settles the RPD question: Live can carry call load as primary.**
+  Same key as the existing GEMINI_API_KEY. Context: AI Studio shows a
+  "You have reached a rate limit" banner; peak 28-day usage was near the
+  limit on Flash Lite (14/15 RPM, 91/500 RPD) — likely from bench
+  traffic. No keys created, no settings changed.
 - Same Live API/WebSocket shape the app already speaks — integration
   reuses existing session/reconnect machinery, with one crucial
   difference: it is a transcriber, not a dialogue model, so a drop is
@@ -210,13 +217,18 @@ remote audio ──► streaming STT (primary) ──► whole-turn translate (L
 - Whole-turn, LLM with the explicit meaning prompt ("translate meaning,
   never word-for-word"), same prompt discipline as the proven chain.
   Best meaning per free dollar; handles idiom/intent/tone/code-switch.
-- Free tier numbers CONFLICT across sources (Flash 10 RPM / 250K TPM /
-  250 RPD older docs vs 20–50 RPD post-cut reports vs 1,500 RPD pre-cut;
-  Flash-Lite consistently higher: 15 RPM / 250K TPM / 1,000 RPD).
-  Google no longer publishes fixed numbers — MUST be read from the
-  project's AI Studio quota page before building. Gate: if Flash RPD
-  is 20/day, the primary becomes the OpenRouter-credit route until
-  Flash-Lite's 1,000 RPD is confirmed.
+- **VERIFIED Dec 8, 2026, ~04:57 EST (AI Studio / Cloud console,
+  project gen-lang-client-0091142341, Free tier): gemini-3.5-flash —
+  5 RPM / 20 RPD. This is the direct-API quota and it confirms Arm A
+  was rightly disqualified — 20 calls/day cannot carry translation
+  load, and it explains the bench 429s. Do NOT use gemini-3.5-flash
+  via the DIRECT Gemini API anywhere in V4.** (Note: Arm D routes the
+  same model name through OpenRouter under the OpenRouter key — a
+  different quota path, unaffected by this direct-API limit; it stays
+  as the translation fallback. If the parent meant Arm D too, that is
+  a separate decision.) gemini-3.5-flash-lite is a DIFFERENT model:
+  **15 RPM / 500 RPD verified** (not 1,000 RPD as older docs claimed).
+  Do not confuse the two.
 - Whole-turn delivery makes the "please wait" state trivial: clean
   state machine per turn (listening → transcribing → translating →
   speaking → done), driven by explicit events, with an 8 s timeout →
@@ -308,8 +320,9 @@ pre-release); OpenRouter balance read (parent/browser — 121,314
 tokens spent across the three bench runs, dollar cost
 unverified; pre-build); WER normalisation + fleurs script fix
 (trial branch, pre-build); AI Studio RPD for
-`gemini-3.5-transcribe-live` (parent — direct-Flash RPD is now
-moot, A is dead); Groq Dec-14 limits — **VERIFIED Dec 8, ~04:56 EST,
+`gemini-3.5-transcribe-live` — **VERIFIED Dec 8, ~04:57 EST (RPM/RPD
+UNLIMITED, 20K TPM — see the Live section above; direct-Flash RPD is now
+moot, A is dead)**; Groq Dec-14 limits — **VERIFIED Dec 8, ~04:56 EST,
 see the Whisper + Arm B sections above (gpt-oss-120b 30 RPM / 1,000 RPD /
 8K TPM / 200K TPD; Whisper 20 RPM / 2,000 RPD / 7,200 audio-sec/hr;
 Dec 14 drop to 100/day UNCONFIRMED)**; transport
@@ -430,9 +443,11 @@ failure, TURN bytes.
    bench runs: 121,314 tokens (prompt 60,924 + completion
    60,390); the dollar cost is unverified until the balance is
    read.**
-2. Read Gemini free-tier RPD for `gemini-3.5-transcribe-live` in AI
-   Studio (quota page). (Direct-Flash RPD is now moot for
-   translation — Arm A is dead and removed from the chain.)
+2. ~~Read Gemini free-tier RPD for `gemini-3.5-transcribe-live` in AI
+   Studio (quota page).~~ DONE Dec 8, ~04:57 EST — Live RPM/RPD
+   UNLIMITED, 20K TPM; direct gemini-3.5-flash 5 RPM / 20 RPD;
+   flash-lite 15 RPM / 500 RPD. Numbers recorded in the Live +
+   Translation sections above.
 3. Create a Deepgram account (free, no card, $200 credit) and put its
    API key in the Vercel project env (Preview + Production) — never in
    chat or files.
