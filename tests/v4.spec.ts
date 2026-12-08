@@ -37,7 +37,12 @@ import { createRoom, dismissEarphone, hook, joinRoom, waitForHook } from "./help
  * the pill names the live STT leg, te disagreements resolve to
  * OpenRouter, the silence gate never sends silent turns to
  * OpenRouter, and the chunked fallback posts a valid 16 kHz
- * mono WAV.
+ * mono WAV. V4-5 proves the 6 s lag watchdog itself rescues a
+ * stalled V4 turn in-call (no manual rescueTurns call — Dec 8
+ * QA BUG-1 fix); V4-6 proves the 10 s dedup drops digit/
+ * spelling variants of the same turn (Dec 8 QA BUG-2 fix);
+ * V4-7 proves the watchdog rescues a stalled V4 turn in
+ * Text-only mode too (Dec 8 QA BUG-1 mode-gate fix).
  *
  * What this does NOT prove: any upstream leg (real Transcribe
  * Live, real Groq, real OpenRouter) — those are proven by the
@@ -399,4 +404,281 @@ test("V4-4. chunked fallback: no Live final → /api/v4/stt-live serves a valid 
   expect(state.transcriptTurns.find((t) => t.heard === "Good morning, how are you?")?.final).toBe(
     true,
   );
+});
+
+/** Switch the host to Translated mode and wait for the V4 engine
+ * to be the first attempt and its Live leg to be up. */
+async function startV4TranslatedMode(host: Page): Promise<void> {
+  await host.getByTestId("voice-mode-translated").click();
+  await dismissEarphone(host);
+  await waitForHook(host, (h) => h.engineAttempts[0] === "v4", 15_000);
+  await waitForHook(host, (h) => h.peers[0]?.v4SttLeg === "live", 15_000);
+}
+
+test("V4-5. lag watchdog rescues a stalled V4 turn in-call — driven by the watchdog itself, no rescueTurns call (Dec 8, QA BUG-1)", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  await installV4(host);
+  await installV4(joiner);
+  // The joiner never stalls: plain stubbed legs.
+  await stubTokenAndTranslate(joiner, "Rescued translation");
+  // The host's token route is stubbed; its translate route hangs
+  // the FIRST POST forever (the V4 engine's translate call
+  // stalls) and answers every later POST at once (the rescue).
+  // GETs are the startup configured-check, not translations.
+  await host.route("**/api/v4-live-token", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ token: "stub-token" }),
+    });
+  });
+  let translatePosts = 0;
+  await host.route("**/api/v4/translate", async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true }),
+      });
+      return;
+    }
+    translatePosts += 1;
+    if (translatePosts === 1) {
+      // Hang: never fulfill. The engine's fetch sits until its
+      // own 10 s translate timeout; the request is abandoned
+      // client-side then. (A route handler that never returns is
+      // how Playwright simulates a hung upstream.)
+      await new Promise(() => {});
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ translated: "Rescued translation", via: "groq-b" }),
+    });
+  });
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+  await waitForHook(joiner, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+  // The watchdog only runs in translated/moderated modes — and
+  // only for peers with a live session (rec.live) or a V4
+  // session (rec.v4, the BUG-1 fix). Translated mode gives the
+  // host a V4 session for the joiner.
+  await startV4TranslatedMode(host);
+
+  // One heard-final turn whose translation never comes back —
+  // the Dec 4 stall shape, on a V4 peer.
+  await injectV4Turn(host, { speech: true, liveFinal: "Stalled sentence in English" });
+  await waitForHook(
+    host,
+    (h) =>
+      h.transcriptTurns.some(
+        (t) => t.heard === "Stalled sentence in English" && t.heardFinal === true && !t.translated,
+      ),
+    30_000,
+  );
+  const heardObservedAt = Date.now();
+
+  // NOBODY calls __BHASHACALL__.rescueTurns in this test — the
+  // 1 s lag watchdog must fire the rescue itself, at 6 s stale.
+  // The bound is 20 s, not 6 s: the watchdog fires on the first
+  // 1 s call-timer tick past 6 s stale, and that interval drifts
+  // badly under VM CPU pressure (two Chromium instances + the dev
+  // server on 1.5 CPUs, load average 17–26 from unrelated renders
+  // during the fix round — measured rescues at 9.5 s and 12.7 s),
+  // plus up to ~0.5 s of hook-poll slop on each side. The bound's
+  // job is promptness relative to the session-failure horizon
+  // (3 consecutive 10 s turn failures), not the tick: a rescue
+  // here can only come from the watchdog (the engine's hung fetch
+  // can never produce a translation), it lands while the session
+  // is still up, and exactly one rescue fetch fires (one hung
+  // engine call + one rescue call, no more). If the watchdog were
+  // broken, the turn would never be translated at all and the
+  // wait below would time out.
+  const rescued = await waitForHook(
+    host,
+    (h) =>
+      h.transcriptTurns.some(
+        (t) =>
+          t.heard === "Stalled sentence in English" &&
+          t.translated === "Rescued translation" &&
+          t.final === true,
+      ),
+    30_000,
+  );
+  const rescuedMs = Date.now() - heardObservedAt;
+  expect(rescuedMs).toBeLessThan(20000);
+  expect(translatePosts).toBe(2);
+  expect(rescued.transcriptTurns).toHaveLength(1);
+  expect(
+    rescued.transcriptTurns.find((t) => t.heard === "Stalled sentence in English")?.translated,
+  ).toBe("Rescued translation");
+});
+
+test("V4-6. 10 s dedup drops digit/spelling variants of the same turn (Dec 8, QA BUG-2)", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  await installV4(host);
+  await installV4(joiner);
+  await stubTokenAndTranslate(joiner, "విన్నాను");
+  await host.route("**/api/v4-live-token", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ token: "stub-token" }),
+    });
+  });
+  // Count translate POSTs (GETs are the startup check, not
+  // translations) — the variant repeat must never reach here.
+  let translatePosts = 0;
+  await host.route("**/api/v4/translate", async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true }),
+      });
+      return;
+    }
+    translatePosts += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ translated: "విన్నాను", via: "groq-b" }),
+    });
+  });
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "hi");
+  await waitForHook(host, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+  await waitForHook(joiner, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+  await startV4TextMode(host);
+
+  // First delivery, digits as digits. The display normalises
+  // digits to words, so the feed shows "तीन बजे मिलते हैं".
+  // The variant repeat is injected BACK-TO-BACK, without waiting
+  // for the first turn to finish: the engine serialises turns
+  // (processChain), so the repeat's dedup check runs milliseconds
+  // after the first turn's delivery — inside the 10 s window by
+  // construction. Waiting for the first turn to complete first
+  // lets VM slowness push the gap past the window: the first run
+  // of this test measured 14.3 s between the two turn creations
+  // and the repeat legitimately passed (correct behaviour, wrong
+  // test). The dedup itself is what is under test, not the clock.
+  await injectV4Turn(host, { speech: true, liveFinal: "3 बजे मिलते हैं" });
+  await injectV4Turn(host, { speech: true, liveFinal: "तीन बजे मिलते हैं" });
+  await waitForHook(
+    host,
+    (h) =>
+      h.transcriptTurns.some(
+        (t) =>
+          t.heard === "तीन बजे मिलते हैं" && t.translated === "విన్నాను" && t.final === true,
+      ),
+    30_000,
+  );
+
+  // The same sentence, digits as words — the QA repro. Raw-text
+  // dedup delivered it twice; sameTurnText() (spelling + digit
+  // normalisation) must drop it: no second turn, no second
+  // translate call.
+  await host.waitForTimeout(3000);
+  const state = await hook(host);
+  expect(state.transcriptTurns).toHaveLength(1);
+  expect(translatePosts).toBe(1);
+});
+
+test("V4-7. lag watchdog rescues a stalled V4 turn in Text-only mode too (Dec 8, QA BUG-1 mode gate)", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const host = await ctxA.newPage();
+  const joiner = await ctxB.newPage();
+  await installV4(host);
+  await installV4(joiner);
+  await stubTokenAndTranslate(joiner, "Rescued translation");
+  await host.route("**/api/v4-live-token", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ token: "stub-token" }),
+    });
+  });
+  // Same hang-first stub as V4-5: the engine's first translate
+  // POST hangs forever; every later POST is the rescue.
+  let translatePosts = 0;
+  await host.route("**/api/v4/translate", async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true }),
+      });
+      return;
+    }
+    translatePosts += 1;
+    if (translatePosts === 1) {
+      await new Promise(() => {});
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ translated: "Rescued translation", via: "groq-b" }),
+    });
+  });
+  const code = await createRoom(host);
+  await joinRoom(joiner, code, "en");
+  await waitForHook(host, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+  await waitForHook(joiner, (h) => h.peerCount >= 2 && h.callState === "connected", 30_000);
+  // Text-only runs a real V4 session under V4 (translation on,
+  // voice-over off) — the old translated/moderated-only gate left
+  // its stalled turns with no rescue at all. The watchdog must
+  // fire here too.
+  await startV4TextMode(host);
+
+  await injectV4Turn(host, { speech: true, liveFinal: "Stalled sentence in English" });
+  await waitForHook(
+    host,
+    (h) =>
+      h.transcriptTurns.some(
+        (t) => t.heard === "Stalled sentence in English" && t.heardFinal === true && !t.translated,
+      ),
+    30_000,
+  );
+  const heardObservedAt = Date.now();
+
+  // Again, nobody calls __BHASHACALL__.rescueTurns — the
+  // watchdog itself must rescue the turn, promptly (see V4-5
+  // for why the bound is loose, not 6 s).
+  const rescued = await waitForHook(
+    host,
+    (h) =>
+      h.transcriptTurns.some(
+        (t) =>
+          t.heard === "Stalled sentence in English" &&
+          t.translated === "Rescued translation" &&
+          t.final === true,
+      ),
+    30_000,
+  );
+  const rescuedMs = Date.now() - heardObservedAt;
+  expect(rescuedMs).toBeLessThan(20000);
+  expect(translatePosts).toBe(2);
+  expect(rescued.transcriptTurns).toHaveLength(1);
+  expect(
+    rescued.transcriptTurns.find((t) => t.heard === "Stalled sentence in English")?.translated,
+  ).toBe("Rescued translation");
 });

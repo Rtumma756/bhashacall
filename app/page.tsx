@@ -4015,13 +4015,27 @@ export default function Home() {
   // heard-final turns are rescued through Groq while Live keeps
   // running. Only peers whose Live session is up are rescued
   // (Groq-active peers translate their own turns in ~1–2 s and
-  // fail fast on their own budget; Text only and Call only have
-  // no Live session to stall).
+  // fail fast on their own budget; Call only has no session to
+  // stall — Text only does, under V4; see below).
+  // V4 (Dec 8, QA BUG-1): V4 peers carry rec.v4, never rec.live
+  // (only the undispatched startLiveFor sets it), so the loop
+  // above skipped every V4 peer and a stalled V4 translation was
+  // never rescued in-call. A V4 session is a live session for
+  // this purpose — include it, with the same 6 s rescue.
+  // V4 (Dec 8, QA BUG-1, mode gate): the old gate also excluded
+  // Text-only because it had no Live session to stall. Under V4
+  // it does — maybeStartTranslatorFor starts a V4 session in
+  // Text-only too (translation on, speakTranslation off), and a
+  // stalled text-mode turn is the same dropped turn as in
+  // Translated mode, so the watchdog now runs there as well.
+  // Call-only stays excluded: it starts no translator session
+  // at all (maybeStartTranslatorFor / startV4For both return
+  // early in "call"), so there is nothing to rescue there.
   useEffect(() => {
     if (screen !== "calling" || callState !== "connected") return;
-    if (voiceModeRef.current !== "translated" && voiceModeRef.current !== "moderated") return;
+    if (voiceModeRef.current !== "translated" && voiceModeRef.current !== "moderated" && voiceModeRef.current !== "text") return;
     for (const rec of peersRef.current.values()) {
-      if (!rec.live) continue;
+      if (!rec.live && !rec.v4) continue;
       void rescuePendingTurns(rec.id, { onlyStaleMs: LAG_RESCUE_MS, reason: "lag-rescue" });
     }
     // Runs once a second on the call timer; rescuePendingTurns

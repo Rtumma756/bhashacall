@@ -474,10 +474,12 @@ export class CallV4Session {
   private lastTranscribeLeg: V4SttLeg | null = null;
   private lastTranslateLeg: string | null = null;
   private recentContext: string[] = [];
-  /** Last delivered heard text (normalised) + when — the 10 s
-   * dedup (Dec 6): the same sentence from the same speaker within
-   * 10 s is a repeat delivery, dropped line + voice. */
-  private lastDeliveredHeard: { norm: string; at: number } | null = null;
+  /** Last delivered heard text (raw — compared with
+   * sameTurnText(), spelling + digit normalisation) + when —
+   * the 10 s dedup (Dec 6): the same sentence from the same
+   * speaker within 10 s is a repeat delivery, dropped line +
+   * voice. */
+  private lastDeliveredHeard: { raw: string; at: number } | null = null;
   private lastConfirmAt = 0;
   private confirmTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1152,10 +1154,14 @@ export class CallV4Session {
     // 10 s dedup (Dec 6): the same sentence from the same speaker
     // within 10 s is a repeat delivery — dropped, line + voice.
     // A genuine repeat after the window still comes through.
-    const norm = heard.text.trim().toLowerCase().replace(/\s+/g, " ");
+    // Dec 8 (QA BUG-2): compare with sameTurnText() — spelling +
+    // digit normalisation — not raw text, so a repeat rendered
+    // once as digits and once as words ("3 बजे" / "तीन बजे")
+    // is still one turn. The raw text is stored so the next
+    // comparison normalises both sides the same way.
     if (
       this.lastDeliveredHeard &&
-      this.lastDeliveredHeard.norm === norm &&
+      sameTurnText(heard.text, this.lastDeliveredHeard.raw, this.sourceLang) &&
       Date.now() - this.lastDeliveredHeard.at < V4_DEDUP_MS
     ) {
       this.callbacks.onDiagEvent?.("quiet-note", `v4 dedup: repeat within 10 s — "${heard.text.slice(0, 60)}"`);
@@ -1174,7 +1180,7 @@ export class CallV4Session {
     if (!translated.trim()) return;
     if (this.ended || this.failed) return;
     this.processedTurns++;
-    this.lastDeliveredHeard = { norm, at: Date.now() };
+    this.lastDeliveredHeard = { raw: heard.text, at: Date.now() };
     this.callbacks.onTranslatedText(translated, true);
     this.callbacks.onTurnState?.(turnId, "speaking");
     this.recentContext.push(`${heard.text.trim().slice(0, 120)} => ${translated.trim().slice(0, 120)}`);
