@@ -125,6 +125,18 @@ function render() {
   $("results-json").textContent = JSON.stringify(results, null, 2);
   renderSummary();
 }
+/* A render failure must never abort the bench (Dec 8: a TypeError in
+ * renderSummary halted the run mid-bench). safeRender swallows render
+ * errors into the status line and lets the run continue. */
+function safeRender() {
+  try {
+    render();
+  } catch (e) {
+    console.error("bench render failed (run continues):", e);
+    try { $("results-json").textContent = JSON.stringify(results, null, 2); } catch (e2) { /* give up on the dump, keep the rows */ }
+    setStatus("RUNNING — render error (run continues): " + String(e).slice(0, 120), false);
+  }
+}
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -186,7 +198,7 @@ function computeSummary() {
     return ref && (x.item.includes("silence") || x.item.includes("-sil"));
   })) {
     silence[r.leg + "/" + r.item] = {
-      http: r.http, text: (r.text ?? "").slice(0, 120),
+      http: [r.http], text: (r.text ?? "").slice(0, 120),
       hallucinated: r.http === 200 && norm(r.text ?? "").length > 0,
     };
   }
@@ -195,7 +207,10 @@ function computeSummary() {
       const rows = results.stt.filter((r) => r.leg === leg && r.item.includes("-8k") && refById[r.item] && refById[r.item].lang === lang);
       for (const r of rows) {
         const ref = refById[r.item];
-        stt[leg + "/" + lang + "-8k"] = { n: rows.length, http: r.http, wer: +wer(ref.reference, r.text ?? "").toFixed(3) };
+        // FIX (Dec 8): http is an ARRAY here, like every other summary
+        // entry. A scalar broke renderSummary's .join() and halted the
+        // bench after the 59th STT entry (openrouter/hi-8k).
+        stt[leg + "/" + lang + "-8k"] = { n: rows.length, http: [...new Set(rows.map((x) => x.http))], wer: +wer(ref.reference, r.text ?? "").toFixed(3) };
       }
     }
   }
@@ -230,10 +245,12 @@ function computeSummary() {
 }
 function renderSummary() {
   if (!results.summary) return;
+  // Defensive (Dec 8): a scalar http must never throw here again.
+  const httpCell = (v) => Array.isArray(v.http) ? v.http.join(",") : (v.http ?? "—");
   const s = results.summary;
   let h = "<table><thead><tr><th>leg/lang</th><th>n</th><th>ok</th><th>http</th><th>mean WER</th><th>mean CER</th><th>median ms</th><th>p95 ms</th><th>median TTFT ms</th><th>latency</th></tr></thead><tbody>";
   for (const [k, v] of Object.entries(s.stt)) {
-    h += "<tr><td>" + esc(k) + "</td><td class='num'>" + v.n + "</td><td class='num'>" + (v.ok ?? "—") + "</td><td>" + esc((v.http || []).join(",")) + "</td><td class='num'>" + fmt(v.meanWer ?? v.wer) + "</td><td class='num'>" + fmt(v.meanCer) + "</td><td class='num'>" + (v.medianMs ?? "—") + "</td><td class='num'>" + (v.p95Ms ?? "—") + "</td><td class='num'>" + (v.medianTtftMs ?? "—") + "</td><td>" + esc(v.latencyKind || "") + "</td></tr>";
+    h += "<tr><td>" + esc(k) + "</td><td class='num'>" + v.n + "</td><td class='num'>" + (v.ok ?? "—") + "</td><td>" + esc(httpCell(v)) + "</td><td class='num'>" + fmt(v.meanWer ?? v.wer) + "</td><td class='num'>" + fmt(v.meanCer) + "</td><td class='num'>" + (v.medianMs ?? "—") + "</td><td class='num'>" + (v.p95Ms ?? "—") + "</td><td class='num'>" + (v.medianTtftMs ?? "—") + "</td><td>" + esc(v.latencyKind || "") + "</td></tr>";
   }
   h += "</tbody></table>";
   h += "<table><thead><tr><th>arm</th><th>n</th><th>median ms</th><th>p95 ms</th><th>errors</th></tr></thead><tbody>";
@@ -340,8 +357,13 @@ function record(row) {
   else results.translate.push(row);
   doneCalls++;
   addRow(row);
-  results.summary = computeSummary();
-  render();
+  try {
+    results.summary = computeSummary();
+  } catch (e) {
+    console.error("bench summary failed (run continues):", e);
+    results.summary = null;
+  }
+  safeRender();
   setStatus("RUNNING — " + doneCalls + "/" + totalCalls + " calls · last: " + (row.leg || row.arm) + " " + row.item + " → http " + row.http + " " + row.ms + "ms", false);
 }
 
@@ -399,7 +421,7 @@ async function runBench() {
     }
     const steps = buildPlan();
     totalCalls += steps.length;
-    render();
+    safeRender();
     for (const s of steps) {
       let row;
       if (s.arm) {
@@ -414,15 +436,20 @@ async function runBench() {
     }
     results.finished = new Date().toISOString();
     results.status = "done";
-    results.summary = computeSummary();
-    render();
+    try {
+      results.summary = computeSummary();
+    } catch (e) {
+      console.error("bench summary failed at finish:", e);
+      results.summary = null;
+    }
+    safeRender();
     const secs = Math.round((new Date(results.finished) - new Date(results.started)) / 1000);
     setStatus("DONE — " + doneCalls + "/" + totalCalls + " calls in " + secs + "s · stt rows: " + results.stt.length + " · translate rows: " + results.translate.length, true);
   } catch (e) {
     results.finished = new Date().toISOString();
     results.status = "error";
     results.error = String(e).slice(0, 500);
-    render();
+    safeRender();
     setStatus("ERROR — " + String(e).slice(0, 200), false);
   }
   running = false;

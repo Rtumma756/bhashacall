@@ -33,6 +33,27 @@ import { parseWavPcm16 } from "@/lib/v4-trial";
  * failure -> 502 { error, detail } with the SDK's message
  * (truncated, never a key). Clips are short (bench audio is
  * 2–6 s) so the session fits a serverless invocation.
+ *
+ * FIX (Dec 8, 2026) — the first 19 bench calls all returned HTTP 200
+ * with EMPTY transcripts (only "open" + "setupComplete" events). Root
+ * cause, three compounding defects vs the official Live Transcribe
+ * quickstart (aistudio.google.com/docs/live-api/live-transcribe):
+ *  (1) `inputAudioTranscription` was OMITTED for language=auto — the
+ *      quickstart always sets it (languageCodes: [] for auto-detect);
+ *      without it the session never enables input transcription.
+ *  (2) `audioStreamEnd` was never sent after the frames — the
+ *      quickstart sends it to close the stream; without it, and with
+ *      bench clips ending abruptly (no trailing silence for VAD
+ *      endpointing), the turn never finalised, so no finalized
+ *      `inputTranscription` ever arrived.
+ *  (3) `interimInputTranscription` (the partials) was never read —
+ *      the handler only read `inputTranscription`, so any partials
+ *      the server DID send were silently dropped; and a serverContent
+ *      message with no recognised text left no trace at all.
+ *      The handler now reads interim (partial) + input (final — a
+ *      final is a final whether or not `turnComplete` is set), sends
+ *      audioStreamEnd, always sets inputAudioTranscription, and logs
+ *      every serverContent message's sub-keys so nothing is silent.
  */
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -137,9 +158,12 @@ export async function POST(req: Request): Promise<NextResponse> {
         },
       },
     };
-    if (language !== "auto") {
-      config.inputAudioTranscription = { languageCodes: [LANG_CODE[language]] };
-    }
+    // FIX (Dec 8): inputAudioTranscription is ALWAYS set — the official
+    // quickstart sets it even for auto-detect (languageCodes: []).
+    // Omitting the whole object for "auto" left transcription disabled.
+    config.inputAudioTranscription = {
+      languageCodes: language === "auto" ? [] : [LANG_CODE[language]],
+    };
     const connected = await ai.live.connect({
       model: TRANSCRIBE_MODEL,
       config: config as never,
@@ -152,6 +176,7 @@ export async function POST(req: Request): Promise<NextResponse> {
           const m = msg as {
             setupComplete?: unknown;
             serverContent?: {
+              interimInputTranscription?: { text?: unknown };
               inputTranscription?: { text?: unknown };
               outputTranscription?: { text?: unknown };
               modelTurn?: { parts?: Array<{ text?: unknown }> };
@@ -170,11 +195,18 @@ export async function POST(req: Request): Promise<NextResponse> {
             events.push({ tMs: elapsed(), kind: `unknown:${keys}` });
             return;
           }
-          // The transcribe model's transcription arrives as
-          // inputTranscription (per Google's Transcribe docs);
-          // outputTranscription / modelTurn text are captured
-          // too, so the bench sees whichever field actually
-          // carried it — the shape is verified here, not assumed.
+          // FIX (Dec 8): the transcribe model emits partials as
+          // interimInputTranscription and finals as inputTranscription
+          // (per the official docs). The old handler read neither the
+          // interim field nor treated inputTranscription as a final on
+          // its own — an inputTranscription arriving without
+          // turnComplete was recorded as a "partial" and never reached
+          // finalText. outputTranscription / modelTurn text stay as
+          // fallbacks so the bench sees whichever field carried it.
+          const interimText =
+            sc.interimInputTranscription && typeof sc.interimInputTranscription.text === "string"
+              ? sc.interimInputTranscription.text
+              : "";
           const inText =
             sc.inputTranscription && typeof sc.inputTranscription.text === "string"
               ? sc.inputTranscription.text
@@ -189,10 +221,21 @@ export async function POST(req: Request): Promise<NextResponse> {
                 .join("")
                 .trim()
             : "";
-          const text = inText || outText || turnText;
-          if (text) {
-            const isFinal = sc.turnComplete === true;
-            pushText(isFinal ? "final" : "partial", text);
+          if (interimText) pushText("partial", interimText);
+          if (inText) pushText("final", inText);
+          if (!interimText && !inText) {
+            const fallback = outText || turnText;
+            if (fallback) {
+              pushText(sc.turnComplete === true ? "final" : "partial", fallback);
+            } else {
+              // FIX (Dec 8): never silently drop a serverContent
+              // message — record its sub-keys so the bench can see
+              // exactly what the server sent.
+              events.push({
+                tMs: elapsed(),
+                kind: `content:${Object.keys(sc).join(",") || "(empty)"}`,
+              });
+            }
           }
           if (sc.turnComplete === true) {
             turnComplete = true;
@@ -239,6 +282,10 @@ export async function POST(req: Request): Promise<NextResponse> {
       });
       await sleep(100);
     }
+    // FIX (Dec 8): signal end of stream, exactly as the official
+    // quickstart does. Without it the turn never finalised for
+    // clips ending abruptly (no trailing silence for VAD).
+    session.sendRealtimeInput({ audioStreamEnd: true });
   } catch (e) {
     events.push({
       tMs: elapsed(),

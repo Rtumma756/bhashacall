@@ -339,6 +339,97 @@ for webm + mp4 from any POST-capable path (commands in §8).
 - Untracked in the repo (left as workspace files, not committed):
   the audio binaries under `v4-trials/audio/`.
 
+## 12. Dec 8 — browser bench partial results + FIXES (bench crash + live leg)
+
+**Bench run:** in-browser bench page `public/v4-bench.html` on Preview
+deployment `dpl_497BFqoDVb2GdFywAakvkiSWaA4d` (branch `justalk-v4-trial`,
+commit `942f876`). Ran **58/180 calls, then crashed and hung**.
+
+### 12.1 Partial results (recorded, not re-run)
+
+- **F5 VERDICT: OpenRouter STT WORKS.** Both probes HTTP 200, correct
+  transcript "नमस्ते आप कैसे हैं", WER 0.000 (webm 2422 ms, mp4
+  1696 ms). V3's "not transcribing" was therefore NOT OpenRouter.
+  Usage: promptTokens 139 / completionTokens ~93 per call.
+- **OpenRouter STT so far:** hi mean WER 0.218 (18 calls, bar <20% —
+  marginal fail), en 0.063 (20 calls, pass). Outliers: hi-09-word
+  "Hello" WER 1.000 both formats; hi-04-numbers mp4 0.714;
+  en-04-numbers webm 0.625.
+- **LIVE LEG (Gemini 3.5 Transcribe Live) FUNCTIONAL FAILURE:** all 19
+  calls HTTP 200 but EMPTY transcripts (`text ""`, `finalText ""`,
+  `turnComplete false`, `timeToFirstPartialMs null`; only "open" and
+  "setupComplete" events). WER 1.000 hi + en. Median ~9 s per call.
+- Deepgram skipped by design (no key).
+
+### 12.2 FIX 1 — bench crash (the blocker)
+
+The summary builder created a malformed entry `"openrouter/hi-8k":
+{"n": 1, "http": 200, "wer": 0}` — `http` a scalar, not an array —
+and the summary renderer called `(v.http || []).join()`, which threw
+`TypeError` and halted the run after the 59th STT entry
+(`openrouter stt-hi-08-fast-8k`, WER 0). Fixed:
+- the -8k entry now uses the array shape
+  (`http: [...new Set(rows.map(...))]`, like every other entry);
+- the silence entries likewise changed to array shape;
+- `renderSummary` is defensive (`Array.isArray` check, scalar
+  tolerated);
+- `record()` / finish / error paths use `safeRender()` with the
+  summary computation guarded, so a render/summary error can never
+  abort a run again. Bench-page JS syntax-checked (`node --check`).
+
+### 12.3 FIX 2 — live leg empty transcripts (root cause)
+
+Three compounding defects vs the official Live Transcribe quickstart
+(aistudio.google.com/docs/live-api/live-transcribe), found by reading
+the installed `@google/genai` SDK (v3.6.1) source + the docs:
+1. `inputAudioTranscription` was OMITTED for `language=auto` — the
+   quickstart always sets it (`languageCodes: []` for auto-detect).
+   Without it the session never enables input transcription. (Ruled
+   out as the send path: the SDK's `liveSendRealtimeInputParameters-
+   ToMldev` DOES accept `audio: {data, mimeType}`, `tAudioBlob`
+   passes `audio/pcm;rate=16000` through, and `connect()` awaits
+   `setupComplete` before returning — so audio was sent, after setup,
+   in a valid shape; the server just never transcribed it.)
+2. `audioStreamEnd` was never sent after the frames — the quickstart
+   sends it; without it, and with bench clips ending abruptly (no
+   trailing silence for VAD endpointing), the turn never finalised,
+   so no finalized `inputTranscription` ever arrived.
+3. `interimInputTranscription` (the partials) was never read, and a
+   serverContent message with no recognised text left no trace — so
+   any partials the server DID send were silently dropped; and an
+   `inputTranscription` arriving without `turnComplete` was recorded
+   as a "partial" and never reached `finalText`.
+Fix in `app/api/v4-trial/stt-gemini-live/route.ts`: always set
+`inputAudioTranscription` (`[]` for auto, `[code]` pinned); read
+`interimInputTranscription` → partial and `inputTranscription` →
+final (a final is a final regardless of `turnComplete`); send
+`audioStreamEnd: true` after the last frame; record every
+serverContent message's sub-keys (`content:<keys>`) so nothing is
+silent again. `npx tsc --noEmit` clean.
+
+### 12.4 Proof status — HONEST: live-leg fix NOT proven live yet
+
+No live proof was possible from the VM before redeploy, and the
+reasons are evidenced, not assumed:
+- No local `GEMINI_API_KEY` on the VM; the Vercel connector exposes
+  no env-var read tool (only `create_project_env` / `edit_project_env`);
+  subagents cannot run browser tasks.
+- POST to the Preview host from the VM is still blocked by the
+  egress proxy (re-verified Dec 8: POST → `http=000` at 30 s timeout;
+  GET → 200 in ~1 s). So the Preview route cannot be called from
+  the VM at all — only a browser-origin call works.
+The fix follows the official quickstart exactly (config, send
+pattern, stream-end, message fields) and the SDK source confirms
+each conversion, but **the parent's browser bench is the proof**:
+it must show at least one hi clip (`stt-hi-01-greeting`, reference
+"नमस्ते आप कैसे हैं") and one en clip returning a non-empty
+`finalText` from the live leg, plus `interim` partial events in the
+event log. If the live leg still returns empty after this fix, the
+next hypotheses in order are: (a) the project key lacks access to
+the transcribe model (unlikely — connect/setup succeed), (b) the
+model needs a different API version, (c) the session needs the
+audio sent as `media` chunks instead of `audio`.
+
 ## 11. Incidents during the trial (for the record)
 
 - **Harness bug, found and fixed:** the first translation run sent
