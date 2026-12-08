@@ -775,7 +775,7 @@ egress-blocked; no keys on the VM) — the parent's browser bench
 
 ### 14.5 Commit / deployment
 
-- Commit: `8968431` on `justalk-v4-trial` (pushed, no force-push).
+- Commit: `3513b30` on `justalk-v4-trial` (pushed, no force-push).
 - Files: `lib/openrouter-client.ts`, `lib/v4-trial.ts`,
   `app/api/v4-trial/stt-openrouter/route.ts`,
   `app/api/v4-trial/translate-arm/route.ts`,
