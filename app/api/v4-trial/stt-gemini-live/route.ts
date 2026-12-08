@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { GoogleGenAI } from "@google/genai";
 import { parseWavPcm16 } from "@/lib/v4-trial";
+import { V4_TRANSCRIBE_MODEL, runTranscribeLiveChunk } from "@/lib/v4-live-chunk";
 
 /**
  * POST /api/v4-trial/stt-gemini-live — V4 trial, primary STT
@@ -54,31 +54,21 @@ import { parseWavPcm16 } from "@/lib/v4-trial";
  *      final is a final whether or not `turnComplete` is set), sends
  *      audioStreamEnd, always sets inputAudioTranscription, and logs
  *      every serverContent message's sub-keys so nothing is silent.
+ *
+ * Dec 8 (V4 build): the session itself lives in
+ * lib/v4-live-chunk.ts now, shared with the V4 engine's chunked
+ * fallback (/api/v4/stt-live) — this route is a thin wrapper
+ * over the same code, so the bench and the engine can never
+ * drift apart. Response shape unchanged.
  */
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-const TRANSCRIBE_MODEL = "gemini-3.5-transcribe-live";
+const TRANSCRIBE_MODEL = V4_TRANSCRIBE_MODEL;
 const LANGS = new Set(["hi", "te", "gu", "en", "auto"]);
-const LANG_CODE: Record<string, string> = {
-  hi: "hi-IN",
-  te: "te-IN",
-  gu: "gu-IN",
-  en: "en-IN",
-};
-
-interface TrialEvent {
-  tMs: number;
-  kind: string;
-  text?: string;
-}
 
 function geminiApiKey(): string | null {
   return process.env.GEMINI_API_KEY ?? null;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export async function POST(req: Request): Promise<NextResponse> {
@@ -110,215 +100,19 @@ export async function POST(req: Request): Promise<NextResponse> {
       { status: 400 },
     );
   }
-  const started = Date.now();
-  const elapsed = () => Date.now() - started;
-  const events: TrialEvent[] = [];
-  let setupMs: number | null = null;
-  let firstAudioAt = 0;
-  let lastAudioAt = 0;
-  let timeToFirstPartialMs: number | null = null;
-  let audioEndToFinalMs: number | null = null;
-  let finalText = "";
-  let turnComplete = false;
-  let connectError: string | null = null;
-
-  // 100 ms frames at 16 kHz.
-  const FRAME = 1600;
-  const frames: string[] = [];
-  for (let i = 0; i < wav.samples.length; i += FRAME) {
-    const chunk = wav.samples.subarray(i, i + FRAME);
-    frames.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString("base64"));
-  }
-
-  const pushText = (kind: string, text: string) => {
-    if (!text) return;
-    if (kind === "partial" && timeToFirstPartialMs === null && firstAudioAt > 0) {
-      timeToFirstPartialMs = elapsed() - firstAudioAt;
-    }
-    if (kind === "final") {
-      finalText = finalText ? `${finalText} ${text}` : text;
-      if (lastAudioAt > 0 && audioEndToFinalMs === null) {
-        audioEndToFinalMs = elapsed() - lastAudioAt;
-      }
-    }
-    events.push({ tMs: elapsed(), kind, text });
-  };
-
-  let session: { close: () => void; sendRealtimeInput: (p: unknown) => void } | null = null;
-  try {
-    const ai = new GoogleGenAI({ apiKey, httpOptions: { apiVersion: "v1beta" } });
-    const config: Record<string, unknown> = {
-      responseModalities: ["TEXT"],
-      realtimeInputConfig: {
-        automaticActivityDetection: {
-          startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
-          endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-          prefixPaddingMs: 100,
-          silenceDurationMs: 500,
-        },
-      },
-    };
-    // FIX (Dec 8): inputAudioTranscription is ALWAYS set — the official
-    // quickstart sets it even for auto-detect (languageCodes: []).
-    // Omitting the whole object for "auto" left transcription disabled.
-    config.inputAudioTranscription = {
-      languageCodes: language === "auto" ? [] : [LANG_CODE[language]],
-    };
-    const connected = await ai.live.connect({
-      model: TRANSCRIBE_MODEL,
-      config: config as never,
-      callbacks: {
-        onopen: () => {
-          setupMs = elapsed();
-          events.push({ tMs: elapsed(), kind: "open" });
-        },
-        onmessage: (msg: unknown) => {
-          const m = msg as {
-            setupComplete?: unknown;
-            serverContent?: {
-              interimInputTranscription?: { text?: unknown };
-              inputTranscription?: { text?: unknown };
-              outputTranscription?: { text?: unknown };
-              modelTurn?: { parts?: Array<{ text?: unknown }> };
-              turnComplete?: unknown;
-            };
-            [k: string]: unknown;
-          };
-          if (!m || typeof m !== "object") return;
-          if ("setupComplete" in m) {
-            events.push({ tMs: elapsed(), kind: "setupComplete" });
-            return;
-          }
-          const sc = m.serverContent;
-          if (!sc || typeof sc !== "object") {
-            const keys = Object.keys(m).join(",");
-            events.push({ tMs: elapsed(), kind: `unknown:${keys}` });
-            return;
-          }
-          // FIX (Dec 8): the transcribe model emits partials as
-          // interimInputTranscription and finals as inputTranscription
-          // (per the official docs). The old handler read neither the
-          // interim field nor treated inputTranscription as a final on
-          // its own — an inputTranscription arriving without
-          // turnComplete was recorded as a "partial" and never reached
-          // finalText. outputTranscription / modelTurn text stay as
-          // fallbacks so the bench sees whichever field carried it.
-          const interimText =
-            sc.interimInputTranscription && typeof sc.interimInputTranscription.text === "string"
-              ? sc.interimInputTranscription.text
-              : "";
-          const inText =
-            sc.inputTranscription && typeof sc.inputTranscription.text === "string"
-              ? sc.inputTranscription.text
-              : "";
-          const outText =
-            sc.outputTranscription && typeof sc.outputTranscription.text === "string"
-              ? sc.outputTranscription.text
-              : "";
-          const turnText = Array.isArray(sc.modelTurn?.parts)
-            ? sc.modelTurn.parts
-                .map((p) => (typeof p.text === "string" ? p.text : ""))
-                .join("")
-                .trim()
-            : "";
-          if (interimText) pushText("partial", interimText);
-          if (inText) pushText("final", inText);
-          if (!interimText && !inText) {
-            const fallback = outText || turnText;
-            if (fallback) {
-              pushText(sc.turnComplete === true ? "final" : "partial", fallback);
-            } else {
-              // FIX (Dec 8): never silently drop a serverContent
-              // message — record its sub-keys so the bench can see
-              // exactly what the server sent.
-              events.push({
-                tMs: elapsed(),
-                kind: `content:${Object.keys(sc).join(",") || "(empty)"}`,
-              });
-            }
-          }
-          if (sc.turnComplete === true) {
-            turnComplete = true;
-            events.push({ tMs: elapsed(), kind: "turnComplete" });
-          }
-        },
-        onclose: (e: unknown) => {
-          const code =
-            e && typeof e === "object" && "code" in e ? (e as { code?: unknown }).code : "?";
-          events.push({ tMs: elapsed(), kind: `close:${String(code)}` });
-        },
-        onerror: (e: unknown) => {
-          const message =
-            e instanceof Error ? e.message : typeof e === "string" ? e : "live error";
-          events.push({ tMs: elapsed(), kind: "error", text: String(message).slice(0, 200) });
-        },
-      } as never,
-    });
-    session = connected as unknown as {
-      close: () => void;
-      sendRealtimeInput: (p: unknown) => void;
-    };
-  } catch (e) {
-    connectError = (e instanceof Error ? e.message : String(e)).slice(0, 300);
-  }
-
-  if (!session) {
+  const result = await runTranscribeLiveChunk({
+    apiKey,
+    samples: wav.samples,
+    sampleRate: wav.sampleRate,
+    language,
+  });
+  if ("error" in result) {
     return NextResponse.json(
-      { error: "gemini_live_unavailable", reason: "connect_failed", ms: elapsed(), detail: connectError },
+      { error: result.error, reason: result.reason, ms: result.ms, detail: result.detail },
       { status: 502 },
     );
   }
-
-  // Stream the audio at real-time pace so partial timing is
-  // measured, not simulated. setupComplete is awaited by the
-  // SDK's connect() — by the time we are here the session is
-  // live.
-  if (setupMs === null) setupMs = elapsed();
-  firstAudioAt = elapsed();
-  try {
-    for (const frame of frames) {
-      session.sendRealtimeInput({
-        audio: { data: frame, mimeType: "audio/pcm;rate=16000" },
-      });
-      await sleep(100);
-    }
-    // FIX (Dec 8): signal end of stream, exactly as the official
-    // quickstart does. Without it the turn never finalised for
-    // clips ending abruptly (no trailing silence for VAD).
-    session.sendRealtimeInput({ audioStreamEnd: true });
-  } catch (e) {
-    events.push({
-      tMs: elapsed(),
-      kind: "error",
-      text: `send failed: ${(e instanceof Error ? e.message : String(e)).slice(0, 150)}`,
-    });
-  }
-  lastAudioAt = elapsed();
-  // Wait for the turn to complete (or a final) after the audio
-  // ends; the model endpointing + final usually lands in ~1 s.
-  const waitUntil = Date.now() + 6000;
-  while (Date.now() < waitUntil && !turnComplete) {
-    await sleep(100);
-    // A final arriving without an explicit turnComplete still
-    // counts once the stream has been quiet for 1.5 s.
-    if (finalText && Date.now() - lastAudioAt > 2500 && audioEndToFinalMs !== null) break;
-  }
-  try {
-    session.close();
-  } catch {
-    /* already closed */
-  }
-  return NextResponse.json({
-    events,
-    finalText,
-    setupMs,
-    timeToFirstPartialMs,
-    audioEndToFinalMs,
-    turnComplete,
-    ms: elapsed(),
-    frames: frames.length,
-    audioSec: wav.samples.length / wav.sampleRate,
-  });
+  return NextResponse.json(result);
 }
 
 export async function GET(): Promise<NextResponse> {

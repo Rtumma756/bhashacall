@@ -128,7 +128,7 @@ test("1a. lagged translation pairs with ITS OWN turn, not the next one", async (
   expect(state.translatedCaption).toBe("Translation of sentence two");
 });
 
-test("1b. Text only starts Groq first; the spoken modes start Live first", async ({ browser }) => {
+test("1b. V4 starts first in every translation mode (Dec 8 — V4 is the engine on this branch)", async ({ browser }) => {
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   const host = await ctxA.newPage();
@@ -140,39 +140,41 @@ test("1b. Text only starts Groq first; the spoken modes start Live first", async
   // Call only: no engine starts.
   expect((await hook(host)).engineAttempts).toHaveLength(0);
 
-  // Switch to Text only — the FIRST attempt must be Groq, not
-  // Live (Live-as-text was the Dec 3 lag: p50 13 s per turn).
+  // Switch to Text only — the FIRST attempt must be V4, not
+  // Groq and not Live-as-text (the Dec 3 lag was Live-as-text
+  // at p50 13 s per turn; Groq-first was the Dec 3 fix — V4
+  // supersedes both on this branch, Dec 8).
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.engineAttempts.length >= 1, 15_000);
-  expect((await hook(host)).engineAttempts[0]).toBe("groq");
+  expect((await hook(host)).engineAttempts[0]).toBe("v4");
   expect((await hook(host)).voiceMode).toBe("text");
 
-  // Switch to Translated only — a Live attempt must start (the
+  // Switch to Translated only — a V4 attempt must start (the
   // voice-over IS the product in the spoken modes).
   const before = (await hook(host)).engineAttempts.length;
   await host.getByTestId("voice-mode-translated").click();
   await dismissEarphone(host);
   const after = await waitForHook(
     host,
-    (h) => h.engineAttempts.length > before && h.engineAttempts.slice(before).includes("live"),
+    (h) => h.engineAttempts.length > before && h.engineAttempts.slice(before).includes("v4"),
     15_000,
   );
-  expect(after.engineAttempts.slice(before)).toContain("live");
+  expect(after.engineAttempts.slice(before)).toContain("v4");
   expect(after.voiceMode).toBe("translated");
 
-  // Switch back to Text only — a Groq attempt must start again
-  // (the mode-switch restart loop must not skip a Groq-primary
-  // peer — the Dec 3 guard only restarted Live peers).
+  // Switch back to Text only — a V4 attempt must start again
+  // (the mode-switch restart loop must not skip a peer — the
+  // Dec 3 guard only restarted Live peers).
   const before2 = (await hook(host)).engineAttempts.length;
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
   const after2 = await waitForHook(
     host,
-    (h) => h.engineAttempts.length > before2 && h.engineAttempts.slice(before2).includes("groq"),
+    (h) => h.engineAttempts.length > before2 && h.engineAttempts.slice(before2).includes("v4"),
     15_000,
   );
-  expect(after2.engineAttempts.slice(before2)).toContain("groq");
+  expect(after2.engineAttempts.slice(before2)).toContain("v4");
   expect(after2.voiceMode).toBe("text");
 });
 
@@ -220,11 +222,15 @@ test("1c. every translation path detects the spoken language and translates whol
   // failure) also auto-detects.
   expect(page).toContain('from: "auto"');
 
-  // The engine dispatch exists: Text only starts Groq, the
-  // spoken modes start Live.
-  expect(page).toContain("if (voiceModeRef.current === \"text\")");
-  expect(page).toContain("startGroqFor(peerId);");
-  expect(page).toContain("startLiveFor(peerId);");
+  // The engine dispatch exists (Dec 8, V4): every translation
+  // mode routes to V4 — Text only AND the spoken modes. The old
+  // Dec 3 dispatch (Text only → Groq, spoken → Live) no longer
+  // applies on this branch: V4 never runs Live-as-text, so the
+  // p50-13 s reason for keeping Live out of Text only is gone.
+  // startLiveFor is retained but no longer dispatched to.
+  expect(page).toContain("if (voiceModeRef.current === \"call\") return;");
+  expect(page).toContain("startV4For(peerId);");
+  expect(page).toContain("startLiveFor is retained on this");
 
   // The probe fixtures for the live suite (code-mixed turns are
   // covered by tests 8–9 in translation.spec.ts).
@@ -311,13 +317,14 @@ test("1e. lag rescue translates a stalled turn exactly once (first-wins claim)",
   const pid = (await hook(host)).peers[0].id;
   expect(pid).toBeTruthy();
 
-  // The Groq route has no key in dev — intercept it with a canned
-  // translation so the rescue path itself is what is proven.
+  // The V4 translate route has no keys in dev — intercept it
+  // with a canned translation so the rescue path itself is what
+  // is proven.
   let translateCalls = 0;
   const lastBodyHolder: { body: { from?: string; to?: string; context?: string[] } | null } = {
     body: null,
   };
-  await host.route("**/api/groq-translate", async (route) => {
+  await host.route("**/api/v4/translate", async (route) => {
     translateCalls += 1;
     try {
       lastBodyHolder.body = JSON.parse(route.request().postData() ?? "{}");
@@ -461,15 +468,16 @@ test("1h. lag rescue finishes a turn whose translation is a stale interim (Dec 5
   const pid = (await hook(host)).peers[0].id;
   expect(pid).toBeTruthy();
 
-  // The Groq route has no key in dev — intercept it with a canned
-  // translation so the rescue path itself is what is proven.
+  // The V4 translate route has no keys in dev — intercept it
+  // with a canned translation so the rescue path itself is what
+  // is proven.
   let translateCalls = 0;
-  await host.route("**/api/groq-translate", async (route) => {
+  await host.route("**/api/v4/translate", async (route) => {
     translateCalls += 1;
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ translated: "Light", via: "groq" }),
+      body: JSON.stringify({ translated: "Light", via: "groq-b" }),
     });
   });
 

@@ -52,7 +52,7 @@ export default defineConfig({
   projects: [
     {
       name: "local",
-      testMatch: ["call-quality.spec.ts", "session.spec.ts", "translation-local.spec.ts"],
+      testMatch: ["call-quality.spec.ts", "session.spec.ts", "translation-local.spec.ts", "v4.spec.ts"],
       use: { baseURL: "http://localhost:3000" },
     },
     {

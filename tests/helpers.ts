@@ -30,11 +30,18 @@ export type Hook = {
     maxQueueWaitMs: number | null;
     queuedTurnsMax: number;
     liveState: string;
+    // V4 (Dec 8): the live STT leg on this peer's V4 session.
+    v4SttLeg: "live" | "live-chunk" | "openrouter" | "groq-whisper" | null;
+    translatorKind: string | null;
   }>;
   // Dec 3: the roster version the last applied roster carried.
   rosterVersion: number;
   translatedCaption: string;
   transcriptTurns: Array<{ peerId: string; heard?: string; heardFinal?: boolean; translated?: string; final?: boolean }>;
+  // V4 (Dec 8): the feed's visible turns — the page exposes
+  // feedTurns at runtime; the type was missing until now.
+  feedTurns: Array<{ peerId: string; heard?: string; heardFinal?: boolean; translated?: string; final?: boolean }>;
+  feedOpen: boolean;
   // Dec 4 swipe-down fix: whether a restore card is showing, for
   // which room/role, and where it came from ("session" | "local" |
   // "url" — the URL source is the Move-to-Safari host restore).

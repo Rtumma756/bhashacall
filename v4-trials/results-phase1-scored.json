@@ -6,7 +6,7 @@
       "http": [
         200
       ],
-      "meanWer": 0.276,
+      "meanWer": 0.262,
       "meanCer": null,
       "medianMs": 409,
       "p95Ms": 1770,
@@ -19,7 +19,7 @@
       "http": [
         200
       ],
-      "meanWer": 0.075,
+      "meanWer": 0.063,
       "meanCer": null,
       "medianMs": 358,
       "p95Ms": 489,
@@ -58,7 +58,7 @@
       "http": [
         200
       ],
-      "meanWer": 0.688,
+      "meanWer": 0.659,
       "meanCer": null,
       "medianMs": 2178,
       "p95Ms": 10435,

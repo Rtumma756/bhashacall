@@ -9,10 +9,15 @@
  * hand from the transcripts in the report — this script does the
  * arithmetic, not the judgement.
  *
- * Normalisation for WER/CER: lowercase (Latin only), strip
- * punctuation (.,!?;:"'"'।॥-), collapse whitespace. Numbers
- * stay as written — a leg returning "3" for spoken "तीन" counts
- * as an error and is flagged in the report.
+ * Normalisation for WER/CER (Dec 8, §16.7 gate 3 — mirrors
+ * lib/v4-normalize.ts): lowercase (Latin only), strip
+ * punctuation (.,!?;:"'"'।॥-), collapse whitespace, spelling
+ * variants (हाँ/हां, हैलो/हेलो), \u200b strip, Telugu U+0C66
+ * "౦"→"ం", and digits→words in the reference language
+ * (standalone integers 0–20 + tens + 100). A leg returning "3"
+ * for spoken "तीन" no longer counts as an error — digits↔words
+ * are display, not meaning loss. Times ("3:00") stay digits: a
+ * known residual artefact, not silently fixed.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -24,8 +29,57 @@ const manifest = JSON.parse(readFileSync(join(AUDIO, "manifest.json"), "utf-8"))
 const results = JSON.parse(readFileSync(join(DIR, "results-phase1.json"), "utf-8"));
 
 const PUNCT = /[.,!?;:"'"'।॥…–—\-()[\]]/g;
-function norm(s) {
+/**
+ * WER normalisation (Dec 8, §16.7 gate 3 — mirrors
+ * lib/v4-normalize.ts, the source of truth; keep in sync).
+ * The raw WER "failures" were artefacts: digits rendered as
+ * digits ("3") vs words ("तीन"), spelling variants (हैलो/हेलो,
+ * हाँ/हां), zero-width spaces in FLEURS references, and Telugu
+ * U+0C66 DIGIT ZERO "౦" where anusvara "ం" belongs (te-02, 7×).
+ * Standalone integers 0–20 + tens + 100 are expanded to words in
+ * the reference language; times ("3:00"), decimals and other
+ * numbers stay digits on both sides (a known residual artefact,
+ * documented in the report — not silently fixed).
+ */
+const NUMBER_WORDS = {
+  hi: { 0: "शून्य", 1: "एक", 2: "दो", 3: "तीन", 4: "चार", 5: "पाँच", 6: "छह", 7: "सात", 8: "आठ", 9: "नौ", 10: "दस", 11: "ग्यारह", 12: "बारह", 13: "तेरह", 14: "चौदह", 15: "पंद्रह", 16: "सोलह", 17: "सत्रह", 18: "अठारह", 19: "उन्नीस", 20: "बीस", 30: "तीस", 40: "चालीस", 50: "पचास", 60: "साठ", 70: "सत्तर", 80: "अस्सी", 90: "नब्बे", 100: "सौ" },
+  te: { 0: "సున్నా", 1: "ఒకటి", 2: "రెండు", 3: "మూడు", 4: "నాలుగు", 5: "ఐదు", 6: "ఆరు", 7: "ఏడు", 8: "ఎనిమిది", 9: "తొమ్మిది", 10: "పది", 11: "పదకొండు", 12: "పన్నెండు", 13: "పదమూడు", 14: "పద్నాలుగు", 15: "పదిహేను", 16: "పదహారు", 17: "పదిహేడు", 18: "పద్దెనిమిది", 19: "పందొమ్మిది", 20: "ఇరవై", 30: "ముప్పై", 40: "నలభై", 50: "యాభై", 60: "అరవై", 70: "డెబ్బై", 80: "ఎనభై", 90: "తొంభై", 100: "వంద" },
+  gu: { 0: "શૂન્ય", 1: "એક", 2: "બે", 3: "ત્રણ", 4: "ચાર", 5: "પાંચ", 6: "છ", 7: "સાત", 8: "આઠ", 9: "નવ", 10: "દસ", 11: "અગિયાર", 12: "બાર", 13: "તેર", 14: "ચૌદ", 15: "પંદર", 16: "સોળ", 17: "સત્તર", 18: "અઢાર", 19: "ઓગણીસ", 20: "વીસ", 30: "ત્રીસ", 40: "ચાલીસ", 50: "પચાસ", 60: "સાઠ", 70: "સિત્તેર", 80: "એંસી", 90: "નેવું", 100: "સો" },
+  en: { 0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve", 13: "thirteen", 14: "fourteen", 15: "fifteen", 16: "sixteen", 17: "seventeen", 18: "eighteen", 19: "nineteen", 20: "twenty", 30: "thirty", 40: "forty", 50: "fifty", 60: "sixty", 70: "seventy", 80: "eighty", 90: "ninety", 100: "one hundred" },
+};
+const SCRIPT_DIGITS = {
+  "०": "0", "१": "1", "२": "2", "३": "3", "४": "4", "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
+  "౦": "0", "౧": "1", "౨": "2", "౩": "3", "౪": "4", "౫": "5", "౬": "6", "౭": "7", "౮": "8", "౯": "9",
+  "૦": "0", "૧": "1", "૨": "2", "૩": "3", "૪": "4", "૫": "5", "૬": "6", "૭": "7", "૮": "8", "૯": "9",
+};
+function normalizeSpelling(s) {
   return (s ?? "")
+    .replace(/[\u200b\u200c\u200d\ufeff]/g, "")
+    .replace(/[ँ]/g, "ं")
+    .replace(/हैलो/g, "हेलो")
+    // Context-aware (mirrors lib/v4-normalize.ts): ౦→ం only
+    // touching a Telugu letter (the anusvara typo); a standalone
+    // ౦ stays a digit. A global digit fold before this step
+    // would corrupt the typo to "0" — order matters.
+    .replace(/([\u0c00-\u0c7f])\u0c66/g, "$1\u0c02")
+    .replace(/\u0c66([\u0c00-\u0c7f])/g, "\u0c02$1");
+}
+function norm(s, lang = "en") {
+  const table = NUMBER_WORDS[lang] ?? NUMBER_WORDS.en;
+  // Spelling first, then per-token digit conversion (whole-token
+  // match, so digits inside words never convert).
+  const spelled = normalizeSpelling(s ?? "");
+  const words = spelled
+    .split(/\s+/)
+    .map((tok) => {
+      const m = tok.match(/^([०-९౦-౯૦-૯0-9]+)([.,!?:;%\)\]]*)$/);
+      if (!m) return tok;
+      const ascii = m[1].replace(/[०-९౦-౯૦-૯]/g, (ch) => SCRIPT_DIGITS[ch] ?? ch);
+      const w = table[Number(ascii)];
+      return w !== undefined ? w + m[2] : tok;
+    })
+    .join(" ");
+  return words
     .replace(PUNCT, " ")
     .replace(/\s+/g, " ")
     .trim()
@@ -45,15 +99,15 @@ function lev(a, b) {
   }
   return prev[n];
 }
-function wer(ref, hyp) {
-  const r = norm(ref).split(" ").filter(Boolean);
-  const h = norm(hyp).split(" ").filter(Boolean);
+function wer(ref, hyp, lang = "en") {
+  const r = norm(ref, lang).split(" ").filter(Boolean);
+  const h = norm(hyp, lang).split(" ").filter(Boolean);
   if (r.length === 0) return h.length === 0 ? 0 : 1;
   return lev(r, h) / r.length;
 }
-function cer(ref, hyp) {
-  const r = norm(ref).replace(/\s+/g, "");
-  const h = norm(hyp).replace(/\s+/g, "");
+function cer(ref, hyp, lang = "en") {
+  const r = norm(ref, lang).replace(/\s+/g, "");
+  const h = norm(hyp, lang).replace(/\s+/g, "");
   if (r.length === 0) return h.length === 0 ? 0 : 1;
   return lev([...r], [...h]) / [...r].length;
 }
@@ -86,13 +140,18 @@ for (const leg of legs) {
     for (const r of ok) {
       const ref = refById[r.item];
       const text = leg === "live" ? (r.body?.finalText ?? "") : (r.body?.text ?? "");
-      wers.push(wer(ref.reference, text));
-      if (lang === "te" || lang === "gu") cers.push(cer(ref.reference, text));
+      wers.push(wer(ref.reference, text, lang));
+      if (lang === "te" || lang === "gu") cers.push(cer(ref.reference, text, lang));
       // audio-end -> final: live leg reports it directly; other
       // legs report whole-call ms (upload + inference) — kept
       // separate, labelled roundtrip.
-      if (leg === "live" && typeof r.body?.audioEndToFinalMs === "number") lat.push(r.body.audioEndToFinalMs);
-      else lat.push(r.ms);
+      // §16.4 FIX: p95/median over NON-NULL audioEndToFinalMs
+      // only — a null used to fall back to the row's wall-clock
+      // ms, inflating live/gu p95 to 14,633 ms on one null row.
+      // A live row with no measurement contributes nothing.
+      if (leg === "live") {
+        if (typeof r.body?.audioEndToFinalMs === "number") lat.push(r.body.audioEndToFinalMs);
+      } else lat.push(r.ms);
       if (leg === "live" && typeof r.body?.timeToFirstPartialMs === "number") ttft.push(r.body.timeToFirstPartialMs);
     }
     const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
@@ -134,7 +193,7 @@ for (const lang of ["hi", "en"]) {
     for (const r of rows) {
       const ref = refById[r.item];
       const text = leg === "live" ? (r.body?.finalText ?? "") : (r.body?.text ?? "");
-      out.stt[`${leg}/${lang}-8k`] = { n: rows.length, http: r.http, wer: +wer(ref.reference, text).toFixed(3) };
+      out.stt[`${leg}/${lang}-8k`] = { n: rows.length, http: r.http, wer: +wer(ref.reference, text, lang).toFixed(3) };
     }
   }
 }

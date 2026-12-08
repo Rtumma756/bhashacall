@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { CallLiveSession, GROUP_MAX_QUEUE_WAIT_MS, VOICE_OVER_MAX_WAIT_ABSOLUTE_MS, type CallLiveState, type HeldState } from "@/lib/call-live";
 import { CallGroqSession, type GroqFailureKind } from "@/lib/call-groq";
+import { CallV4Session } from "@/lib/call-v4";
+import { V4_STT_LEG_LABEL, type V4SttLeg } from "@/lib/v4-routing";
 import {
   CallWebSpeechSession,
   speakWithSpeechSynthesis,
@@ -965,16 +967,27 @@ export default function Home() {
     liveRetryTimer: ReturnType<typeof setTimeout> | null;
     /** The live-started diagnostic for this peer was logged. */
     liveStartedLogged: boolean;
+    /** V4 engine session for this peer (Dec 8, 2026 — the V4
+     * branch runs V4 by default; see startV4For). Runs while Live
+     * is down... no: V4 IS the engine here — Groq runs only while
+     * V4 is down, and the page pre-empts it the moment V4
+     * recovers. Null when V4 (or nothing) is the translator. */
+    v4: CallV4Session | null;
+    /** Which STT leg is live on this peer's V4 session (the pill
+     * names it — QUALITY-BAR item 28). Null until the V4 session
+     * reports its first leg. */
+    v4SttLeg: V4SttLeg | null;
     /** Groq fallback session for this peer (Dec 3) — runs only
      * while the Live session is down; the page pre-empts it the
      * moment Live recovers. Null when Live (or nothing) is the
      * translator. */
     groq: CallGroqSession | null;
     /** Which engine is currently translating this peer's speech:
-     * "live" (Gemini), "groq" (fallback), "webspeech" (the
-     * speaker-side Web Speech fallback, whose text arrives over
-     * the data/media path), or null (no translation). */
-    translatorKind: "live" | "groq" | "webspeech" | null;
+     * "v4" (the V4 engine — Live STT + B→D translate), "live"
+     * (Gemini), "groq" (fallback), "webspeech" (the speaker-side
+     * Web Speech fallback, whose text arrives over the data/media
+     * path), or null (no translation). */
+    translatorKind: "v4" | "live" | "groq" | "webspeech" | null;
   };
   /** What the roster card renders: one row per participant. */
   type ParticipantView = {
@@ -1208,8 +1221,8 @@ export default function Home() {
   const [legNotice, setLegNotice] = useState<string | null>(null);
   const legNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showLegNotice = useCallback(
-    (step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini") => {
-      if (leg === "groq") {
+    (step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini" | "groq-b" | "openrouter-d") => {
+      if (leg === "groq" || leg === "groq-b") {
         if (legNoticeTimerRef.current) {
           clearTimeout(legNoticeTimerRef.current);
           legNoticeTimerRef.current = null;
@@ -1217,12 +1230,17 @@ export default function Home() {
         setLegNotice(null);
         return;
       }
+      // V4 (Dec 8): Arm B (groq-b) is the translation primary, so
+      // it clears the notice like Groq did; Arm D (openrouter-d)
+      // is the fallback — say so plainly, like the old ERNIE leg.
       const text =
-        step === "transcribe"
-          ? "Groq transcription was unavailable — transcribing this call via Gemini."
-          : leg === "ernie"
-            ? "Groq translation was unavailable — translating via ERNIE."
-            : "Groq and ERNIE translation was unavailable — translating via Gemini.";
+        leg === "openrouter-d"
+          ? "Groq translation was unavailable — translating via OpenRouter."
+          : step === "transcribe"
+            ? "Groq transcription was unavailable — transcribing this call via Gemini."
+            : leg === "ernie"
+              ? "Groq translation was unavailable — translating via ERNIE."
+              : "Groq and ERNIE translation was unavailable — translating via Gemini.";
       setLegNotice(text);
       if (legNoticeTimerRef.current) clearTimeout(legNoticeTimerRef.current);
       legNoticeTimerRef.current = setTimeout(() => {
@@ -2385,6 +2403,11 @@ export default function Home() {
         // the group cap (queuedTurnsMax 5, maxQueueWaitMs 5000).
         liveStarted: r.liveStartedLogged,
         liveRetries: r.liveRetries,
+        // V4 (Dec 8): which STT leg is live on this peer's V4
+        // session — the suite reads it to prove the pill names
+        // the live leg (Transcribe Live / OpenRouter / …).
+        v4SttLeg: r.v4SttLeg,
+        translatorKind: r.translatorKind,
         queuedTurns: r.live?.snapshot().queuedTurns ?? 0,
         queuedTexts: r.live?.snapshot().queuedTexts ?? [],
         queuedTurnsMax: r.live?.snapshot().queuedTurnsMax ?? 3,
@@ -3780,7 +3803,9 @@ export default function Home() {
       // contributes its (shared) liveState — the Groq engine's
       // onStateChange maintains rec.liveState the same way, so
       // the pill stays honest while the fallback is translating.
-      if (rec.live || rec.groq) states.push(rec.liveState);
+      // V4 (Dec 8): the V4 session maintains rec.liveState the
+      // same way — it is the primary engine on this branch.
+      if (rec.live || rec.groq || rec.v4) states.push(rec.liveState);
     }
     if (states.length === 0) {
       setLiveState("connecting");
@@ -3908,7 +3933,11 @@ export default function Home() {
           const timer = setTimeout(() => ctrl.abort(), 8000);
           let res: Response;
           try {
-            res = await fetch("/api/groq-translate", {
+            // V4 (Dec 8): the rescue translates through the V4
+            // B→D chain (/api/v4/translate), not the old
+            // Groq→ERNIE→Gemini route — B is the same Groq model
+            // as the old primary, D is the OpenRouter fallback.
+            res = await fetch("/api/v4/translate", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               signal: ctrl.signal,
@@ -3929,7 +3958,9 @@ export default function Home() {
           const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
           // Dec 6: the route reports which leg served the rescue
           // — a fallback leg is said plainly, like everywhere else.
-          if (data.via === "groq" || data.via === "ernie" || data.via === "gemini") {
+          // V4 (Dec 8): the B→D chain reports "groq-b" (primary —
+          // clears the notice) or "openrouter-d" (fallback).
+          if (data.via === "groq-b" || data.via === "openrouter-d") {
             showLegNotice("translate", data.via);
           }
           if (!translated) {
@@ -4364,6 +4395,14 @@ export default function Home() {
       rec.live = null;
       rec.liveState = "ended";
     }
+    // V4 (Dec 8): the V4 session ends with the call too — it is
+    // the primary engine on this branch, and leaving it running
+    // would double-translate after a restart.
+    if (rec?.v4) {
+      rec.v4.end("user");
+      rec.v4 = null;
+      rec.v4SttLeg = null;
+    }
     if (rec?.groq) {
       rec.groq.end("user");
       rec.groq = null;
@@ -4382,6 +4421,11 @@ export default function Home() {
         rec.live.end("user");
         rec.live = null;
         rec.liveState = "ended";
+      }
+      if (rec.v4) {
+        rec.v4.end("user");
+        rec.v4 = null;
+        rec.v4SttLeg = null;
       }
       if (rec.groq) {
         rec.groq.end("user");
@@ -4607,6 +4651,7 @@ export default function Home() {
       if (!rec) return;
       if (voiceModeRef.current === "call") return;
       if (rec.live) return; // Live is back — no fallback needed
+      if (rec.v4) return; // V4 is back — no fallback needed
       if (rec.translatorKind === "webspeech") return;
       rec.translatorKind = "webspeech";
       engineAttemptsRef.current.push("webspeech");
@@ -4620,7 +4665,10 @@ export default function Home() {
     (peerId: string) => {
       if (voiceModeRef.current === "call") return;
       const rec = peersRef.current.get(peerId);
-      if (!rec || rec.live || rec.groq) return;
+      // V4 (Dec 8): never run Groq in parallel with a live V4
+      // session — Groq is the fallback, and V4 pre-empts it on
+      // (re)start (see startV4For).
+      if (!rec || rec.live || rec.groq || rec.v4) return;
       const remote = rec.stream;
       const from = rec.lang;
       if (!remote || !from) return;
@@ -4721,6 +4769,196 @@ export default function Home() {
       void session.start();
     },
     [advanceFallbackFor, setVoiceOverSource, showLegNotice, updateTranscriptTurn],
+  );
+
+  // V4 engine (Dec 8, 2026) — one CallV4Session per remote peer:
+  // Gemini 3.5 Transcribe Live streaming STT (OpenRouter te
+  // primary/failover behind the silence gate) + B→D translation,
+  // whole-turn state machine, device speechSynthesis voice-over.
+  // This is the PRIMARY engine on this branch (justalk-v4-trial):
+  // maybeStartTranslatorFor routes every translation mode here.
+  // On failure the chain advances to Groq (the Dec 3 fallback),
+  // then Web Speech — exactly as Live's failure used to.
+  const startV4For = useCallback(
+    (peerId: string) => {
+      if (voiceModeRef.current === "call") return;
+      const rec = peersRef.current.get(peerId);
+      if (!rec || rec.v4) return;
+      const remote = rec.stream;
+      const from = rec.lang;
+      if (!remote || !from) return;
+      const audioCtx = sharedAudioCtxRef.current;
+      if (!audioCtx) {
+        // No AudioContext yet (the call has not unlocked audio)
+        // — V4 cannot capture; advance the chain.
+        advanceFallbackFor(peerId);
+        return;
+      }
+      const to = myLangRef.current;
+      const isPrimary = peerId === primaryPeerIdRef.current;
+      const session = new CallV4Session({
+        inputStream: remote,
+        audioCtx,
+        sourceLang: from,
+        targetLang: to,
+        speakTranslation: voiceModeRef.current !== "text",
+        callbacks: {
+          onHeardText: (text, isFinal) => {
+            if (text.trim() && from && !textMatchesSupportedScripts(text)) return;
+            // Dec 6 UAT: "." / "00" is no speech, not a turn —
+            // drop it before the diag counts it or the transcript
+            // shows it (the engine guards too; this is the
+            // second net). The script guard above passes
+            // letter-less text by design, so this check is separate.
+            if (text.trim() && !hasSpeechText(text)) return;
+            diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId));
+            if (text.trim() && isFinal === true) {
+              setHeardAny(true);
+              rec.lastTurnActivityAt = Date.now();
+              if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
+            }
+            updateTranscriptTurn(peerId, from, { heard: text, heardFinal: isFinal === true });
+          },
+          onTranslatedText: (text, isFinal) => {
+            if (text.trim() && isFinal === true) setSpokeAny(true);
+            if (text.trim()) {
+              lastSpokeAtRef.current = Date.now();
+              rec.lastTurnActivityAt = Date.now();
+              if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
+            }
+            if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
+            diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
+            updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
+          },
+          onFailure: (kind, step) => {
+            rec.v4 = null;
+            rec.v4SttLeg = null;
+            if (rec.translatorKind === "v4") rec.translatorKind = null;
+            rec.liveState = "ended";
+            // Dec 6 UAT: remember which step died — the
+            // dead-chain banner names it when Web Speech fails
+            // next and sets the banner.
+            if (step) chainDeadStepRef.current = step;
+            aggregateLiveStateRef.current();
+            // Dec 3 missed-turn fix: translate the open heard turns
+            // before they are orphaned with the dead session.
+            void catchUpPendingTurns(peerId);
+            if (isPrimary) setLiveFailed(kind);
+            // Retry rate-limited / unavailable failures on a
+            // backoff (max 3 attempts, mirroring the old Live
+            // retry); no-key / unsupported never retry. The Groq
+            // fallback below starts in parallel, so translation
+            // resumes in seconds via Groq and the V4 retry
+            // pre-empts it when it recovers.
+            if (
+              (kind === "rate-limited" || kind === "unavailable") &&
+              rec.liveRetries < LIVE_RETRY_MAX
+            ) {
+              rec.liveRetries++;
+              if (isPrimary) setLiveRetryCount(rec.liveRetries);
+              const delay =
+                kind === "rate-limited"
+                  ? Math.max(liveRetryDelayMs(rec.liveRetries, peerId), 15000)
+                  : liveRetryDelayMs(rec.liveRetries, peerId);
+              diagRef.current?.noteSessionRetry(shortPeerId(peerId), rec.liveRetries, kind);
+              if (rec.liveRetryTimer) clearTimeout(rec.liveRetryTimer);
+              rec.liveRetryTimer = setTimeout(() => {
+                rec.liveRetryTimer = null;
+                maybeStartTranslatorFor(peerId);
+              }, delay);
+            } else if (isPrimary) {
+              setLiveRetryCount(0);
+            }
+            // Dec 3 fallback chain: start the Groq fallback for
+            // this peer NOW — in parallel with the retry timer
+            // above, not after it. (Not during teardown.)
+            if (!tearingDownRef.current && screenRef.current === "calling") {
+              startGroqFor(peerId);
+            }
+          },
+          onStateChange: (state) => {
+            // Feed the shared pill: the aggregate reads
+            // rec.liveState for any peer with a live OR groq OR
+            // v4 session. A V4 session that is LISTENING is a
+            // live engine again — clear the dead-chain banner.
+            if (state === "listening") {
+              setChainDead(null);
+              setChainDeadStep(null);
+              rec.liveRetries = 0;
+              if (isPrimary) setLiveRetryCount(0);
+              if (!rec.liveStartedLogged) {
+                rec.liveStartedLogged = true;
+                diagRef.current?.noteSessionStart(shortPeerId(peerId), from, to);
+              }
+            }
+            rec.liveState = state === "listening" ? "listening" : state === "connecting" ? "connecting" : state === "speaking" ? "speaking" : "ended";
+            aggregateLiveStateRef.current();
+          },
+          onDiagEvent: (kind, detail) => {
+            diagRef.current?.noteEngineEvent(kind, detail, shortPeerId(peerId));
+          },
+          // Dec 6: a fallback leg served a turn — say so plainly.
+          // V4 reports "groq-b" (primary, clears the notice) and
+          // "openrouter-d" (fallback, named); the transcribe leg
+          // is named by the pill itself, not a notice.
+          onLegUsed: (step, leg) => {
+            if (step === "translate" && (leg === "groq-b" || leg === "openrouter-d")) {
+              showLegNotice(step, leg);
+            }
+          },
+          // Which STT leg is live — the pill names it
+          // (QUALITY-BAR item 28): "Listening via V4 ·
+          // Transcribe Live / OpenRouter / …".
+          onSttLeg: (leg) => {
+            rec.v4SttLeg = leg;
+          },
+          onTurnPlayed: (text) => {
+            try {
+              window.speechSynthesis?.cancel();
+            } catch {
+              /* ignore */
+            }
+            playedTurnsTotalRef.current += 1;
+            playedTurnTextsRef.current.push(text);
+            while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
+            diagRef.current?.noteTurnPlayed(
+              text,
+              diagTranslatedFinalAtRef.current > 0
+                ? Date.now() - diagTranslatedFinalAtRef.current
+                : undefined,
+            );
+          },
+          // Dec 4: the V4 voice-over (speechSynthesis) mutes the
+          // local mic while it plays — the app's own TTS must
+          // never re-enter the pipeline.
+          onVoiceOverPlaying: (playing) => setVoiceOverSource("v4", playing),
+        },
+      });
+      // V4 is primary and always wins when it (re)starts — pre-empt
+      // any Groq fallback still translating for this peer, or two
+      // engines would double-translate the same speech. The Web
+      // Speech session ends too if no peer needs it anymore.
+      endGroqFor(peerId);
+      rec.v4 = session;
+      rec.translatorKind = "v4";
+      rec.v4SttLeg = "live";
+      engineAttemptsRef.current.push("v4");
+      while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
+      updateWebSpeechSession();
+      rec.liveState = "connecting";
+      aggregateLiveStateRef.current();
+      void session.start();
+    },
+    [
+      advanceFallbackFor,
+      catchUpPendingTurns,
+      endGroqFor,
+      setVoiceOverSource,
+      showLegNotice,
+      startGroqFor,
+      updateTranscriptTurn,
+      updateWebSpeechSession,
+    ],
   );
 
   // One Live session per remote peer: each incoming stream feeds
@@ -5105,33 +5343,28 @@ export default function Home() {
     });
   }, [catchUpPendingTurns, endGroqFor, localSpeechActive, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
 
-  // Engine dispatch (Dec 3 translation fix) — WHICH engine
-  // translates a peer depends on the mode, because the engines
-  // have different shapes. Every call site funnels through here.
+  // Engine dispatch (Dec 3 translation fix, re-pointed Dec 8 for
+  // V4) — WHICH engine translates a peer depends on the mode, because
+  // the engines have different shapes. Every call site funnels
+  // through here.
   //
-  // Text only reads TEXT, and the product is the text itself. The
-  // Live model speaks its translation in real time (AUDIO is its
-  // only modality) and the text only finalises when the speech
-  // ends — in the Dec 3 live call that was p50 13 s, p95 32 s,
-  // 40 of 44 turns lagging, even though the session never failed.
-  // Text can never be instant through a voice that speaks in
-  // real time, and the audio is thrown away in Text only anyway.
-  // So Text only runs the Groq TEXT pipeline first (Whisper +
-  // gpt-oss: whole sentences in ~1 s), and falls back to Web
-  // Speech if Groq is down — never to Live-as-text. The spoken
-  // modes (Translated / Moderated) keep Live primary: the
-  // voice-over IS the product there, and Groq is the fallback
-  // when Live fails, exactly as before.
+  // V4 (Dec 8, 2026 — this branch IS V4): the V4 engine runs in
+  // EVERY translation mode — Text only AND the spoken modes. Text
+  // only is a whole-turn text pipeline (streaming STT + B→D
+  // translate, ~1 s/turn), so the old Dec 3 reason for keeping
+  // Live out of Text only (Live-as-text finalises at p50 13 s)
+  // does not apply: V4 never runs Live-as-text. The spoken modes
+  // get the same engine plus the device voice-over. On V4 failure
+  // the chain falls back to Groq, then Web Speech (see
+  // startV4For's onFailure). startLiveFor is retained on this
+  // branch but is no longer dispatched to — V1/V2/V3 keep it on
+  // their branches.
   const maybeStartTranslatorFor = useCallback(
     (peerId: string) => {
       if (voiceModeRef.current === "call") return;
-      if (voiceModeRef.current === "text") {
-        startGroqFor(peerId);
-        return;
-      }
-      startLiveFor(peerId);
+      startV4For(peerId);
     },
-    [startGroqFor, startLiveFor],
+    [startV4For],
   );
 
   const maybeStartTranslator = useCallback(() => {
@@ -5160,6 +5393,15 @@ export default function Home() {
         rec.live.end("user");
         rec.live = null;
         rec.liveState = "ended";
+      }
+      // V4 (Dec 8): the retry restarts the V4 engine too — it is
+      // the primary on this branch, and leaving the ended session
+      // there made the retry button a no-op (the round-12 Bug-5
+      // trap, same shape as Live's).
+      if (rec?.v4) {
+        rec.v4.end("user");
+        rec.v4 = null;
+        rec.v4SttLeg = null;
       }
     }
     if (liveRef.current) {
@@ -5255,6 +5497,8 @@ export default function Home() {
         liveRetries: 0,
         liveRetryTimer: null,
         liveStartedLogged: false,
+        v4: null,
+        v4SttLeg: null,
         groq: null,
         translatorKind: null,
       };
@@ -6275,7 +6519,18 @@ export default function Home() {
             /* ignore */
           }
         }
-        if (rec.live) {
+        // V4 (Dec 8): the V4 session retargets the same way — its
+        // capture re-attaches and frames keep flowing into the same
+        // Live session. If the retarget cannot attach, fall back to
+        // end + restart via maybeStartTranslatorFor below.
+        if (rec.v4) {
+          if (!rec.v4.retargetInput(stream)) {
+            rec.v4.end("user");
+            rec.v4 = null;
+            rec.v4SttLeg = null;
+            rec.liveState = "ended";
+          }
+        } else if (rec.live) {
           // Retarget the live session to the replacement stream IN
           // PLACE instead of ending it: the session keeps its Live
           // connection, its queued voice-overs and its gated input
@@ -9939,11 +10194,16 @@ export default function Home() {
   // the pill + the diagnostics line — the Dec 5 call's modes went
   // dead with nothing on screen saying which input was in use.
   // Derived from the peer records at render (the 1 s tick
-  // re-renders, so this refreshes as the chain moves): a live
-  // Live session wins, else a Groq session, else the speaker-side
-  // Web Speech session, else nothing.
-  const activeEngine: "Live" | "Groq" | "Web Speech" | null =
-    [...peersRef.current.values()].some((r) => r.live)
+  // re-renders, so this refreshes as the chain moves): a V4
+  // session wins (Dec 8 — V4 is the engine on this branch, and
+  // the pill names its live STT leg: "V4 · Transcribe Live" /
+  // "V4 · OpenRouter" / …, so a UAT can see which STT path is
+  // active), else a live Live session, else a Groq session, else
+  // the speaker-side Web Speech session, else nothing.
+  const v4Peer = [...peersRef.current.values()].find((r) => r.v4);
+  const activeEngine: string | null = v4Peer
+    ? `V4 · ${V4_STT_LEG_LABEL[v4Peer.v4SttLeg ?? "live"]}`
+    : [...peersRef.current.values()].some((r) => r.live)
       ? "Live"
       : [...peersRef.current.values()].some((r) => r.groq)
         ? "Groq"
@@ -9971,7 +10231,9 @@ export default function Home() {
   // does NOT work here: with both mics blocked callState never
   // leaves "connecting", so it would keep the banner stuck —
   // test 1l.)
-  const anyTranslatorSession = [...peersRef.current.values()].some((r) => r.live || r.groq);
+  const anyTranslatorSession = [...peersRef.current.values()].some(
+    (r) => r.live || r.groq || r.v4,
+  );
   const anyRemoteStream = [...peersRef.current.values()].some(
     (r) => (r.stream?.getAudioTracks().length ?? 0) > 0,
   );
