@@ -49,6 +49,11 @@ export type V5TurnOutcome =
   "dropped-stale",
   "dropped-tab-killed",
   "dropped-empty-stt",
+  // Dec 9 (V5 seamless fix): speaker bleed — the other peer's
+  // voice re-entering this mic at bleed-level RMS, detected in
+  // the other peer's language. Filtered, never shown, 0 weight:
+  // it is an input condition, not an engine failure.
+  "dropped-bleed",
 ] as const;
 export type V5DropReason = (typeof V5_DROP_REASONS)[number];
 
@@ -74,6 +79,7 @@ export const V5_DROP_WEIGHTS: Record<V5DropReason, number> = {
   "dropped-stale": 1,
   "dropped-tab-killed": 1,
   "dropped-empty-stt": 1,
+  "dropped-bleed": 0,
 };
 
 /** §7.2-D2: the V4 3-consecutive-failure session budget, kept as

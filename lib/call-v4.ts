@@ -84,12 +84,18 @@ import { speakWithSpeechSynthesis } from "./call-webspeech";
 import type { CallLiveState } from "./call-live";
 import {
   V4_SILENCE_RMS,
+  V4_ALL_LEGS_502_COOLDOWN_MS,
+  allLegs502,
   audioRms,
+  chunkedProbeAllowed,
+  isBleedSegment,
   resolveTurnText,
   routeSttLegs,
   shouldSendToOpenRouter,
   type V4SttLeg,
 } from "./v4-routing";
+import { tagStableSegment, type LidContextSegment } from "./v5-lid";
+import type { EngineTurnMeta } from "./transcript-turns";
 import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
 import {
   V5OutcomeLedger,
@@ -120,8 +126,12 @@ export type V4FailedStep = "transcribe" | "translate";
 export type V4TurnState = "listening" | "transcribing" | "translating" | "speaking" | "done";
 
 export interface V4SessionCallbacks {
-  onHeardText(text: string, isFinal: boolean): void;
-  onTranslatedText(text: string, isFinal: boolean): void;
+  /** Dec 9: the 3rd argument carries the engine turn id (+ LID
+   * language / rms / same-language flag) so the page attaches
+   * the patch BY ID instead of FIFO. Id-less writers (Web
+   * Speech) omit it and keep the FIFO fallback. */
+  onHeardText(text: string, isFinal: boolean, meta?: EngineTurnMeta): void;
+  onTranslatedText(text: string, isFinal: boolean, meta?: EngineTurnMeta): void;
   onFailure(kind: V4FailureKind, step?: V4FailedStep): void;
   onStateChange(state: V4State): void;
   onInterrupted?(): void;
@@ -326,6 +336,7 @@ function v4TestOverrides(): {
   confirmDelayMs?: number;
   lateFinalGraceMs?: number;
   decodeTimeoutMs?: number;
+  allLegs502CooldownMs?: number;
 } {
   if (typeof window === "undefined") return {};
   const hook = (
@@ -340,6 +351,7 @@ function v4TestOverrides(): {
         v4ConfirmDelayMs?: number;
         v4LateFinalGraceMs?: number;
         v4DecodeTimeoutMs?: number;
+        v4AllLegs502CooldownMs?: number;
       };
     }
   ).__BHASHACALL_TEST__;
@@ -354,6 +366,7 @@ function v4TestOverrides(): {
     confirmDelayMs: hook.v4ConfirmDelayMs,
     lateFinalGraceMs: hook.v4LateFinalGraceMs,
     decodeTimeoutMs: hook.v4DecodeTimeoutMs,
+    allLegs502CooldownMs: hook.v4AllLegs502CooldownMs,
   };
 }
 
@@ -647,6 +660,22 @@ export class CallV4Session {
   private lastDeliveredHeard: { raw: string; at: number } | null = null;
   private lastConfirmAt = 0;
   private confirmTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Dec 9 (V5 seamless fix): rolling LID context (last 10
+   * committed segments) — the caller-owned window
+   * tagStableSegment scores against. Memory-only, never logged. */
+  private lidPriorSegments: LidContextSegment[] = [];
+  /** Dec 9: chunked-STT backoff — when every chunked leg 502s
+   * on one turn, the legs cool down until this time (ms epoch)
+   * instead of being re-probed turn after turn (the Dec 9 loop
+   * burned ≥11 mints vs 2 planned). */
+  private chunked502CoolUntilMs: number | null = null;
+  private allLegs502Turns = 0;
+  /** Dec 9: the last session failure happened while the
+   * chunked legs were cooling down after all-502 — the page
+   * reads this before clearing the record and floors the
+   * retry delay at 60 s, so a dead upstream does not mint on
+   * every retry. */
+  private lastFailureAll502 = false;
 
   constructor(opts: CallV4SessionOpts) {
     this.inputStream = opts.inputStream;
@@ -785,6 +814,20 @@ export class CallV4Session {
     return this.ledger.snapshot();
   }
 
+  /** Dec 9: whether the last session failure happened while the
+   * chunked STT legs were cooling down after all-502. The page
+   * reads this in onFailure (before clearing rec.v4) to back
+   * the retry delay off instead of minting again at once. */
+  wasLastFailureAll502(): boolean {
+    return this.lastFailureAll502;
+  }
+
+  /** Dec 9: whether the chunked STT legs are cooling down after
+   * an all-502 turn (no provider calls until the window ends). */
+  isChunkedCoolingDown(nowMs = Date.now()): boolean {
+    return !chunkedProbeAllowed(this.chunked502CoolUntilMs, nowMs);
+  }
+
   getTurnRecord(turnId: string): V5TurnRecord | undefined {
     return this.turnRecords.get(turnId);
   }
@@ -885,6 +928,10 @@ export class CallV4Session {
       stageWaitsAvgMs: { sttMs: avg(sttWaits), ttsMs: avg(ttsWaits) },
       remoteInputAllowed: this.remoteInputAllowed,
       uninterruptiblePlayback: this.uninterruptiblePlayback,
+      chunked502CoolingDown: this.isChunkedCoolingDown(),
+      chunked502CoolUntilMs: this.chunked502CoolUntilMs,
+      allLegs502Turns: this.allLegs502Turns,
+      lastFailureAll502: this.lastFailureAll502,
       lastTranscribeLeg: this.lastTranscribeLeg,
       lastTranslateLeg: this.lastTranslateLeg,
       liveFinals: this.liveFinals.length,
@@ -918,6 +965,16 @@ export class CallV4Session {
    * both read. Unlike the dialogue Live session (lib/call-live.ts)
    * there is NO resumption handle to keep: turns are independent,
    * so a reconnect is always fresh with a new token.
+   *
+   * Dec 9 (V5 seamless fix) — LIVE LANGUAGE DECISION: auto-detect
+   * is KEPT, pinning to the speaker's declared language is NOT
+   * applied. Test-backed rationale: pinning did not rescue te
+   * (§16.2: 0.433 pinned vs 0.445 auto), and a pinned session
+   * mis-transcribes a speaker who switches language mid-call.
+   * Correctness now comes from labelling, not pinning: every
+   * turn is LID-tagged (processTurn) and the feed label reads
+   * the turn's DETECTED language, never rec.lang. Do not regress
+   * te/gu by re-pinning here.
    *
    * STUB-PROVEN ONLY (see header): no real token has ever been
    * minted from this VM. The Playwright V4 spec drives this
@@ -1797,11 +1854,98 @@ export class CallV4Session {
       return;
     }
 
+    // Dec 9 (V5 seamless fix) — per-speaker language routing.
+    // Tag the stable heard text with Phase 3 LID and store the
+    // dominant language on the turn: the feed label reads the
+    // DETECTED language, never the peer's declared language
+    // (the Dec 9 "Hindi:" label was the declared language on
+    // English/Dutch/Spanish words). The Live session stays on
+    // auto-detect (languageCodes: [] below) — pinning did not
+    // rescue te (§16.2: 0.433 pinned vs 0.445 auto) and would
+    // mis-transcribe a speaker who switches language mid-call;
+    // labelling by detected language is the safer default, with
+    // te/gu still confirmed by OpenRouter.
+    const lid = tagStableSegment(heard.text, { priorSegments: this.lidPriorSegments });
+    this.noteLidSegment(heard.text, lid);
+    const detectedLang: Lang | null = lid.dominant === "unknown" ? null : (lid.dominant as Lang);
+    const meta: EngineTurnMeta = { turnId, detectedLang, turnRms, sameLanguage: false };
+
+    // Bleed guard: the other peer's voice re-entering this mic
+    // at bleed-level RMS, detected in the other peer's language
+    // (the translation target). Filtered, never shown, 0 weight.
+    if (
+      detectedLang !== null &&
+      isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms })
+    ) {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `v4 bleed dropped — "${heard.text.slice(0, 60)}" detected ${detectedLang} at rms ${turnRms.toFixed(3)}`,
+      );
+      if (rec) this.terminateTurn(rec, "dropped-bleed", `bleed: ${detectedLang} at rms ${turnRms.toFixed(3)}`);
+      return;
+    }
+
+    // Hallucination guard: a single-leg final on a turn with
+    // audio energy below the quiet-speech floor (0 < rms <
+    // 0.02) is never surfaced unless a second leg confirms it
+    // — the Dec 9 Dutch/Spanish turns ("Lekker, we zijn
+    // klaar.", "Gracias.") were single-leg hallucinations on
+    // near-silence, faithfully translated into fiction.
+    // Digital silence (rms == 0) is EXEMPT: with no audio
+    // energy at all there is nothing to hallucinate from — a
+    // Live final there can only be a stale final from real
+    // earlier speech, and it STANDS (V4-3 silence gate: a
+    // silent turn with a Live final never reaches OpenRouter;
+    // V5-S2: recorder-dead finals snapshot as a turn). The
+    // guard must never send a digital-silence turn to the
+    // chunked legs for confirmation — that is the gate's job.
+    if (turnRms > 0 && turnRms < V4_SILENCE_RMS && heard.leg === "live") {
+      const confirmed = await this.transcribeChunked(audio, turnRms, { confirmOnly: true });
+      if (!confirmed || !sameTurnText(confirmed.text, heard.text, this.sourceLang)) {
+        this.callbacks.onDiagEvent?.(
+          "quiet-note",
+          `v4 hallucination guard — quiet single-leg final dropped: "${heard.text.slice(0, 60)}" (rms ${turnRms.toFixed(3)})`,
+        );
+        if (rec) this.terminateTurn(rec, "dropped-quiet-speech", `unconfirmed quiet final (rms ${turnRms.toFixed(3)})`);
+        return;
+      }
+    }
+
+    // Same-language: the speaker spoke the TARGET language
+    // already ("Thank you." → "Thank you."). Do NOT run the
+    // translate leg — the passthrough is not a translation.
+    // The turn is delivered heard-only (one line) and counted
+    // delivered-original-only.
+    if (detectedLang !== null && detectedLang === this.targetLang) {
+      const displaySame = normalizeDisplayText(heard.text, this.sourceLang);
+      const sameMeta: EngineTurnMeta = { ...meta, sameLanguage: true };
+      this.callbacks.onHeardText(displaySame, true, sameMeta);
+      this.callbacks.onTranslatedText("", true, sameMeta);
+      this.processedTurns++;
+      this.lastDeliveredHeard = { raw: heard.text, at: Date.now() };
+      if (this.v5Mode) {
+        const canonical = heard.text.trim().toLowerCase().replace(/\s+/g, " ");
+        this.committedRegistry.record({
+          segmentId: turnId,
+          canonicalText: canonical,
+          status: "committed",
+          committedAt: Date.now(),
+          audioStartMs: rec?.audioStartMs ?? null,
+          audioEndMs: Date.now(),
+        });
+        this.committedCanonicals.add(canonical);
+        this.otherSpeechSinceLastCommit = canonical;
+      }
+      if (rec) this.terminateTurn(rec, "delivered-original-only", "heard already in target language");
+      this.consecutiveTurnFailures = 0;
+      return;
+    }
+
     // Display normalisation (digits→words in the source language):
     // display only — the translation leg receives the raw heard
     // text, so a digit on screen is never a meaning loss.
     const displayText = normalizeDisplayText(heard.text, this.sourceLang);
-    this.callbacks.onHeardText(displayText, true);
+    this.callbacks.onHeardText(displayText, true, meta);
     this.callbacks.onTurnState?.(turnId, "translating");
     if (rec) rec.lifecycle = "translating";
 
@@ -1848,14 +1992,14 @@ export class CallV4Session {
       this.committedCanonicals.add(canonical);
       this.otherSpeechSinceLastCommit = canonical;
     }
-    this.callbacks.onTranslatedText(translated, true);
+    this.callbacks.onTranslatedText(translated, true, meta);
     this.callbacks.onTurnState?.(turnId, "speaking");
     if (rec) rec.lifecycle = "speaking";
     this.recentContext.push(`${heard.text.trim().slice(0, 120)} => ${translated.trim().slice(0, 120)}`);
     while (this.recentContext.length > 2) this.recentContext.shift();
     const ttsStarted = Date.now();
     if (this.speakTranslation) {
-      await this.voiceOver(translated);
+      await this.voiceOver(translated, turnId);
       if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(translated);
     }
     if (rec) rec.stageWaits.ttsMs = Date.now() - ttsStarted;
@@ -1866,6 +2010,25 @@ export class CallV4Session {
     if (route.delayedConfirmatory === "groq-whisper") {
       this.scheduleWhisperConfirm(audio, heard.text);
     }
+  }
+
+  /** Dec 9: fold one LID-tagged segment into the rolling
+   * context window (last 10) that the next tag scores against.
+   * Memory-only; never logged, never sent anywhere. */
+  private noteLidSegment(text: string, result: ReturnType<typeof tagStableSegment>): void {
+    const langs: LidContextSegment["langs"] = [];
+    const wordsByLang: LidContextSegment["wordsByLang"] = {};
+    for (const span of result.spans) {
+      if (span.lang === "unknown") continue;
+      if (!langs.includes(span.lang)) langs.push(span.lang);
+      const words = span.text.split(/\s+/).filter(Boolean);
+      wordsByLang[span.lang] = [...(wordsByLang[span.lang] ?? []), ...words];
+    }
+    // The segment's own text may hold words the spans absorbed
+    // (borrowings); the span words above are the scored ones.
+    void text;
+    this.lidPriorSegments.push({ dominant: result.dominant, codeSwitch: result.codeSwitch, langs, wordsByLang });
+    while (this.lidPriorSegments.length > 10) this.lidPriorSegments.shift();
   }
 
   /**
@@ -1913,7 +2076,18 @@ export class CallV4Session {
     // Speech happened but Live produced no final (degraded leg,
     // VAD miss, or a reconnect gap) — chunked fallback, in order:
     // Live-chunk (same model, per-turn POST) → OpenRouter →
-    // Groq Whisper (hi/en only; never te/gu).
+    // Groq Whisper (hi/en only; never te/gu). Dec 9: when the
+    // chunked legs are cooling down after an all-502 turn, do
+    // NOT re-probe them — the turn still terminates (counted
+    // below) but makes no provider calls, so a dead upstream
+    // cannot burn quota or mint budget turn after turn.
+    if (this.isChunkedCoolingDown()) {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        "v4 chunked legs cooling down after 502s — turn counted, no re-probe",
+      );
+      return this.countTurnFailure("transcribe", record);
+    }
     const chunked = await this.transcribeChunked(audio, turnRms);
     if (chunked) return chunked;
     return this.countTurnFailure("transcribe", record);
@@ -1962,8 +2136,15 @@ export class CallV4Session {
   private async transcribeChunked(
     audio: Blob,
     turnRms: number,
+    opts?: { confirmOnly?: boolean },
   ): Promise<{ text: string; leg: V4SttLeg } | null> {
     this.decodeTimedOutForTurn = false;
+    // Dec 9: per-leg HTTP statuses — an all-502 turn arms the
+    // 60 s chunked backoff (see the tail of this function).
+    // Timeouts / network errors are recorded as such, never as
+    // 502s.
+    const legStatuses: Array<number | "timeout" | "network" | null> = [];
+    const confirmOnly = opts?.confirmOnly === true;
     // Leg 1: Live-chunk — the same Transcribe Live model, per-turn
     // POST with the turn's WAV (the proven trial route's code).
     // (decodeTimeoutMs is declared outside the try: the catch
@@ -1980,10 +2161,11 @@ export class CallV4Session {
         { method: "POST", body: form },
         V4_TRANSCRIBE_TIMEOUT_MS,
       );
+      legStatuses.push(res === null ? "timeout" : res.status);
       if (res !== null && res.ok) {
         const data = (await res.json()) as { finalText?: string };
         if (typeof data.finalText === "string" && data.finalText.trim()) {
-          this.setTranscribeLeg("live-chunk");
+          if (!confirmOnly) this.setTranscribeLeg("live-chunk");
           return { text: data.finalText, leg: "live-chunk" };
         }
       }
@@ -2001,6 +2183,7 @@ export class CallV4Session {
         );
       }
       /* any other decode/fetch failure also falls through */
+      legStatuses.push("network");
     }
     if (this.ended || this.failed) return null;
     // Leg 2: OpenRouter — behind the silence gate (it
@@ -2020,15 +2203,17 @@ export class CallV4Session {
           { method: "POST", body: form },
           V4_TRANSCRIBE_TIMEOUT_MS,
         );
+        legStatuses.push(res === null ? "timeout" : res.status);
         if (res !== null && res.ok) {
           const data = (await res.json()) as { text?: string };
           if (typeof data.text === "string" && data.text.trim()) {
-            this.setTranscribeLeg("openrouter");
+            if (!confirmOnly) this.setTranscribeLeg("openrouter");
             return { text: data.text, leg: "openrouter" };
           }
         }
       } catch {
         /* fall through to Whisper */
+        legStatuses.push("network");
       }
     }
     if (this.ended || this.failed) return null;
@@ -2046,16 +2231,32 @@ export class CallV4Session {
           { method: "POST", body: form },
           V4_TRANSCRIBE_TIMEOUT_MS,
         );
+        legStatuses.push(res === null ? "timeout" : res.status);
         if (res !== null && res.ok) {
           const data = (await res.json()) as { text?: string };
           if (typeof data.text === "string" && data.text.trim()) {
-            this.setTranscribeLeg("groq-whisper");
+            if (!confirmOnly) this.setTranscribeLeg("groq-whisper");
             return { text: data.text, leg: "groq-whisper" };
           }
         }
       } catch {
         /* all legs failed — counted by the caller */
+        legStatuses.push("network");
       }
+    }
+    // Dec 9: every attempted chunked leg answered 502 — arm the
+    // cooldown so the next turns do not re-probe a dead upstream
+    // (and the failure loop cannot mint on every retry). The
+    // turn itself is still counted by the caller; this only
+    // stops the re-probe. It does NOT fix the upstream 502s.
+    if (allLegs502(legStatuses)) {
+      const cooldownMs = v4TestOverrides().allLegs502CooldownMs ?? V4_ALL_LEGS_502_COOLDOWN_MS;
+      this.chunked502CoolUntilMs = Date.now() + cooldownMs;
+      this.allLegs502Turns++;
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `v4 all STT legs 502 — chunked legs cooling down ${Math.round(cooldownMs / 1000)}s, no re-probe`,
+      );
     }
     return null;
   }
@@ -2205,7 +2406,7 @@ export class CallV4Session {
 
   // -- voice-over (device speechSynthesis, exactly as V3) --------
 
-  private async voiceOver(text: string): Promise<void> {
+  private async voiceOver(text: string, turnId?: string): Promise<void> {
     // Dec 4: the page mutes the mic while a voice-over plays —
     // the signal brackets the actual audio. The speechSynthesis
     // path stays non-blocking (the next turn's text must not wait
@@ -2215,7 +2416,7 @@ export class CallV4Session {
     this.callbacks.onVoiceOverPlaying?.(true);
     this.setState("speaking");
     try {
-      await this.voiceOverGated(text);
+      await this.voiceOverGated(text, turnId);
     } finally {
       this.callbacks.onVoiceOverPlaying?.(false);
       if (!this.ended && !this.failed) this.setState("listening");
@@ -2229,8 +2430,13 @@ export class CallV4Session {
    *
    * V5 Phase 3 (D1): when the recipient policy marks playback
    * uninterruptible (translated/moderated modes), the hold gate
-   * is skipped — the turn speaks at once. */
-  private async voiceOverGated(text: string): Promise<void> {
+   * is skipped — the turn speaks at once.
+   *
+   * Dec 9: the `voice-over-started` diag event fires from the
+   * utterance's own onStart — the audible proof that audio
+   * actually began, counted by the page (turnsPlayed must be
+   * > 0). It never fires on gate entry. */
+  private async voiceOverGated(text: string, turnId?: string): Promise<void> {
     const overrides = v4TestOverrides();
     const maxHoldMs = overrides.ttsMaxHoldMs ?? V4_TTS_MAX_HOLD_MS;
     if (!this.uninterruptiblePlayback) {
@@ -2245,7 +2451,11 @@ export class CallV4Session {
       }
       if (this.ended || this.failed) return;
     }
-    await speakWithSpeechSynthesis(text, this.targetLang);
+    await speakWithSpeechSynthesis(text, this.targetLang, {
+      onStart: () => {
+        this.callbacks.onDiagEvent?.("voice-over-started", `v4 voice-over started${turnId ? ` — turn ${turnId}` : ""}`);
+      },
+    });
   }
 
   // -- state ------------------------------------------------------
@@ -2279,6 +2489,10 @@ export class CallV4Session {
   private fail(kind: V4FailureKind, detail: string, step?: V4FailedStep): void {
     if (this.failed || this.ended) return;
     this.failed = true;
+    // Dec 9: remember whether this death happened while the
+    // chunked legs were cooling down after all-502, so the
+    // page can back the retry (and its fresh mint) off.
+    this.lastFailureAll502 = this.isChunkedCoolingDown();
     this.stopCapture();
     this.stopStallWatchdog();
     if (this.liveReconnectTimer) {

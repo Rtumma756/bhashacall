@@ -2028,9 +2028,13 @@ test("1ac. Groq transcribe 502s → Gemini transcribe rescues the turn (Dec 6 Ge
   // and the fallback notice must name Gemini. The routes are
   // stubbed (the dev server has no keys): groq-transcribe 502
   // (tonight's failure), gemini-transcribe 200 with canned
-  // Telugu text, groq-translate 200 with a canned translation
-  // via gemini (so the notice persists). The real Gemini route
-  // is proven by the live suite (test 11) + live probes.
+  // English text (the joiner speaks English — Dec 9
+  // same-language rule: the stub MUST return the speaker's
+  // language, never the host's target language, or the turn
+  // is heard-only and no translate leg runs), groq-translate
+  // 200 with a canned Telugu translation via gemini (so the
+  // notice persists). The real Gemini route is proven by the
+  // live suite (test 11) + live probes.
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   const host = await ctxA.newPage();
@@ -2060,14 +2064,14 @@ test("1ac. Groq transcribe 502s → Gemini transcribe rescues the turn (Dec 6 Ge
     route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ text: "నమస్కారం, ఎలా ఉన్నారు?" }),
+      body: JSON.stringify({ text: "Hello, how are you?" }),
     }),
   );
   await host.route("**/api/groq-translate", (route) =>
     route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ translated: "Hello, how are you?", via: "gemini" }),
+      body: JSON.stringify({ translated: "నమస్కారం, ఎలా ఉన్నారు?", via: "gemini" }),
     }),
   );
 
@@ -2092,13 +2096,13 @@ test("1ac. Groq transcribe 502s → Gemini transcribe rescues the turn (Dec 6 Ge
     host,
     (h) =>
       h.transcriptTurns.some(
-        (t) => (t.heard ?? "").includes("నమస్కారం") && t.translated === "Hello, how are you?",
+        (t) => (t.heard ?? "").includes("Hello") && t.translated === "నమస్కారం, ఎలా ఉన్నారు?",
       ),
     30_000,
   );
   expect(state.chainDead).toBeNull();
-  const turn = state.transcriptTurns.find((t) => (t.heard ?? "").includes("నమస్కారం"));
-  expect(turn?.translated).toBe("Hello, how are you?");
+  const turn = state.transcriptTurns.find((t) => (t.heard ?? "").includes("Hello"));
+  expect(turn?.translated).toBe("నమస్కారం, ఎలా ఉన్నారు?");
   // The fallback is said plainly on screen.
   await expect(host.getByTestId("fallback-leg-note")).toContainText("via Gemini", {
     timeout: 10_000,
@@ -2351,7 +2355,11 @@ test("1ah. a hung Groq transcribe is abandoned at the timeout and the Gemini leg
 
   // Groq transcribe hangs forever (the route never answers — the
   // GET key-check still answers, or start() would never proceed);
-  // Gemini answers at once with real text; translate answers.
+  // Gemini answers at once with real text — English, the
+  // joiner's language (Dec 9 same-language rule: a stub
+  // returning the host's target language would make the turn
+  // heard-only and no translate leg would run); translate
+  // answers with the Telugu translation.
   await host.route("**/api/groq-transcribe", (route) => {
     if (route.request().method() === "GET") {
       return route.fulfill({
@@ -2366,14 +2374,14 @@ test("1ah. a hung Groq transcribe is abandoned at the timeout and the Gemini leg
     route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ text: "నమస్కారం" }),
+      body: JSON.stringify({ text: "Hello" }),
     }),
   );
   await host.route("**/api/groq-translate", (route) =>
     route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ translated: "Hello", via: "gemini" }),
+      body: JSON.stringify({ translated: "నమస్కారం", via: "gemini" }),
     }),
   );
 
@@ -2398,14 +2406,14 @@ test("1ah. a hung Groq transcribe is abandoned at the timeout and the Gemini leg
     host,
     (h) =>
       h.transcriptTurns.some(
-        (t) => (t.heard ?? "").includes("నమస్కారం") && t.translated === "Hello",
+        (t) => (t.heard ?? "").includes("Hello") && t.translated === "నమస్కారం",
       ),
     30_000,
   );
   expect(Date.now() - t0).toBeLessThan(20_000);
   expect(state.chainDead).toBeNull();
-  const turn = state.transcriptTurns.find((t) => (t.heard ?? "").includes("నమస్కారం"));
-  expect(turn?.translated).toBe("Hello");
+  const turn = state.transcriptTurns.find((t) => (t.heard ?? "").includes("Hello"));
+  expect(turn?.translated).toBe("నమస్కారం");
 });
 
 test("1ai. the 'mic sounds very quiet' suggestion fires only in the AEC gray zone, never for a listener (Dec 6 UAT)", async ({

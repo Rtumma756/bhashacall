@@ -56,14 +56,41 @@ function isoIn(minutes: number): string {
   return new Date(Date.now() + minutes * 60 * 1000).toISOString();
 }
 
+/**
+ * Dec 9 (V5 seamless fix): server-side mint accounting — every
+ * POST to this route logs ONE line with the HTTP status and the
+ * reason, so the next phone test's mint count is countable from
+ * the Vercel runtime logs (the Dec 9 test burned ≥11 mints vs 2
+ * planned and the count was unknowable — the route logged
+ * nothing). NEVER log the token value: success logs the status
+ * only.
+ */
+function logMint(status: number, reason?: string): void {
+  try {
+    console.log(
+      JSON.stringify({
+        route: "v4-live-token",
+        event: "mint",
+        status,
+        ...(reason ? { reason } : {}),
+        at: new Date().toISOString(),
+      }),
+    );
+  } catch {
+    /* logging must never break minting */
+  }
+}
+
 export async function POST(req: Request): Promise<NextResponse> {
   if (!isAllowedOrigin(req)) {
+    logMint(403, "origin_not_allowed");
     return NextResponse.json(
       { error: "forbidden", reason: "origin_not_allowed" },
       { status: 403 },
     );
   }
   if (!checkRateLimit(req, "v4-live-token", 20).ok) {
+    logMint(429, "too_many_requests");
     return NextResponse.json(
       { error: "rate_limited", reason: "too_many_requests" },
       { status: 429 },
@@ -71,6 +98,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
+    logMint(503, "voice_key_missing");
     return NextResponse.json(
       { error: "not_configured", reason: "voice_key_missing" },
       { status: 503 },
@@ -102,6 +130,7 @@ export async function POST(req: Request): Promise<NextResponse> {
       }),
     });
   } catch {
+    logMint(502, "upstream_unreachable");
     return NextResponse.json(
       { error: "token_unavailable", reason: "upstream_unreachable" },
       { status: 502 },
@@ -109,11 +138,13 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
   if (!upstream.ok) {
     if (upstream.status === 429) {
+      logMint(429, "free_tier_unavailable");
       return NextResponse.json(
         { error: "rate_limited", reason: "free_tier_unavailable" },
         { status: 429 },
       );
     }
+    logMint(502, "upstream_error");
     return NextResponse.json(
       {
         error: "token_unavailable",
@@ -127,6 +158,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   try {
     data = await upstream.json();
   } catch {
+    logMint(502, "bad_upstream_response");
     return NextResponse.json(
       { error: "token_unavailable", reason: "bad_upstream_response" },
       { status: 502 },
@@ -137,11 +169,14 @@ export async function POST(req: Request): Promise<NextResponse> {
       ? (data as { name?: unknown }).name
       : undefined;
   if (typeof name !== "string" || !name) {
+    logMint(502, "bad_upstream_response");
     return NextResponse.json(
       { error: "token_unavailable", reason: "bad_upstream_response" },
       { status: 502 },
     );
   }
+  // Success: status only — the token value is NEVER logged.
+  logMint(200);
   return NextResponse.json({ token: name });
 }
 

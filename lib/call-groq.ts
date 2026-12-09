@@ -44,6 +44,9 @@
 import { LANG_BCP47, hasSpeechText, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
+import { tagStableSegment, type LidContextSegment } from "./v5-lid";
+import { isBleedSegment } from "./v4-routing";
+import type { EngineTurnMeta } from "./transcript-turns";
 
 export type GroqState = "connecting" | "listening" | "failed" | "ended";
 
@@ -58,8 +61,11 @@ export type GroqFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsup
 export type GroqFailedStep = "transcribe" | "translate";
 
 export interface GroqSessionCallbacks {
-  onHeardText(text: string, isFinal: boolean): void;
-  onTranslatedText(text: string, isFinal: boolean): void;
+  /** Dec 9: the 3rd argument carries the engine turn id (+ LID
+   * language / rms / same-language flag) so the page attaches
+   * the patch BY ID instead of FIFO. */
+  onHeardText(text: string, isFinal: boolean, meta?: EngineTurnMeta): void;
+  onTranslatedText(text: string, isFinal: boolean, meta?: EngineTurnMeta): void;
   onFailure(kind: GroqFailureKind, step?: GroqFailedStep): void;
   onStateChange(state: GroqState): void;
   onInterrupted?(): void;
@@ -173,7 +179,14 @@ export class CallGroqSession {
   private readonly audioCtx: AudioContext;
   private readonly sourceLang: Lang;
   private readonly targetLang: Lang;
-  private readonly speakTranslation: boolean;
+  /** Dec 9: MUTABLE — a session built in Text-only mode must
+   * speak after a switch to Hear translation (the D1 voice
+   * policy applicator calls setSpeakTranslation; construction
+   * -only left Groq mute forever after a mode switch). */
+  private speakTranslation: boolean;
+  /** Dec 9: uninterruptible playback (translated/moderated) —
+   * the Orpheus hold gate is skipped when true, mirroring V4. */
+  private uninterruptiblePlayback = false;
   private readonly callbacks: GroqSessionCallbacks;
   private readonly fetchFn: typeof fetch;
 
@@ -213,6 +226,11 @@ export class CallGroqSession {
    * meaning"). Kept to 2 turns, truncated, so the prompt stays
    * small. */
   private recentContext: string[] = [];
+  /** Dec 9: engine turn ids (`groq-N`) carried through the
+   * callbacks so the page attaches by id, never FIFO. */
+  private turnSeq = 0;
+  /** Dec 9: rolling LID context (last 10 committed segments). */
+  private lidPriorSegments: LidContextSegment[] = [];
 
   constructor(opts: CallGroqSessionOpts) {
     this.inputStream = opts.inputStream;
@@ -310,6 +328,7 @@ export class CallGroqSession {
       sourceLang: this.sourceLang,
       targetLang: this.targetLang,
       speakTranslation: this.speakTranslation,
+      uninterruptiblePlayback: this.uninterruptiblePlayback,
       turnAgeMs: this.turnStartedAt ? Date.now() - this.turnStartedAt : 0,
       silentMs: this.silentMs,
       processedTurns: this.processedTurns,
@@ -319,6 +338,20 @@ export class CallGroqSession {
       geminiCoolingDown: Date.now() < this.geminiCoolUntilMs,
       bcp47: LANG_BCP47[this.sourceLang],
     };
+  }
+
+  /** Dec 9: D1 voice-policy applicator — a mode switch after
+   * construction flips the live session in place (Groq built
+   * in Text-only mode speaks in Hear translation; built in a
+   * spoken mode it goes quiet in Text only). */
+  setSpeakTranslation(v: boolean): void {
+    this.speakTranslation = v;
+  }
+
+  /** Dec 9: uninterruptible playback (translated/moderated) —
+   * skips the Orpheus hold gate so the turn speaks at once. */
+  setUninterruptiblePlayback(v: boolean): void {
+    this.uninterruptiblePlayback = v;
   }
 
   // -- capture ----------------------------------------------------
@@ -423,20 +456,36 @@ export class CallGroqSession {
     this.silentMs = 0;
     if (blobs.length === 0) return;
     const audio = new Blob(blobs, { type: this.recorderMime || "audio/webm" });
+    // Dec 9: every turn carries its engine id + RMS so the page
+    // attaches by id and the bleed guard can judge the energy.
+    const turnId = `groq-${++this.turnSeq}`;
+    const turnRms = this.currentRms();
     // A turn that is only a few hundred ms of audio is noise —
     // the min-turn gate already filtered it at flush time, but a
     // max-turn flush of a silent stretch still reaches here; the
     // transcribe step drops no-speech results, so nothing is shown.
     this.processChain = this.processChain
-      .then(() => this.processTurn(audio))
+      .then(() => this.processTurn(audio, turnId, turnRms))
       .catch(() => {
         /* a single turn's failure is handled inside processTurn */
       });
   }
 
+  /** RMS of the remote stream right now (0 when no analyser). */
+  private currentRms(): number {
+    if (!this.analyser || !this.analyserData) return 0;
+    this.analyser.getByteTimeDomainData(this.analyserData as Uint8Array<ArrayBuffer>);
+    let sum = 0;
+    for (let i = 0; i < this.analyserData.length; i++) {
+      const v = (this.analyserData[i] - 128) / 128;
+      sum += v * v;
+    }
+    return Math.sqrt(sum / this.analyserData.length);
+  }
+
   // -- pipeline ---------------------------------------------------
 
-  private async processTurn(audio: Blob): Promise<void> {
+  private async processTurn(audio: Blob, turnId: string, turnRms: number): Promise<void> {
     if (this.ended || this.failed) return;
     const heard = await this.transcribe(audio);
     if (heard === null) return; // session already failed inside transcribe
@@ -448,17 +497,52 @@ export class CallGroqSession {
     // never recorded, never translated, never counted.
     if (!hasSpeechText(heard)) return;
     if (this.ended || this.failed) return;
-    this.callbacks.onHeardText(heard, true);
+    // Dec 9: LID-tag the heard text — the feed label reads the
+    // detected language, never the peer's declared language.
+    const lid = tagStableSegment(heard, { priorSegments: this.lidPriorSegments });
+    const langs: LidContextSegment["langs"] = [];
+    const wordsByLang: LidContextSegment["wordsByLang"] = {};
+    for (const span of lid.spans) {
+      if (span.lang === "unknown") continue;
+      if (!langs.includes(span.lang)) langs.push(span.lang);
+      wordsByLang[span.lang] = [
+        ...(wordsByLang[span.lang] ?? []),
+        ...span.text.split(/\s+/).filter(Boolean),
+      ];
+    }
+    this.lidPriorSegments.push({ dominant: lid.dominant, codeSwitch: lid.codeSwitch, langs, wordsByLang });
+    while (this.lidPriorSegments.length > 10) this.lidPriorSegments.shift();
+    const detectedLang: Lang | null = lid.dominant === "unknown" ? null : (lid.dominant as Lang);
+    const meta: EngineTurnMeta = { turnId, detectedLang, turnRms, sameLanguage: false };
+    // Dec 9 bleed guard: the other peer's voice at bleed-level
+    // RMS, detected in the other peer's language — filtered.
+    if (detectedLang !== null && isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms })) {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `groq bleed dropped — "${heard.slice(0, 60)}" detected ${detectedLang} at rms ${turnRms.toFixed(3)}`,
+      );
+      return;
+    }
+    // Dec 9 same-language: heard is already the target language
+    // — no translate leg runs; the turn is heard-only.
+    if (detectedLang !== null && detectedLang === this.targetLang) {
+      this.callbacks.onHeardText(heard, true, { ...meta, sameLanguage: true });
+      this.callbacks.onTranslatedText("", true, { ...meta, sameLanguage: true });
+      this.processedTurns++;
+      this.consecutiveTurnFailures = 0;
+      return;
+    }
+    this.callbacks.onHeardText(heard, true, meta);
     const translated = await this.translate(heard);
     if (translated === null) return;
     if (!translated.trim()) return;
     if (this.ended || this.failed) return;
     this.processedTurns++;
-    this.callbacks.onTranslatedText(translated, true);
+    this.callbacks.onTranslatedText(translated, true, meta);
     this.recentContext.push(`${heard.trim().slice(0, 120)} => ${translated.trim().slice(0, 120)}`);
     while (this.recentContext.length > 2) this.recentContext.shift();
     if (this.speakTranslation) {
-      await this.voiceOver(translated);
+      await this.voiceOver(translated, turnId);
       if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(translated);
     }
     this.consecutiveTurnFailures = 0;
@@ -630,7 +714,7 @@ export class CallGroqSession {
 
   // -- voice-over ---------------------------------------------------
 
-  private async voiceOver(text: string): Promise<void> {
+  private async voiceOver(text: string, turnId?: string): Promise<void> {
     // Dec 4: the page mutes the mic while a voice-over plays —
     // the signal brackets the actual audio. Orpheus awaits its
     // buffer end. The speechSynthesis path stays non-blocking
@@ -640,11 +724,18 @@ export class CallGroqSession {
     this.callbacks.onVoiceOverPlaying?.(true);
     try {
       if (this.targetLang === "en") {
-        await this.voiceOverOrpheus(text);
+        await this.voiceOverOrpheus(text, turnId);
       } else {
         // Groq's TTS is English/Arabic only — Telugu, Hindi and
         // Gujarati voice-over uses the phone's own voices.
-        speakWithSpeechSynthesis(text, this.targetLang).then(
+        // Dec 9: the onStart hook is the audible proof — the
+        // `voice-over-started` diag event (with turn id) fires
+        // when audio actually begins.
+        speakWithSpeechSynthesis(text, this.targetLang, {
+          onStart: () => {
+            this.callbacks.onDiagEvent?.("voice-over-started", `groq voice-over started${turnId ? ` — turn ${turnId}` : ""}`);
+          },
+        }).then(
           () => this.callbacks.onVoiceOverPlaying?.(false),
           () => this.callbacks.onVoiceOverPlaying?.(false),
         );
@@ -658,8 +749,9 @@ export class CallGroqSession {
    * <=180-char pieces, synthesise each, and play them in order
    * through the call's AudioContext — held for a pause in the
    * peer's speech (max 8 s), so the voice-over never talks over
-   * them. */
-  private async voiceOverOrpheus(text: string): Promise<void> {
+   * them. Dec 9: the hold is skipped when uninterruptible
+   * playback is set (translated/moderated modes). */
+  private async voiceOverOrpheus(text: string, turnId?: string): Promise<void> {
     const chunks = chunkForTts(text, GROQ_TTS_CHUNK_CHARS);
     for (const chunk of chunks) {
       if (this.ended || this.failed) return;
@@ -691,7 +783,7 @@ export class CallGroqSession {
       if (!wav || wav.byteLength === 0) continue;
       try {
         const buffer = await this.audioCtx.decodeAudioData(wav.slice(0));
-        await this.playGated(buffer);
+        await this.playGated(buffer, turnId);
       } catch {
         /* un-decodable chunk — skip it, keep the next one */
       }
@@ -700,19 +792,22 @@ export class CallGroqSession {
 
   /** Hold the buffer until the peer pauses (>=300 ms of silence)
    * or the hold cap expires, then play it through the call's
-   * AudioContext. */
-  private async playGated(buffer: AudioBuffer): Promise<void> {
+   * AudioContext. Dec 9: the `voice-over-started` diag event
+   * fires when the buffer actually starts playing. */
+  private async playGated(buffer: AudioBuffer, turnId?: string): Promise<void> {
     const overrides = groqTestOverrides();
     const maxHoldMs = overrides.ttsMaxHoldMs ?? GROQ_TTS_MAX_HOLD_MS;
-    const started = Date.now();
-    while (!this.ended && !this.failed && Date.now() - started < maxHoldMs) {
-      if (this.isSilentNow()) {
-        // One quiet tick is not a pause — wait for a sustained
-        // 300 ms of silence before speaking over them.
-        await sleep(300);
-        if (this.isSilentNow()) break;
-      } else {
-        await sleep(100);
+    if (!this.uninterruptiblePlayback) {
+      const started = Date.now();
+      while (!this.ended && !this.failed && Date.now() - started < maxHoldMs) {
+        if (this.isSilentNow()) {
+          // One quiet tick is not a pause — wait for a sustained
+          // 300 ms of silence before speaking over them.
+          await sleep(300);
+          if (this.isSilentNow()) break;
+        } else {
+          await sleep(100);
+        }
       }
     }
     if (this.ended || this.failed) return;
@@ -727,6 +822,7 @@ export class CallGroqSession {
     src.buffer = buffer;
     src.connect(this.audioCtx.destination);
     src.start();
+    this.callbacks.onDiagEvent?.("voice-over-started", `groq voice-over started${turnId ? ` — turn ${turnId}` : ""}`);
     await new Promise<void>((resolve) => {
       src.onended = () => resolve();
       // A buffer that never fires onended (detached context)

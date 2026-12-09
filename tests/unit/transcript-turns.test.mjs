@@ -28,7 +28,7 @@ execFileSync(
   ["tsc", "lib/transcript-turns.ts", "--outDir", outDir, "--module", "nodenext", "--target", "es2022", "--moduleResolution", "nodenext", "--skipLibCheck"],
   { cwd: process.cwd(), stdio: "pipe" },
 );
-const { applyTranscriptTurnPatch } = await import(join(outDir, "transcript-turns.js"));
+const { applyTranscriptTurnPatch, twoLineFeedLines, turnFeedState } = await import(join(outDir, "transcript-turns.js"));
 
 let n = 0;
 const makeId = () => `t${++n}`;
@@ -221,6 +221,123 @@ assert.equal(turns[0].heard, "");
   assert.equal(turns[0].heard, "");
 }
 
-console.log("transcript-turns: 13 scenarios pass");
+// 14. Dec 9 phone test, exact sequence, WITH engine turn ids:
+// "Gracias."→"Thank you." then "Thank you."→"Thank you." then
+// "Yeah."→"Yeah." must pair correctly — no shift, no drop. The
+// old translated-only dedup dropped the second "Thank you."
+// (same translation, different heard) and FIFO shifted every
+// later turn by one. The pair-key dedup + by-id attach keep all
+// three.
+{
+  const delivered = new Map();
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Gracias.", heardFinal: true, turnId: "v4-1" }, makeId, delivered);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Thank you.", heardFinal: true, turnId: "v4-2" }, makeId, delivered);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Yeah.", heardFinal: true, turnId: "v4-3" }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(turns.length, 3, "three heard-finals open three turns");
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Thank you.", translatedFinal: true, turnId: "v4-1" }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(r.dropped, undefined);
+  assert.equal(turns[0].translated, "Thank you.");
+  assert.equal(turns[0].final, true);
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Thank you.", translatedFinal: true, turnId: "v4-2" }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(r.dropped, undefined, "same translation for a different heard text is kept when the turn id proves it");
+  assert.equal(turns[1].translated, "Thank you.", "no shift: turn 2 keeps its own translation");
+  assert.equal(turns[1].final, true);
+  assert.equal(turns[2].translated, "", "turn 3 still awaits its translation");
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Yeah.", translatedFinal: true, turnId: "v4-3" }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(turns[2].translated, "Yeah.");
+  assert.equal(turns[2].final, true);
+  assert.equal(turns[0].heard, "Gracias.");
+  assert.equal(turns[1].heard, "Thank you.");
+  assert.equal(turns[2].heard, "Yeah.");
+}
+
+// 15. Out-of-order translation attaches BY ID, never FIFO: the
+// second turn's translation arriving first lands on the second
+// turn, not the oldest open one.
+{
+  const delivered = new Map();
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "First sentence", heardFinal: true, turnId: "v4-10" }, makeId, delivered);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Second sentence", heardFinal: true, turnId: "v4-11" }, makeId, delivered);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Second translation", translatedFinal: true, turnId: "v4-11" }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(turns[1].translated, "Second translation", "late/out-of-order translation lands on its own turn");
+  assert.equal(turns[0].translated, "", "the older open turn is untouched");
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "First translation", translatedFinal: true, turnId: "v4-10" }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(turns[0].translated, "First translation");
+}
+
+// 16. Pair-key dedup: the SAME (heard, translated) pair
+// delivered twice for the same turn id is a late re-delivery
+// and is dropped; a write to an already-closed turn is ignored.
+{
+  const delivered = new Map();
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Hello", heardFinal: true, turnId: "v4-20" }, makeId, delivered);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Hello", translatedFinal: true, turnId: "v4-20" }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(turns[0].final, true);
+  const before = JSON.stringify(turns);
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Hello", translatedFinal: true, turnId: "v4-20" }, makeId, delivered);
+  assert.equal(r.dropped, true, "exact pair re-delivery is dropped");
+  assert.equal(JSON.stringify(r.turns), before, "dropped re-delivery changes nothing");
+}
+
+// 17. Interim adoption: id-less interim patches open the turn,
+// the heard-final with the engine turn id ADOPTS it (stamps
+// the id on) instead of opening a duplicate — the partial and
+// the final are one turn, and the translation then attaches
+// by that id.
+{
+  const delivered = new Map();
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Graci", heardFinal: false }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(turns.length, 1, "interim opens one turn");
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Gracias.", heardFinal: true, turnId: "v4-30", detectedLang: "hi" }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(turns.length, 1, "the final adopts the interim turn, no duplicate");
+  assert.equal(turns[0].id, "v4-30");
+  assert.equal(turns[0].heard, "Gracias.");
+  assert.equal(turns[0].detectedLang, "hi", "LID language is stamped on the turn");
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Thank you.", translatedFinal: true, turnId: "v4-30" }, makeId, delivered);
+  turns = r.turns;
+  assert.equal(turns[0].translated, "Thank you.");
+  assert.equal(turns[0].final, true);
+}
+
+// 18. Two-line feed contract (Dec 9): a complete turn is
+// exactly 2 lines with the DETECTED language name; a
+// same-language turn is 1 line (heard only); a turn still
+// translating is 1 line (heard — the feed shows a spinner,
+// never another turn's translation); a final turn with no
+// translation is hidden, never shown half-paired.
+{
+  const complete = { id: "t1", peerId: peer, fromLang: "hi", detectedLang: "en", heard: "Thank you.", translated: "धन्यवाद।", final: true, at: 1 };
+  assert.deepEqual(twoLineFeedLines(complete, "English"), ["English: Thank you.", "धन्यवाद।"]);
+  assert.equal(turnFeedState(complete), "complete");
+  const sameLang = { id: "t2", peerId: peer, fromLang: "hi", detectedLang: "en", heard: "Thank you.", translated: "", final: true, sameLanguage: true, at: 2 };
+  assert.deepEqual(twoLineFeedLines(sameLang, "English"), ["English: Thank you."]);
+  assert.equal(turnFeedState(sameLang), "heard-only");
+  const translating = { id: "t3", peerId: peer, fromLang: "hi", heard: "नमस्ते", translated: "", final: false, heardFinal: true, at: 3 };
+  assert.deepEqual(twoLineFeedLines(translating, "Hindi"), ["Hindi: नमस्ते"]);
+  assert.equal(turnFeedState(translating), "translating");
+  const halfPaired = { id: "t4", peerId: peer, fromLang: "hi", heard: "नमस्ते", translated: "", final: true, at: 4 };
+  assert.deepEqual(twoLineFeedLines(halfPaired, "Hindi"), []);
+  assert.equal(turnFeedState(halfPaired), "hidden");
+}
+
+console.log("transcript-turns: 17 scenarios pass");
 
 rmSync(outDir, { recursive: true, force: true });

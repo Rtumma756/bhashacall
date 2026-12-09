@@ -32,7 +32,10 @@ import {
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
   applyTranscriptTurnPatch,
+  turnFeedState,
+  twoLineFeedLines,
   type DeliveredFinals,
+  type EngineTurnMeta,
   type TranscriptTurn,
   type TranscriptTurnPatch,
 } from "@/lib/transcript-turns";
@@ -899,6 +902,11 @@ export default function Home() {
   // has produced no audio for a while — hear the other person raw
   // instead of sitting on "Listening…" in silence.
   const [rawFallback, setRawFallback] = useState(false);
+  // Dec 9 (V5 seamless fix): Hear translation / Take turns
+  // entered but no turn has arrived yet — say "Listening —
+  // nothing to translate yet" instead of silence. Set by the
+  // 1 s call timer; cleared the moment a translated final lands.
+  const [listeningEmpty, setListeningEmpty] = useState(false);
   // Dec 6 UAT: the other side's voice went quiet in Original voice
   // and nothing on screen said why — say so plainly instead of
   // leaving the user in unexplained silence. Fires in Call only /
@@ -1210,6 +1218,18 @@ export default function Home() {
   // (Dec 1 missed-speech fix, drop point 7.)
   const playedTurnsTotalRef = useRef(0);
   const playedTurnTextsRef = useRef<string[]>([]);
+  // Dec 9 (V5 seamless fix): voice-overs that ACTUALLY started
+  // audio, counted from the engines' `voice-over-started` diag
+  // events (with turn id) — the audible proof for Hear
+  // translation. turnsPlayed must be > 0 in the next phone test;
+  // this count is the cross-check that survives a session
+  // restart, like playedTurnsTotal above.
+  const voiceOverStartedTotalRef = useRef(0);
+  // Dec 9: when this phone entered a spoken translation mode
+  // (translated / moderated) — the "Listening — nothing to
+  // translate yet" note shows when no turn has arrived N
+  // seconds after entry, instead of unexplained silence.
+  const translatedModeEnteredAtRef = useRef(0);
   // Silent call diagnostics (Dec 1): invisible per-call capture
   // for Muse triage — nothing in the UI (see lib/call-diag.ts).
   // Started when the call screen opens, finalised in endCall.
@@ -2441,6 +2461,10 @@ export default function Home() {
       // after a restart. (Dec 1 missed-speech fix, drop point 7.)
       playedTurnsTotal: playedTurnsTotalRef.current,
       playedTurnTexts: [...playedTurnTextsRef.current],
+      // Dec 9: voice-overs that actually started audio
+      // (`voice-over-started` diag events with turn id) — the
+      // audible proof for Hear translation; must be > 0.
+      voiceOverStartedTotal: voiceOverStartedTotalRef.current,
       // Silent diagnostics (Dec 1): the current call's log + the
       // stored last-50 logs. Test-only read path — nothing in the
       // UI. The suite reads these to prove the capture works.
@@ -3491,6 +3515,23 @@ export default function Home() {
           );
         }
       }
+      // Dec 9 (V5 seamless fix): Hear translation / Take turns
+      // entered, but no translated turn has arrived within 10 s
+      // — say "Listening — nothing to translate yet" instead of
+      // silence. The Dec 9 phone test sat in translated mode
+      // with zero turns and no signal at all. Clears the moment
+      // a translated final lands (see the engine callbacks) or
+      // the mode changes.
+      {
+        const enteredAt = translatedModeEnteredAtRef.current;
+        const inSpokenMode =
+          voiceModeRef.current === "translated" || voiceModeRef.current === "moderated";
+        const noTurnSinceEntry =
+          enteredAt > 0 && diagTranslatedFinalAtRef.current < enteredAt;
+        if (inSpokenMode && noTurnSinceEntry && Date.now() - enteredAt > 10000) {
+          if (!listeningEmpty) setListeningEmpty(true);
+        }
+      }
       // Dec 6 UAT — remote gone quiet (Call only / Text only):
       // sound was heard before, but the remote stream has produced
       // nothing audible for 10 s. The peer likely stepped away or
@@ -4031,8 +4072,12 @@ export default function Home() {
       if (dropped) return true;
       // Mirror only the field this patch touched — a heard chunk
       // arriving before any translated chunk must not blank the
-      // last translation on the legacy caption.
-      if (patch.translated !== undefined) setTranslatedCaption(patched.translated);
+      // last translation on the legacy caption. A same-language
+      // turn closes with an EMPTY translation (no translate leg
+      // ran) — its caption is the heard line, never a blank.
+      if (patch.translated !== undefined && (patch.translated.trim() || !patch.sameLanguage)) {
+        setTranslatedCaption(patched.translated);
+      }
       if (patch.heard !== undefined) setHeardCaption(patched.heard);
       return false;
     },
@@ -4164,7 +4209,16 @@ export default function Home() {
             rescueClaimedRef.current.delete(turn.id);
             continue;
           }
-          const dropped = updateTranscriptTurn(peerId, from, { translated, translatedFinal: true });
+          const dropped = updateTranscriptTurn(peerId, from, {
+            translated,
+            translatedFinal: true,
+            // Dec 9: write BY TURN ID — the re-check above proved
+            // this turn is still open, and the id pins the result
+            // to it instead of FIFO (which would mis-pair it onto
+            // the oldest open turn if another turn opened while
+            // the fetch was in flight).
+            turnId: turn.id,
+          });
           if (!dropped) {
             diagRef.current?.noteTranslated(translated, true, shortPeerId(peerId));
             diagRef.current?.noteEngineEvent(
@@ -4303,7 +4357,12 @@ export default function Home() {
   const turnLabel = useCallback(
     (t: TranscriptTurn): string => {
       const p = participants.find((q) => q.id === t.peerId);
-      if (!p) return t.fromLang ? LANG_NAME[t.fromLang] : "Peer";
+      // Dec 9: the label falls back to the DETECTED language
+      // (what was actually spoken), never the declared one.
+      if (!p) {
+        const lang = t.detectedLang ?? t.fromLang;
+        return lang ? LANG_NAME[lang] : "Peer";
+      }
       return peerLabel(t.peerId);
     },
     [participants, peerLabel],
@@ -4464,11 +4523,16 @@ export default function Home() {
     const turns = transcriptTurns;
     const deduped =
       turns.length > 0 && !turns[turns.length - 1].final ? turns.slice(0, -1) : turns;
-    if (feedFilter === "all") return deduped;
+    // Dec 9 (V5 seamless fix): a turn is not shown until BOTH
+    // lines exist (or the heard line with a translating spinner)
+    // — a final turn with no translation and no same-language
+    // flag is hidden, never paired with another turn's text.
+    const ready = deduped.filter((t) => turnFeedState(t) !== "hidden");
+    if (feedFilter === "all") return ready;
     const recentMs =
       (window as unknown as { __BHASHACALL_TEST__?: { feedRecentMs?: number } })
         .__BHASHACALL_TEST__?.feedRecentMs ?? FEED_RECENT_MS;
-    return deduped.filter((t) => !t.final || feedNow - t.at < recentMs);
+    return ready.filter((t) => !t.final || feedNow - t.at < recentMs);
   }, [transcriptTurns, feedNow, voiceMode, feedFilter]);
 
   // The "Last 5 minutes" view ages turns out on its own: a 30 s
@@ -4594,26 +4658,43 @@ export default function Home() {
         className="translation-feed-list"
         style={listStyle}
       >
-        {feedTurns.map((t) => (
-          <div key={t.id} className="mb-2" data-testid="feed-turn" data-turn-id={t.id}>
-            <div className="small fw-semibold" data-testid="feed-turn-label">
-              {turnLabel(t)}
-              {!t.final ? " …" : ""}
-              <span className="text-muted fw-normal" data-testid="feed-turn-time">
-                {" "}
-                · {formatTurnTime(t.at)}
-              </span>
-            </div>
-            {t.heard && showOriginal && !originalHidden.has(t.id) && (
-              <div className="text-muted small" data-testid="feed-turn-heard">
-                {t.fromLang ? `${LANG_NAME[t.fromLang]}: ` : ""}
-                {t.heard}
+        {feedTurns.map((t) => {
+          // Dec 9 (V5 seamless fix): exactly TWO lines per turn
+          // — line 1 `{detectedLangName}: {heard}`, line 2 the
+          // translation — computed by twoLineFeedLines, the
+          // single place the contract lives. Nothing else in the
+          // feed: no repair buttons, no timestamps, no extra
+          // metadata. A turn still translating shows its heard
+          // line with a spinner, never another turn's text.
+          const heardLang = t.detectedLang ?? t.fromLang;
+          const lines = twoLineFeedLines(t, heardLang ? LANG_NAME[heardLang] : "");
+          const translating = turnFeedState(t) === "translating";
+          return (
+            <div key={t.id} className="mb-2" data-testid="feed-turn" data-turn-id={t.id}>
+              <div className="small fw-semibold" data-testid="feed-turn-label">
+                {turnLabel(t)}
+                {translating ? " …" : ""}
               </div>
-            )}
-            <div data-testid="feed-turn-text">{renderRichText(t.translated || "…")}</div>
-            {renderRepairButtons(t, "feed")}
-          </div>
-        ))}
+              {lines[0] && (
+                <div className="text-muted small" data-testid="feed-turn-heard">
+                  {lines[0]}
+                </div>
+              )}
+              {lines[1] ? (
+                <div data-testid="feed-turn-text">{renderRichText(lines[1])}</div>
+              ) : translating ? (
+                <div data-testid="feed-turn-text">
+                  Translating…
+                  <span
+                    className="spinner-grow spinner-grow-sm text-success ms-2"
+                    role="status"
+                    aria-label="Still translating"
+                  />
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
       </div>
     );
   };
@@ -4950,7 +5031,7 @@ export default function Home() {
         targetLang: to,
         speakTranslation: voiceModeRef.current !== "text",
         callbacks: {
-          onHeardText: (text, isFinal) => {
+          onHeardText: (text, isFinal, meta) => {
             if (text.trim() && from && !textMatchesSupportedScripts(text)) return;
             // Dec 6 UAT: "." / "00" is no speech, not a turn —
             // drop it before the diag counts it or the transcript
@@ -4964,9 +5045,18 @@ export default function Home() {
               rec.lastTurnActivityAt = Date.now();
               if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
             }
-            updateTranscriptTurn(peerId, from, { heard: text, heardFinal: isFinal === true });
+            // Dec 9: carry the engine turn id (+ LID language)
+            // through, so the patch attaches BY ID, never FIFO.
+            updateTranscriptTurn(peerId, from, {
+              heard: text,
+              heardFinal: isFinal === true,
+              turnId: meta?.turnId,
+              detectedLang: meta?.detectedLang,
+              turnRms: meta?.turnRms,
+              sameLanguage: meta?.sameLanguage,
+            });
           },
-          onTranslatedText: (text, isFinal) => {
+          onTranslatedText: (text, isFinal, meta) => {
             if (text.trim() && isFinal === true) setSpokeAny(true);
             if (text.trim()) {
               lastSpokeAtRef.current = Date.now();
@@ -4974,8 +5064,18 @@ export default function Home() {
               if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
             }
             if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
-            diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
-            updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
+            if (text.trim()) diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
+            // Dec 9: a translated final arrived — the
+            // "Listening — nothing to translate yet" note clears.
+            if (isFinal === true && text.trim()) setListeningEmpty(false);
+            updateTranscriptTurn(peerId, from, {
+              translated: text,
+              translatedFinal: isFinal === true,
+              turnId: meta?.turnId,
+              detectedLang: meta?.detectedLang,
+              turnRms: meta?.turnRms,
+              sameLanguage: meta?.sameLanguage,
+            });
           },
           onFailure: (kind, step) => {
             rec.groq = null;
@@ -5005,6 +5105,9 @@ export default function Home() {
             aggregateLiveStateRef.current();
           },
           onDiagEvent: (kind, detail) => {
+            // Dec 9: audible proof — a voice-over that actually
+            // started audio counts here (turnsPlayed must be > 0).
+            if (kind === "voice-over-started") voiceOverStartedTotalRef.current += 1;
             diagRef.current?.noteEngineEvent(kind, detail, shortPeerId(peerId));
           },
           // Dec 6: a fallback leg served a turn — say so plainly
@@ -5077,7 +5180,7 @@ export default function Home() {
         // path plus the fix-first patches (F-2/F-3/F-4, S2).
         v5Mode: engineFlag === "v5",
         callbacks: {
-          onHeardText: (text, isFinal) => {
+          onHeardText: (text, isFinal, meta) => {
             if (text.trim() && from && !textMatchesSupportedScripts(text)) return;
             // Dec 6 UAT: "." / "00" is no speech, not a turn —
             // drop it before the diag counts it or the transcript
@@ -5091,9 +5194,18 @@ export default function Home() {
               rec.lastTurnActivityAt = Date.now();
               if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
             }
-            updateTranscriptTurn(peerId, from, { heard: text, heardFinal: isFinal === true });
+            // Dec 9: carry the engine turn id (+ LID language)
+            // through, so the patch attaches BY ID, never FIFO.
+            updateTranscriptTurn(peerId, from, {
+              heard: text,
+              heardFinal: isFinal === true,
+              turnId: meta?.turnId,
+              detectedLang: meta?.detectedLang,
+              turnRms: meta?.turnRms,
+              sameLanguage: meta?.sameLanguage,
+            });
           },
-          onTranslatedText: (text, isFinal) => {
+          onTranslatedText: (text, isFinal, meta) => {
             if (text.trim() && isFinal === true) setSpokeAny(true);
             if (text.trim()) {
               lastSpokeAtRef.current = Date.now();
@@ -5101,8 +5213,18 @@ export default function Home() {
               if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
             }
             if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
-            diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
-            updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
+            if (text.trim()) diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
+            // Dec 9: a translated final arrived — the
+            // "Listening — nothing to translate yet" note clears.
+            if (isFinal === true && text.trim()) setListeningEmpty(false);
+            updateTranscriptTurn(peerId, from, {
+              translated: text,
+              translatedFinal: isFinal === true,
+              turnId: meta?.turnId,
+              detectedLang: meta?.detectedLang,
+              turnRms: meta?.turnRms,
+              sameLanguage: meta?.sameLanguage,
+            });
           },
           onFailure: (kind, step) => {
             // V5 Phase 3 (D2): stash the dead session's ledger
@@ -5110,6 +5232,11 @@ export default function Home() {
             // budget-exhaustion evidence (see v5LastLedgerRef).
             const lastLedger = rec.v4?.getLedgerSnapshot();
             if (lastLedger) v5LastLedgerRef.current.set(peerId, lastLedger);
+            // Dec 9: read BEFORE the record is cleared — when
+            // the session died while the chunked legs were
+            // cooling down after all-502, the retry below is
+            // floored at 60 s instead of minting again at once.
+            const failedAll502 = rec.v4?.wasLastFailureAll502() === true;
             rec.v4 = null;
             rec.v4SttLeg = null;
             if (rec.translatorKind === "v4") rec.translatorKind = null;
@@ -5145,10 +5272,16 @@ export default function Home() {
             ) {
               rec.liveRetries++;
               if (isPrimary) setLiveRetryCount(rec.liveRetries);
-              const delay =
+              const baseDelay =
                 kind === "rate-limited"
                   ? Math.max(liveRetryDelayMs(rec.liveRetries, peerId), 15000)
                   : liveRetryDelayMs(rec.liveRetries, peerId);
+              // Dec 9: the session died while all STT legs were
+              // 502 — floor the retry at 60 s (the chunked
+              // cooldown window) instead of minting a fresh
+              // token on the normal backoff. Re-probe only; the
+              // upstream 502s are not fixed by code.
+              const delay = failedAll502 ? Math.max(baseDelay, 60000) : baseDelay;
               diagRef.current?.noteSessionRetry(shortPeerId(peerId), rec.liveRetries, kind);
               if (rec.liveRetryTimer) clearTimeout(rec.liveRetryTimer);
               rec.liveRetryTimer = setTimeout(() => {
@@ -5184,6 +5317,9 @@ export default function Home() {
             aggregateLiveStateRef.current();
           },
           onDiagEvent: (kind, detail) => {
+            // Dec 9: audible proof — a voice-over that actually
+            // started audio counts here (turnsPlayed must be > 0).
+            if (kind === "voice-over-started") voiceOverStartedTotalRef.current += 1;
             diagRef.current?.noteEngineEvent(kind, detail, shortPeerId(peerId));
           },
           // Dec 6: a fallback leg served a turn — say so plainly.
@@ -5276,7 +5412,14 @@ export default function Home() {
           recipient,
           voiceModeRef.current as V5VoiceMode,
           floorRef.current as V5Floor,
-          (policy) => session.setSpeakTranslation(policy.speakTranslation),
+          (policy) => {
+            session.setSpeakTranslation(policy.speakTranslation);
+            // Dec 9: the FULL voice policy at construction — a
+            // session built in a spoken mode must speak at once,
+            // not wait up to 8 s for peer silence that never
+            // comes in a same-room test (voiceOverGated).
+            session.setUninterruptiblePlayback(policy.uninterruptiblePlayback);
+          },
         );
         modeAppliedRef.current = applied;
       }
@@ -9979,6 +10122,15 @@ export default function Home() {
       // My own switch defines the mode (P0-1): the room is
       // synced by definition once I choose.
       markModeSynced();
+      // Dec 9: entering a spoken translation mode starts the
+      // "nothing to translate yet" clock; leaving one (or
+      // entering Call only) clears the note.
+      if (mode === "translated" || mode === "moderated") {
+        translatedModeEnteredAtRef.current = Date.now();
+      } else {
+        translatedModeEnteredAtRef.current = 0;
+        setListeningEmpty(false);
+      }
       if (mode === "call") {
         // Plain voice call: stop the Live session and clear any
         // stale translation so nothing lingers on screen.
@@ -10070,6 +10222,13 @@ export default function Home() {
               rec.v4?.setSpeakTranslation(policy.speakTranslation);
               rec.v4?.setRemoteInputAllowed(policy.remoteInputAllowed);
               rec.v4?.setUninterruptiblePlayback(policy.uninterruptiblePlayback);
+              // Dec 9: Groq was missing from this applicator — a
+              // Groq session built in Text-only mode stayed mute
+              // after a switch to Hear translation (its
+              // speakTranslation was construction-only). It is a
+              // live session for policy purposes, same as V4.
+              rec.groq?.setSpeakTranslation(policy.speakTranslation);
+              rec.groq?.setUninterruptiblePlayback(policy.uninterruptiblePlayback);
             },
           );
           modeAppliedRef.current = applied;
@@ -11619,7 +11778,11 @@ export default function Home() {
                   last final one), or the listening placeholder. */}
                 <p className="fs-4 mb-2" data-testid="translated-caption" style={{ minHeight: 60 }}>
                   {liveTurn
-                    ? renderRichText(
+                    ? liveTurn.sameLanguage && liveTurn.heard
+                      ? // Dec 9: heard-only turn — the big line IS
+                        // what they said (no translate leg ran).
+                        renderRichText(liveTurn.heard)
+                      : renderRichText(
                         liveTurn.translated ||
                           (liveTurn.heard
                             ? `Listening to ${turnLabel(liveTurn)}…`
@@ -11649,9 +11812,12 @@ export default function Home() {
                     />
                   )}
                 </p>
-                {liveTurn && liveTurn.heard && showOriginal && !originalHidden.has(liveTurn.id) && (
+                {liveTurn && liveTurn.heard && !liveTurn.sameLanguage && showOriginal && !originalHidden.has(liveTurn.id) && (
                   <p className="text-muted small mb-0" data-testid="heard-caption">
-                    {liveTurn.fromLang ? `${LANG_NAME[liveTurn.fromLang]}: ` : ""}{liveTurn.heard}
+                    {liveTurn.detectedLang ?? liveTurn.fromLang
+                      ? `${LANG_NAME[liveTurn.detectedLang ?? liveTurn.fromLang ?? "en"]}: `
+                      : ""}
+                    {liveTurn.heard}
                   </p>
                 )}
                 {liveTurn && (
@@ -11663,7 +11829,11 @@ export default function Home() {
                     </span>
                   </div>
                 )}
-                {liveTurn && renderRepairButtons(liveTurn, "caption")}
+                {/* Dec 9: per-turn repair buttons are dropped
+                  from the 2-line feed and caption (the target is
+                  "2 lines, that's all") — renderRepairButtons
+                  below is retained for a future Feed-drawer
+                  re-add, not rendered here. */}
                 {/* History strip: every turn before the live one. */}
                 {historyTurns.length > 0 && (
                   <div
@@ -11674,13 +11844,15 @@ export default function Home() {
                   >
                     {historyTurns.map((t) => {
                       const label = turnLabel(t);
+                      // Dec 9: the same 2-line contract as the
+                      // feed — never another turn's translation,
+                      // never a "…" placeholder for a missing one.
+                      const heardLang = t.detectedLang ?? t.fromLang;
+                      const lines = twoLineFeedLines(t, heardLang ? LANG_NAME[heardLang] : "");
+                      const translating = turnFeedState(t) === "translating";
+                      if (lines.length === 0) return null;
                       return (
                         <div key={t.id} data-testid="translation-turn" className="opacity-75">
-                          {/* Teams-style running transcript (Dec 2):
-                            every entry shows who spoke, when, what
-                            was heard and the translation — speaker +
-                            timestamp on the header line, then the
-                            heard line and the translated text. */}
                           <div className="small text-muted mb-0">
                             {label}
                             <span data-testid="translation-turn-time">
@@ -11688,13 +11860,14 @@ export default function Home() {
                               · {formatTurnTime(t.at)}
                             </span>
                           </div>
-                          {t.heard && showOriginal && !originalHidden.has(t.id) && (
-                            <p className="text-muted small mb-0" data-testid="translation-turn-heard">
-                              {t.fromLang ? `${LANG_NAME[t.fromLang]}: ` : ""}{t.heard}
-                            </p>
-                          )}
-                          <p className="mb-2">{renderRichText(t.translated || "…")}</p>
-                          {renderRepairButtons(t, "caption")}
+                          <p className="text-muted small mb-0" data-testid="translation-turn-heard">
+                            {lines[0]}
+                          </p>
+                          {lines[1] ? (
+                            <p className="mb-2">{renderRichText(lines[1])}</p>
+                          ) : translating ? (
+                            <p className="mb-2">Translating…</p>
+                          ) : null}
                         </div>
                       );
                     })}
@@ -12046,6 +12219,18 @@ export default function Home() {
           {rawFallback && voiceMode === "text" && !liveFailed && !audioStuck && (
             <div className="alert alert-info" role="note" data-testid="raw-fallback-note">
               Hearing them directly — translation is quiet right now.
+            </div>
+          )}
+
+          {/* Dec 9 (V5 seamless fix): Hear translation / Take
+            turns entered but no turn has arrived within 10 s —
+            say so instead of silence. Replaces the old
+            "translation is quiet" silence: the pipeline may be
+            stalled, or nobody has spoken yet — either way the
+            user is told the app is listening. */}
+          {listeningEmpty && (voiceMode === "translated" || voiceMode === "moderated") && (
+            <div className="alert alert-info" role="status" data-testid="listening-empty-note">
+              Listening — nothing to translate yet
             </div>
           )}
 

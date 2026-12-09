@@ -47,6 +47,18 @@ export interface TranscriptTurn {
    * being spoken. */
   heardFinalAt?: number;
   at: number;
+  /** Dec 9 (V5 seamless fix): the language actually spoken on
+   * this turn, from Phase 3 LID (lib/v5-lid.ts) — never the
+   * peer's declared language. The feed label reads this first
+   * and falls back to fromLang only when LID said "unknown". */
+  detectedLang?: Lang | null;
+  /** Dec 9: the turn's audio energy (RMS), carried for the
+   * bleed / hallucination guards' diagnostics. */
+  turnRms?: number;
+  /** Dec 9: the heard text is already in the target language,
+   * so no translate leg ran — the turn is heard-only (one line,
+   * never shown as a translation). */
+  sameLanguage?: boolean;
 }
 
 export interface TranscriptTurnPatch {
@@ -54,6 +66,65 @@ export interface TranscriptTurnPatch {
   heardFinal?: boolean;
   translated?: string;
   translatedFinal?: boolean;
+  /** Dec 9: the engine's turn id. When present, the patch
+   * attaches BY ID — never FIFO — so out-of-order / late
+   * translations land on their own turn. FIFO survives only
+   * for id-less writers (Web Speech). */
+  turnId?: string;
+  /** Dec 9: LID dominant language for this turn (see above). */
+  detectedLang?: Lang | null;
+  /** Dec 9: the turn's audio energy (RMS). */
+  turnRms?: number;
+  /** Dec 9: heard is already the target language — no
+   * translate leg ran; the turn closes heard-only. */
+  sameLanguage?: boolean;
+}
+
+/** Dec 9: the engine turn id carried through a callback, plus
+ * the per-turn routing metadata the page stamps onto the turn.
+ * Engines pass this as the 3rd callback argument; the page
+ * forwards it into the patch. */
+export interface EngineTurnMeta {
+  turnId: string;
+  detectedLang?: Lang | null;
+  turnRms?: number;
+  sameLanguage?: boolean;
+}
+
+/** Dec 9: a turn's two feed lines. Line 1 is always
+ * `{detectedLangName}: {heard}`; line 2 is the translation, or
+ * null for a heard-only (same-language) turn. A turn whose
+ * translation is still in flight has state "translating" and
+ * line 2 null — the feed shows the heard line with a spinner,
+ * never another turn's translation. */
+export type TurnFeedState = "complete" | "translating" | "heard-only" | "hidden";
+
+export function turnFeedState(t: TranscriptTurn): TurnFeedState {
+  if (t.sameLanguage) return "heard-only";
+  if (t.final && t.translated.trim()) return "complete";
+  if (t.final && !t.translated.trim()) return "hidden";
+  if (t.heard.trim() && t.translated.trim()) return "complete";
+  if (t.heard.trim()) return "translating";
+  return "hidden";
+}
+
+/**
+ * Dec 9: the feed lines for one turn, from the turn itself —
+ * the single place the 2-line contract is computed, so the
+ * caption card, the history strip and the feed list can never
+ * drift apart. Returns [] for a turn that must not be shown
+ * yet (no heard text, or final with no translation and not
+ * same-language). `heardLangName` is the display name of
+ * `t.detectedLang ?? t.fromLang` (e.g. "Hindi"); the caller
+ * owns the LANG_NAME lookup.
+ */
+export function twoLineFeedLines(t: TranscriptTurn, heardLangName: string): string[] {
+  const state = turnFeedState(t);
+  if (state === "hidden") return [];
+  const line1 = heardLangName ? `${heardLangName}: ${t.heard.trim()}` : t.heard.trim();
+  if (state === "heard-only") return [line1];
+  if (state === "translating") return [line1];
+  return [line1, t.translated.trim()];
 }
 
 /** Normalise text for duplicate comparison: case, spacing and
@@ -64,15 +135,27 @@ function normText(s: string): string {
 }
 
 /** Delivered finals, shared by every engine (the page passes its
- * map in): normalised translated text -> the heard text it was
- * delivered for, and when. A final arriving for DIFFERENT heard
- * text with the same translation is a late re-delivery of an
- * already-closed turn, not a new translation. */
-export type DeliveredFinals = Map<string, { heard: string; at: number }>;
+ * map in). Dec 9 (V5 seamless fix): keyed on the (heard,
+ * translated) PAIR, not on translated text alone — two different
+ * utterances legitimately translate to identical text
+ * ("Gracias." → "Thank you." then "Thank you." → "Thank you."),
+ * and the old translated-only key dropped the second one and
+ * shifted every later pairing by one turn (Dec 9 phone test).
+ * The value still records the heard text, so an id-less (FIFO)
+ * writer keeps the Dec 4 late-re-delivery guard below — and the
+ * turn id it was delivered for, so a GENUINE repeat (the same
+ * pair spoken again on a different turn) is kept: a pair is a
+ * re-delivery only when it arrives for the SAME turn again. */
+export type DeliveredFinals = Map<string, { heard: string; at: number; turnId?: string }>;
 /** A delivered final stops counting as a duplicate after this
  * long — the same sentence said again much later is a genuine
  * repeat, not a re-delivery. */
 export const DELIVERED_FINAL_TTL_MS = 120_000;
+
+/** The delivered-finals key for one (heard, translated) pair. */
+export function deliveredFinalKey(heard: string, translated: string): string {
+  return `${normText(heard)}\n${normText(translated)}`;
+}
 
 export function applyTranscriptTurnPatch(
   turns: TranscriptTurn[],
@@ -113,9 +196,9 @@ export function applyTranscriptTurnPatch(
     }
     return idx;
   };
-  const newTurn = (): TranscriptTurn => {
+  const newTurn = (idOverride?: string): TranscriptTurn => {
     const t: TranscriptTurn = {
-      id: makeId(),
+      id: idOverride ?? makeId(),
       peerId,
       fromLang,
       heard: "",
@@ -126,55 +209,163 @@ export function applyTranscriptTurnPatch(
     next.push(t);
     return t;
   };
+  // Dec 9: attach BY ENGINE TURN ID when the patch carries one.
+  // The id is unique per engine turn, so an out-of-order or late
+  // translation lands on its own turn even when an older turn is
+  // still open — FIFO can never shift it. A patch for an id that
+  // does not exist yet opens that turn (the heard-final may have
+  // been dropped by a guard upstream while the translation
+  // survived). A patch for an already-CLOSED turn is ignored
+  // (dropped): the turn already shows its translation, and
+  // writing onto it would corrupt the next open turn.
+  const idIndex = patch.turnId
+    ? next.findIndex((t) => t.peerId === peerId && t.id === patch.turnId)
+    : -1;
   const now = nowMs ?? Date.now();
   let patched: TranscriptTurn | null = null;
-  if (patch.heard !== undefined) {
-    // Latest open turn still waiting for its heard-final; a
-    // heard-final on an already-final heard side opens a new turn.
-    const open = openIndices();
-    let idx = -1;
-    for (let i = open.length - 1; i >= 0; i--) {
-      if (!next[open[i]].heardFinal) {
-        idx = open[i];
-        break;
-      }
+  const stampMeta = (target: TranscriptTurn): void => {
+    if (patch.detectedLang !== undefined && patch.detectedLang !== null) {
+      target.detectedLang = patch.detectedLang;
     }
-    const target = idx < 0 ? newTurn() : next[idx];
+    if (patch.turnRms !== undefined) target.turnRms = patch.turnRms;
+    if (patch.sameLanguage === true) target.sameLanguage = true;
+  };
+  if (patch.heard !== undefined) {
+    let target: TranscriptTurn;
+    if (idIndex >= 0) {
+      target = next[idIndex];
+      if (target.final) {
+        return { turns: next, patched: target, dropped: true };
+      }
+    } else if (patch.turnId) {
+      // No turn with this id yet: the engine's interim
+      // (id-less, FIFO) patches may already have opened one —
+      // the latest open turn still waiting for its heard-final
+      // IS this turn, so adopt it (stamp the id on) instead of
+      // opening a duplicate that would show the partial and the
+      // final as two turns.
+      const open = openIndices();
+      let idx = -1;
+      for (let i = open.length - 1; i >= 0; i--) {
+        if (!next[open[i]].heardFinal) {
+          idx = open[i];
+          break;
+        }
+      }
+      if (idx >= 0) {
+        target = next[idx];
+        target.id = patch.turnId;
+      } else {
+        target = newTurn(patch.turnId);
+      }
+    } else {
+      // Latest open turn still waiting for its heard-final; a
+      // heard-final on an already-final heard side opens a new turn.
+      const open = openIndices();
+      let idx = -1;
+      for (let i = open.length - 1; i >= 0; i--) {
+        if (!next[open[i]].heardFinal) {
+          idx = open[i];
+          break;
+        }
+      }
+      target = idx < 0 ? newTurn() : next[idx];
+    }
     target.heard = patch.heard;
     if (patch.heardFinal === true) {
       target.heardFinal = true;
       target.heardFinalAt = now;
     }
+    stampMeta(target);
     patched = target;
   }
   if (patch.translated !== undefined) {
-    // FIFO: the oldest open turn with heard text and no
-    // translation yet is the one being translated now.
-    const open = openIndices();
-    let idx = -1;
-    for (const i of open) {
-      if (next[i].heard.trim()) {
-        idx = i;
-        break;
+    // Re-resolve by id: the heard half of this same patch may
+    // just have created the turn (idIndex was computed before
+    // it existed), so a stale index would open a duplicate.
+    const tidIndex = patch.turnId
+      ? next.findIndex((t) => t.peerId === peerId && t.id === patch.turnId)
+      : -1;
+    let target: TranscriptTurn;
+    if (tidIndex >= 0) {
+      target = next[tidIndex];
+      // Dec 9 pair-key dedup (id path): the SAME (heard,
+      // translated) pair already delivered FOR THIS SAME TURN
+      // is a late re-delivery — drop it. A DIFFERENT heard text
+      // with the same translation is a genuine new turn and is
+      // kept: the id proves which turn it belongs to, so the old
+      // translated-only guard must not fire here. A genuine
+      // repeat of the same pair on a DIFFERENT turn is kept too
+      // (the prior entry names its own turn id).
+      if (patch.translatedFinal === true && delivered && patch.translated.trim()) {
+        const prior = delivered.get(deliveredFinalKey(target.heard, patch.translated));
+        const sameTurn =
+          prior !== undefined &&
+          (prior.turnId !== undefined
+            ? prior.turnId === target.id
+            : prior.heard === normText(target.heard));
+        if (prior && sameTurn && now - prior.at < DELIVERED_FINAL_TTL_MS) {
+          return { turns: next, patched: target, dropped: true };
+        }
       }
-    }
-    if (idx < 0 && open.length > 0) idx = open[open.length - 1];
-    const target = idx < 0 ? newTurn() : next[idx];
-    // No repeats (Dec 4): a translated-FINAL whose text was
-    // already delivered for DIFFERENT heard text is a late
-    // re-delivery of an already-closed turn — the rescue (Groq)
-    // closed it and Live's slow final is arriving after. It must
-    // NOT attach to the next open turn (that is the Dec 4 log's
-    // "Say something." x2 / mispaired turns). Drop it; the turn
-    // it belongs to already shows the translation. A genuine
-    // repeat of the same sentence has the SAME heard text, so it
-    // is kept. A final for a turn whose interim is already on
-    // screen refines that turn, as before.
-    if (patch.translatedFinal === true && delivered) {
-      const norm = normText(patch.translated);
-      const prior = norm ? delivered.get(norm) : undefined;
-      if (prior && prior.heard !== normText(target.heard) && now - prior.at < DELIVERED_FINAL_TTL_MS) {
+      if (target.final) {
         return { turns: next, patched: target, dropped: true };
+      }
+    } else if (patch.turnId) {
+      target = newTurn(patch.turnId);
+    } else {
+      // FIFO: the oldest open turn with heard text and no
+      // translation yet is the one being translated now.
+      const open = openIndices();
+      let idx = -1;
+      for (const i of open) {
+        if (next[i].heard.trim()) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx < 0 && open.length > 0) idx = open[open.length - 1];
+      target = idx < 0 ? newTurn() : next[idx];
+      // No repeats (Dec 4): a translated-FINAL whose text was
+      // already delivered for DIFFERENT heard text is a late
+      // re-delivery of an already-closed turn — the rescue (Groq)
+      // closed it and Live's slow final is arriving after. It must
+      // NOT attach to the next open turn (that is the Dec 4 log's
+      // "Say something." x2 / mispaired turns). Drop it; the turn
+      // it belongs to already shows the translation. A genuine
+      // repeat of the same sentence has the SAME heard text, so it
+      // is kept. A final for a turn whose interim is already on
+      // screen refines that turn, as before.
+      // Dec 9: this translated-only guard runs ONLY on the
+      // id-less (FIFO) path — with a turn id the pair-key check
+      // above is the guard, and the same translation for a
+      // different heard text is legitimate.
+      if (patch.translatedFinal === true && delivered) {
+        const norm = normText(patch.translated);
+        const prior = norm ? delivered.get(deliveredFinalKey(target.heard, patch.translated)) : undefined;
+        // Same pair, same turn = re-delivery (drop). Same pair
+        // on a different turn = a genuine repeat (keep) — the
+        // prior entry names the turn it was delivered for.
+        const sameTurn =
+          prior !== undefined &&
+          (prior.turnId !== undefined
+            ? prior.turnId === target.id
+            : prior.heard === normText(target.heard));
+        if (prior && sameTurn && now - prior.at < DELIVERED_FINAL_TTL_MS) {
+          return { turns: next, patched: target, dropped: true };
+        }
+        // Legacy translated-only check, FIFO path only: the
+        // same translated text delivered for different heard
+        // text with no turn id to disambiguate is a late
+        // re-delivery, not a new turn.
+        if (norm && !prior) {
+          for (const [k, v] of delivered) {
+            const sep = k.indexOf("\n");
+            if (sep >= 0 && k.slice(sep + 1) === norm && v.heard !== normText(target.heard) && now - v.at < DELIVERED_FINAL_TTL_MS) {
+              return { turns: next, patched: target, dropped: true };
+            }
+          }
+        }
       }
     }
     target.translated = patch.translated;
@@ -186,9 +377,10 @@ export function applyTranscriptTurnPatch(
         for (const [k, v] of delivered) {
           if (now - v.at >= DELIVERED_FINAL_TTL_MS) delivered.delete(k);
         }
-        delivered.set(normText(patch.translated), { heard: normText(target.heard), at: now });
+        delivered.set(deliveredFinalKey(target.heard, patch.translated), { heard: normText(target.heard), at: now, turnId: target.id });
       }
     }
+    stampMeta(target);
     patched = target;
   }
   if (!patched) {

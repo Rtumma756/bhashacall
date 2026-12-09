@@ -49,7 +49,7 @@ const routing = await import(join(outDir, "v4-routing.js"));
 const translate = await import(join(outDir, "v4-translate.js"));
 const normalize = await import(join(outDir, "v4-normalize.js"));
 
-const { routeSttLegs, V4_SILENCE_RMS, audioRms, shouldSendToOpenRouter, resolveTurnText, V4_STT_LEG_LABEL } = routing;
+const { routeSttLegs, V4_SILENCE_RMS, audioRms, shouldSendToOpenRouter, resolveTurnText, V4_STT_LEG_LABEL, isBleedSegment, allLegs502, chunkedProbeAllowed, V4_ALL_LEGS_502_COOLDOWN_MS, V4_BLEED_RMS_MIN, V4_BLEED_RMS_MAX } = routing;
 const { translateV4, V4_LEG_TIMEOUT_MS } = translate;
 const { normalizeDisplayText, normalizeForWer, normalizeSpelling, sameTurnText, digitTokenToWords } = normalize;
 
@@ -394,5 +394,47 @@ function openRouterJson(translated) {
   assert.equal(calls.length, 0);
   checks++;
 }
+
+// --- Dec 9 (V5 seamless fix): bleed guard + all-502 backoff ---
+
+check("bleed band is 0.001–0.019 RMS, below the 0.02 silence gate", () => {
+  assert.equal(V4_BLEED_RMS_MIN, 0.001);
+  assert.equal(V4_BLEED_RMS_MAX, 0.019);
+  assert.ok(V4_BLEED_RMS_MAX < V4_SILENCE_RMS);
+});
+
+check("isBleedSegment: other-peer language at bleed RMS is bleed; own language or normal speech is not", () => {
+  // Dec 9 phone test: English bleed on the Hindi peer's stream
+  // at rms 0.009 — filtered.
+  assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0.009 }), true);
+  assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0.019 }), true);
+  assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0.001 }), true);
+  // Digital silence is no-speech, not bleed.
+  assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0 }), false);
+  // Genuine code-switch at normal speech level passes through.
+  assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0.05 }), false);
+  // Own language at bleed RMS is quiet speech, not bleed.
+  assert.equal(isBleedSegment({ detectedLang: "hi", otherLang: "en", turnRms: 0.009 }), false);
+  // Unknown detection never counts as bleed.
+  assert.equal(isBleedSegment({ detectedLang: null, otherLang: "en", turnRms: 0.009 }), false);
+});
+
+check("allLegs502: only all-attempted-legs-502 arms the cooldown", () => {
+  assert.equal(allLegs502([502, 502]), true);
+  assert.equal(allLegs502([502, 502, 502]), true);
+  assert.equal(allLegs502([502, 200]), false, "a leg that answered is not all-502");
+  assert.equal(allLegs502([502, "timeout"]), false, "a timeout is not a 502");
+  assert.equal(allLegs502([502, "network"]), false, "a network error is not a 502");
+  assert.equal(allLegs502([]), false, "no legs attempted arms nothing");
+  assert.equal(allLegs502([null]), false);
+});
+
+check("chunkedProbeAllowed: 60 s cooldown after all-502, then re-probe", () => {
+  assert.equal(V4_ALL_LEGS_502_COOLDOWN_MS, 60_000);
+  assert.equal(chunkedProbeAllowed(null, 1_000), true, "never armed — probe");
+  const coolUntil = 1_000 + V4_ALL_LEGS_502_COOLDOWN_MS;
+  assert.equal(chunkedProbeAllowed(coolUntil, 30_000), false, "inside the window — no re-probe");
+  assert.equal(chunkedProbeAllowed(coolUntil, 61_000), true, "window expired — re-probe");
+});
 
 console.log(`v4-engine: all ${checks} stubbed checks green (per-language routing, silence gate incl. the 2 s silence hallucination case, te/gu OpenRouter-wins, digit normalisation, B→D chain with stubbed D, direct Gemini never called, hung legs time out at 4 s).`);

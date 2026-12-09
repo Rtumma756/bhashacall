@@ -225,7 +225,7 @@ test("V4-1. full turn end-to-end: Live final → V4 translate → feed, pill nam
 
 test("V4-2. te disagreement: OpenRouter wins over the Live final", async ({ browser }) => {
   test.setTimeout(180_000);
-  const [host] = await twoPageV4Call(browser, "te", "Hello, how are you?");
+  const [host] = await twoPageV4Call(browser, "te", "నమస్కారం, ఎలా ఉన్నారు?");
   let openRouterCalls = 0;
   await host.route("**/api/v4/stt-openrouter", async (route) => {
     // The session's startup configured-check is a GET, not a
@@ -242,7 +242,13 @@ test("V4-2. te disagreement: OpenRouter wins over the Live final", async ({ brow
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ text: "నమస్కారం, ఎలా ఉన్నారు?" }),
+      // Dec 9 same-language rule: the OpenRouter confirmation
+      // must NOT be in the host's target language (Telugu) —
+      // a Telugu confirmation would make the turn heard-only
+      // and the translate leg would never run. The speaker
+      // said Hindi; OpenRouter confirms with the fuller Hindi
+      // text, which then translates to Telugu.
+      body: JSON.stringify({ text: "नमस्ते, कैसे हो?" }),
     });
   });
   await startV4TextMode(host);
@@ -251,23 +257,23 @@ test("V4-2. te disagreement: OpenRouter wins over the Live final", async ({ brow
   // confirms with the fuller text — on te it wins. The turn's
   // audio is speech-level, so the silence gate lets the
   // confirmation through (a silent turn would block it — V4-3).
-  await injectV4Turn(host, { speech: true, liveFinal: "నమస్తే" });
+  await injectV4Turn(host, { speech: true, liveFinal: "नमस्ते" });
   const state = await waitForHook(
     host,
     (h) =>
       h.transcriptTurns.some(
         (t) =>
-          t.heard === "నమస్కారం, ఎలా ఉన్నారు?" &&
-          t.translated === "Hello, how are you?" &&
+          t.heard === "नमस्ते, कैसे हो?" &&
+          t.translated === "నమస్కారం, ఎలా ఉన్నారు?" &&
           t.final === true,
       ),
     30_000,
   );
   expect(openRouterCalls).toBeGreaterThanOrEqual(1);
-  const turn = state.transcriptTurns.find((t) => t.heard === "నమస్కారం, ఎలా ఉన్నారు?");
-  expect(turn?.translated).toBe("Hello, how are you?");
-  // The Live text ("నమస్తే") must NOT surface as the turn.
-  expect(state.transcriptTurns.some((t) => t.heard === "నమస్తే")).toBe(false);
+  const turn = state.transcriptTurns.find((t) => t.heard === "नमस्ते, कैसे हो?");
+  expect(turn?.translated).toBe("నమస్కారం, ఎలా ఉన్నారు?");
+  // The Live text ("नमस्ते") must NOT surface as the turn.
+  expect(state.transcriptTurns.some((t) => t.heard === "नमस्ते")).toBe(false);
   // The pill leg flipped to the leg that served the turn.
   expect(state.peers[0]?.v4SttLeg).toBe("openrouter");
 });
@@ -324,13 +330,19 @@ test("V4-3. silence gate: a silent turn with a Live final never reaches OpenRout
   // A SILENT turn (RMS 0) that still carries a Live final (a
   // stale final / VAD echo): the te confirmatory leg must stay
   // gated — the Live text stands, OpenRouter is never called.
-  await injectV4Turn(host, { speech: false, liveFinal: "నమస్తే" });
+  // The final is Devanagari Hindi ("नमस्ते") by design: Dec 9
+  // same-language rule — a Telugu-script final would be
+  // detected te == target te and go heard-only with no
+  // translate leg, so the turn could never assert a
+  // translation. Hindi translates; the gate is what is under
+  // test, not the final's language.
+  await injectV4Turn(host, { speech: false, liveFinal: "नमस्ते" });
   const state = await waitForHook(
     host,
-    (h) => h.transcriptTurns.some((t) => t.heard === "నమస్తే" && t.final === true),
+    (h) => h.transcriptTurns.some((t) => t.heard === "नमस्ते" && t.final === true),
     30_000,
   );
-  expect(state.transcriptTurns.find((t) => t.heard === "నమస్తే")?.translated).toBe(
+  expect(state.transcriptTurns.find((t) => t.heard === "नमस्ते")?.translated).toBe(
     "Hello, how are you?",
   );
   // No hallucinated turn ever surfaced, and OpenRouter was

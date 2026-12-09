@@ -95,6 +95,65 @@ export function routeSttLegs(sourceLang: Lang): V4SttRoute {
  * remote meter and the Groq session (GROQ_SILENCE_RMS). */
 export const V4_SILENCE_RMS = 0.02;
 
+/**
+ * Dec 9 (V5 seamless fix) — speaker-bleed band. Both phones in
+ * one room put the other speaker's voice on each mic at far
+ * below normal speech level: the Dec 9 phone test's bleed turns
+ * measured rms 0.001–0.019, below the 0.02 silence gate, while
+ * normal speech clears it. A segment whose detected language is
+ * the OTHER peer's language AND whose rms sits in this band is
+ * bleed, not the speaker's words. The lower bound excludes
+ * digital silence (rms ~0), which is no-speech, not bleed.
+ */
+export const V4_BLEED_RMS_MIN = 0.001;
+export const V4_BLEED_RMS_MAX = 0.019;
+
+/**
+ * Bleed test: detected language is the other peer's language
+ * (the translation target — my language, heard on the peer's
+ * mic) and the turn's energy is in the bleed band. Genuine
+ * code-switching by the speaker at normal level (rms >= 0.02)
+ * is NOT bleed and passes through.
+ */
+export function isBleedSegment(opts: {
+  detectedLang: Lang | null;
+  otherLang: Lang;
+  turnRms: number;
+}): boolean {
+  if (!opts.detectedLang) return false;
+  if (opts.detectedLang !== opts.otherLang) return false;
+  return opts.turnRms >= V4_BLEED_RMS_MIN && opts.turnRms <= V4_BLEED_RMS_MAX;
+}
+
+/**
+ * Dec 9 (V5 seamless fix) — all-STT-legs-502 backoff. When every
+ * chunked STT leg answers HTTP 502 on the same turn, re-probing
+ * them on the next turn only burns quota: the Dec 9 failure loop
+ * burned ≥11 token mints vs 2 planned while Gemini + Groq both
+ * 502'd. The engine cools the chunked legs down for this long
+ * after an all-502 turn; turns in the window still terminate
+ * (counted `dropped-stt-all-legs-failed`) but make no provider
+ * calls. The cooldown is a probe backoff only — it never fixes
+ * the upstream 502s; the noon health-watch upstream probe is
+ * the arbiter for Gemini.
+ */
+export const V4_ALL_LEGS_502_COOLDOWN_MS = 60_000;
+
+/** True when every attempted chunked leg answered HTTP 502 (at
+ * least one leg attempted; timeouts / network errors are
+ * attempted legs that did NOT 502 and do not arm the cooldown;
+ * null means the leg was never attempted — e.g. gated out). */
+export function allLegs502(statuses: Array<number | "timeout" | "network" | null>): boolean {
+  const attempted = statuses.filter((s) => s !== null);
+  return attempted.length > 0 && attempted.every((s) => s === 502);
+}
+
+/** True when the chunked legs may be probed again (cooldown
+ * expired or never armed). */
+export function chunkedProbeAllowed(coolUntilMs: number | null, nowMs = Date.now()): boolean {
+  return coolUntilMs === null || nowMs >= coolUntilMs;
+}
+
 /** RMS energy of PCM samples (Float32 -1..1, Int16, or plain
  * numbers). Empty input is silence. */
 export function audioRms(samples: ArrayLike<number>): number {

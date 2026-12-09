@@ -147,6 +147,18 @@ check("D2: decode timeout + queue shed + stt-all-legs-failed are full weight", (
   assert.equal(V5_FAILURE_BUDGET, 3);
 });
 
+// Dec 9 (V5 seamless fix): bleed is filtered input, not an
+// engine failure — 0 weight, surfaced as a terminal event, and
+// any number of bleed drops must never exhaust the budget.
+check("D2: dropped-bleed weighs 0 and never exhausts the budget", () => {
+  assert.equal(V5_DROP_WEIGHTS["dropped-bleed"], 0);
+  const l = new V5OutcomeLedger();
+  for (let i = 0; i < 10; i++) l.record(`b${i}`, "dropped-bleed", "en at rms 0.009");
+  assert.equal(l.snapshot().consecutiveWeight, 0);
+  assert.equal(l.snapshot().budgetExhausted, false);
+  assert.equal(l.snapshot().byReason["dropped-bleed"], 10);
+});
+
 // D2 classification fix (found by the V5-D2 Playwright gate):
 // the no-heard classification is by AUDIO ENERGY, never by
 // blob presence — a silence-flush turn (RMS ~0, blobs of

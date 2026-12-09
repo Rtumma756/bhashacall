@@ -57,6 +57,9 @@ export type DiagEventKind =
   | "interrupt"
   | "voice-over-queued"
   | "voice-over-cleared"
+  // Dec 9 (V5 seamless fix): a voice-over actually started
+  // audio — the audible proof for Hear translation.
+  | "voice-over-started"
   | "queue-drop"
   | "buffer-drop"
   | "stale-flush"
@@ -247,6 +250,12 @@ export type DiagEngineEventKind =
   // V5 Phase 3 (D2): a turn reached a terminal outcome through
   // the outcome ledger. The detail names the outcome.
   | "turn-outcome"
+  // Dec 9 (V5 seamless fix): a voice-over actually started
+  // audio (not merely queued / gated) — the audible proof for
+  // Hear translation. The detail carries the turn id; the page
+  // counts these, and turnsPlayed must be > 0 in the next phone
+  // test. Fires on utterance / buffer start, never on gate entry.
+  | "voice-over-started"
   // Dec 2: a session that went silent while the peer kept
   // speaking, and the stall watchdog's proactive reconnect.
   | "stall-detected"
