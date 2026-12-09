@@ -11442,6 +11442,23 @@ export default function Home() {
             </div>
           )}
 
+          {/* Dec 9 (V5 seamless fix): Hear translation / Take
+            turns entered but no turn has arrived within 10 s —
+            say so instead of silence. Replaces the old
+            "translation is quiet" silence: the pipeline may be
+            stalled, or nobody has spoken yet — either way the
+            user is told the app is listening. Lives at the TOP
+            of the call screen on purpose (Dec 9 UAT flag): it
+            used to sit in the alerts block below the mode
+            buttons, ~300 px below the fold on a phone, so a
+            user staring at a silent translated-mode call never
+            saw it. Same condition, same testid — new position. */}
+          {listeningEmpty && (voiceMode === "translated" || voiceMode === "moderated") && (
+            <div className="alert alert-info" role="status" data-testid="listening-empty-note">
+              Listening — nothing to translate yet
+            </div>
+          )}
+
           {/* P2-3: one-time earphone nudge, first connect in a
             translation mode. Dismissing remembers it per device. */}
           {earphoneNudge && (
@@ -12219,18 +12236,6 @@ export default function Home() {
           {rawFallback && voiceMode === "text" && !liveFailed && !audioStuck && (
             <div className="alert alert-info" role="note" data-testid="raw-fallback-note">
               Hearing them directly — translation is quiet right now.
-            </div>
-          )}
-
-          {/* Dec 9 (V5 seamless fix): Hear translation / Take
-            turns entered but no turn has arrived within 10 s —
-            say so instead of silence. Replaces the old
-            "translation is quiet" silence: the pipeline may be
-            stalled, or nobody has spoken yet — either way the
-            user is told the app is listening. */}
-          {listeningEmpty && (voiceMode === "translated" || voiceMode === "moderated") && (
-            <div className="alert alert-info" role="status" data-testid="listening-empty-note">
-              Listening — nothing to translate yet
             </div>
           )}
 
