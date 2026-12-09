@@ -254,6 +254,188 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "dropped-quiet-speech" }]);
 }
 
-console.log("v5-seamless: 6 scenarios pass (Groq/V4 voice-policy setters, V4 turn-id pairing end to end, same-language heard-only, hallucination-guard digital-silence exemption, hallucination-guard near-silence drop)");
+// 7. DEFECT 1 (QA-REPORT-V5-SEAMLESS.md §4, C1): the verbatim
+// Dec 9 Latin-script Hindi turn — "Okay. Main us par ja raha
+// hun." — must tag dominant hi (not en) and RUN the translate
+// leg. Before the lexicon widening this came back detected en,
+// sameLanguage true, 0 translate calls: the guest got no
+// translation for a Hindi turn.
+{
+  const heard = [];
+  const translated = [];
+  const outcomes = [];
+  let translateCalls = 0;
+  const session = new CallV4Session({
+    inputStream: fakeStream,
+    audioCtx: fakeAudioCtx,
+    sourceLang: "hi",
+    targetLang: "en",
+    speakTranslation: false,
+    callbacks: {
+      onHeardText: (text, isFinal, meta) => heard.push({ text, isFinal, meta }),
+      onTranslatedText: (text, isFinal, meta) => translated.push({ text, isFinal, meta }),
+      onTurnOutcome: (turnId, outcome) => outcomes.push({ turnId, outcome }),
+    },
+    fetchFn: async (url) => {
+      if (String(url) === "/api/v4/translate") {
+        translateCalls++;
+        return { ok: true, json: async () => ({ translated: "Okay. I am going on it.", via: "groq-b" }) };
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    },
+  });
+  session.injectTestTurn(sinePcm(), "Okay. Main us par ja raha hun.");
+  for (let i = 0; i < 100 && translated.length === 0; i++) await sleep(20);
+  assert.equal(heard.length, 1, "one heard-final delivered");
+  assert.equal(heard[0].meta.detectedLang, "hi", "LID tags the romanised-Hindi turn as Hindi, not English");
+  assert.equal(heard[0].meta.sameLanguage, false, "not a same-language turn — it must translate");
+  assert.equal(translateCalls, 1, "the translate leg ran for the romanised-Hindi turn");
+  assert.equal(translated.length, 1);
+  assert.equal(translated[0].text, "Okay. I am going on it.");
+  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "delivered" }]);
+}
+
+// 8. DEFECT 1, second QA probe: "and usme niche scroll karo."
+// must also tag dominant hi and translate (usme/niche were
+// missing from the lexicon alongside us/par/ja/hun).
+{
+  const heard = [];
+  const translated = [];
+  const outcomes = [];
+  let translateCalls = 0;
+  const session = new CallV4Session({
+    inputStream: fakeStream,
+    audioCtx: fakeAudioCtx,
+    sourceLang: "hi",
+    targetLang: "en",
+    speakTranslation: false,
+    callbacks: {
+      onHeardText: (text, isFinal, meta) => heard.push({ text, isFinal, meta }),
+      onTranslatedText: (text, isFinal, meta) => translated.push({ text, isFinal, meta }),
+      onTurnOutcome: (turnId, outcome) => outcomes.push({ turnId, outcome }),
+    },
+    fetchFn: async (url) => {
+      if (String(url) === "/api/v4/translate") {
+        translateCalls++;
+        return { ok: true, json: async () => ({ translated: "And scroll down in it.", via: "groq-b" }) };
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    },
+  });
+  session.injectTestTurn(sinePcm(), "and usme niche scroll karo.");
+  for (let i = 0; i < 100 && translated.length === 0; i++) await sleep(20);
+  assert.equal(heard.length, 1);
+  assert.equal(heard[0].meta.detectedLang, "hi", "LID tags the second romanised-Hindi probe as Hindi");
+  assert.equal(translateCalls, 1, "the translate leg ran for the second probe turn");
+  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "delivered" }]);
+}
+
+// 9. DEFECT 1, bleed-guard negative (C1): the same romanised
+// Hindi at quiet level (rms ~0.009) must NOT be outcome
+// dropped-bleed. Before the fix LID tagged it en (= target),
+// so the bleed guard dropped the speaker's own quiet Hindi
+// as the other peer's bleed; now it reaches the hallucination
+// guard instead (unconfirmed → dropped-quiet-speech).
+{
+  const heard = [];
+  const translated = [];
+  const outcomes = [];
+  let translateCalls = 0;
+  const session = new CallV4Session({
+    inputStream: fakeStream,
+    audioCtx: fakeAudioCtx,
+    sourceLang: "hi",
+    targetLang: "en",
+    speakTranslation: false,
+    callbacks: {
+      onHeardText: (text, isFinal, meta) => heard.push({ text, isFinal, meta }),
+      onTranslatedText: (text, isFinal, meta) => translated.push({ text, isFinal, meta }),
+      onTurnOutcome: (turnId, outcome) => outcomes.push({ turnId, outcome }),
+    },
+    fetchFn: async (url) => {
+      if (String(url) === "/api/v4/translate") {
+        translateCalls++;
+        return { ok: true, json: async () => ({ translated: "SHOULD NOT RUN" }) };
+      }
+      return { ok: false, status: 500, json: async () => ({}) };
+    },
+  });
+  session.injectTestTurn(sinePcm(0.013), "Okay. Main us par ja raha hun.");
+  for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
+  assert.equal(heard.length, 0, "unconfirmed quiet final is never surfaced");
+  assert.equal(translateCalls, 0);
+  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "dropped-quiet-speech" }]);
+  assert.notEqual(outcomes[0].outcome, "dropped-bleed", "quiet romanised Hindi is never dropped as bleed");
+}
+
+// 10. DEFECT 2 (QA-REPORT-V5-SEAMLESS.md §4, C2): the
+// hallucination-guard confirmation must respect the all-502
+// cooldown. Turn 1 (quiet, all chunked legs 502) arms the
+// cooldown; turn 2 (quiet, same shape, inside the window)
+// must drop as unconfirmed WITHOUT probing — no further STT
+// calls, and the window is not re-armed by the drop.
+{
+  // Minimal decodeAudioData: the test WAV is 16 kHz mono PCM16
+  // with a 44-byte header (encodeWav16kMono) — parse it back
+  // so the Live-chunk leg can run in node and return its 502.
+  // Without this the decode throws, leg 1 records "network",
+  // and allLegs502 can never arm the cooldown in a unit test.
+  const decodeWavCtx = {
+    decodeAudioData: async (ab) => {
+      const view = new DataView(ab);
+      const n = Math.max(0, Math.floor((ab.byteLength - 44) / 2));
+      const data = new Float32Array(n);
+      for (let i = 0; i < n; i++) data[i] = view.getInt16(44 + i * 2, true) / 0x8000;
+      return { sampleRate: 16000, getChannelData: () => data };
+    },
+  };
+  const heard = [];
+  const translated = [];
+  const outcomes = [];
+  let sttCalls = 0;
+  let translateCalls = 0;
+  const session = new CallV4Session({
+    inputStream: fakeStream,
+    audioCtx: decodeWavCtx,
+    sourceLang: "hi",
+    targetLang: "en",
+    speakTranslation: false,
+    callbacks: {
+      onHeardText: (text, isFinal, meta) => heard.push({ text, isFinal, meta }),
+      onTranslatedText: (text, isFinal, meta) => translated.push({ text, isFinal, meta }),
+      onTurnOutcome: (turnId, outcome) => outcomes.push({ turnId, outcome }),
+    },
+    fetchFn: async (url) => {
+      if (String(url) === "/api/v4/translate") {
+        translateCalls++;
+        return { ok: true, json: async () => ({ translated: "SHOULD NOT RUN" }) };
+      }
+      sttCalls++;
+      return { ok: false, status: 502, json: async () => ({}) };
+    },
+  });
+  // Turn 1: quiet final, every chunked leg 502 → confirmation
+  // fails, cooldown arms (Live-chunk + Groq Whisper = 2 probes;
+  // OpenRouter is skipped below the silence floor).
+  session.injectTestTurn(sinePcm(0.013), "Okay. Main us par ja raha hun.");
+  for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
+  assert.equal(sttCalls, 2, "turn 1 probed both attempted chunked legs");
+  assert.equal(session.debug().chunked502CoolingDown, true, "all-502 confirmation armed the cooldown");
+  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "dropped-quiet-speech" }]);
+  // Turn 2: same quiet shape inside the window — must drop
+  // WITHOUT probing, so the STT count does not move.
+  session.injectTestTurn(sinePcm(0.013), "Okay. Main us par ja raha hun.");
+  for (let i = 0; i < 100 && outcomes.length < 2; i++) await sleep(20);
+  assert.equal(sttCalls, 2, "turn 2 probed nothing while cooling down");
+  assert.equal(session.debug().chunked502CoolingDown, true, "the drop did not re-arm or clear the window");
+  assert.deepEqual(outcomes, [
+    { turnId: "v4-1", outcome: "dropped-quiet-speech" },
+    { turnId: "v4-2", outcome: "dropped-quiet-speech" },
+  ]);
+  assert.equal(heard.length, 0, "neither unconfirmed quiet final surfaced");
+  assert.equal(translateCalls, 0, "no dropped turn reached translate");
+}
+
+console.log("v5-seamless: 10 scenarios pass (Groq/V4 voice-policy setters, V4 turn-id pairing end to end, same-language heard-only, hallucination-guard digital-silence exemption, hallucination-guard near-silence drop, DEFECT 1 romanised-Hindi LID x2 + bleed-guard negative, DEFECT 2 502-cooldown confirmation gate)");
 
 rmSync(outDir, { recursive: true, force: true });

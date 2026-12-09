@@ -120,6 +120,21 @@ const ROMANISED: Record<Exclude<LangId, "en" | "unknown">, Set<string>> = {
     "bhej", "bhejo", "bhejdo", "do", "de", "dena", "lena", "aana", "jaana",
     "aao", "jao", "aata", "jaata", "raha", "rahi", "rahe", "kar", "karo",
     "karna", "karke", "samajh", "lagta", "lagti",
+    // Dec 9 QA (QA-REPORT-V5-SEAMLESS.md §4 DEFECT 1): Live
+    // returned Latin-script Hindi on Dec 9 — "Main us par ja
+    // raha hun." and "and usme niche scroll karo." — and LID
+    // tagged both English because these words were missing
+    // here (unknown Latin defaults to en 0.55). Added in the
+    // open, per this file's rule, with the forcing rows named.
+    "us", "par", "ja", "hun", "usme", "niche", "upar", "bol", "bolo",
+    // Romanised forms of words in the bench's Devanagari Hindi
+    // rows — same evidence base as the lexicon's existing bench
+    // vocabulary, romanised: lid-hi-en-02 (mujhe, kaam),
+    // tr-hi-en-03 (bahut), tr-hi-en-08 (mat), tr-hi-en-12
+    // (ruko, bata; batao is the imperative of the same verb),
+    // stt-hi-08 (jaldi, chalo), tr-hi-en-07a/07b (band).
+    "mujhe", "kaam", "ruko", "bata", "batao", "bahut", "mat", "jaldi",
+    "chalo", "band",
     "tabiyat", "paise", "rupaye", "baje", "subah", "sham", "raat",
     // NOTE: borrowings ("meeting", "slides", "please", …) are
     // deliberately NOT in this set. They live in ENGLISH + the

@@ -1900,6 +1900,19 @@ export class CallV4Session {
     // guard must never send a digital-silence turn to the
     // chunked legs for confirmation — that is the gate's job.
     if (turnRms > 0 && turnRms < V4_SILENCE_RMS && heard.leg === "live") {
+      // Dec 9 QA DEFECT 2: the confirmation probe must respect
+      // the all-502 cooldown. While cooling down, drop the
+      // quiet final as unconfirmed WITHOUT probing — probing
+      // would re-arm the 60 s window on every quiet final and
+      // the backoff would leak indefinitely.
+      if (this.isChunkedCoolingDown()) {
+        this.callbacks.onDiagEvent?.(
+          "quiet-note",
+          `v4 hallucination guard — quiet single-leg final dropped unconfirmed during 502 cooldown: "${heard.text.slice(0, 60)}" (rms ${turnRms.toFixed(3)})`,
+        );
+        if (rec) this.terminateTurn(rec, "dropped-quiet-speech", `unconfirmed quiet final during 502 cooldown (rms ${turnRms.toFixed(3)})`);
+        return;
+      }
       const confirmed = await this.transcribeChunked(audio, turnRms, { confirmOnly: true });
       if (!confirmed || !sameTurnText(confirmed.text, heard.text, this.sourceLang)) {
         this.callbacks.onDiagEvent?.(
