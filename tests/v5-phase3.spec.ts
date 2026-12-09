@@ -391,8 +391,8 @@ test("V5-D1. mode switch flips speakTranslation on a live V5 session, in place, 
   // Flip to Translated: the session flips IN PLACE — no
   // restart (no new engine attempt), no new session.
   const attemptsBefore = (await hook(host)).engineAttempts;
-  await host.getByTestId("voice-mode-translated").click();
   await dismissEarphone(host);
+  await host.getByTestId("voice-mode-translated").click();
   await waitForHook(host, (h) => h.v5.modeApplied?.speakTranslation === true, 15_000);
   dbg = await sessionDebug(host);
   expect(dbg.speakTranslation).toBe(true);
@@ -403,8 +403,8 @@ test("V5-D1. mode switch flips speakTranslation on a live V5 session, in place, 
   expect(state.engineAttempts).toEqual(attemptsBefore);
 
   // And back to Text only: the flip reverses, still in place.
-  await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
+  await host.getByTestId("voice-mode-text").click();
   await waitForHook(host, (h) => h.v5.modeApplied?.speakTranslation === false, 15_000);
   dbg = await sessionDebug(host);
   expect(dbg.speakTranslation).toBe(false);
