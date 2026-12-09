@@ -43,6 +43,63 @@ async function injectTurn(
   );
 }
 
+// V5 Phase 3 (D3, §7.5): the wait pill is the table's row 6
+// ("Translating (Ns)") and it needs a LIVE peer — the old test
+// ran with the real token route (no key in dev), so the peer was
+// failed-over and the old wait-pill precedence (wait outranked
+// failure) hid it. Stub the Live transport + token route so the
+// host's V4 session stays live. The translate route is
+// deliberately NOT stubbed: the lag rescue must keep failing
+// against the real no-key route, exactly as before, so it can
+// never complete the pending turns itself.
+async function installStubLive(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const w = window as unknown as {
+      __BHASHACALL_TEST__?: Record<string, number>;
+      __CALL_V4_TEST__?: unknown;
+    };
+    w.__BHASHACALL_TEST__ = { v4WatchdogMs: 60000, v4ConfirmDelayMs: 120000 };
+    w.__CALL_V4_TEST__ = {
+      connect: async (opts: {
+        callbacks: {
+          onopen: () => void;
+          onmessage: (msg: unknown) => void;
+          onerror: (e: unknown) => void;
+          onclose: (e?: unknown) => void;
+        };
+      }) => {
+        opts.callbacks.onopen();
+        return { sendRealtimeInput: () => {}, close: () => {} };
+      },
+    };
+  });
+  await page.route("**/api/v4-live-token", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ token: "stub-token" }),
+    });
+  });
+  // The session's startup gate (CallV4Session.start) fails fast
+  // unless at least one STT leg AND the translate chain report
+  // configured — stub the three remaining configured-check GETs.
+  // POSTs fall through to the real routes (no key in dev), so the
+  // translate leg still 503s exactly as before.
+  for (const pattern of ["**/api/v4/stt-live", "**/api/v4/stt-openrouter", "**/api/v4/translate"]) {
+    await page.route(pattern, async (route) => {
+      if (route.request().method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ configured: true }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+  }
+}
+
 // Drive one roster through the page's own applyRoster (the seam
 // the data channel + media-path return calls use). Runs inside
 // the page so the hook's function survives.
@@ -246,6 +303,9 @@ test("1d. no repeats in the live page + the pill says wait while a translation i
   const ctxB = await browser.newContext();
   const host = await ctxA.newPage();
   const joiner = await ctxB.newPage();
+  // Stub Live before navigation so the host's V4 session starts
+  // live (row 6 needs a live peer — see installStubLive).
+  await installStubLive(host);
   const code = await createRoom(host);
   await joinRoom(joiner, code, "en");
   await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
@@ -260,11 +320,13 @@ test("1d. no repeats in the live page + the pill says wait while a translation i
 
   // Two heard-final turns, no translations yet: the pill must
   // tell the speaker to WAIT for the in-flight translation
-  // instead of inviting the next sentence.
+  // instead of inviting the next sentence. (§7.5 row 6:
+  // "Translating (Ns)" — the old "Translating — please wait…"
+  // string is deleted; the table's wording governs.)
   await injectTurn(host, pid, { heard: "Sentence one in Telugu", heardFinal: true });
   await injectTurn(host, pid, { heard: "Sentence two in Telugu", heardFinal: true });
   await host.getByTestId("live-pill").waitFor({ timeout: 15_000 });
-  await expect(host.getByTestId("live-pill")).toHaveText("Translating — please wait…", {
+  await expect(host.getByTestId("live-pill")).toHaveText(/Translating \(\d+s\)/, {
     timeout: 15_000,
   });
 
@@ -280,7 +342,7 @@ test("1d. no repeats in the live page + the pill says wait while a translation i
     15_000,
   );
   expect(state.transcriptTurns[1].translated).toBe("");
-  await expect(host.getByTestId("live-pill")).toHaveText("Translating — please wait…");
+  await expect(host.getByTestId("live-pill")).toHaveText(/Translating \(\d+s\)/);
 
   // The SAME final arrives again (Live's slow final after the
   // rescue closed the turn — the Dec 4 log's "Say something." x2):
@@ -301,7 +363,7 @@ test("1d. no repeats in the live page + the pill says wait while a translation i
     15_000,
   );
   expect(state.transcriptTurns[1].translated).toBe("Translation of sentence two");
-  await expect(host.getByTestId("live-pill")).not.toHaveText("Translating — please wait…");
+  await expect(host.getByTestId("live-pill")).not.toHaveText(/Translating \(\d+s\)/);
 });
 
 test("1e. lag rescue translates a stalled turn exactly once (first-wins claim)", async ({
@@ -447,8 +509,11 @@ test("1f. Dec 4 mechanisms are wired in source (lag watchdog, voice-over cap, mi
   expect(turns).toContain("DELIVERED_FINAL_TTL_MS");
 
   // Wait pill: the speaker is told to wait while a translation
-  // is in flight.
-  expect(page).toContain("Translating — please wait…");
+  // is in flight. V5 Phase 3 (D3, §7.5): the pill is the table's
+  // row 6, "Translating (Ns)", built in lib/v5-outcome-ledger.ts
+  // — the old "Translating — please wait…" string is deleted.
+  const ledger = await readRepoFile("lib/v5-outcome-ledger.ts");
+  expect(ledger).toContain("Translating (${input.translatingSecs}s)");
 
   // Spoken-mode instruction: a pause mid-sentence is a breather,
   // not the end of the sentence.
@@ -645,7 +710,10 @@ test("1j. dead chain says so in plain words, with Retry (Dec 5)", async ({ brows
   const dead = await waitForHook(host, (h) => h.chainDead !== null, 30_000);
   expect(dead.chainDead).toBe("unsupported");
   expect(dead.chainDeadStep).toBe("transcribe");
-  await expect(host.getByTestId("live-pill")).toHaveText("Translation off — tap Retry", {
+  // V5 Phase 3 (D3, §7.5 row 3): a failed-open peer with none
+  // live reads "Original audio only — translation unavailable"
+  // — the old "Translation off — tap Retry" pill is deleted.
+  await expect(host.getByTestId("live-pill")).toHaveText("Original audio only — translation unavailable", {
     timeout: 15_000,
   });
 
@@ -669,6 +737,7 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   const live = await readRepoFile("lib/call-live.ts");
   const page = await readRepoFile("app/page.tsx");
   const webspeech = await readRepoFile("lib/call-webspeech.ts");
+  const ledger = await readRepoFile("lib/v5-outcome-ledger.ts");
 
   // B1a: turnComplete closes the translated side in EVERY mode —
   // the close is no longer gated on Text only, and the
@@ -705,7 +774,10 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   // B3c: the chain-dead card + Retry exist in the page.
   expect(page).toContain('data-testid="chain-dead-note"');
   expect(page).toContain('data-testid="retry-translation-chain"');
-  expect(page).toContain("Translation off — tap Retry");
+  // V5 Phase 3 (D3, §7.5): the old "Translation off — tap
+  // Retry" pill is deleted; the card names the dead step in
+  // plain words ("Transcription stopped" / "Translation stopped").
+  expect(page).toContain("Transcription stopped");
 
   // Dec 5 UAT #1: a mic-less side is still diallable — the
   // empty-stream call, the host-dial without a mic, and the
@@ -751,10 +823,16 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   // Dec 5 follow-up #4 (re-test note): once a session is
   // listening, the pill and the translation label name the live
   // engine — Live, Groq, or Web Speech — from the peer records.
-  expect(page).toContain("Listening via ${activeEngine}");
-  expect(page).toContain("Translation live via ${activeEngine}");
-  expect(page).toContain("some((r) => r.live)");
-  expect(page).toContain("some((r) => r.groq)");
+  // V5 Phase 3 (D3, §7.5): the pill/diagnostics are built by the
+  // single derivation table in lib/v5-outcome-ledger.ts (rows 5/9
+  // name the serving leg, "Listening via V4 · <leg>"), fed from
+  // the per-peer translation states on the page — the old
+  // `activeEngine` template and the `some((r) => r.live/groq)`
+  // scans are deleted.
+  expect(ledger).toContain("Listening via V4 · ${leg(p)}");
+  expect(ledger).toContain("Translation live via V4 · ${leg(p)}");
+  expect(page).toContain("deriveTranslationDisplay");
+  expect(page).toContain("peerTranslationStatesRef");
   expect(page).toContain('r.translatorKind === "webspeech"');
 
   // Dec 5 follow-up #2 (round 2): a peer whose audio never

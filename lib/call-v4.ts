@@ -91,6 +91,25 @@ import {
   type V4SttLeg,
 } from "./v4-routing";
 import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
+import {
+  V5OutcomeLedger,
+  V5TurnQueue,
+  V5CommittedRegistry,
+  V5_WATCHDOG,
+  V5_DECODE_TIMEOUT_MS,
+  classifyNoHeard,
+  createV5TurnRecord,
+  terminalLifecycleForOutcome,
+  withTimeout,
+  newLiveExhaustion,
+  recordLiveFailure,
+  recordLiveReprobeAttempt,
+  recordLiveReprobeSuccess,
+  type V5TurnOutcome,
+  type V5TurnRecord,
+  type V5PeerTranslationState,
+  type V5TranslationState,
+} from "./v5-outcome-ledger";
 
 export type V4State = CallLiveState | "failed";
 export type V4FailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported";
@@ -117,6 +136,17 @@ export interface V4SessionCallbacks {
   onSttLeg?(leg: V4SttLeg): void;
   /** Per-turn state machine event. */
   onTurnState?(turnId: string, state: V4TurnState): void;
+  /** V5 Phase 3 (D2): a turn record was created at segmentation
+   * — before any heard text exists — so the page watchdog can
+   * watch turn records, not heard-finals. */
+  onTurnRecord?(record: V5TurnRecord): void;
+  /** V5 Phase 3 (D2): a turn reached a terminal outcome through
+   * the outcome ledger. */
+  onTurnOutcome?(turnId: string, outcome: V5TurnOutcome, detail?: string): void;
+  /** V5 Phase 3 (D3): this session's per-peer translation state
+   * changed through the single setter (every engine onFailure,
+   * primary or not). */
+  onTranslationState?(state: V5PeerTranslationState): void;
 }
 
 export interface CallV4SessionOpts {
@@ -134,6 +164,15 @@ export interface CallV4SessionOpts {
    * installs __CALL_V4_TEST__.connect; production uses the real
    * GoogleGenAI client with an ephemeral token). */
   liveTransport?: V4LiveTransport;
+  /** V5 Phase 3 (§1.3 flag): when true, the V5 coordinator
+   * behaviours are active — bounded turn queue with shedding,
+   * live-exhausted slow re-probe, registry dedup (no time
+   * expiry), turn records + outcome ledger surfaced per turn.
+   * When false (default — V4 stays the fallback), the engine
+   * runs the V4 path plus the fix-first patches (F-2 ledger
+   * counting, F-3 bounded decode, F-4 failure flag, S2 finals
+   * snapshot), which are V4 fixes, not V5 features. */
+  v5Mode?: boolean;
 }
 
 export interface V4LiveSessionLike {
@@ -168,6 +207,26 @@ export const V4_MAX_TURN_MS = 15000;
 /** RMS below this is silence (same threshold as the page's remote
  * meter and the Groq session). */
 export const V4_SILENCE_RMS_VALUE = V4_SILENCE_RMS;
+/** V5 Phase 3 (D2, fix from the V5-D2 gate): the floor for
+ * "some audio energy was present" in a turn. Digital silence
+ * measures exactly 0 (the analyser reads a muted track); a
+ * whisper or a far mic measures ~0.005–0.015. A turn below this
+ * floor with no Live final is NO SPEECH (1/3 weight) — never
+ * quiet speech. The floor matters because the recorder emits
+ * blobs of encoded silence on a silent stream, so "blobs exist"
+ * must never count as "audio was present": a silent room would
+ * otherwise exhaust the full-weight budget in seconds on
+ * silence-flush turns alone. */
+export const V4_QUIET_SPEECH_MIN_RMS = 0.001;
+/** V5 Phase 3 (S3): a Live connection that stays up at least
+ * this long counts as a STABLE run — a later drop is an
+ * isolated transient, and it clears the flap history before
+ * the failure is recorded. A connection that dies sooner is a
+ * flap: the failure accumulates toward `live-exhausted`
+ * without reset. (The old code reset the failure count on
+ * EVERY open, so a socket that opened then died 200 ms later
+ * could flap forever and never exhaust — S3's exact scenario.) */
+export const V4_LIVE_STABLE_MS = 10_000;
 /** No Live final for a turn within this long of audio flowing
  * means the Live session is degraded — the turn falls through to
  * the chunked legs. */
@@ -183,6 +242,16 @@ export const V4_TRANSLATE_TIMEOUT_MS = 10_000;
 /** A transcribe leg that hasn't answered in this long is
  * abandoned and the turn falls through. */
 export const V4_TRANSCRIBE_TIMEOUT_MS = 8000;
+/** V5 Phase 3 (S1, §7.3): every decode/transcode await is
+ * bounded — design value 5 s. A hung decode falls through to
+ * the next STT leg with cause `dropped-decode-timeout`; the
+ * hung decode's late completion is discarded
+ * (generation-guarded). */
+export const V4_DECODE_TIMEOUT_MS = V5_DECODE_TIMEOUT_MS;
+/** V5 Phase 3 (§7.8): bounded turn queue per peer — 3 queued
+ * turns in 1:1, 5 in group (kept from V4's caps). */
+export const V4_QUEUE_CAP_1V1 = V5_WATCHDOG.queueCapOneToOne;
+export const V4_QUEUE_CAP_GROUP = V5_WATCHDOG.queueCapGroup;
 /** Consecutive un-mappable turn failures before the session gives
  * up (a single 500 / network blip must not kill the engine). */
 export const V4_MAX_CONSECUTIVE_TURN_FAILURES = 3;
@@ -256,6 +325,7 @@ function v4TestOverrides(): {
   ttsMaxHoldMs?: number;
   confirmDelayMs?: number;
   lateFinalGraceMs?: number;
+  decodeTimeoutMs?: number;
 } {
   if (typeof window === "undefined") return {};
   const hook = (
@@ -269,6 +339,7 @@ function v4TestOverrides(): {
         v4TtsMaxHoldMs?: number;
         v4ConfirmDelayMs?: number;
         v4LateFinalGraceMs?: number;
+        v4DecodeTimeoutMs?: number;
       };
     }
   ).__BHASHACALL_TEST__;
@@ -282,6 +353,7 @@ function v4TestOverrides(): {
     ttsMaxHoldMs: hook.v4TtsMaxHoldMs,
     confirmDelayMs: hook.v4ConfirmDelayMs,
     lateFinalGraceMs: hook.v4LateFinalGraceMs,
+    decodeTimeoutMs: hook.v4DecodeTimeoutMs,
   };
 }
 
@@ -412,6 +484,24 @@ export async function blobToWav16k(blob: Blob, audioCtx: AudioContext): Promise<
   return new Blob([header, pcm.buffer as ArrayBuffer], { type: "audio/wav" });
 }
 
+/**
+ * V5 Phase 3 (S1, §7.3): the ONE unbounded await in V4
+ * (`blobToWav16k` / `decodeAudioData` inside `transcribeChunked`)
+ * is bounded — design value 5 s. On timeout the turn falls
+ * through to the next STT leg with cause
+ * `dropped-decode-timeout` (full-weight failure) and the hung
+ * decode's late completion is discarded (the race rejects; the
+ * underlying decode promise is never awaited again, so a late
+ * result can never attach to a superseded turn).
+ */
+export async function blobToWav16kBounded(
+  blob: Blob,
+  audioCtx: AudioContext,
+  timeoutMs: number = V4_DECODE_TIMEOUT_MS,
+): Promise<Blob> {
+  return withTimeout(blobToWav16k(blob, audioCtx), timeoutMs, "decodeAudioData");
+}
+
 interface LiveFinalEntry {
   text: string;
   at: number;
@@ -426,6 +516,8 @@ export class CallV4Session {
   private readonly callbacks: V4SessionCallbacks;
   private readonly fetchFn: typeof fetch;
   private readonly liveTransport: V4LiveTransport | null;
+  /** V5 Phase 3 (§1.3 flag): V5 coordinator behaviours on/off. */
+  private readonly v5Mode: boolean;
 
   private state: V4State = "connecting";
   private ended = false;
@@ -436,14 +528,85 @@ export class CallV4Session {
   private liveSession: V4LiveSessionLike | null = null;
   private liveUp = false;
   /** The Live session is degraded (no finals within the watchdog)
-   * — turns run on the chunked legs until it recovers. */
+   * — turns run on the chunked legs until it recovers.
+   * V5 Phase 3 (S3): `liveDegraded` is NO LONGER a watchdog-off
+   * switch — the stall watchdog stays on and watches the serving
+   * legs. It survives only as a leg-health label. */
   private liveDegraded = false;
   private liveReconnects = 0;
+  /** V5 Phase 3 (S3): when the current Live connection opened
+   * — a drop after a stable run clears the flap history (see
+   * V4_LIVE_STABLE_MS); null while Live is down. */
+  private liveOpenedAtMs: number | null = null;
+  /** V5 Phase 3 (S3): proves a re-probed connection stable —
+   * fires V4_LIVE_STABLE_MS after an open while exhausted and
+   * clears the exhaustion only if Live is still up then.
+   * Cleared on any drop (a flap never proves stable). */
+  private liveStabilityTimer: ReturnType<typeof setTimeout> | null = null;
   private liveReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private stallTimer: ReturnType<typeof setInterval> | null = null;
   private lastLiveMessageAt = 0;
   private lastLiveFinalAt = 0;
   private lastAudioFlowAt = 0;
+  /** V5 Phase 3 (S3): live-exhaustion state machine — on the 3rd
+   * Live failure the engine enters `live-exhausted`: Live is not
+   * retried immediately, the chunked legs serve, and a slow
+   * re-probe runs once per 60 s (single attempt, no budget reset
+   * on failure). */
+  private liveExhaustion = newLiveExhaustion();
+  private liveReprobeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** V5 Phase 3 (D3): this session's per-peer translation state,
+   * set through the single setter by EVERY engine onFailure —
+   * V4, Groq, Web Speech, primary or not. `chainDead` is retired
+   * as a concept; this state + cause + failedAt replaces it. */
+  private translationState: V5PeerTranslationState = {
+    state: "unknown",
+    cause: null,
+    failedAt: null,
+    engine: "v4",
+  };
+
+  /** V5 Phase 3 (D2): the outcome ledger — every terminal turn
+   * outcome is classified and every `dropped-*` increments the
+   * weighted consecutive-failure counter. */
+  private ledger = new V5OutcomeLedger();
+  /** V5 Phase 3 (D2/§5): turn records, created at segmentation
+   * (before heard text exists), keyed by turn id. */
+  private turnRecords = new Map<string, V5TurnRecord>();
+  /** V5 Phase 3 (§7.8): bounded turn queue — turns are pumped
+   * sequentially; the oldest unstarted turn is shed as
+   * `dropped-queue-shed` when the cap is exceeded. */
+  private turnQueue = new V5TurnQueue<{
+    audio: Blob;
+    turnRms: number;
+    liveFinals: LiveFinalEntry[];
+    livePartial: string;
+    record: V5TurnRecord;
+  }>(V5_WATCHDOG.queueCapOneToOne);
+  private queueProcessing = false;
+  /** V5 Phase 3 (§4.5 D1–D3): committed-text registry — dedup by
+   * segment identity + canonical text, no time expiry within a
+   * conversation; failed turns arm dedup. Active in v5Mode; V4
+   * mode keeps the proven 10 s last-delivered comparison. */
+  private committedRegistry = new V5CommittedRegistry();
+  private committedCanonicals = new Set<string>();
+  private otherSpeechSinceLastCommit: string | null = null;
+  /** V5 Phase 3 (S2): recorder health is a counted
+   * `capture-degraded` signal, not a quiet note. */
+  private captureDegradedCount = 0;
+  /** V5 Phase 3 (§7.7): last terminal turn event, for the
+   * watchdog's turn-record watch. */
+  private lastTurnTerminalAt = 0;
+  /** V5 Phase 3 (§7.7): the last turn id the stall watchdog
+   * fired `stall-detected` for — the watchdog fires once per
+   * open turn, never once per second. */
+  private lastStallNotedTurnId: string | null = null;
+  /** V5 Phase 3 (D1): moderated gates as recipient state on the
+   * session (enforced by the coordinator's queue/mic rules via
+   * the page applicator; the engine honours
+   * `uninterruptiblePlayback` in its voice-over hold gate). */
+  private remoteInputAllowed = true;
+  private uninterruptiblePlayback = false;
 
   private captureNode: AudioWorkletNode | ScriptProcessorNode | null = null;
   private captureSource: MediaStreamAudioSourceNode | null = null;
@@ -467,8 +630,10 @@ export class CallV4Session {
   /** Latest Live partial (interim) for the current turn. */
   private livePartial = "";
   private turnSeq = 0;
-  private processChain: Promise<void> = Promise.resolve();
   private processedTurns = 0;
+  /** Consecutive dropped turns (integer count — the weighted
+   * budget lives in the ledger; see debug().ledger). Kept so
+   * existing diagnostics readers keep working. */
   private consecutiveTurnFailures = 0;
   private lastSttLeg: V4SttLeg = "live";
   private lastTranscribeLeg: V4SttLeg | null = null;
@@ -492,6 +657,10 @@ export class CallV4Session {
     this.callbacks = opts.callbacks;
     this.fetchFn = opts.fetchFn ?? fetch.bind(window);
     this.liveTransport = opts.liveTransport ?? null;
+    this.v5Mode = opts.v5Mode ?? false;
+    // V4 mode keeps the unbounded (process-chain) queue behaviour
+    // — the cap + shedding are V5 coordinator behaviours (§7.8).
+    if (!this.v5Mode) this.turnQueue.setCap(Number.MAX_SAFE_INTEGER);
   }
 
   async start(): Promise<void> {
@@ -569,6 +738,63 @@ export class CallV4Session {
     this.speakTranslation = v;
   }
 
+  /** V5 Phase 3 (D1): moderated gates are recipient state — the
+   * page applicator sets them here so the engine honours them
+   * (uninterruptible voice-over skips the hold gate; the input
+   * gate is enforced by the coordinator's queue rules). */
+  setRemoteInputAllowed(v: boolean): void {
+    this.remoteInputAllowed = v;
+  }
+
+  setUninterruptiblePlayback(v: boolean): void {
+    this.uninterruptiblePlayback = v;
+  }
+
+  /** V5 Phase 3 (§7.8): queue cap for this peer — 3 in 1:1, 5 in
+   * group. Only applied in v5Mode; V4 mode keeps the unbounded
+   * (process-chain) behaviour. */
+  setQueueCap(cap: number): void {
+    this.turnQueue.setCap(cap);
+  }
+
+  /** V5 Phase 3 (D3): the SINGLE setter for this session's
+   * per-peer translation state. Every engine onFailure — V4,
+   * Groq, Web Speech, primary or not — sets state through this
+   * setter (the page calls it; the engine calls it from
+   * fail()). The `isPrimary` gate is deleted: a non-primary
+   * peer's death is a per-peer failure with a per-peer flag. */
+  setTranslationState(state: V5TranslationState, cause: string | null, engine?: string): void {
+    this.translationState = {
+      state,
+      cause,
+      failedAt: state === "live" ? null : Date.now(),
+      engine: engine ?? this.translationState.engine,
+    };
+    try {
+      this.callbacks.onTranslationState?.({ ...this.translationState });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  getTranslationState(): V5PeerTranslationState {
+    return { ...this.translationState };
+  }
+
+  getLedgerSnapshot(): ReturnType<V5OutcomeLedger["snapshot"]> {
+    return this.ledger.snapshot();
+  }
+
+  getTurnRecord(turnId: string): V5TurnRecord | undefined {
+    return this.turnRecords.get(turnId);
+  }
+
+  /** Test-only: fail the session as if the engine died (D3-T
+   * kill-V4 gate). The page never calls this. */
+  killForTest(kind: V4FailureKind = "unavailable", detail = "killed by test"): void {
+    this.fail(kind, detail, "transcribe");
+  }
+
   end(_reason: string): void {
     if (this.ended) return;
     this.ended = true;
@@ -578,11 +804,26 @@ export class CallV4Session {
       clearTimeout(this.liveReconnectTimer);
       this.liveReconnectTimer = null;
     }
+    if (this.liveReprobeTimer) {
+      clearTimeout(this.liveReprobeTimer);
+      this.liveReprobeTimer = null;
+    }
+    if (this.liveStabilityTimer) {
+      clearTimeout(this.liveStabilityTimer);
+      this.liveStabilityTimer = null;
+    }
     if (this.confirmTimer) {
       clearTimeout(this.confirmTimer);
       this.confirmTimer = null;
     }
-    this.processChain = Promise.resolve();
+    this.queueProcessing = false;
+    // Every still-open turn record reaches a terminal state —
+    // no stranded turns when a call ends mid-turn.
+    for (const record of this.turnRecords.values()) {
+      if (record.outcome === null) {
+        this.terminateTurn(record, "dropped-stale", "call ended before the turn completed");
+      }
+    }
     try {
       this.liveSession?.close();
     } catch {
@@ -599,19 +840,51 @@ export class CallV4Session {
   }
 
   debug(): Record<string, unknown> {
+    const ledger = this.ledger.snapshot();
+    const queue = this.turnQueue.snapshot();
+    const oldestOpen = this.oldestOpenTurnRecord();
+    const reProbeInSec =
+      this.liveExhaustion.reProbeAtMs !== null
+        ? Math.max(0, Math.ceil((this.liveExhaustion.reProbeAtMs - Date.now()) / 1000))
+        : null;
+    // Stage waits across finished turn records: the §7.8 metric
+    // proving STT of turn N+1 proceeds while turn N's voice-over
+    // plays is the stt wait staying ~0 while tts waits are long.
+    const finished = [...this.turnRecords.values()].filter((r) => r.outcome !== null);
+    const sttWaits = finished.map((r) => r.stageWaits.sttMs ?? 0);
+    const ttsWaits = finished.map((r) => r.stageWaits.ttsMs ?? 0);
+    const avg = (xs: number[]) => (xs.length ? Math.round(xs.reduce((a, b) => a + b, 0) / xs.length) : null);
     return {
       state: this.state,
+      v5Mode: this.v5Mode,
       sourceLang: this.sourceLang,
       targetLang: this.targetLang,
       speakTranslation: this.speakTranslation,
       sttLeg: this.lastSttLeg,
       liveUp: this.liveUp,
       liveDegraded: this.liveDegraded,
+      liveExhausted: this.liveExhaustion.health === "exhausted",
+      liveHealth: this.liveExhaustion.health,
+      liveFailures: this.liveExhaustion.failures,
+      reProbeInSec,
+      reProbesAttempted: this.liveExhaustion.reProbesAttempted,
+      translationState: this.translationState.state,
+      translationCause: this.translationState.cause,
+      translationFailedAt: this.translationState.failedAt,
       liveReconnects: this.liveReconnects,
       turnAgeMs: this.turnStartedAt ? Date.now() - this.turnStartedAt : 0,
       silentMs: this.silentMs,
       processedTurns: this.processedTurns,
       consecutiveTurnFailures: this.consecutiveTurnFailures,
+      ledger,
+      queueDepth: queue.depth,
+      queueShed: queue.shed,
+      queueOldestTurnAgeMs: queue.oldestTurnAgeMs,
+      captureDegraded: this.captureDegradedCount,
+      openTurnAgeMs: oldestOpen !== null ? Date.now() - oldestOpen.createdAt : null,
+      stageWaitsAvgMs: { sttMs: avg(sttWaits), ttsMs: avg(ttsWaits) },
+      remoteInputAllowed: this.remoteInputAllowed,
+      uninterruptiblePlayback: this.uninterruptiblePlayback,
       lastTranscribeLeg: this.lastTranscribeLeg,
       lastTranslateLeg: this.lastTranslateLeg,
       liveFinals: this.liveFinals.length,
@@ -683,6 +956,31 @@ export class CallV4Session {
         this.liveUp = true;
         this.liveDegraded = false;
         this.liveReconnects = 0;
+        this.liveOpenedAtMs = Date.now();
+        // V5 Phase 3 (S3): OPENING is not succeeding — a socket
+        // that opens then dies 200 ms later is a flap, and the
+        // old code cleared the exhaustion on every open, so the
+        // 4th connect (the re-probe) would clear `live-exhausted`
+        // and the engine would flap-reconnect instead of staying
+        // exhausted. Exhaustion clears ONLY when the (re-probed)
+        // connection proves STABLE — up for V4_LIVE_STABLE_MS
+        // (timer below) — or when a later drop proves it had a
+        // stable run (see handleLiveDrop). The machine's rule
+        // stands: re-probe SUCCESS is the only way back to `up`.
+        if (this.liveExhaustion.health === "exhausted") {
+          if (this.liveStabilityTimer) clearTimeout(this.liveStabilityTimer);
+          this.liveStabilityTimer = setTimeout(() => {
+            this.liveStabilityTimer = null;
+            if (this.ended || this.failed) return;
+            if (!this.liveUp || this.liveOpenedAtMs === null) return;
+            if (this.liveExhaustion.health !== "exhausted") return;
+            this.liveExhaustion = recordLiveReprobeSuccess(this.liveExhaustion);
+            this.callbacks.onDiagEvent?.(
+              "quiet-note",
+              "v4 live re-probe succeeded — Live restored as primary",
+            );
+          }, V4_LIVE_STABLE_MS);
+        }
         this.lastLiveMessageAt = Date.now();
         this.setSttLeg("live");
         this.flushPcmBuffer();
@@ -739,6 +1037,10 @@ export class CallV4Session {
   private handleLiveDrop(_reason: string): void {
     this.liveSession = null;
     this.liveUp = false;
+    if (this.liveStabilityTimer) {
+      clearTimeout(this.liveStabilityTimer);
+      this.liveStabilityTimer = null;
+    }
     if (this.ended || this.failed) return;
     // Turns keep flowing on the chunked legs while the Live
     // session is down — a dropped socket is a degraded leg, not
@@ -746,6 +1048,38 @@ export class CallV4Session {
     // engine stays on chunked legs for the rest of the call.
     this.liveDegraded = true;
     this.setSttLeg(this.liveDegraded ? "live-chunk" : "live");
+    // V5 Phase 3 (S3): a drop after a STABLE run (Live up >=
+    // V4_LIVE_STABLE_MS) is an isolated transient — the healthy
+    // run clears the flap history before this failure is
+    // counted. A flap (died soon after open) accumulates: 3
+    // consecutive flap-failures exhaust Live. When the run being
+    // dropped was a RE-PROBE (health exhausted), the stable run
+    // IS the re-probe success — count it via
+    // recordLiveReprobeSuccess (which preserves the probe
+    // counters) instead of a bare reset.
+    const livedMs = this.liveOpenedAtMs !== null ? Date.now() - this.liveOpenedAtMs : 0;
+    this.liveOpenedAtMs = null;
+    if (livedMs >= V4_LIVE_STABLE_MS) {
+      this.liveExhaustion =
+        this.liveExhaustion.health === "exhausted"
+          ? recordLiveReprobeSuccess(this.liveExhaustion)
+          : newLiveExhaustion();
+    }
+    // V5 Phase 3 (S3): record the failure in the exhaustion
+    // state machine. On the 3rd failure the engine enters
+    // `live-exhausted`: no immediate retry, chunked legs serve,
+    // and a slow re-probe runs once per 60 s. In V4 mode the old
+    // behaviour is kept (budget spent, no retry) so the V4
+    // fallback is unchanged.
+    this.liveExhaustion = recordLiveFailure(this.liveExhaustion);
+    if (this.liveExhaustion.health === "exhausted") {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        "v4 live exhausted (3/3) — chunked legs carry the call · re-probe in 60s",
+      );
+      if (this.v5Mode) this.scheduleLiveReprobe();
+      return;
+    }
     if (this.liveReconnects >= 3) {
       this.callbacks.onDiagEvent?.("quiet-note", "v4 live reconnect budget spent — chunked legs carry the call");
       return;
@@ -757,6 +1091,32 @@ export class CallV4Session {
       this.liveReconnectTimer = null;
       void this.connectLive();
     }, delay);
+  }
+
+  /**
+   * V5 Phase 3 (S3): slow re-probe — one Live re-probe attempt
+   * every 60 s, single attempt, no budget reset on failure.
+   * Re-probe success clears `live-exhausted` and restores Live
+   * as primary. The stall watchdog STAYS ON throughout — it
+   * watches the serving (chunked) legs with the same thresholds.
+   */
+  private scheduleLiveReprobe(): void {
+    if (this.liveReprobeTimer) clearTimeout(this.liveReprobeTimer);
+    const delayMs =
+      this.liveExhaustion.reProbeAtMs !== null
+        ? Math.max(0, this.liveExhaustion.reProbeAtMs - Date.now())
+        : 60_000;
+    this.liveReprobeTimer = setTimeout(() => {
+      this.liveReprobeTimer = null;
+      if (this.ended || this.failed) return;
+      if (this.liveExhaustion.health !== "exhausted") return;
+      this.liveExhaustion = recordLiveReprobeAttempt(this.liveExhaustion);
+      this.callbacks.onDiagEvent?.("quiet-note", "v4 live re-probe attempt 1/1");
+      // A single attempt: connectLive's onopen clears the
+      // exhaustion (see connectLive); a drop re-enters
+      // handleLiveDrop, which re-schedules the next probe.
+      void this.connectLive();
+    }, delayMs);
   }
 
   private handleLiveMessage(msg: unknown): void {
@@ -831,24 +1191,64 @@ export class CallV4Session {
     this.callbacks.onHeardText(normalizeDisplayText(text, this.sourceLang), false);
   }
 
+  /** V5 Phase 3 (§7.7): the oldest turn record with no
+   * terminal event yet (null when every turn has terminated).
+   * The stall watchdog reasons about THIS, not about a single
+   * "open since" marker — see the Live-down branch below. */
+  private oldestOpenTurnRecord(): V5TurnRecord | null {
+    let oldest: V5TurnRecord | null = null;
+    for (const record of this.turnRecords.values()) {
+      if (record.outcome !== null) continue;
+      if (oldest === null || record.createdAt < oldest.createdAt) oldest = record;
+    }
+    return oldest;
+  }
+
   private startStallWatchdog(): void {
     this.stopStallWatchdog();
     this.stallTimer = setInterval(() => {
       if (this.ended || this.failed) return;
-      if (!this.liveUp || this.liveDegraded) return;
-      // No server message at all for the watchdog window while
-      // audio flowed recently = stalled leg. Reconnect; turns
-      // meanwhile run on the chunked legs.
-      if (this.lastLiveMessageAt > 0 && Date.now() - this.lastLiveMessageAt > V4_LIVE_WATCHDOG_MS) {
-        if (Date.now() - this.lastAudioFlowAt < V4_LIVE_WATCHDOG_MS) {
-          this.callbacks.onDiagEvent?.("stall-detected", "v4 live silent for 8 s while audio flowed");
-          try {
-            this.liveSession?.close();
-          } catch {
-            /* already closed */
+      // V5 Phase 3 (S3): the watchdog NEVER disables itself.
+      // `liveDegraded` is not a watchdog-off switch any more —
+      // when Live is down the watchdog watches the serving legs
+      // instead (turn records with no terminal event), with the
+      // same thresholds.
+      if (this.liveUp) {
+        // No server message at all for the watchdog window while
+        // audio flowed recently = stalled leg. Reconnect; turns
+        // meanwhile run on the chunked legs.
+        if (this.lastLiveMessageAt > 0 && Date.now() - this.lastLiveMessageAt > V4_LIVE_WATCHDOG_MS) {
+          if (Date.now() - this.lastAudioFlowAt < V4_LIVE_WATCHDOG_MS) {
+            this.callbacks.onDiagEvent?.("stall-detected", "v4 live silent for 8 s while audio flowed");
+            try {
+              this.liveSession?.close();
+            } catch {
+              /* already closed */
+            }
+            this.handleLiveDrop("stall");
           }
-          this.handleLiveDrop("stall");
         }
+        return;
+      }
+      // Live down: watch the serving (chunked) legs via turn
+      // records — a turn with no terminal event past the 8 s
+      // stall threshold is a chunked stall, diagnosed, never
+      // silently stalled. The oldest OPEN record is the signal:
+      // a single scalar "open since" marker is wrong here — any
+      // other turn terminating (a queue shed, a flush drop)
+      // would clear it while the stalled turn is still open,
+      // so the watchdog could never fire while turns churn.
+      const oldestOpen = this.oldestOpenTurnRecord();
+      if (
+        oldestOpen !== null &&
+        Date.now() - oldestOpen.createdAt > V4_LIVE_WATCHDOG_MS &&
+        oldestOpen.turnId !== this.lastStallNotedTurnId
+      ) {
+        this.lastStallNotedTurnId = oldestOpen.turnId;
+        this.callbacks.onDiagEvent?.(
+          "stall-detected",
+          `v4 serving legs stalled — turn ${oldestOpen.turnId} open > 8 s with no terminal event`,
+        );
       }
     }, 1000);
   }
@@ -903,7 +1303,15 @@ export class CallV4Session {
       if (e.data && e.data.size > 0) this.turnBlobs.push(e.data);
     };
     recorder.onerror = () => {
-      this.callbacks.onDiagEvent?.("quiet-note", "v4 recorder error");
+      // V5 Phase 3 (S2): recorder health is a counted
+      // `capture-degraded` signal, not a quiet note — the
+      // finals snapshot below still serves the turn from Live
+      // finals while the recorder is dead.
+      this.captureDegradedCount++;
+      this.callbacks.onDiagEvent?.(
+        "capture-degraded",
+        `v4 recorder error (${this.captureDegradedCount}x) — finals snapshotted, chunked legs from PCM buffer`,
+      );
     };
     recorder.start(250);
     this.recorder = recorder;
@@ -1056,22 +1464,139 @@ export class CallV4Session {
     this.turnRmsSamples = [];
     this.turnStartedAt = Date.now();
     this.silentMs = 0;
-    if (blobs.length === 0) return;
-    // Snapshot the Live finals for this window; finals arriving
-    // later belong to the next turn (the late-final grace inside
-    // processTurn polls for stragglers up to 1.5 s).
+    // V5 Phase 3 (S2): finals are snapshotted on EVERY flush,
+    // blobs or not. The old code returned early on zero blobs
+    // without snapshotting `liveFinals` — finals accumulated
+    // until the next turn with audio blobs, then attached to a
+    // much later turn. A max-age flush with zero blobs but
+    // non-empty finals processes those finals as a turn (or
+    // emits a named drop with the finals preserved in
+    // diagnostics if they cannot be processed). Finals carry
+    // the turn's sequence number at capture; a final whose
+    // sequence does not match the turn being processed is
+    // discarded, never re-attached.
     const liveFinals = this.liveFinals;
     this.liveFinals = [];
     const livePartial = this.livePartial;
     this.livePartial = "";
-    const audio = new Blob(blobs, { type: this.recorderMime || "audio/webm" });
     const turnId = `v4-${++this.turnSeq}`;
-    this.callbacks.onTurnState?.(turnId, "transcribing");
-    this.processChain = this.processChain
-      .then(() => this.processTurn(turnId, audio, turnRms, liveFinals, livePartial))
-      .catch(() => {
-        /* a single turn's failure is handled inside processTurn */
+    if (blobs.length === 0 && liveFinals.length === 0) {
+      // Nothing to process — but the turn still exists as a
+      // record (D2): a truly silent window is a counted
+      // `dropped-no-speech-detected` (1/3 weight), while audio
+      // that flowed with zero blobs is a dead recorder
+      // (`dropped-no-audio-blobs`, full weight).
+      const audioFlowed = Date.now() - this.lastAudioFlowAt < V4_MAX_TURN_MS;
+      const record = createV5TurnRecord({
+        turnId,
+        sequenceNumber: this.turnSeq,
+        audioRms: turnRms,
+        hadAudio: audioFlowed,
       });
+      this.turnRecords.set(turnId, record);
+      try {
+        this.callbacks.onTurnRecord?.({ ...record });
+      } catch {
+        /* ignore */
+      }
+      if (audioFlowed) {
+        this.captureDegradedCount++;
+        this.terminateTurn(record, "dropped-no-audio-blobs", "audio flowed but recorder produced zero blobs");
+      } else {
+        this.terminateTurn(record, "dropped-no-speech-detected", "silent window — rms < 0.02, no final, no blobs");
+      }
+      return;
+    }
+    // Snapshot the Live finals for this window; finals arriving
+    // later belong to the next turn (the late-final grace inside
+    // processTurn polls for stragglers up to 1.5 s).
+    const audio =
+      blobs.length > 0
+        ? new Blob(blobs, { type: this.recorderMime || "audio/webm" })
+        : encodeWav16kMono(new Float32Array(16000));
+    const record = createV5TurnRecord({
+      turnId,
+      sequenceNumber: this.turnSeq,
+      audioRms: turnRms,
+      hadAudio: blobs.length > 0 || liveFinals.length > 0 || livePartial.trim() !== "",
+    });
+    this.turnRecords.set(turnId, record);
+    try {
+      this.callbacks.onTurnRecord?.({ ...record });
+    } catch {
+      /* ignore */
+    }
+    this.callbacks.onTurnState?.(turnId, "transcribing");
+    this.enqueueTurn(turnId, audio, turnRms, liveFinals, livePartial, record);
+  }
+
+  /**
+   * V5 Phase 3 (§7.8): enqueue a turn on the bounded queue and
+   * pump. A shed turn (oldest unstarted, over the cap) is
+   * ledgered as `dropped-queue-shed` — counted, diagnosed, feed
+   * marker — never silently vanished. The turn being processed
+   * is never shed (it is dequeued before processing starts).
+   */
+  private enqueueTurn(
+    turnId: string,
+    audio: Blob,
+    turnRms: number,
+    liveFinals: LiveFinalEntry[],
+    livePartial: string,
+    record: V5TurnRecord,
+  ): void {
+    if (this.ended || this.failed) return;
+    const shed = this.turnQueue.enqueue({
+      turnId,
+      createdAt: Date.now(),
+      payload: { audio, turnRms, liveFinals, livePartial, record },
+    });
+    if (shed) {
+      const shedRecord = shed.payload.record;
+      this.terminateTurn(shedRecord, "dropped-queue-shed", `queue cap exceeded — oldest unstarted turn shed`);
+    }
+    void this.pumpQueue();
+  }
+
+  private async pumpQueue(): Promise<void> {
+    if (this.queueProcessing || this.ended || this.failed) return;
+    const next = this.turnQueue.dequeue();
+    if (!next) return;
+    this.queueProcessing = true;
+    try {
+      const { audio, turnRms, liveFinals, livePartial, record } = next.payload;
+      record.queueWaitMs = Date.now() - next.createdAt;
+      await this.processTurn(next.turnId, audio, turnRms, liveFinals, livePartial, record);
+    } catch {
+      /* a single turn's failure is handled inside processTurn */
+    } finally {
+      this.queueProcessing = false;
+      if (!this.ended && !this.failed) void this.pumpQueue();
+    }
+  }
+
+  /**
+   * V5 Phase 3 (D2): the single terminal-event exit for a turn.
+   * Records the outcome in the ledger, stamps the turn record,
+   * and notifies the page (diag + turn-outcome callback) so the
+   * watchdog always has a turn to reason about. There is no code
+   * path from "turn started" to "turn ended" that bypasses this.
+   */
+  private terminateTurn(record: V5TurnRecord, outcome: V5TurnOutcome, detail?: string): void {
+    if (record.outcome !== null) return;
+    record.outcome = outcome;
+    record.outcomeAtMs = Date.now();
+    record.outcomeDetail = detail ?? null;
+    record.lifecycle = terminalLifecycleForOutcome(outcome);
+    this.ledger.record(record.turnId, outcome, detail);
+    this.consecutiveTurnFailures = this.ledger.snapshot().consecutiveDrops;
+    this.lastTurnTerminalAt = Date.now();
+    try {
+      this.callbacks.onTurnOutcome?.(record.turnId, outcome, detail);
+    } catch {
+      /* ignore */
+    }
+    this.callbacks.onDiagEvent?.("turn-outcome", `${record.turnId}: ${outcome}${detail ? ` — ${detail}` : ""}`);
   }
 
   // -- test seam (Playwright V4 spec) ---------------------------
@@ -1101,12 +1626,55 @@ export class CallV4Session {
       ? [{ text: liveFinalText, at: Date.now() }]
       : [];
     const turnId = `v4-${++this.turnSeq}`;
+    const record = createV5TurnRecord({
+      turnId,
+      sequenceNumber: this.turnSeq,
+      audioRms: turnRms,
+      hadAudio: turnRms >= V4_SILENCE_RMS || liveFinals.length > 0,
+    });
+    this.turnRecords.set(turnId, record);
+    try {
+      this.callbacks.onTurnRecord?.({ ...record });
+    } catch {
+      /* ignore */
+    }
     this.callbacks.onTurnState?.(turnId, "transcribing");
-    this.processChain = this.processChain
-      .then(() => this.processTurn(turnId, audio, turnRms, liveFinals, ""))
-      .catch(() => {
-        /* a single turn's failure is handled inside processTurn */
-      });
+    this.enqueueTurn(turnId, audio, turnRms, liveFinals, "", record);
+  }
+
+  /**
+   * Test-only (S2 gate): simulate a dead recorder while Live
+   * finals accumulate — the next flush must snapshot those finals
+   * as a turn (or a named drop), never attach them to a later
+   * turn. Drives the real flush path: finals are pushed into the
+   * shared `liveFinals` array and the recorder is flagged dead so
+   * it produces no blobs for the next window.
+   */
+  public simulateRecorderDeadForTest(): void {
+    try {
+      if (this.recorder && this.recorder.state !== "inactive") this.recorder.stop();
+    } catch {
+      /* already stopped */
+    }
+    this.recorder = null;
+    this.captureDegradedCount++;
+    this.callbacks.onDiagEvent?.(
+      "capture-degraded",
+      "v4 recorder stopped by test — finals snapshotted, chunked legs from PCM buffer",
+    );
+  }
+
+  /** Test-only (S2 gate): push a Live final into the shared
+   * finals array, as the Live socket would. */
+  public injectLiveFinalForTest(text: string): void {
+    this.liveFinals.push({ text, at: Date.now() });
+    this.lastLiveFinalAt = Date.now();
+  }
+
+  /** Test-only: force the next flush immediately (max-age path
+   * with whatever blobs/finals are present). */
+  public flushTurnForTest(): void {
+    this.flushTurn();
   }
 
   // -- pipeline ---------------------------------------------------
@@ -1117,8 +1685,14 @@ export class CallV4Session {
     turnRms: number,
     liveFinals: LiveFinalEntry[],
     _livePartial: string,
+    record?: V5TurnRecord,
   ): Promise<void> {
-    if (this.ended || this.failed) return;
+    const rec = record ?? this.turnRecords.get(turnId);
+    if (this.ended || this.failed) {
+      if (rec) this.terminateTurn(rec, "dropped-stale", "session ended before the turn processed");
+      return;
+    }
+    const sttStarted = Date.now();
     const route = routeSttLegs(this.sourceLang);
     let liveText = liveFinals.map((f) => f.text).join(" ").trim();
 
@@ -1140,8 +1714,36 @@ export class CallV4Session {
       }
     }
 
-    const heard = await this.resolveHeard(audio, turnRms, liveText, route);
-    if (heard === null) return; // session already failed, or no speech
+    const heard = await this.resolveHeard(audio, turnRms, liveText, route, rec);
+    if (rec) rec.stageWaits.sttMs = Date.now() - sttStarted;
+    // V5 Phase 3 (D2): every silent-drop site maps to a named
+    // `dropped-<reason>` in the ledger — never a bare return.
+    // The classification is `classifyNoHeard` (energy-based —
+    // see its doc): blob presence must never count as audio.
+    if (heard === null) {
+      if (this.failed || this.ended) return; // session already failed — counted in fail()
+      if (rec) {
+        const outcome = classifyNoHeard(
+          turnRms,
+          _livePartial,
+          V4_SILENCE_RMS,
+          V4_QUIET_SPEECH_MIN_RMS,
+        );
+        const detail =
+          outcome === "dropped-stt-all-legs-failed"
+            ? "speech present, all STT legs failed"
+            : outcome === "dropped-quiet-speech"
+              ? `rms ${turnRms.toFixed(3)} < 0.02 with audio energy present, no Live final`
+              : `quiet: rms ${turnRms.toFixed(3)} < 0.02, no final`;
+        this.terminateTurn(rec, outcome, detail);
+        // Engine-side failure: the budget check lives here as
+        // well as in countTurnFailure (which normally counts
+        // this case first) — either path must fail the session
+        // when the budget is exhausted.
+        if (outcome === "dropped-stt-all-legs-failed") this.maybeFailOnBudget("transcribe");
+      }
+      return; // session already failed, or no speech
+    }
     if (this.ended || this.failed) return;
 
     // No-speech turn (Dec 6 UAT, room 6yec32): Whisper returns
@@ -1149,9 +1751,15 @@ export class CallV4Session {
     // no letters is NO SPEECH: never recorded, never translated,
     // never counted as missed. (The silence gate already kept
     // silent turns away from OpenRouter; this is the second net.)
-    if (!hasSpeechText(heard.text)) return;
+    // V5 Phase 3 (D2): it is still a COUNTED terminal outcome
+    // (`dropped-no-speech-detected`, 1/3 weight) — the gate
+    // stays a routing rule, never a free outcome.
+    if (!hasSpeechText(heard.text)) {
+      if (rec) this.terminateTurn(rec, "dropped-no-speech-detected", `heard text has no speech: "${heard.text.slice(0, 40)}"`);
+      return;
+    }
 
-    // 10 s dedup (Dec 6): the same sentence from the same speaker
+    // Dedup (Dec 6): the same sentence from the same speaker
     // within 10 s is a repeat delivery — dropped, line + voice.
     // A genuine repeat after the window still comes through.
     // Dec 8 (QA BUG-2): compare with sameTurnText() — spelling +
@@ -1159,12 +1767,33 @@ export class CallV4Session {
     // once as digits and once as words ("3 बजे" / "तीन बजे")
     // is still one turn. The raw text is stored so the next
     // comparison normalises both sides the same way.
-    if (
+    // V5 Phase 3 (D2 + §4.5): a dedup hit is a terminal event
+    // (`dropped-duplicate`, 0 weight) — surfaced, never silent.
+    // In v5Mode the registry decides (segment identity +
+    // canonical text, no time expiry; a failed turn arms dedup
+    // and its retry can still succeed); in V4 mode the proven
+    // 10 s last-delivered comparison is kept.
+    if (this.v5Mode) {
+      const canonical = heard.text.trim().toLowerCase().replace(/\s+/g, " ");
+      const verdict = this.committedRegistry.classify({
+        segmentId: turnId,
+        canonicalText: canonical,
+        audioStartMs: rec?.audioStartMs ?? null,
+        audioEndMs: Date.now(),
+        otherSpeechSince: this.otherSpeechSinceLastCommit !== null && this.otherSpeechSinceLastCommit !== canonical,
+      });
+      if (verdict === "duplicate") {
+        this.callbacks.onDiagEvent?.("quiet-note", `v5 dedup: registry duplicate — "${heard.text.slice(0, 60)}"`);
+        if (rec) this.terminateTurn(rec, "dropped-duplicate", `registry duplicate of committed text "${heard.text.slice(0, 60)}"`);
+        return;
+      }
+    } else if (
       this.lastDeliveredHeard &&
       sameTurnText(heard.text, this.lastDeliveredHeard.raw, this.sourceLang) &&
       Date.now() - this.lastDeliveredHeard.at < V4_DEDUP_MS
     ) {
       this.callbacks.onDiagEvent?.("quiet-note", `v4 dedup: repeat within 10 s — "${heard.text.slice(0, 60)}"`);
+      if (rec) this.terminateTurn(rec, "dropped-duplicate", `repeat within 10 s — "${heard.text.slice(0, 60)}"`);
       return;
     }
 
@@ -1174,22 +1803,64 @@ export class CallV4Session {
     const displayText = normalizeDisplayText(heard.text, this.sourceLang);
     this.callbacks.onHeardText(displayText, true);
     this.callbacks.onTurnState?.(turnId, "translating");
+    if (rec) rec.lifecycle = "translating";
 
-    const translated = await this.translate(heard.text);
-    if (translated === null) return; // counted inside translate
-    if (!translated.trim()) return;
+    const translateStarted = Date.now();
+    const translated = await this.translate(heard.text, rec);
+    if (rec) rec.stageWaits.translateMs = Date.now() - translateStarted;
+    // V5 Phase 3 (D2): `translate() === null` (legs failed) and
+    // empty translation `""` (starvation) are BOTH full-weight
+    // terminal failures — `""` is never treated as a delivered
+    // translation.
+    if (translated === null) {
+      if (rec && rec.outcome === null) {
+        this.terminateTurn(rec, "dropped-translate-failed", "all translation legs failed");
+      }
+      return; // counted inside translate
+    }
+    if (!translated.trim()) {
+      if (rec) {
+        this.terminateTurn(rec, "dropped-empty-translation", "translate() returned empty (starvation)");
+        // Engine-side failure (the translate chain starved):
+        // fail the session when the budget is exhausted. The
+        // `translate() === null` path is counted inside
+        // translate() → countTurnFailure; this empty-string path
+        // is the only live engine-failure branch that was
+        // terminating without the check (found by the V5-D2
+        // gate review).
+        this.maybeFailOnBudget("translate");
+      }
+      return;
+    }
     if (this.ended || this.failed) return;
     this.processedTurns++;
     this.lastDeliveredHeard = { raw: heard.text, at: Date.now() };
+    if (this.v5Mode) {
+      const canonical = heard.text.trim().toLowerCase().replace(/\s+/g, " ");
+      this.committedRegistry.record({
+        segmentId: turnId,
+        canonicalText: canonical,
+        status: "committed",
+        committedAt: Date.now(),
+        audioStartMs: rec?.audioStartMs ?? null,
+        audioEndMs: Date.now(),
+      });
+      this.committedCanonicals.add(canonical);
+      this.otherSpeechSinceLastCommit = canonical;
+    }
     this.callbacks.onTranslatedText(translated, true);
     this.callbacks.onTurnState?.(turnId, "speaking");
+    if (rec) rec.lifecycle = "speaking";
     this.recentContext.push(`${heard.text.trim().slice(0, 120)} => ${translated.trim().slice(0, 120)}`);
     while (this.recentContext.length > 2) this.recentContext.shift();
+    const ttsStarted = Date.now();
     if (this.speakTranslation) {
       await this.voiceOver(translated);
       if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(translated);
     }
+    if (rec) rec.stageWaits.ttsMs = Date.now() - ttsStarted;
     this.callbacks.onTurnState?.(turnId, "done");
+    if (rec) this.terminateTurn(rec, "delivered");
     this.consecutiveTurnFailures = 0;
     // Delayed Groq Whisper confirmatory (hi/en only — diag only).
     if (route.delayedConfirmatory === "groq-whisper") {
@@ -1211,6 +1882,7 @@ export class CallV4Session {
     turnRms: number,
     liveText: string,
     route: ReturnType<typeof routeSttLegs>,
+    record?: V5TurnRecord,
   ): Promise<{ text: string; leg: V4SttLeg } | null> {
     if (liveText) {
       // te/gu: OpenRouter confirms/corrects (behind the gate).
@@ -1244,7 +1916,7 @@ export class CallV4Session {
     // Groq Whisper (hi/en only; never te/gu).
     const chunked = await this.transcribeChunked(audio, turnRms);
     if (chunked) return chunked;
-    return this.countTurnFailure("transcribe");
+    return this.countTurnFailure("transcribe", record);
   }
 
   /** te/gu confirmation: the turn blob through OpenRouter, behind
@@ -1278,15 +1950,27 @@ export class CallV4Session {
 
   /** Chunked fallback for a turn with no Live final: Live-chunk
    * (server Transcribe Live, same model) → OpenRouter (behind the
-   * gate) → Groq Whisper (hi/en ONLY — never te/gu). */
+   * gate) → Groq Whisper (hi/en ONLY — never te/gu).
+   *
+   * V5 Phase 3 (S1): the decode is bounded (5 s). A hung decode
+   * falls through to the next STT leg; its late completion is
+   * discarded (generation-guarded — the timed-out promise is
+   * never awaited again). If no later leg produces text, the
+   * turn's terminal outcome is `dropped-decode-timeout`. */
+  private decodeTimedOutForTurn = false;
+
   private async transcribeChunked(
     audio: Blob,
     turnRms: number,
   ): Promise<{ text: string; leg: V4SttLeg } | null> {
+    this.decodeTimedOutForTurn = false;
     // Leg 1: Live-chunk — the same Transcribe Live model, per-turn
     // POST with the turn's WAV (the proven trial route's code).
+    // (decodeTimeoutMs is declared outside the try: the catch
+    // below reports the actual bound in the diag note.)
+    const decodeTimeoutMs = v4TestOverrides().decodeTimeoutMs ?? V4_DECODE_TIMEOUT_MS;
     try {
-      const wav = await blobToWav16k(audio, this.audioCtx);
+      const wav = await blobToWav16kBounded(audio, this.audioCtx, decodeTimeoutMs);
       const form = new FormData();
       form.append("file", wav, "turn.wav");
       form.append("language", this.sourceLang);
@@ -1303,8 +1987,20 @@ export class CallV4Session {
           return { text: data.finalText, leg: "live-chunk" };
         }
       }
-    } catch {
-      /* fall through to OpenRouter */
+    } catch (err) {
+      // S1: a hung decode is a fall-through, not a stall — the
+      // turn proceeds to OpenRouter on the ORIGINAL blob (which
+      // needs no decode). The timeout is recorded on the turn
+      // record's diagnostics and becomes the terminal cause only
+      // if no later leg produces text.
+      if ((err as Error & { code?: string })?.code === "V5_TIMEOUT") {
+        this.decodeTimedOutForTurn = true;
+        this.callbacks.onDiagEvent?.(
+          "quiet-note",
+          `v4 decode timeout (${decodeTimeoutMs} ms) — falling through to OpenRouter on the original blob`,
+        );
+      }
+      /* any other decode/fetch failure also falls through */
     }
     if (this.ended || this.failed) return null;
     // Leg 2: OpenRouter — behind the silence gate (it
@@ -1364,7 +2060,7 @@ export class CallV4Session {
     return null;
   }
 
-  private async translate(text: string): Promise<string | null> {
+  private async translate(text: string, record?: V5TurnRecord): Promise<string | null> {
     const timeoutMs = v4TestOverrides().translateTimeoutMs ?? V4_TRANSLATE_TIMEOUT_MS;
     try {
       const res = await fetchWithTimeout(
@@ -1378,13 +2074,19 @@ export class CallV4Session {
             from: "auto",
             to: this.targetLang,
             context: this.recentContext,
+            // Shared-route discipline (§1.3): the engine version
+            // is carried as a parameter so a V5 change to a shared
+            // route cannot silently change V4 behaviour. V4 calls
+            // omit it; V5 calls send `engine=v5`. The route treats
+            // both identically today.
+            engine: this.v5Mode ? "v5" : "v4",
           }),
         },
         timeoutMs,
       );
       if (res === null) {
         this.callbacks.onDiagEvent?.("quiet-note", "v4 translate timeout (10 s)");
-        return this.countTurnFailure("translate");
+        return this.countTurnFailure("translate", record);
       }
       if (!res.ok) {
         if (res.status === 503) {
@@ -1395,7 +2097,7 @@ export class CallV4Session {
           this.fail("rate-limited", "v4 translate chain rate-limited", "translate");
           return null;
         }
-        return this.countTurnFailure("translate");
+        return this.countTurnFailure("translate", record);
       }
       const data = (await res.json()) as { translated?: string; via?: string };
       if (data.via === "groq-b" || data.via === "openrouter-d") {
@@ -1404,23 +2106,55 @@ export class CallV4Session {
       }
       return typeof data.translated === "string" ? data.translated : "";
     } catch {
-      return this.countTurnFailure("translate");
+      return this.countTurnFailure("translate", record);
     }
   }
 
-  /** A turn-level failure: counts toward the 3-failure budget;
-   * the session fails only after 3 consecutive turn failures.
-   * Returns null (the turn is dropped either way) — the page's
-   * 6 s lag watchdog + rescue still get their chance at the open
-   * turn, since the heard-final was already emitted. */
-  private countTurnFailure(step: V4FailedStep): null {
-    this.consecutiveTurnFailures++;
+  /** A turn-level failure: counts toward the weighted
+   * 3-failure budget (D2 — the ledger, not a bare counter); the
+   * session fails only when the budget is exhausted. The turn is
+   * terminated in the ledger with its named `dropped-<reason>`
+   * FIRST, then the session fails — so the terminal outcome is
+   * never lost to the session failure. Returns null (the turn is
+   * dropped either way) — the page's 6 s lag watchdog + rescue
+   * still get their chance at the open turn, since the
+   * heard-final was already emitted. */
+  /**
+   * V5 Phase 3 (D2): after an ENGINE-side terminal drop
+   * (transcribe/translate failure), fail the session when the
+   * weighted budget is exhausted. The ledger counts every
+   * drop; only engine failures kill the session — an input
+   * condition (silence, dedup) or a queue condition (shed)
+   * must never fail a healthy engine, however many of them
+   * accrue. countTurnFailure calls this too (via its own
+   * budget check); this helper covers the engine-failure
+   * branches that terminate directly in processTurn.
+   */
+  private maybeFailOnBudget(step: V4FailedStep): void {
+    if (this.ledger.snapshot().budgetExhausted) {
+      this.fail("unavailable", `v4 ${step} failed — budget exhausted`, step);
+    }
+  }
+
+  private countTurnFailure(step: V4FailedStep, record?: V5TurnRecord): null {
+    const outcome: V5TurnOutcome =
+      step === "transcribe"
+        ? this.decodeTimedOutForTurn
+          ? "dropped-decode-timeout"
+          : "dropped-stt-all-legs-failed"
+        : "dropped-translate-failed";
+    if (record) {
+      this.terminateTurn(record, outcome, `v4 ${step} failed`);
+    } else {
+      this.ledger.record(`v4-${this.turnSeq}`, outcome, `v4 ${step} failed`);
+      this.consecutiveTurnFailures = this.ledger.snapshot().consecutiveDrops;
+    }
     this.callbacks.onDiagEvent?.(
       "quiet-note",
-      `v4 ${step} failed ${this.consecutiveTurnFailures}x`,
+      `v4 ${step} failed — consecutive weight ${this.ledger.snapshot().consecutiveWeight.toFixed(2)}/3`,
     );
-    if (this.consecutiveTurnFailures >= V4_MAX_CONSECUTIVE_TURN_FAILURES) {
-      this.fail("unavailable", `v4 ${step} failed ${this.consecutiveTurnFailures}x`, step);
+    if (this.ledger.snapshot().budgetExhausted) {
+      this.fail("unavailable", `v4 ${step} failed — budget exhausted`, step);
     }
     return null;
   }
@@ -1491,20 +2225,26 @@ export class CallV4Session {
   /** Hold the utterance until the peer pauses (>=300 ms of
    * silence) or the hold cap expires, then speak it with the
    * phone's own voices (V3's TTS — no Orpheus, no Gemini native
-   * voice; that decision is still owed). */
+   * voice; that decision is still owed).
+   *
+   * V5 Phase 3 (D1): when the recipient policy marks playback
+   * uninterruptible (translated/moderated modes), the hold gate
+   * is skipped — the turn speaks at once. */
   private async voiceOverGated(text: string): Promise<void> {
     const overrides = v4TestOverrides();
     const maxHoldMs = overrides.ttsMaxHoldMs ?? V4_TTS_MAX_HOLD_MS;
-    const started = Date.now();
-    while (!this.ended && !this.failed && Date.now() - started < maxHoldMs) {
-      if (this.isSilentNow()) {
-        await sleep(300);
-        if (this.isSilentNow()) break;
-      } else {
-        await sleep(100);
+    if (!this.uninterruptiblePlayback) {
+      const started = Date.now();
+      while (!this.ended && !this.failed && Date.now() - started < maxHoldMs) {
+        if (this.isSilentNow()) {
+          await sleep(300);
+          if (this.isSilentNow()) break;
+        } else {
+          await sleep(100);
+        }
       }
+      if (this.ended || this.failed) return;
     }
-    if (this.ended || this.failed) return;
     await speakWithSpeechSynthesis(text, this.targetLang);
   }
 
@@ -1545,6 +2285,14 @@ export class CallV4Session {
       clearTimeout(this.liveReconnectTimer);
       this.liveReconnectTimer = null;
     }
+    if (this.liveReprobeTimer) {
+      clearTimeout(this.liveReprobeTimer);
+      this.liveReprobeTimer = null;
+    }
+    if (this.liveStabilityTimer) {
+      clearTimeout(this.liveStabilityTimer);
+      this.liveStabilityTimer = null;
+    }
     try {
       this.liveSession?.close();
     } catch {
@@ -1552,6 +2300,19 @@ export class CallV4Session {
     }
     this.liveSession = null;
     this.liveUp = false;
+    // V5 Phase 3 (D3): a V4 death sets the per-peer translation
+    // state through the single setter — `failed-over` (it starts
+    // the Groq fallback; that is fail-over, audit §5.1 row 12),
+    // never leaves the flag null. The `isPrimary` gate is deleted:
+    // the page sets this for every peer, primary or not.
+    this.setTranslationState("failed-over", "v4-failed", "v4");
+    // Every still-open turn record reaches a terminal state —
+    // no stranded turns on session failure.
+    for (const record of this.turnRecords.values()) {
+      if (record.outcome === null) {
+        this.terminateTurn(record, "dropped-stale", `session failed: ${detail}`);
+      }
+    }
     this.setState("failed");
     this.callbacks.onDiagEvent?.("live-failed", `v4: ${detail}`);
     this.callbacks.onFailure(kind, step);

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { guardExpensiveRoute } from "@/lib/rate-limit";
 
 /**
  * /api/v4-trial/stt-deepgram — V4 trial, Deepgram Nova-3
@@ -28,7 +29,14 @@ export async function GET(): Promise<NextResponse> {
   });
 }
 
-export async function POST(): Promise<NextResponse> {
+export async function POST(req: Request): Promise<NextResponse> {
+  // V5 Phase 3 (F-6): origin check + per-IP bucket at 30/hr
+  // (§7.10.1 layer 1). The leg itself is still unconfigured
+  // (no Deepgram account) and returns 503 below.
+  const guard = guardExpensiveRoute(req, "v4-trial-stt-deepgram", 30);
+  if (!guard.ok) {
+    return NextResponse.json({ error: guard.error }, { status: guard.status });
+  }
   return NextResponse.json(
     { error: "not_configured", reason: "deepgram_key_missing", blocked: "no_deepgram_account" },
     { status: 503 },

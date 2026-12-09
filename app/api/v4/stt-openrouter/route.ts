@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { openRouterTranscribeAudio } from "@/lib/openrouter-client";
+import { guardExpensiveRoute } from "@/lib/rate-limit";
 
 /**
  * POST /api/v4/stt-openrouter — JusTalk V4 STT leg (Dec 8, 2026):
@@ -37,6 +38,14 @@ function openRouterApiKey(): string | null {
 }
 
 export async function POST(req: Request): Promise<NextResponse> {
+  // V5 Phase 3 (F-6, §7.10.1 layers 0–1): origin check + per-IP
+  // bucket (60/hr, burst 10/min) before any provider call. An
+  // optional `engine` form field (`v4` | `v5`) is accepted and
+  // ignored (shared-route discipline §1.3).
+  const guard = guardExpensiveRoute(req, "v4-stt-openrouter");
+  if (!guard.ok) {
+    return NextResponse.json({ error: guard.error }, { status: guard.status });
+  }
   const apiKey = openRouterApiKey();
   if (!apiKey) {
     return NextResponse.json(

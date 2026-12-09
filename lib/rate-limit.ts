@@ -38,6 +38,9 @@ const WINDOW_MS = 60 * 60 * 1000; // 1 h fixed window
 
 type Bucket = { count: number; windowStart: number };
 const buckets = new Map<string, Bucket>();
+// V5 Phase 3 (F-6): burst buckets live in a separate map so the
+// hourly and burst windows never collide on the same key.
+const burstBuckets = new Map<string, Bucket>();
 
 function clientIp(req: Request): string {
   const forwarded = req.headers.get("x-forwarded-for");
@@ -90,14 +93,72 @@ export function checkRateLimit(
   key: string,
   limit: number,
 ): { ok: boolean; remaining: number } {
+  return checkRateLimitWindow(req, key, limit, WINDOW_MS, buckets);
+}
+
+/**
+ * V5 Phase 3 (F-6): fixed-window per-IP bucket with an explicit
+ * window, over the given bucket store. The hourly bucket
+ * (`checkRateLimit`) is the sustained cap; the burst bucket is
+ * the short-window cap. Both are per-serverless-instance
+ * in-memory — best-effort, not exact (see module header).
+ */
+export function checkRateLimitWindow(
+  req: Request,
+  key: string,
+  limit: number,
+  windowMs: number,
+  store: Map<string, Bucket> = buckets,
+): { ok: boolean; remaining: number } {
   const bucketKey = `${key}:${clientIp(req)}`;
   const now = Date.now();
-  const existing = buckets.get(bucketKey);
-  if (!existing || now - existing.windowStart >= WINDOW_MS) {
-    buckets.set(bucketKey, { count: 1, windowStart: now });
+  const existing = store.get(bucketKey);
+  if (!existing || now - existing.windowStart >= windowMs) {
+    store.set(bucketKey, { count: 1, windowStart: now });
     return { ok: true, remaining: limit - 1 };
   }
   if (existing.count >= limit) return { ok: false, remaining: 0 };
   existing.count += 1;
   return { ok: true, remaining: limit - existing.count };
+}
+
+/**
+ * V5 Phase 3 (F-6, architecture §7.10.1 layers 0–1): the guard
+ * for the expensive routes (`/api/v4/translate`,
+ * `/api/v4/stt-openrouter`, `/api/v4/stt-live`, trial routes).
+ * Origin check first (foreign Origin/Referer → 403, before any
+ * provider call), then the per-IP buckets: 60/hour sustained,
+ * burst 10/minute (design starting values from §7.10.1, to be
+ * validated against real-call traffic in Phase 8). A legit call
+ * makes a handful of requests per turn; the caps leave headroom
+ * for that and still bound abuse.
+ *
+ * Honest limits (stated, not hidden): buckets are
+ * per-serverless-instance in-memory, so a burst spread across N
+ * instances gets N× the budget, counts reset on instance
+ * recycle / cold start, and there is no global daily cap. This
+ * layer is a dampener, not a guarantee — the room-token layer
+ * (Phase 8) is the real enforcement.
+ *
+ * The `engine` parameter (`v4` | `v5`, from a query param or a
+ * body/form field) is accepted and ignored for the bucket: V5
+ * callers send `engine=v5`, V4 callers omit it, and both are
+ * treated identically today — the parameter exists so a future
+ * split needs no route change (shared-route discipline §1.3).
+ */
+export function guardExpensiveRoute(
+  req: Request,
+  key: string,
+  hourlyLimit = 60,
+): { ok: true } | { ok: false; status: number; error: string } {
+  if (!isAllowedOrigin(req)) {
+    return { ok: false, status: 403, error: "forbidden_origin" };
+  }
+  if (!checkRateLimit(req, key, hourlyLimit).ok) {
+    return { ok: false, status: 429, error: "rate_limited" };
+  }
+  if (!checkRateLimitWindow(req, `${key}:burst`, 10, 60_000, burstBuckets).ok) {
+    return { ok: false, status: 429, error: "rate_limited" };
+  }
+  return { ok: true };
 }

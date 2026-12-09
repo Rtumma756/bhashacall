@@ -7,9 +7,53 @@ export type Hook = {
   liveState: string;
   liveFailed: string | null;
   // Dec 5: every input engine is dead (chain-exhausted) — null
-  // while any engine is up.
+  // while any engine is up. V5 Phase 3 (D3): this is now a
+  // DERIVED mirror only (non-null iff some peer is
+  // `failed-open`), written exclusively by the single per-peer
+  // setter — never set directly by any engine.
   chainDead: "service-unavailable" | "unsupported" | "exhausted" | null;
   chainDeadStep: "transcribe" | "translate" | null;
+  // V5 Phase 3: the V5 engine state the suite reads for the
+  // D1/D2/D3/S1/S2/S3 gates (stubbed legs). `translationStates`
+  // is the per-peer §7.5 authority; `ledger` is per-peer
+  // outcome-ledger snapshots; `turnRecords` are the engine's
+  // segmentation records with their terminal outcomes.
+  v5: {
+    engineFlag: "v4" | "v5";
+    translationStates: Record<
+      string,
+      { state: string; cause: string | null; failedAt: number | null; engine: string | null }
+    >;
+    modeApplied: {
+      mode: string;
+      speakTranslation: boolean;
+      remoteInputAllowed: boolean;
+      uninterruptiblePlayback: boolean;
+      micHeld: boolean;
+      readBackOk: boolean;
+    } | null;
+    queueDepth: number;
+    shedCount: number;
+    oldestTurnAgeMs: number;
+    stageWaits: Record<string, { sttMs: number | null; ttsMs: number | null }>;
+    ledger: Record<
+      string,
+      {
+        consecutiveWeight: number;
+        consecutiveDrops: number;
+        delivered: number;
+        deliveredOriginalOnly: number;
+        dropped: number;
+        byReason: Record<string, number>;
+        budgetExhausted: boolean;
+        entries: Array<{ outcome: string }>;
+      } | null
+    >;
+    turnRecords: Array<{ peerId: string; turnId: string; outcome: string | null; lifecycle: string }>;
+    rescueWastedPosts: number;
+    liveExhausted: boolean;
+    reProbeInSec: number;
+  };
   // Dec 5: this browser profile's stable device id.
   deviceId: string;
   voiceMode: string;

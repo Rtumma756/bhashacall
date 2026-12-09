@@ -3,8 +3,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { CallLiveSession, GROUP_MAX_QUEUE_WAIT_MS, VOICE_OVER_MAX_WAIT_ABSOLUTE_MS, type CallLiveState, type HeldState } from "@/lib/call-live";
 import { CallGroqSession, type GroqFailureKind } from "@/lib/call-groq";
-import { CallV4Session } from "@/lib/call-v4";
+import { CallV4Session, V4_QUEUE_CAP_1V1, V4_QUEUE_CAP_GROUP } from "@/lib/call-v4";
 import { V4_STT_LEG_LABEL, type V4SttLeg } from "@/lib/v4-routing";
+import {
+  deriveTranslationDisplay,
+  newPeerTranslationState,
+  type V5LedgerSnapshot,
+  type V5PeerTranslationState,
+  type V5SttLegLabel,
+  type V5TranslationState,
+  type V5TurnOutcome,
+  type V5TurnRecord,
+} from "@/lib/v5-outcome-ledger";
+import {
+  applyModePolicy,
+  newRecipientState,
+  type V5Floor,
+  type V5ModeApplied,
+  type V5RecipientState,
+  type V5VoiceMode,
+} from "@/lib/v5-mode-policy";
+import { readEngineFlag, type V5EngineFlag } from "@/lib/v5-feature-flag";
 import {
   CallWebSpeechSession,
   speakWithSpeechSynthesis,
@@ -655,25 +674,73 @@ export default function Home() {
   // pause"). Set by the primary session's onQueuedChange.
   const [translationQueued, setTranslationQueued] = useState(false);
   const [liveFailed, setLiveFailed] = useState<LiveFailureKind | null>(null);
-  /** Every input engine is dead (Dec 5 — the modes that went
-   * silently dead): the Groq chain failed 3x AND Web Speech
-   * refused (or was unsupported), so the mode has no ears and
-   * nothing will ever be translated until it is restarted.
-   * The reason is the plain-words cause: "service-unavailable"
-   * (the browser's speech service refused the session),
-   * "unsupported" (this browser has no speech recognition at
-   * all), or "exhausted" (every engine failed — usually a
-   * network/Groq outage). Drives the visible card + the pill
-   * ("Translation off — tap Retry") — the Dec 5 call showed
-   * these modes with NO indication at all that they had
-   * stopped listening. Cleared when any translator starts
-   * again, or by Retry. */
+  /** V5 Phase 3 (D3): `chainDead` is RETIRED as a concept — the
+   * single Web-Speech-only flag is replaced by the per-peer
+   * translation state below (set through ONE setter by every
+   * engine onFailure, primary or not). This state variable
+   * survives ONLY as a derived mirror for the fail-open banner +
+   * the test hook (`translation-local.spec.ts` asserts
+   * `h.chainDead`), and is written exclusively by
+   * `setPeerTranslationState` — no engine writes it directly
+   * any more. Its value means "some peer is failed-open". */
   const [chainDead, setChainDead] = useState<"service-unavailable" | "unsupported" | "exhausted" | null>(null);
   // Dec 6 UAT: which step died — the banner names it
   // ("Transcription stopped" vs "Translation stopped"). The
   // Groq engine reports the step on failure; Web Speech is
-  // recognition, so its failure is always "transcribe".
+  // recognition, so its failure is always "transcribe". Kept as
+  // a derived mirror alongside chainDead (see above).
   const [chainDeadStep, setChainDeadStep] = useState<"transcribe" | "translate" | null>(null);
+  /** V5 Phase 3 (D3): per-peer translation state — the single
+   * failure-flag authority (§7.2-D3). Each peer owns
+   * `translationState ∈ {live, degraded, failed-over,
+   * failed-open, off-by-mode, unknown}` + cause + failedAt, set
+   * through `setPeerTranslationState` by EVERY engine onFailure.
+   * The pill + diagnostics derive from these flags via the §7.5
+   * table — there is no fallthrough string. */
+  const [peerTranslationStates, setPeerTranslationStates] = useState<
+    Record<string, V5PeerTranslationState>
+  >({});
+  const peerTranslationStatesRef = useRef<Record<string, V5PeerTranslationState>>({});
+  /** V5 Phase 3 (§1.3): one flag, two engines — the engine this
+   * call runs. Default `v4` (V4 stays the fallback until V5
+   * passes real-world acceptance); `?engine=v5` or a stored
+   * `justalk-engine=v5` preference selects V5. Flippable per
+   * call without a redeploy. */
+  const [engineFlag] = useState<V5EngineFlag>(() => readEngineFlag());
+  /** V5 Phase 3 (D1): mode/policy lives on the RECIPIENT, never
+   * on a session. One entry per peer: the applicator updates it
+   * on every mode switch and reads the effective value back
+   * into `modeApplied` (diagnostics). */
+  const recipientPolicyRef = useRef<Map<string, V5RecipientState>>(new Map());
+  const modeAppliedRef = useRef<V5ModeApplied | null>(null);
+  /** V5 Phase 3 (D2/§7.7): turn records created at segmentation
+   * (engine `onTurnRecord`), keyed by turn id — the watchdog
+   * watches THESE, not heard-finals. Each entry carries its
+   * peer, so the watchdog can escalate a stale record against
+   * the peer whose session owns it. */
+  const v5TurnRecordsRef = useRef<Map<string, { peerId: string; record: V5TurnRecord }>>(new Map());
+  const v5TurnOutcomesRef = useRef<Map<string, { outcome: V5TurnOutcome; at: number }>>(new Map());
+  /** V5 Phase 3 (D2): the last ledger snapshot per peer, kept
+   * when its session dies. The V4 onFailure handler nulls
+   * `rec.v4` at once, which would take the dead session's
+   * ledger with it — the budget-exhaustion evidence would be
+   * unreadable exactly when it matters. Stashed here before
+   * the null; the hook reads the live session first, then this. */
+  const v5LastLedgerRef = useRef<Map<string, V5LedgerSnapshot>>(new Map());
+  /** V5 Phase 3 (§7.7 OBS-1): wasted rescue POSTs — a rescue
+   * that fired for a merely-slow engine translation. Counted in
+   * diagnostics, never hidden. */
+  const rescueWastedPostsRef = useRef(0);
+  /** V5 Phase 3 (§7.7): the call-mode watchdog skip is logged,
+   * not silent — once per call. */
+  const watchdogCallModeLoggedRef = useRef(false);
+  /** V5 Phase 3 (§7.7): turn ids already noted as stale by the
+   * watchdog, so a stalled record is diagnosed once, not every
+   * second for the rest of the call. */
+  const watchdogStaleTurnsNotedRef = useRef(new Set<string>());
+  /** V5 Phase 3 (§7.7): when the session started, for the §7.5
+   * row 10/11 split (starting < 10 s vs stalled ≥ 10 s). */
+  const sessionStartedAtRef = useRef<number>(Date.now());
   const [translatedCaption, setTranslatedCaption] = useState("");
   const [heardCaption, setHeardCaption] = useState("");
   // Per-peer rolling transcript (Dec 1 group fix): one entry per
@@ -1934,10 +2001,6 @@ export default function Home() {
   const webSpeechRef = useRef<CallWebSpeechSession | null>(null);
   const webSpeechActiveRef = useRef(false);
   const endWebSpeechRef = useRef<() => void>(() => {});
-  // Dec 3 first-join sync: one speculatively minted Live token,
-  // held for the first session at mode-switch time (see
-  // prefetchLiveToken). Single-use; freshness-checked on use.
-  const liveTokenCacheRef = useRef<{ token: string; mintedAt: number } | null>(null);
 
   screenRef.current = screen;
   myLangRef.current = myLang;
@@ -1949,6 +2012,55 @@ export default function Home() {
   chainDeadStepRef.current = chainDeadStep;
   mutedRef.current = muted;
   rawFallbackRef.current = rawFallback;
+
+  // V5 Phase 3 (D3): the SINGLE setter for per-peer translation
+  // state. Every engine onFailure — V4, Groq, Web Speech,
+  // primary or not — sets state through here; the `isPrimary`
+  // gate is deleted. The aggregate derives from these per-peer
+  // flags via the §7.5 table, never from a primary-only flag.
+  // `chainDead` / `chainDeadStep` / `liveFailed` are derived
+  // mirrors only (fail-open banner + hook compat) — no engine
+  // writes them directly any more.
+  const setPeerTranslationState = useCallback(
+    (
+      peerId: string,
+      state: V5TranslationState,
+      cause: string | null,
+      engine?: string | null,
+      step?: "transcribe" | "translate",
+    ): void => {
+      const next: Record<string, V5PeerTranslationState> = {
+        ...peerTranslationStatesRef.current,
+        [peerId]: {
+          state,
+          cause,
+          failedAt: state === "live" ? null : Date.now(),
+          engine: engine ?? null,
+        },
+      };
+      peerTranslationStatesRef.current = next;
+      setPeerTranslationStates(next);
+      const failedOpen = Object.values(next).find((s) => s.state === "failed-open");
+      if (failedOpen) {
+        setChainDead(
+          failedOpen.cause === "service-unavailable"
+            ? "service-unavailable"
+            : failedOpen.cause === "unsupported"
+              ? "unsupported"
+              : "exhausted",
+        );
+        setChainDeadStep(step ?? chainDeadStepRef.current ?? "transcribe");
+      } else {
+        setChainDead(null);
+        setChainDeadStep(null);
+      }
+      const anyFailed = Object.values(next).some(
+        (s) => s.state === "failed-over" || s.state === "failed-open",
+      );
+      setLiveFailed(anyFailed ? "unavailable" : null);
+    },
+    [],
+  );
 
   // Deep link: ?room=XXXXXX prefills the join code.
   useEffect(() => {
@@ -2179,6 +2291,57 @@ export default function Home() {
       // — the suite reads it to prove the banner names the step
       // that actually failed.
       chainDeadStep,
+      // V5 Phase 3: per-peer translation state (§7.5), mode
+      // application read-back (D1), turn records + ledger (D2),
+      // queue health (§7.8), live exhaustion (S3) and the OBS-1
+      // wasted-rescue count (§7.7) — the suite reads these to
+      // prove the D1/D2/D3/S1/S2/S3 gates on stubbed legs.
+      v5: {
+        engineFlag,
+        translationStates: { ...peerTranslationStatesRef.current },
+        modeApplied: modeAppliedRef.current,
+        queueDepth: [...peersRef.current.values()].reduce((n, r) => {
+          const d = r.v4?.debug().queueDepth;
+          return n + (typeof d === "number" ? d : 0);
+        }, 0),
+        shedCount: [...peersRef.current.values()].reduce((n, r) => {
+          const d = r.v4?.debug().queueShed;
+          return n + (typeof d === "number" ? d : 0);
+        }, 0),
+        oldestTurnAgeMs: [...peersRef.current.values()].reduce((n, r) => {
+          const d = r.v4?.debug().queueOldestTurnAgeMs;
+          return Math.max(n, typeof d === "number" ? d : 0);
+        }, 0),
+        stageWaits: Object.fromEntries(
+          [...peersRef.current.values()].map((r) => {
+            const d = r.v4?.debug().stageWaitsAvgMs;
+            return [
+              r.id,
+              d && typeof d === "object" && "sttMs" in d && "ttsMs" in d
+                ? (d as { sttMs: number | null; ttsMs: number | null })
+                : { sttMs: null, ttsMs: null },
+            ];
+          }),
+        ),
+        ledger: Object.fromEntries(
+          [...peersRef.current.values()].map((r) => [
+            r.id,
+            r.v4?.getLedgerSnapshot() ?? v5LastLedgerRef.current.get(r.id) ?? null,
+          ]),
+        ),
+        turnRecords: [...v5TurnRecordsRef.current.values()].map(({ peerId, record }) => ({
+          peerId,
+          ...record,
+        })),
+        rescueWastedPosts: rescueWastedPostsRef.current,
+        liveExhausted: [...peersRef.current.values()].some(
+          (r) => r.v4?.debug().liveExhausted === true,
+        ),
+        reProbeInSec: [...peersRef.current.values()].reduce((n, r) => {
+          const d = r.v4?.debug().reProbeInSec;
+          return Math.max(n, typeof d === "number" ? d : 0);
+        }, 0),
+      },
       // Dec 5: this browser profile's stable device id — the
       // suite reads it to prove two pages in one profile share
       // the id (and the host dedupes them into one roster entry).
@@ -3740,6 +3903,18 @@ export default function Home() {
     for (const rec of peersRef.current.values()) {
       rec.live?.setRemoteInputAllowed(remoteInputAllowed);
       rec.live?.setUninterruptiblePlayback(uninterruptible);
+      // V5 Phase 3 (D1 / F-1): moderated gates are recipient
+      // state, and the V4 session is the effect — the same gates
+      // target V4. The recipient record is updated too so the
+      // policy and the session never disagree.
+      rec.v4?.setRemoteInputAllowed(remoteInputAllowed);
+      rec.v4?.setUninterruptiblePlayback(uninterruptible);
+      const recipient = recipientPolicyRef.current.get(rec.id);
+      if (recipient) {
+        recipient.policy.remoteInputAllowed = remoteInputAllowed;
+        recipient.policy.uninterruptiblePlayback = uninterruptible;
+        recipient.policy.micHeld = mode === "moderated" && f === "theirs";
+      }
     }
     liveRef.current?.setRemoteInputAllowed(remoteInputAllowed);
     liveRef.current?.setUninterruptiblePlayback(uninterruptible);
@@ -3975,6 +4150,17 @@ export default function Home() {
           // the open turn is now a different sentence).
           const liveTurn = transcriptTurnsRef.current.find((t) => t.id === turn.id);
           if (!liveTurn || liveTurn.final) {
+            // V5 Phase 3 (§7.7 OBS-1): the rescue POST was
+            // wasted — the engine's own translation landed while
+            // the fetch was in flight. Counted, never hidden;
+            // visible in diagnostics via the hook (`v5.
+            // rescueWastedPosts`) and this engine event.
+            rescueWastedPostsRef.current += 1;
+            diagRef.current?.noteEngineEvent(
+              opts?.reason ?? "catch-up",
+              `wasted rescue POST — turn ${turn.id} already final (${rescueWastedPostsRef.current} total)`,
+              shortPeerId(peerId),
+            );
             rescueClaimedRef.current.delete(turn.id);
             continue;
           }
@@ -4032,11 +4218,65 @@ export default function Home() {
   // at all (maybeStartTranslatorFor / startV4For both return
   // early in "call"), so there is nothing to rescue there.
   useEffect(() => {
-    if (screen !== "calling" || callState !== "connected") return;
+    if (screen !== "calling" || callState !== "connected") {
+      // Reset the once-per-call skip log when not in a call.
+      watchdogCallModeLoggedRef.current = false;
+      return;
+    }
+    // V5 Phase 3 (§7.7): in Call only there is no translator —
+    // the skip is LOGGED, not silent, once per call.
+    if (voiceModeRef.current === "call") {
+      if (!watchdogCallModeLoggedRef.current) {
+        watchdogCallModeLoggedRef.current = true;
+        diagRef.current?.noteEngineEvent(
+          "lag-rescue",
+          "watchdog: skipped — call mode, no translator",
+          "—",
+        );
+      }
+      return;
+    }
     if (voiceModeRef.current !== "translated" && voiceModeRef.current !== "moderated" && voiceModeRef.current !== "text") return;
     for (const rec of peersRef.current.values()) {
-      if (!rec.live && !rec.v4) continue;
+      if (!rec.live && !rec.v4) {
+        // §7.7: a session that is GONE while one of its turn
+        // records is still open past the 6 s stall threshold is
+        // an escalation, not a silent skip — the session died
+        // without terminating its turn (end() terminates open
+        // records as dropped-stale, so a stale open record with
+        // no session means the session vanished mid-turn).
+        for (const { peerId, record } of v5TurnRecordsRef.current.values()) {
+          if (peerId !== rec.id || record.outcome) continue;
+          if (Date.now() - record.createdAt <= LAG_RESCUE_MS) continue;
+          if (watchdogStaleTurnsNotedRef.current.has(record.turnId)) continue;
+          watchdogStaleTurnsNotedRef.current.add(record.turnId);
+          setPeerTranslationState(rec.id, "degraded", "session-lost", "v4");
+          diagRef.current?.noteEngineEvent(
+            "lag-rescue",
+            `watchdog: turn ${record.turnId} stale ${Math.floor((Date.now() - record.createdAt) / 1000)}s with no session — escalated`,
+            shortPeerId(rec.id),
+          );
+        }
+        continue;
+      }
       void rescuePendingTurns(rec.id, { onlyStaleMs: LAG_RESCUE_MS, reason: "lag-rescue" });
+    }
+    // V5 Phase 3 (§7.7): the watchdog watches TURN RECORDS too,
+    // not only heard-finals — a record with no terminal outcome
+    // for 6 s is a stall even when no transcript turn exists for
+    // it yet (the turn never produced heard text). Diagnosed
+    // once per turn; the rescue above still fires for the
+    // transcript turns that do exist.
+    for (const { peerId, record } of v5TurnRecordsRef.current.values()) {
+      if (record.outcome) continue;
+      if (Date.now() - record.createdAt <= LAG_RESCUE_MS) continue;
+      if (watchdogStaleTurnsNotedRef.current.has(record.turnId)) continue;
+      watchdogStaleTurnsNotedRef.current.add(record.turnId);
+      diagRef.current?.noteEngineEvent(
+        "lag-rescue",
+        `watchdog: turn ${record.turnId} no terminal event in ${Math.floor((Date.now() - record.createdAt) / 1000)}s`,
+        shortPeerId(peerId),
+      );
     }
     // Runs once a second on the call timer; rescuePendingTurns
     // claims each turn, so re-fires are no-ops.
@@ -4378,22 +4618,6 @@ export default function Home() {
     );
   };
 
-  // Dec 3 first-join sync: mint one Live token speculatively at
-  // join/create time, so the first session at mode-switch time
-  // does not pay the token round-trip on top of the Live setup
-  // (~0.5-1.5 s saved on the first peer). Single-use, AUDIO
-  // (Round 3: the model accepts AUDIO only), freshness-checked
-  // on use (45 s). One wasted mint if the user never leaves Call
-  // only — a single auth_tokens call, not a session, so it does
-  // not touch the Live quota. Fire-and-forget; a failure here is
-  // silent (the session just mints fresh at switch time).
-  const prefetchLiveToken = useCallback(() => {
-    if (liveTokenCacheRef.current) return;
-    void fetchLiveToken().then((r) => {
-      if (r.token) liveTokenCacheRef.current = { token: r.token, mintedAt: Date.now() };
-    });
-  }, []);
-
   // End one peer's translation session (their record is cleared;
   // the aggregate state is recomputed from the survivors). Ends
   // the Groq fallback too — a mode switch to Call only (or a
@@ -4455,9 +4679,14 @@ export default function Home() {
     // translation (see endWebSpeech below — defined after the
     // fallback chain; called here through its ref).
     endWebSpeechRef.current();
-    setLiveFailed(null);
+    // D3: ending translation clears every peer's state to
+    // `unknown` through the single setter — fresh sessions set
+    // `live` on listening.
+    for (const id of peersRef.current.keys()) {
+      setPeerTranslationState(id, "unknown", null, null);
+    }
     setLiveState("connecting");
-  }, []);
+  }, [setPeerTranslationState]);
 
   // --- Dec 3 fallback chain: Live -> Groq -> Web Speech ------
   // Gemini Live is primary. When a Live session fails with
@@ -4622,23 +4851,43 @@ export default function Home() {
           // in Text only Live never runs, so no card shows.
           webSpeechRef.current = null;
           webSpeechActiveRef.current = false;
+          const webspeechPeers: string[] = [];
           for (const rec of peersRef.current.values()) {
-            if (rec.translatorKind === "webspeech") rec.translatorKind = null;
+            if (rec.translatorKind === "webspeech") {
+              webspeechPeers.push(rec.id);
+              rec.translatorKind = null;
+            }
           }
-          setChainDead(
-            kind === "service-unavailable" ? "service-unavailable" : kind === "unsupported" ? "unsupported" : "exhausted",
-          );
-          // Dec 6 UAT: name the step that died — the Groq step
-          // recorded earlier, or "transcribe" (Web Speech is
-          // recognition, so its own failure is always that step).
-          setChainDeadStep(chainDeadStepRef.current ?? "transcribe");
+          // V5 Phase 3 (D3): the chain is exhausted — no engine
+          // is left. Every webspeech peer gets `failed-open`
+          // through the single setter (primary or not — the
+          // `isPrimary` gate is deleted); the pill reads
+          // "Original audio only — translation unavailable"
+          // (§7.5 row 3), never the "Translation off" fallthrough.
+          for (const id of webspeechPeers) {
+            setPeerTranslationState(id, "failed-open", kind, "webspeech", "transcribe");
+          }
+          // Dec 6 UAT: the step that died is "transcribe" (Web
+          // Speech is recognition) — the setter records it via
+          // the step argument above; the Groq step recorded
+          // earlier survives in chainDeadStepRef as the fallback.
         },
         onStateChange: (state) => {
           /* the session is speaker-side — no peer pill to move.
            * But a session that is LISTENING is a live engine
-           * again: clear the dead-chain banner (Dec 5). */
-          if (state === "listening") setChainDead(null);
-          if (state === "listening") setChainDeadStep(null);
+           * again: clear the failed-open state for the peers
+           * whose failure WAS Web Speech (cause is a webspeech
+           * kind), through the single setter. */
+          if (state === "listening") {
+            for (const [id, s] of Object.entries(peerTranslationStatesRef.current)) {
+              if (
+                s.state === "failed-open" &&
+                (s.cause === "service-unavailable" || s.cause === "unsupported" || s.cause === "exhausted")
+              ) {
+                setPeerTranslationState(id, "live", null, "webspeech");
+              }
+            }
+          }
         },
         onDiagEvent: (kind, detail) => {
           diagRef.current?.noteEngineEvent(kind, detail);
@@ -4653,7 +4902,7 @@ export default function Home() {
     webSpeechRef.current = session;
     webSpeechActiveRef.current = true;
     session.start();
-  }, [sendWsText, showLegNotice]);
+  }, [sendWsText, setPeerTranslationState, showLegNotice]);
 
   // Advance one peer's chain past Groq: mark it "webspeech" and
   // make sure the speaker-side session is running. Called when
@@ -4736,6 +4985,10 @@ export default function Home() {
             // dead-chain banner names it when Web Speech fails
             // next and sets the banner.
             if (step) chainDeadStepRef.current = step;
+            // V5 Phase 3 (D3): a Groq death sets the per-peer
+            // state through the single setter — `failed-over`
+            // (the chain advances to Web Speech), primary or not.
+            setPeerTranslationState(peerId, "failed-over", "groq-failed", "groq", step);
             aggregateLiveStateRef.current();
             advanceFallbackFor(peerId);
           },
@@ -4743,10 +4996,11 @@ export default function Home() {
             // Feed the shared pill: the aggregate reads
             // rec.liveState for any peer with a live OR groq
             // session (see aggregateLiveState). A Groq session
-            // that is LISTENING is a live engine again — clear
-            // the dead-chain banner (Dec 5).
-            if (state === "listening") setChainDead(null);
-            if (state === "listening") setChainDeadStep(null);
+            // that is LISTENING is a live engine again — set the
+            // per-peer state through the single setter (D3).
+            if (state === "listening") {
+              setPeerTranslationState(peerId, "live", null, "groq");
+            }
             rec.liveState = state === "listening" ? "listening" : state === "connecting" ? "connecting" : "ended";
             aggregateLiveStateRef.current();
           },
@@ -4782,7 +5036,7 @@ export default function Home() {
       aggregateLiveStateRef.current();
       void session.start();
     },
-    [advanceFallbackFor, setVoiceOverSource, showLegNotice, updateTranscriptTurn],
+    [advanceFallbackFor, setPeerTranslationState, setVoiceOverSource, showLegNotice, updateTranscriptTurn],
   );
 
   // V4 engine (Dec 8, 2026) — one CallV4Session per remote peer:
@@ -4816,6 +5070,12 @@ export default function Home() {
         sourceLang: from,
         targetLang: to,
         speakTranslation: voiceModeRef.current !== "text",
+        // V5 Phase 3 (§1.3): one flag, two engines. `v5Mode`
+        // enables the V5 coordinator behaviours (bounded queue +
+        // shedding, live-exhausted re-probe, registry dedup,
+        // turn records + ledger per turn). V4 mode keeps the V4
+        // path plus the fix-first patches (F-2/F-3/F-4, S2).
+        v5Mode: engineFlag === "v5",
         callbacks: {
           onHeardText: (text, isFinal) => {
             if (text.trim() && from && !textMatchesSupportedScripts(text)) return;
@@ -4845,6 +5105,11 @@ export default function Home() {
             updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
           },
           onFailure: (kind, step) => {
+            // V5 Phase 3 (D2): stash the dead session's ledger
+            // before the record is cleared — it is the
+            // budget-exhaustion evidence (see v5LastLedgerRef).
+            const lastLedger = rec.v4?.getLedgerSnapshot();
+            if (lastLedger) v5LastLedgerRef.current.set(peerId, lastLedger);
             rec.v4 = null;
             rec.v4SttLeg = null;
             if (rec.translatorKind === "v4") rec.translatorKind = null;
@@ -4853,11 +5118,21 @@ export default function Home() {
             // dead-chain banner names it when Web Speech fails
             // next and sets the banner.
             if (step) chainDeadStepRef.current = step;
+            // V5 Phase 3 (D3/F-4): a V4 death sets the per-peer
+            // translation state through the single setter —
+            // `failed-over` (it starts the Groq fallback — that
+            // is fail-over, audit §5.1 row 12), never leaves the
+            // flag null. The `isPrimary` gate on setting the
+            // failure flag is DELETED: a non-primary peer's V4
+            // death is a per-peer failure with a per-peer flag,
+            // and the aggregate derives from per-peer flags.
+            // (The engine itself also sets `failed-over` in its
+            // fail() path — the two agree by construction.)
+            setPeerTranslationState(peerId, "failed-over", "v4-failed", "v4", step);
             aggregateLiveStateRef.current();
             // Dec 3 missed-turn fix: translate the open heard turns
             // before they are orphaned with the dead session.
             void catchUpPendingTurns(peerId);
-            if (isPrimary) setLiveFailed(kind);
             // Retry rate-limited / unavailable failures on a
             // backoff (max 3 attempts, mirroring the old Live
             // retry); no-key / unsupported never retry. The Groq
@@ -4894,10 +5169,10 @@ export default function Home() {
             // Feed the shared pill: the aggregate reads
             // rec.liveState for any peer with a live OR groq OR
             // v4 session. A V4 session that is LISTENING is a
-            // live engine again — clear the dead-chain banner.
+            // live engine again — set the per-peer state through
+            // the single setter (D3).
             if (state === "listening") {
-              setChainDead(null);
-              setChainDeadStep(null);
+              setPeerTranslationState(peerId, "live", null, "v4");
               rec.liveRetries = 0;
               if (isPrimary) setLiveRetryCount(0);
               if (!rec.liveStartedLogged) {
@@ -4946,6 +5221,30 @@ export default function Home() {
           // local mic while it plays — the app's own TTS must
           // never re-enter the pipeline.
           onVoiceOverPlaying: (playing) => setVoiceOverSource("v4", playing),
+          // V5 Phase 3 (D2/D3): turn records at segmentation +
+          // terminal outcomes through the ledger, and the
+          // per-peer translation state through the single setter.
+          onTurnRecord: (record) => {
+            v5TurnRecordsRef.current.set(record.turnId, { peerId, record });
+          },
+          onTurnOutcome: (turnId, outcome) => {
+            v5TurnOutcomesRef.current.set(turnId, { outcome, at: Date.now() });
+            const entry = v5TurnRecordsRef.current.get(turnId);
+            if (entry) {
+              entry.record.outcome = outcome;
+              entry.record.outcomeAtMs = Date.now();
+            }
+          },
+          onTranslationState: (state) => {
+            // The engine's own fail() path sets `failed-over`
+            // here; the page's onFailure handler sets the same
+            // state — both go through the single setter, so they
+            // agree by construction. Only mirror the state when
+            // it is a failure (live is set by onStateChange).
+            if (state.state === "failed-over" || state.state === "failed-open") {
+              setPeerTranslationState(peerId, state.state, state.cause, state.engine);
+            }
+          },
         },
       });
       // V4 is primary and always wins when it (re)starts — pre-empt
@@ -4956,6 +5255,31 @@ export default function Home() {
       rec.v4 = session;
       rec.translatorKind = "v4";
       rec.v4SttLeg = "live";
+      // V5 Phase 3 (§7.5 rows 10/11): the "starting" clock runs
+      // from this session's start, not from page mount.
+      sessionStartedAtRef.current = Date.now();
+      // V5 Phase 3 (§7.8): bounded turn queue per peer — 3 in
+      // 1:1, 5 in group. The cap is set at session start (and
+      // again on every mode switch) so a session started after
+      // the mode is already set still has its cap.
+      session.setQueueCap(isGroupCall() ? V4_QUEUE_CAP_GROUP : V4_QUEUE_CAP_1V1);
+      // A fresh session inherits the recipient's policy by
+      // construction (D1): apply the current mode to this
+      // recipient so the policy record exists before the first
+      // turn, and the engine's speakTranslation matches it.
+      {
+        const recipient =
+          recipientPolicyRef.current.get(peerId) ??
+          newRecipientState(peerId, voiceModeRef.current as V5VoiceMode, floorRef.current as V5Floor);
+        recipientPolicyRef.current.set(peerId, recipient);
+        const applied = applyModePolicy(
+          recipient,
+          voiceModeRef.current as V5VoiceMode,
+          floorRef.current as V5Floor,
+          (policy) => session.setSpeakTranslation(policy.speakTranslation),
+        );
+        modeAppliedRef.current = applied;
+      }
       engineAttemptsRef.current.push("v4");
       while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
       updateWebSpeechSession();
@@ -4967,6 +5291,8 @@ export default function Home() {
       advanceFallbackFor,
       catchUpPendingTurns,
       endGroqFor,
+      engineFlag,
+      setPeerTranslationState,
       setVoiceOverSource,
       showLegNotice,
       startGroqFor,
@@ -5012,19 +5338,11 @@ export default function Home() {
     if (seedHeldState) pendingHeldStateRef.current.delete(peerId);
     const session = new CallLiveSession({
       fetchToken: async () => {
-        // Dec 3 first-join sync: a token prefetched at join time
-        // (prefetchLiveToken) is consumed here by the first
-        // session, so the mode switch does not pay the token
-        // round-trip on top of the Live setup. Single-use and
-        // freshness-checked (45 s — the token's new-session
-        // window is 60 s). AUDIO only (Round 3): the engine
-        // always asks for AUDIO, and the route mints AUDIO
-        // whatever is asked — the modality argument is ignored.
-        const cached = liveTokenCacheRef.current;
-        if (cached && Date.now() - cached.mintedAt < 45000) {
-          liveTokenCacheRef.current = null;
-          return { token: cached.token };
-        }
+        // F-5: the legacy prefetch is removed — the token is
+        // minted here, at session start, only. AUDIO only
+        // (Round 3): the engine always asks for AUDIO, and the
+        // route mints AUDIO whatever is asked — the modality
+        // argument is ignored.
         const r = await fetchLiveToken();
         if (r.token) return { token: r.token };
         return { error: mapTokenError(r.error) };
@@ -5124,9 +5442,9 @@ export default function Home() {
             // P0-3: the retry banner clears — translation is back.
             if (isPrimary) setLiveRetryCount(0);
             // Dec 5: a Live session that is LISTENING is a live
-            // engine again — clear the dead-chain banner.
-            setChainDead(null);
-            setChainDeadStep(null);
+            // engine again — set the per-peer state through the
+            // single setter (D3).
+            setPeerTranslationState(peerId, "live", null, "live");
             if (!rec.liveStartedLogged) {
               rec.liveStartedLogged = true;
               diagRef.current?.noteSessionStart(shortPeerId(peerId), from, to);
@@ -5242,9 +5560,13 @@ export default function Home() {
           void catchUpPendingTurns(peerId);
           // The failure card is primary-scoped (as in 1:1): a
           // non-primary session failing just ends that pipeline —
-          // the other peers' translations keep going.
+          // the other peers' translations keep going. D3: the
+          // per-peer state is set for EVERY peer (no `isPrimary`
+          // gate on the failure flag itself) — the pill names the
+          // failure per peer; the aggregate live-state mirror
+          // stays primary-scoped.
+          setPeerTranslationState(peerId, "failed-over", kind, "live", "transcribe");
           if (isPrimary) {
-            setLiveFailed(kind);
             setLiveState("ended");
           }
           // Group fix (Dec 1): a failed session used to stay dead
@@ -5349,13 +5671,15 @@ export default function Home() {
     rec.liveState = "connecting";
     if (isPrimary) {
       liveRef.current = session;
-      setLiveFailed(null);
     }
+    // D3: a fresh session resets this peer's state to `unknown`
+    // through the single setter — `live` arrives on listening.
+    setPeerTranslationState(peerId, "unknown", null, "live");
     aggregateLiveStateRef.current();
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, [catchUpPendingTurns, endGroqFor, localSpeechActive, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
+  }, [catchUpPendingTurns, endGroqFor, localSpeechActive, setPeerTranslationState, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
 
   // Engine dispatch (Dec 3 translation fix, re-pointed Dec 8 for
   // V4) — WHICH engine translates a peer depends on the mode, because
@@ -5424,14 +5748,15 @@ export default function Home() {
     }
     // Dec 5: a retry also restarts the dead chain — end the
     // failed Web Speech session (it clears the stale
-    // "webspeech" translatorKind on every peer) and drop the
-    // chain-dead banner, so maybeStartTranslator can re-run the
-    // full chain (Groq first in Text only, Live first in the
-    // spoken modes) from a clean slate.
+    // "webspeech" translatorKind on every peer) and clear every
+    // peer's translation state to `unknown` through the single
+    // setter (D3), so maybeStartTranslator can re-run the full
+    // chain (Groq first in Text only, Live first in the spoken
+    // modes) from a clean slate.
     endWebSpeech();
-    setChainDead(null);
-    setChainDeadStep(null);
-    setLiveFailed(null);
+    for (const id of peersRef.current.keys()) {
+      setPeerTranslationState(id, "unknown", null, null);
+    }
     setLiveState("connecting");
     setTranslationQueued(false);
     // Re-arm the silence clock for the fresh session.
@@ -5440,7 +5765,7 @@ export default function Home() {
     lastSpokeAtRef.current = 0;
     connectedAtRef.current = Date.now();
     maybeStartTranslator();
-  }, [endWebSpeech, maybeStartTranslator]);
+  }, [endWebSpeech, maybeStartTranslator, setPeerTranslationState]);
 
   // ------------------------------------------------------------------
   // Group calls (max 4, mesh). Forward refs for the media/data
@@ -9077,7 +9402,6 @@ export default function Home() {
     peerConfigRef.current = peerCfg;
     const peerPromise = createPeer(hostPeerId(code), peerCfg);
     peerPromise.catch(() => undefined); // awaited below; no unhandled rejection meanwhile
-    prefetchLiveToken();
     const peer = await peerPromise;
     peerRef.current = peer;
     // Group: this tab is the host — its id is the room's host id,
@@ -9211,7 +9535,7 @@ export default function Home() {
         setScreen("home");
       }
     });
-  }, [getMic, handleIncomingCall, prefetchLiveToken, teardown, unlockAudio, wireDataConn, syncParticipants, failRejoin, ensurePeerRecord, scheduleHostDial]);
+  }, [getMic, handleIncomingCall, teardown, unlockAudio, wireDataConn, syncParticipants, failRejoin, ensurePeerRecord, scheduleHostDial]);
 
   const joinCall = useCallback(
     async (
@@ -9293,7 +9617,6 @@ export default function Home() {
         return createPeer(myId, cfg);
       });
       peerPromise.catch(() => undefined); // awaited below; no unhandled rejection meanwhile
-      prefetchLiveToken();
       const stream = await getMic({ silent: true });
       if (!stream) setMicMissingBoth(true);
       // A rejoin re-registers with the SAME peer id (round 5) so the
@@ -9611,7 +9934,7 @@ export default function Home() {
         setScreen("home");
       }
     });
-  }, [getMic, handleIncomingCall, joinCode, prefetchLiveToken, teardown, unlockAudio, wireDataConn, wireMediaConn, syncParticipants, inviteHostLang, failRejoin]);
+  }, [getMic, handleIncomingCall, joinCode, teardown, unlockAudio, wireDataConn, wireMediaConn, syncParticipants, inviteHostLang, failRejoin]);
 
   const toggleMute = useCallback(() => {
     const stream = localStreamRef.current;
@@ -9718,11 +10041,47 @@ export default function Home() {
             else setTimeout(() => maybeStartTranslatorFor(id), i * 800);
           });
         }
-        // Voice-over on in Translated-only and Moderated, off in
-        // Text-only — on every peer's session.
+        // V5 Phase 3 (D1 / F-1): the mode lives on the
+        // RECIPIENT, not the session. One applicator pushes the
+        // derived policy into every live session (V4 + old Live)
+        // and records the acknowledged application — with a
+        // read-back from the recipient state — in `modeApplied`
+        // (diagnostics). No session carries its own policy: a
+        // session started later inherits the recipient's mode by
+        // construction (see startV4For). The old per-engine
+        // `rec.live?.setSpeakTranslation` call sites in the V5
+        // path are deleted, not supplemented — this loop IS the
+        // applicator. F-1: `rec.v4.setSpeakTranslation` is the
+        // V4-path half of the same application.
+        // NOTE: the restart loop above deliberately skips
+        // V4-only peers — the speak flip needs no restart, the
+        // applicator below flips the session in place.
         for (const rec of peersRef.current.values()) {
-          rec.live?.setSpeakTranslation(mode !== "text");
+          const recipient =
+            recipientPolicyRef.current.get(rec.id) ??
+            newRecipientState(rec.id, mode as V5VoiceMode, floorRef.current as V5Floor);
+          recipientPolicyRef.current.set(rec.id, recipient);
+          const applied = applyModePolicy(
+            recipient,
+            mode as V5VoiceMode,
+            floorRef.current as V5Floor,
+            (policy) => {
+              rec.live?.setSpeakTranslation(policy.speakTranslation);
+              rec.v4?.setSpeakTranslation(policy.speakTranslation);
+              rec.v4?.setRemoteInputAllowed(policy.remoteInputAllowed);
+              rec.v4?.setUninterruptiblePlayback(policy.uninterruptiblePlayback);
+            },
+          );
+          modeAppliedRef.current = applied;
+          // Bounded queue cap re-asserted on every mode switch
+          // (§7.8): the cap is a queue property, not a mode
+          // property, but the switch is the natural re-assert
+          // point for sessions that started before the cap was
+          // introduced.
+          rec.v4?.setQueueCap(isGroupCall() ? V4_QUEUE_CAP_GROUP : V4_QUEUE_CAP_1V1);
         }
+        // Old-Live primary mirror (retained engine, not the V5
+        // path): keep its speak flag in step.
         liveRef.current?.setSpeakTranslation(mode !== "text");
         // Group lag fix (Dec 1), extended to 1:1 (Dec 3): a queued
         // voice-over waits at most 5 s for a pause in Translated
@@ -10204,78 +10563,72 @@ export default function Home() {
       (t) => t.heardFinal && !t.final && !(t.translated ?? "").trim() && (t.heard ?? "").trim(),
     );
 
-  // Dec 5: which engine is actually translating right now, for
-  // the pill + the diagnostics line — the Dec 5 call's modes went
-  // dead with nothing on screen saying which input was in use.
-  // Derived from the peer records at render (the 1 s tick
-  // re-renders, so this refreshes as the chain moves): a V4
-  // session wins (Dec 8 — V4 is the engine on this branch, and
-  // the pill names its live STT leg: "V4 · Transcribe Live" /
-  // "V4 · OpenRouter" / …, so a UAT can see which STT path is
-  // active), else a live Live session, else a Groq session, else
-  // the speaker-side Web Speech session, else nothing.
-  const v4Peer = [...peersRef.current.values()].find((r) => r.v4);
-  const activeEngine: string | null = v4Peer
-    ? `V4 · ${V4_STT_LEG_LABEL[v4Peer.v4SttLeg ?? "live"]}`
-    : [...peersRef.current.values()].some((r) => r.live)
-      ? "Live"
-      : [...peersRef.current.values()].some((r) => r.groq)
-        ? "Groq"
-        : [...peersRef.current.values()].some((r) => r.translatorKind === "webspeech")
-          ? "Web Speech"
-          : null;
-
-  // Dec 5 round 5: "Starting translation…" is only honest while
-  // a translation session is actually starting. With no session
-  // at all (mic blocked, no remote stream yet) liveState sits at
-  // its "connecting" idle value forever — the aggregate reports
-  // "connecting" when there are no sessions — and the pill
-  // claimed a start that never began, surviving every mode
-  // switch (Dec 5 UAT: the banner stayed after switching to
-  // Take turns). A session object in connecting state is a real
-  // start; so is a live remote stream (the session starts from
-  // it the moment the peer's language is known). A call with
-  // neither — both mics blocked, no stream, no session — falls
-  // through to the MODE NAME, not "Translation off" (Dec 6 UAT:
-  // the pill read "Translation off" while "Hear translation"
-  // was selected — the pill reports engine state, the user reads
-  // it as the mode). The pill never claims translation is off
-  // while a translation mode is selected; a real failure still
-  // says so above (chainDead / liveFailed). (A callState gate
-  // does NOT work here: with both mics blocked callState never
-  // leaves "connecting", so it would keep the banner stuck —
-  // test 1l.)
-  const anyTranslatorSession = [...peersRef.current.values()].some(
-    (r) => r.live || r.groq || r.v4,
-  );
-  const anyRemoteStream = [...peersRef.current.values()].some(
-    (r) => (r.stream?.getAudioTracks().length ?? 0) > 0,
-  );
-  const translationStarting =
-    liveState === "connecting" && (anyTranslatorSession || anyRemoteStream);
-
-  const livePill =
-    voiceMode === "call"
-      ? { label: "Original voice", cls: "bg-secondary" }
-      : translationPending
-        ? { label: "Translating — please wait…", cls: "bg-warning text-dark" }
-        : chainDead
-          ? { label: "Translation off — tap Retry", cls: "bg-danger" }
-          : translationStarting
-            ? { label: "Starting translation…", cls: "bg-warning text-dark" }
-            : reconnecting
-              ? { label: "Reconnecting…", cls: "bg-warning text-dark" }
-              : liveFailed
-                ? { label: "Translation paused", cls: "bg-danger" }
-                : translationQueued
-                  ? { label: "Translation queued — speaks at the next pause", cls: "bg-warning text-dark" }
-                  : liveState === "speaking"
-                    ? { label: "Speaking", cls: "bg-success" }
-                    : liveTurn && !liveTurn.final
-                      ? { label: `Translating (${translatingSecs}s)`, cls: "bg-success" }
-                      : liveState === "listening"
-                        ? { label: activeEngine ? `Listening via ${activeEngine}` : "Listening", cls: "bg-success" }
-                        : { label: MODE_LABEL[voiceMode], cls: "bg-secondary" };
+  // V5 Phase 3 (D3, §7.5): the pill and the diagnostics
+  // translation line derive from ONE function over the per-peer
+  // translation flags — the single derivation table. There is no
+  // `else` fallthrough and no "Translation off" string anywhere:
+  // the only "off" wording is row 1 ("off by mode"). The
+  // transport state "Reconnecting…" is NOT a translation state
+  // (the table does not define it), so it overrides the pill
+  // only, while diagnostics still come from the table.
+  const v5PeerDebug = [...peersRef.current.values()].map((r) => ({
+    rec: r,
+    debug: (r.v4?.debug() ?? {}) as Record<string, unknown>,
+  }));
+  // Dec 5 fix, preserved by the §7.5 table: rows 10/11 only
+  // claim "starting" while a translation session is actually
+  // starting — the aggregate is connecting AND a session object
+  // exists (Live / V4 / Groq / Web Speech) or a live remote
+  // stream exists for one to start from. A call with neither
+  // names the mode (row 13) — never "Starting translation…"
+  // (1aa) and never "Translation paused — tap Retry" (1ae).
+  const sessionStarting =
+    liveState === "connecting" &&
+    v5PeerDebug.some(
+      ({ rec }) =>
+        rec.live !== null ||
+        rec.v4 !== null ||
+        rec.groq !== null ||
+        rec.translatorKind === "webspeech" ||
+        rec.stream !== null,
+    );
+  const translationDisplay = deriveTranslationDisplay({
+    mode: voiceMode,
+    modeName: MODE_LABEL[voiceMode],
+    noPeerConnected: peersRef.current.size === 0,
+    peers: v5PeerDebug.map(({ rec, debug }) => {
+      const st = peerTranslationStatesRef.current[rec.id] ?? newPeerTranslationState();
+      const servingLeg = (rec.v4SttLeg ? V4_STT_LEG_LABEL[rec.v4SttLeg] : null) as V5SttLegLabel | null;
+      return {
+        state: st.state,
+        cause: st.cause,
+        engine: st.engine,
+        deadLeg: st.state === "degraded" ? servingLeg : null,
+        servingLeg,
+        reProbeInSec: typeof debug.reProbeInSec === "number" ? debug.reProbeInSec : null,
+      };
+    }),
+    liveState,
+    translatingSecs: translationPending ? translatingSecs : 0,
+    translatingTurnId: liveTurn && !liveTurn.final ? liveTurn.id : null,
+    speakingTurnId: liveState === "speaking" && liveTurn ? liveTurn.id : null,
+    queueDepth: v5PeerDebug.reduce(
+      (n, { debug }) => n + (typeof debug.queueDepth === "number" ? debug.queueDepth : 0),
+      0,
+    ),
+    sessionAgeSec: Math.max(0, Math.floor((Date.now() - sessionStartedAtRef.current) / 1000)),
+    sessionStarting,
+    mediaDown: everConnectedRef.current && callState !== "connected" && !audioConnected,
+  });
+  const pillToneCls: Record<string, string> = {
+    ok: "bg-success",
+    warn: "bg-warning text-dark",
+    bad: "bg-danger",
+    idle: "bg-secondary",
+  };
+  const livePill = reconnecting
+    ? { label: "Reconnecting…", cls: "bg-warning text-dark" }
+    : { label: translationDisplay.pill, cls: pillToneCls[translationDisplay.pillTone] };
 
   // Diagnostics line (plain words, small text under the timer): how
   // the call connected, how the audio is flowing, whether translation
@@ -10332,22 +10685,11 @@ export default function Home() {
               ? `Audio: still connecting… (no relay found; candidates: ${gatheredTypes.join(" + ")}${relayFailureDetail ? `; ${relayFailureDetail}` : ""})`
               : "Audio: still connecting… (no relay found; no candidates gathered)"
             : "Audio: still connecting…";
-  const translationLabel =
-    voiceMode === "call"
-      ? "No translation"
-      : chainDead
-        ? "Translation off — tap Retry"
-        : liveFailed
-          ? "Translation paused"
-          : liveState === "speaking"
-            ? "Translation speaking"
-            : liveState === "listening"
-              ? activeEngine
-                ? `Translation live via ${activeEngine}`
-                : "Translation live"
-              : translationStarting
-                ? "Starting translation…"
-                : "Translation off";
+  // V5 Phase 3 (D3, §7.5): the diagnostics translation line is
+  // the same derivation as the pill — one function, one table.
+  // "Translation off" as a bare string is deleted; the only
+  // "off" wording is row 1 ("off by mode").
+  const translationLabel = translationDisplay.diagnostics;
   // Bug 4: the sound label must describe what is AUDIBLE, not
   // just the remote stream. In Translated-only / Moderated the raw
   // is muted by design, so when translation is dead there is no

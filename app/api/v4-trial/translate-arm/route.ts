@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { openRouterTranslateText } from "@/lib/openrouter-client";
+import { guardExpensiveRoute } from "@/lib/rate-limit";
 import {
   GEMINI_FLASH_MODEL,
   GROQ_LLAMA_MODEL,
@@ -43,6 +44,12 @@ const LANG_NAME: Record<string, string> = {
 };
 
 export async function POST(req: Request): Promise<NextResponse> {
+  // V5 Phase 3 (F-6): trial routes get the same origin check +
+  // per-IP bucket at 30/hr (§7.10.1 layer 1).
+  const guard = guardExpensiveRoute(req, "v4-trial-translate-arm", 30);
+  if (!guard.ok) {
+    return NextResponse.json({ error: guard.error }, { status: guard.status });
+  }
   let body: unknown;
   try {
     body = await req.json();

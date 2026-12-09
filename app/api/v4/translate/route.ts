@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { translateV4 } from "@/lib/v4-translate";
+import { guardExpensiveRoute } from "@/lib/rate-limit";
 
 /**
  * POST /api/v4/translate — JusTalk V4 translation (Dec 8, 2026).
@@ -44,6 +45,15 @@ const LANG_NAME: Record<string, string> = {
 };
 
 export async function POST(req: Request): Promise<NextResponse> {
+  // V5 Phase 3 (F-6, §7.10.1 layers 0–1): origin check + per-IP
+  // bucket (60/hr, burst 10/min) before any provider call. The
+  // `engine` body field (`v4` | `v5`) is accepted and ignored —
+  // shared-route discipline (§1.3): V5 callers send it, V4
+  // callers omit it, behaviour is identical for both today.
+  const guard = guardExpensiveRoute(req, "v4-translate");
+  if (!guard.ok) {
+    return NextResponse.json({ error: guard.error }, { status: guard.status });
+  }
   const groqKey = process.env.GROQ_API_KEY ?? null;
   const openRouterKey = process.env.OPENROUTER_API_KEY ?? null;
   if (!groqKey && !openRouterKey) {

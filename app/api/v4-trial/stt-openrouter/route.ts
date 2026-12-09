@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { openRouterTranscribeAudio } from "@/lib/openrouter-client";
+import { guardExpensiveRoute } from "@/lib/rate-limit";
 
 /**
  * POST /api/v4-trial/stt-openrouter — V4 trial, F5 leg (Dec 8,
@@ -29,6 +30,12 @@ function openRouterApiKey(): string | null {
 }
 
 export async function POST(req: Request): Promise<NextResponse> {
+  // V5 Phase 3 (F-6): trial routes get the same origin check +
+  // per-IP bucket at 30/hr (§7.10.1 layer 1).
+  const guard = guardExpensiveRoute(req, "v4-trial-stt-openrouter", 30);
+  if (!guard.ok) {
+    return NextResponse.json({ error: guard.error }, { status: guard.status });
+  }
   const apiKey = openRouterApiKey();
   if (!apiKey) {
     return NextResponse.json(

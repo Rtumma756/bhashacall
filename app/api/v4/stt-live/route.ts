@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { parseWavPcm16 } from "@/lib/v4-trial";
 import { V4_TRANSCRIBE_MODEL, runTranscribeLiveChunk } from "@/lib/v4-live-chunk";
+import { guardExpensiveRoute } from "@/lib/rate-limit";
 
 /**
  * POST /api/v4/stt-live — JusTalk V4 chunked STT fallback
@@ -33,6 +34,14 @@ function geminiApiKey(): string | null {
 }
 
 export async function POST(req: Request): Promise<NextResponse> {
+  // V5 Phase 3 (F-6, §7.10.1 layers 0–1): origin check + per-IP
+  // bucket (60/hr, burst 10/min) before any provider call. An
+  // optional `engine` form field (`v4` | `v5`) is accepted and
+  // ignored (shared-route discipline §1.3).
+  const guard = guardExpensiveRoute(req, "v4-stt-live");
+  if (!guard.ok) {
+    return NextResponse.json({ error: guard.error }, { status: guard.status });
+  }
   const apiKey = geminiApiKey();
   if (!apiKey) {
     return NextResponse.json(

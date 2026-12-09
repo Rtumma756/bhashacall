@@ -65,6 +65,13 @@ export type DiagEventKind =
   | "resumption-ok"
   | "quiet-note"
   | "live-failed"
+  // V5 Phase 3 (S2): the recorder died mid-call (onerror, zero
+  // blobs) while Live finals / RTP kept moving — a counted
+  // capture-degraded signal, not a quiet note.
+  | "capture-degraded"
+  // V5 Phase 3 (D2): a turn reached a terminal outcome through
+  // the outcome ledger. The detail names the outcome.
+  | "turn-outcome"
   | "live-started"
   | "live-retry"
   | "stall-detected"
@@ -233,6 +240,13 @@ export type DiagEngineEventKind =
   | "resumption-ok"
   | "quiet-note"
   | "live-failed"
+  // V5 Phase 3 (S2): the recorder died mid-call (onerror, zero
+  // blobs) while Live finals / RTP kept moving — a counted
+  // capture-degraded signal, not a quiet note.
+  | "capture-degraded"
+  // V5 Phase 3 (D2): a turn reached a terminal outcome through
+  // the outcome ledger. The detail names the outcome.
+  | "turn-outcome"
   // Dec 2: a session that went silent while the peer kept
   // speaking, and the stall watchdog's proactive reconnect.
   | "stall-detected"

@@ -16,8 +16,9 @@ import { defineConfig } from "@playwright/test";
  *   happens in the VM — tests that need a real voice drive the
  *   app through its own test hooks (injectSpeaking) and say so.
  * - The live project mints a couple of Live tokens per run
- *   (prefetch at create/join). That is within the free quota, but
- *   do not run it in a tight loop.
+ *   (at session start only — the create/join prefetch was
+ *   removed in V5 Phase 3, F-5). That is within the free quota,
+ *   but do not run it in a tight loop.
  */
 export default defineConfig({
   testDir: "./tests",
@@ -52,7 +53,7 @@ export default defineConfig({
   projects: [
     {
       name: "local",
-      testMatch: ["call-quality.spec.ts", "session.spec.ts", "translation-local.spec.ts", "v4.spec.ts"],
+      testMatch: ["call-quality.spec.ts", "session.spec.ts", "translation-local.spec.ts", "v4.spec.ts", "v5-phase3.spec.ts"],
       use: { baseURL: "http://localhost:3000" },
     },
     {
