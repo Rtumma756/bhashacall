@@ -249,12 +249,51 @@ export async function twoPageCall(
  * clicks until dismissed. Call after any mode switch that can
  * open it; a no-op when it never appeared. */
 export async function dismissEarphone(page: Page): Promise<void> {
+  // Dec 10 (phone-test-3 regression fix): the earphone modal is a
+  // one-time nudge, but clearing it was flaky in two ways. (1)
+  // The "Got it" button unmounts its own modal on click, so a
+  // plain click can time out on actionability even though the
+  // tap lands — force-click it instead, and confirm the modal
+  // is actually hidden. (2) The modal can RENDER LATE: the
+  // useEffect that opens it runs after the mode-switch commit,
+  // and a slow switch (roster via return-call, D1 applicator
+  // restarts) can delay the render past a single isVisible
+  // check — so wait up to 5 s for it to appear before
+  // concluding there is nothing to dismiss. A modal left open
+  // blocks every later click on the page.
   const modal = page.getByTestId("earphone-nudge-modal");
-  try {
-    await modal.waitFor({ state: "visible", timeout: 3000 });
-    await page.getByRole("button", { name: "Got it" }).click({ timeout: 3000 });
-  } catch {
-    /* never appeared — nothing to dismiss */
+  const deadline = Date.now() + 10_000;
+  // Wait for the modal to appear (up to 5 s).
+  let visible = false;
+  const appearDeadline = Date.now() + 5000;
+  while (Date.now() < appearDeadline) {
+    try {
+      visible = await modal.isVisible();
+    } catch {
+      visible = false;
+    }
+    if (visible) break;
+    await page.waitForTimeout(250);
+  }
+  if (!visible) return;
+  // Dismiss it and confirm it is hidden; retry while time remains.
+  // The force-click timeout is 10 s, not 2 s: the main thread can
+  // be saturated for seconds after a mode switch (translator
+  // restarts + the hologram render loop on software WebGL), and
+  // a 2 s timeout aborts the click before it lands — measured
+  // 3.6 s for a force-click on "Got it" in the 1t flow.
+  while (Date.now() < deadline) {
+    try {
+      await page.getByRole("button", { name: "Got it" }).click({ force: true, timeout: 10000 });
+    } catch {
+      /* click missed a re-render — re-poll */
+    }
+    try {
+      await modal.waitFor({ state: "hidden", timeout: 2000 });
+      return;
+    } catch {
+      /* still open — loop and retry */
+    }
   }
 }
 

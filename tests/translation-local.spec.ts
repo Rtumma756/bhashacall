@@ -723,7 +723,11 @@ test("1j. dead chain says so in plain words, with Retry (Dec 5)", async ({ brows
 
   // Retry clears the dead state (the chain restarts from a clean
   // slate — it will fail again against the stubbed 502s, but the
-  // Retry button itself must not be a no-op).
+  // Retry button itself must not be a no-op). Dec 10 (phone-test-3
+  // regression fix): dismiss the earphone modal again here — it
+  // can appear during the long chain-dead wait (after the earlier
+  // dismiss) and it blocks the Retry click.
+  await dismissEarphone(host);
   await host.getByTestId("retry-translation-chain").click();
   await expect(card).toBeHidden({ timeout: 15_000 });
   const cleared = await hook(host);
@@ -857,7 +861,11 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   // roster at once (not just on the 5 s beat), a host message
   // applies even when its stamp looks older than mine (clock
   // skew across phones), and a roster tie adopts the host.
-  expect(page).toContain("updateWebSpeechSession, broadcastRoster],");
+  // Dec 10 (phone-test-3): the setVoiceMode dep array gained
+  // clearVoiceOverSources + clearModeStartTimers (rapid-switch
+  // timer cancellation + voice-over source clearing on switches
+  // into call/text) — the expected substring follows the source.
+  expect(page).toContain("updateWebSpeechSession, broadcastRoster, clearVoiceOverSources, clearModeStartTimers],");
   expect(page).toContain("fromHost");
   expect(page).toContain("msg.modeAt >= modeStampRef.current");
 
@@ -960,9 +968,14 @@ test("1l. mic blocked on BOTH sides: the host still leaves Waiting and the call 
     30_000,
   );
   expect(settled.participants).toHaveLength(2);
-  // Honest state: no stream anywhere, so the call is
-  // "connecting" (not fake-connected) and the mic banner shows.
-  expect(settled.callState).toBe("connecting");
+  // Dec 10 (phone-test-3): "connected", not "connecting" — the
+  // Dec 9 UAT fix (Fix A) made admission set callState to
+  // "connected" (admission IS the connection proof: the data
+  // channel opened / the roster was heard, so the call exists
+  // and the diagnostics ticks, timer and mic banner run). The
+  // mic banner still shows — "connected" does not claim audio
+  // flows. The old "connecting" expectation predates that fix.
+  expect(settled.callState).toBe("connected");
   await expect(host.getByTestId("mic-missing-note")).toBeVisible({ timeout: 15_000 });
 });
 
@@ -1013,13 +1026,15 @@ test("1n. mic blocked + host tab closes: the lone joiner gets 'didn't come back'
   // Never-connected call, both sides mic-less (the re-test
   // shape): the host admits the joiner and the call exists with
   // no audio — and the joiner hears the host's rosters, so the
-  // lone-host watchdog is armed.
+  // lone-host watchdog is armed. Dec 10 (phone-test-3):
+  // "connected" per the Dec 9 UAT Fix A (admission IS the
+  // connection proof) — the old "connecting" predates it.
   const settled = await waitForHook(
     host,
     (h) => h.screen === "calling" && h.peerCount >= 2,
     30_000,
   );
-  expect(settled.callState).toBe("connecting");
+  expect(settled.callState).toBe("connected");
 
   // Close the host tab outright — no End call, no bye. Before
   // the fix the joiner's call ended within ~5 s with the relay
@@ -1103,7 +1118,10 @@ test("1p. a backgrounded peer with no audio shows 'waiting for audio', not 'step
     (h) => h.screen === "calling" && h.peerCount >= 2,
     30_000,
   );
-  expect(settled.callState).toBe("connecting");
+  // Dec 10 (phone-test-3): "connected" per the Dec 9 UAT Fix A
+  // (admission IS the connection proof) — the old "connecting"
+  // predates it.
+  expect(settled.callState).toBe("connected");
   const hostId = (await hook(joiner)).hostId;
   expect(hostId).not.toBeNull();
   await joiner.evaluate(
@@ -1207,7 +1225,11 @@ test("1q. a host mode message with an old stamp still converges the joiner at on
   await expect(joiner.getByTestId("voice-mode-text")).toHaveAttribute("aria-pressed", "false");
   await joiner.getByTestId("settings-btn").click();
   await expect(joiner.getByTestId("voice-mode-translated")).toHaveAttribute("aria-pressed", "false");
-  await joiner.getByTestId("settings-btn").click();
+  // Dec 10 (phone-test-3 regression fix): close the sheet with
+  // its own ✕ — the sheet is a full-screen overlay that covers
+  // the settings-btn, so tapping the toggle again can never
+  // reach it (the old close click timed out on the overlay).
+  await joiner.getByRole("button", { name: "Close settings" }).click();
 });
 
 test("1r. a 'leaving' peer ends the survivor's call in seconds — a backgrounded peer still does not (Dec 5 follow-up #3)", async ({
@@ -1516,9 +1538,15 @@ test("1t. a stale roster never rewinds a newer host mode switch — exactly one 
   expect(fresh.modeFromHost).toBe(true);
   // Dec 10: the translated button only exists while the
   // Settings sheet is open — open it to read its active state.
+  // Close it with its own ✕ (the sheet overlay covers the
+  // settings-btn, so the toggle cannot close it). Dismiss the
+  // earphone modal first — the joiner entered a translation
+  // mode via the injected rosters and the modal blocks the
+  // settings-btn click.
+  await dismissEarphone(joiner);
   await joiner.getByTestId("settings-btn").click();
   await expectSingleActive(joiner, "voice-mode-translated");
-  await joiner.getByTestId("settings-btn").click();
+  await joiner.getByRole("button", { name: "Close settings" }).click();
 });
 
 test("1u. a new tab auto-rejoins as the SAME participant, never an extra guest (Dec 5 round 3)", async ({

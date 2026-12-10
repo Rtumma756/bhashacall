@@ -7388,20 +7388,28 @@ export default function Home() {
       msg.v > lastRosterVersionRef.current ||
       (msg.v === 0 && lastRosterVersionRef.current === 0);
     if (msg.mode && msg.modeAt !== undefined && msg.modeAt !== null && modeIsNew) {
-      // Dec 10 (phone-test-3, Item 2): the first-30-s host-wins
-      // rule is REMOVED. It rewound a joiner's own tap on every
-      // 5 s heartbeat within the first 30 s after join (1q: the
-      // joiner tapped "text" and the heartbeat put it back on
-      // "call") — a switch that can never stick is a switch that
-      // never happens. The stamp comparison below already handles
-      // the 1q case: a joiner's default stamp is 0, a host modeAt
-      // of 0 ties and adopts the host (the modeAt-0 tie rule);
-      // a host switch at T>0 wins over a stamp of 0. Host-wins
-      // survives only for truly near-simultaneous taps, in
-      // applyModeMessage (local tap time, not clock stamps).
+      // Dec 10 (phone-test-3 regression fix): the first-30-s
+      // host-wins rule is RESTORED. Removing it broke join-time
+      // mode convergence (session-3, 1q, 1r, 1t, 1y, D1, D2):
+      // a joiner's stamp is nonzero, so a host modeAt of 0
+      // (the host's persisted mode) never satisfies
+      // `msg.modeAt >= modeStampRef.current` and the joiner
+      // never adopts the host's mode at join. The heartbeat
+      // rewind the removal was meant to fix cannot happen:
+      // the 5 s heartbeat carries the SAME roster version, so
+      // modeIsNew is false and this block is skipped entirely
+      // — only a NEWER roster (a real switch, or the first
+      // v=0 roster at join) reaches here, and on those the
+      // host's choice is the documented authority. The
+      // arrival-based applyModeMessage rule (host's choice
+      // wins only if the host tapped within 1.5 s) is kept
+      // for near-simultaneous taps; host-wins governs the
+      // roster path.
+      const hostWinsFirst30s =
+        Date.now() - sessionStartedAtRef.current < 30000;
       const rosterWins = modeFromHostRef.current
         ? msg.modeAt >= lastHostModeAtRef.current
-        : msg.modeAt >= modeStampRef.current;
+        : hostWinsFirst30s || msg.modeAt >= modeStampRef.current;
       if (rosterWins) {
         applyModeMessageRef.current(
           { type: "mode", mode: msg.mode, at: msg.modeAt },
@@ -10759,6 +10767,12 @@ export default function Home() {
                 joinBudgetTimerRef.current = null;
                 if (tearingDownRef.current) return;
                 if (callStateRef.current === "connected" || everConnectedRef.current) return;
+                // Dec 10 (phone-test-3 regression fix): a roster
+                // heard means the room is not empty — the ref
+                // above can lag the state across a stalled render,
+                // but lastRosterAt is stamped synchronously in
+                // applyRoster, so it is the robust signal here.
+                if (lastRosterAtRef.current > 0) return;
                 if (pendingRejoinRef.current) {
                   failRejoin(
                     "Couldn't get back into that room — the other side hasn't come back yet. Tap Rejoin to try again.",
@@ -10780,6 +10794,26 @@ export default function Home() {
           failRejoin(
             "Couldn't get back into that room — the other side hasn't come back yet. Tap Rejoin to try again.",
           );
+          return;
+        }
+        // Dec 10 (phone-test-3 regression fix): a peer-unavailable
+        // AFTER the joiner heard a roster (or is connected) is
+        // not an empty room — the roster IS the connection proof
+        // (applyRoster sets callState "connected" on it). The
+        // retry branch above skips when connected, but execution
+        // then fell through to here and tore the live call down
+        // with "Nobody is waiting" (1y: the injected roster had
+        // converged the mode, then a late peer-unavailable from
+        // a pre-injection re-dial ended the call). A gone peer
+        // after connection is governed by the 15 s roster-silence
+        // tick, not by this join-failure path. The empty-room
+        // failure (1ab) is unaffected: no roster ever heard,
+        // never connected.
+        if (
+          callStateRef.current === "connected" ||
+          everConnectedRef.current ||
+          lastRosterAtRef.current > 0
+        ) {
           return;
         }
         setError("Nobody is waiting in that room yet — check the code with the other person.");
@@ -12280,16 +12314,15 @@ export default function Home() {
             <h1 className="ref-call-title">Live Translation Call</h1>
             <span
               className={`badge fs-6 ${livePill.cls}`}
-              data-testid="live-pill"
-              onClick={onLivePillTap}
-              title="Tap 5 times to show diagnostics"
+              title="Live"
             >
               {/* Dec 10 (phone-test-3): the header pill is the
                 reference's short "LIVE" — the old long status
                 ("Listening via V4 · …", ~280px) crushed the title
                 to 0px and pushed the info button 36px past the
-                390px edge. The detail lives in the diagnostics
-                line and the status banner, not the pill. */}
+                390px edge. The detail lives in the status row
+                directly under the header (data-testid="live-pill"),
+                the diagnostics line and the status banner. */}
               {reconnecting ? "Reconnecting…" : "LIVE"}
             </span>
             <span className="fw-bold" data-testid="timer">
@@ -12306,6 +12339,27 @@ export default function Home() {
               i
             </button>
           </header>
+          {/* Dec 10 (phone-test-3 regression fix): the dynamic
+            live-translation status pill, as its own slim row
+            directly under the reference header. The header's
+            LIVE badge is the reference's static mark; this row
+            carries the live status text the suite and the user
+            rely on ("Translating (Ns)", "Original audio only —
+            translation unavailable", "Take turns", "Hear
+            translation", "Listening via V4 · Transcribe Live",
+            "Translation via fallback") with the same tone class
+            and the same 5-tap diagnostics handler. One-line
+            deviation from the reference mockup: the 390px header
+            row cannot hold the ~280px status text, so the status
+            gets its own row instead of crushing the title. */}
+          <div
+            className="ref-live-status-row"
+            data-testid="live-pill"
+            onClick={onLivePillTap}
+            title="Tap 5 times to show diagnostics"
+          >
+            <span className={`badge ${livePill.cls}`}>{livePill.label}</span>
+          </div>
           {infoOpen && (
             <div className="ref-info-card" data-testid="call-info-card">
               <div>
@@ -12747,37 +12801,46 @@ export default function Home() {
                   );
                 })}
                 </div>
-                {/* Dec 3 minimize fix: a peer who backgrounded the
-                  app (minimize, WhatsApp share) is marked away
-                  until they come back — their socket may be dead,
-                  but the call is waiting for them (3-minute grace),
-                  not ended. Dec 5 follow-up: the note names the
-                  state — a peer whose audio never arrived is
-                  "waiting for audio", not "stepped away". */}
-                {(() => {
-                  const stepped = participants
-                    .filter((p) => p.awayKind === "away")
-                    .map((p) => peerLabel(p.id));
-                  const waiting = participants
-                    .filter((p) => p.awayKind === "no-audio")
-                    .map((p) => peerLabel(p.id));
-                  if (stepped.length === 0 && waiting.length === 0) return null;
-                  return (
-                    <div className="text-muted small mt-1" data-testid="away-note">
-                      {stepped.length > 0 && (
-                        <div>
-                          {stepped.join(", ")} stepped away — waiting for them to come back…
-                        </div>
-                      )}
-                      {waiting.length > 0 && (
-                        <div>{waiting.join(", ")} — waiting for audio…</div>
-                      )}
-                    </div>
-                  );
-                })()}
               </div>
             </div>
           )}
+
+          {/* Dec 10 (phone-test-3 regression fix): the away note
+            lives OUTSIDE the group-only participants card above.
+            The reference rebuild gated that card on
+            participants.length > 2 ("in 1:1 the language cards
+            name the two parties"), which silently hid the note
+            in 1:1 calls — a backgrounded peer in a 1:1 call
+            then showed nothing at all (1r). The LIST stays
+            group-only; the NOTE renders whenever anyone is away,
+            1:1 or group. Dec 3 minimize fix: a peer who
+            backgrounded the app (minimize, WhatsApp share) is
+            marked away until they come back — their socket may
+            be dead, but the call is waiting for them (3-minute
+            grace), not ended. Dec 5 follow-up: the note names
+            the state — a peer whose audio never arrived is
+            "waiting for audio", not "stepped away". */}
+          {(() => {
+            const stepped = participants
+              .filter((p) => p.awayKind === "away")
+              .map((p) => peerLabel(p.id));
+            const waiting = participants
+              .filter((p) => p.awayKind === "no-audio")
+              .map((p) => peerLabel(p.id));
+            if (stepped.length === 0 && waiting.length === 0) return null;
+            return (
+              <div className="text-muted small mt-1" data-testid="away-note">
+                {stepped.length > 0 && (
+                  <div>
+                    {stepped.join(", ")} stepped away — waiting for them to come back…
+                  </div>
+                )}
+                {waiting.length > 0 && (
+                  <div>{waiting.join(", ")} — waiting for audio…</div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* In-call invite (user, Dec 1): add someone to the LIVE
             call instead of sending links beforehand and waiting.
@@ -13253,6 +13316,14 @@ export default function Home() {
               aria-modal="true"
               aria-label="Settings"
               data-testid="settings-sheet"
+              // Dec 10 (phone-test-3 regression fix): the sheet is
+              // a full-screen overlay, so it covers its own toggle
+              // (settings-btn) — tapping the toggle again can never
+              // close it. Tapping the backdrop closes it (standard
+              // modal behaviour); the ✕ button is the other way.
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setSettingsOpen(false);
+              }}
             >
               <div className="ref-settings-card">
                 <div className="ref-settings-head">

@@ -858,6 +858,26 @@ body {
 .ref-call-header .badge {
   flex: 0 0 auto;
 }
+/* Dec 10 (phone-test-3 regression fix): the dynamic live-status
+ * pill row under the header — a slim full-width row; the badge
+ * text is the live translation status (up to ~280px) so it wraps
+ * only if it must, and never crushes the header title. */
+.ref-live-status-row {
+  display: flex;
+  justify-content: flex-start;
+  margin: -4px 0 10px;
+  cursor: pointer;
+}
+.ref-live-status-row .badge {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.35;
+}
 .ref-call-header [data-testid="timer"] {
   flex: 0 0 auto;
   font-size: 15px;
