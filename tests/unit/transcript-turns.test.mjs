@@ -317,6 +317,27 @@ assert.equal(turns[0].heard, "");
   assert.equal(turns[0].final, true);
 }
 
+// 18. Two-line feed contract (Dec 9): a complete turn is
+// exactly 2 lines with the DETECTED language name; a
+// same-language turn is 1 line (heard only); a turn still
+// translating is 1 line (heard — the feed shows a spinner,
+// never another turn's translation); a final turn with no
+// translation is hidden, never shown half-paired.
+{
+  const complete = { id: "t1", peerId: peer, fromLang: "hi", detectedLang: "en", heard: "Thank you.", translated: "धन्यवाद।", final: true, at: 1 };
+  assert.deepEqual(twoLineFeedLines(complete, "English"), ["English: Thank you.", "धन्यवाद।"]);
+  assert.equal(turnFeedState(complete), "complete");
+  const sameLang = { id: "t2", peerId: peer, fromLang: "hi", detectedLang: "en", heard: "Thank you.", translated: "", final: true, sameLanguage: true, at: 2 };
+  assert.deepEqual(twoLineFeedLines(sameLang, "English"), ["English: Thank you."]);
+  assert.equal(turnFeedState(sameLang), "heard-only");
+  const translating = { id: "t3", peerId: peer, fromLang: "hi", heard: "नमस्ते", translated: "", final: false, heardFinal: true, at: 3 };
+  assert.deepEqual(twoLineFeedLines(translating, "Hindi"), ["Hindi: नमस्ते"]);
+  assert.equal(turnFeedState(translating), "translating");
+  const halfPaired = { id: "t4", peerId: peer, fromLang: "hi", heard: "नमस्ते", translated: "", final: true, at: 4 };
+  assert.deepEqual(twoLineFeedLines(halfPaired, "Hindi"), []);
+  assert.equal(turnFeedState(halfPaired), "hidden");
+}
+
 // 19. Interim rules (Dec 9 phone-test #2, P1): an interim
 // patch NEVER closes a turn, NEVER overwrites a final, and
 // NEVER pairs to another turn.
@@ -366,6 +387,6 @@ assert.equal(turns[0].heard, "");
   assert.equal(turns[1].heard, "Two more");
 }
 
-console.log("transcript-turns: 17 scenarios pass");
+console.log("transcript-turns: 18 scenarios pass");
 
 rmSync(outDir, { recursive: true, force: true });
