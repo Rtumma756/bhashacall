@@ -7389,24 +7389,31 @@ export default function Home() {
       (msg.v === 0 && lastRosterVersionRef.current === 0);
     if (msg.mode && msg.modeAt !== undefined && msg.modeAt !== null && modeIsNew) {
       // Dec 10 (phone-test-3 regression fix): the first-30-s
-      // host-wins rule is RESTORED. Removing it broke join-time
-      // mode convergence (session-3, 1q, 1r, 1t, 1y, D1, D2):
-      // a joiner's stamp is nonzero, so a host modeAt of 0
-      // (the host's persisted mode) never satisfies
+      // host-wins rule is RESTORED — but NARROWED. Removing it
+      // broke join-time mode convergence (session-3, 1q, 1r, 1t,
+      // 1y, D1, D2): a joiner's stamp is nonzero, so a host
+      // modeAt of 0 (the host's persisted mode) never satisfies
       // `msg.modeAt >= modeStampRef.current` and the joiner
-      // never adopts the host's mode at join. The heartbeat
-      // rewind the removal was meant to fix cannot happen:
-      // the 5 s heartbeat carries the SAME roster version, so
-      // modeIsNew is false and this block is skipped entirely
-      // — only a NEWER roster (a real switch, or the first
-      // v=0 roster at join) reaches here, and on those the
-      // host's choice is the documented authority. The
+      // never adopts the host's mode at join. But the rule as
+      // first written was too broad: it also rewound a joiner's
+      // OWN tap inside the first 30 s (repro M2 — the joiner
+      // taps "text", a stale roster with mode "call", modeAt 0
+      // arrives, host-wins rewinds it). A tap is a deliberate
+      // choice; host-wins exists only for the joiner who has
+      // NOT chosen yet (modeStamp 0 = still on the default).
+      // Once the joiner has tapped, only a roster with a NEWER
+      // stamp wins (the plain comparison). The heartbeat
+      // rewind the removal was meant to fix cannot happen
+      // either way: the 5 s heartbeat carries the SAME roster
+      // version, so modeIsNew is false and this block is
+      // skipped entirely — only a NEWER roster (a real switch,
+      // or the first v=0 roster at join) reaches here. The
       // arrival-based applyModeMessage rule (host's choice
       // wins only if the host tapped within 1.5 s) is kept
-      // for near-simultaneous taps; host-wins governs the
-      // roster path.
+      // for near-simultaneous taps.
       const hostWinsFirst30s =
-        Date.now() - sessionStartedAtRef.current < 30000;
+        Date.now() - sessionStartedAtRef.current < 30000 &&
+        modeStampRef.current === 0;
       const rosterWins = modeFromHostRef.current
         ? msg.modeAt >= lastHostModeAtRef.current
         : hostWinsFirst30s || msg.modeAt >= modeStampRef.current;
