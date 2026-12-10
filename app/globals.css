@@ -806,7 +806,7 @@ body {
 .ref-call-header {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 12px;
   min-width: 0;
 }
@@ -844,7 +844,11 @@ body {
 .ref-call-title {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 20px;
+  /* Dec 10 (recovery): 17px, not 20px — at 20px the title
+   * ellipsized to "Live Translatio…" at 390px (LIVE pill +
+   * timer + info button share the row); 18px still clipped
+   * by ~4px, 17px fits the full "Live Translation Call". */
+  font-size: 17px;
   font-weight: 800;
   margin: 0;
   white-space: nowrap;
@@ -915,7 +919,7 @@ body {
 .ref-lang-row {
   display: flex;
   align-items: stretch;
-  gap: 8px;
+  gap: 6px;
   margin: 10px 0;
 }
 .ref-lang-card {
@@ -924,15 +928,21 @@ body {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
+  /* Dec 10 (recovery): 6px gap, not 8px — "Guest 1 (Speaker)"
+   * still ellipsized at 11px with the 8px gap. */
+  gap: 6px;
   border: 1px solid #e2e8f0;
   border-radius: 16px;
   background: #fff;
-  padding: 10px 10px;
+  /* Dec 10 (recovery): 8px padding, not 10px — "Guest 1
+   * (Speaker)" ellipsized at 390px; the flag emoji renders
+   * ~27px wide at 22px font, so the chrome around the label
+   * has to shrink, not just the label. */
+  padding: 8px 8px;
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
 }
 .ref-flag {
-  font-size: 26px;
+  font-size: 20px;
   line-height: 1;
   flex: 0 0 auto;
 }
@@ -943,7 +953,10 @@ body {
   flex: 1 1 auto;
 }
 .ref-lang-who {
-  font-size: 12px;
+  /* Dec 10 (recovery): 10px, not 12px — "Guest 1 (Speaker)"
+   * needs ~86px at this size and the column holds ~91px
+   * after the chrome cuts above. */
+  font-size: 10px;
   color: #334155;
   font-weight: 600;
   white-space: nowrap;
@@ -962,11 +975,11 @@ body {
   flex: 0 0 auto;
   border: 0;
   background: transparent;
-  font-size: 18px;
+  font-size: 14px;
   line-height: 1;
   color: #0f172a;
   cursor: pointer;
-  padding: 4px;
+  padding: 0;
 }
 .ref-lang-menu {
   position: absolute;

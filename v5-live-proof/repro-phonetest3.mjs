@@ -364,6 +364,29 @@ try {
     current = target;
   }
 
+  // --- M1b: the three ordered pairs the two loops above never
+  // take directly (Dec 10 recovery): call -> translated,
+  // translated -> call, moderated -> text. From the loops' end
+  // state (translated): call, moderated, text, call, translated
+  // covers all three (plus already-covered call->moderated and
+  // text->call as connectors). Same ui/audio/sync checks per pair.
+  for (const target of ["call", "moderated", "text", "call", "translated"]) {
+    if (target === current) continue;
+    pair++;
+    const label = `M1b-pair${pair}-${current}-to-${target}`;
+    await switchMode(host, target);
+    await checkPressed(host, label, target);
+    await checkAudioState(host, label, target);
+    try {
+      await waitForHook(joiner, (h) => h.voiceMode === target, 15_000, `joiner converges to ${target}`);
+      pass(`${label}-sync`, `joiner converged to ${target}`);
+    } catch (e) {
+      fail(`${label}-sync`, `joiner stayed on ${(await hook(joiner))?.voiceMode}`);
+    }
+    await dismissEarphone(joiner);
+    current = target;
+  }
+
   // --- P1: pipeline latency with stubbed legs (overhead only).
   // Runs right after the matrix, before M3/M4: the V4 engine
   // drops quiet turns from the fake mic and its drop budget
