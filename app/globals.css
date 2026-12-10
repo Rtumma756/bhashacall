@@ -534,6 +534,201 @@ body {
   }
 }
 
+/* Dec 10 (V5 holograms): dual hologram stage — one cell per
+   lane, Guest left / Host right, between the panel head (toggle
+   row) and the feed list — the same slot the reference screen
+   (`reference-call-screen.jpg`, Dec 10 ~9:20 a.m., OVERRIDES
+   all earlier layout notes) reserves for it. Compact stage:
+   390px ~120px tall (112–128), two ~170px cells; desktop
+   >=992px ~180px (160–200), aligned over the feed's guest/host
+   sides. Each cell is a column: small 3D figure on top (canvas
+   ~64–80px at 390px) + name/language chip + the lane's current
+   line below (single line, max 2, truncated) — a live visual
+   echo, not the record; the full two-line turn lives in the
+   feed below. Fixed height, does not scroll; the feed flexes
+   below it. The stage never pushes the status banner, controls
+   or flow bar off-screen (the panel keeps its clamped height)
+   and never covers feed content. Hidden in Call-only mode (the
+   stage is not rendered there at all). Identity is never colour
+   alone: the speaker chip + language label are always text. */
+.holo-stage {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  height: 120px;
+  flex: 0 0 auto;
+  margin-bottom: 8px;
+}
+
+.holo-cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--bs-border-color);
+  border-radius: 12px;
+  background:
+    radial-gradient(120% 90% at 50% 100%, color-mix(in srgb, var(--holo-color) 14%, transparent), transparent 70%),
+    var(--bs-body-bg);
+}
+
+.holo-canvas-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  transition: filter 0.3s ease, opacity 0.3s ease;
+  will-change: transform;
+}
+
+/* Idle: dim; active/speaking: full brightness + a soft glow
+   ring in the lane colour. The figure itself dims to ~45% via
+   its shader uniform; the wrap dims the base ring with it. */
+.holo-cell[data-active="false"] .holo-canvas-wrap {
+  opacity: 0.6;
+}
+
+.holo-cell[data-active="true"] {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--holo-color) 35%, transparent),
+    0 0 18px -6px var(--holo-color);
+}
+
+.holo-cell.holo-hover .holo-canvas-wrap {
+  filter: brightness(1.15);
+}
+
+.holo-text {
+  padding: 4px 8px 6px;
+  color: var(--bs-body-color);
+}
+
+.holo-chip {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.holo-chip-lang {
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  opacity: 0.85;
+}
+
+.holo-live {
+  color: var(--bs-success-text-emphasis);
+}
+
+.holo-lines {
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.holo-heard {
+  font-size: 11px;
+  opacity: 0.85;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.holo-heard.holo-placeholder {
+  opacity: 0.6;
+  font-style: italic;
+}
+
+.holo-translated {
+  font-size: 12px;
+  font-weight: 600;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: break-word;
+}
+
+.holo-translating {
+  opacity: 0.8;
+  font-weight: 400;
+}
+
+/* Static fallback (WebGL unavailable / canvas error): a CSS
+   glass silhouette + base ring, with the same text overlay.
+   Zero 3D, same lines, same labels. */
+.holo-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.holo-silhouette {
+  width: 36px;
+  height: 50px;
+  border-radius: 50% 50% 42% 42% / 58% 58% 42% 42%;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--holo-color) 55%, transparent),
+    color-mix(in srgb, var(--holo-color) 8%, transparent)
+  );
+  filter: blur(1px);
+  opacity: 0.7;
+}
+
+.holo-base-ring {
+  width: 72px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px solid var(--holo-color);
+  opacity: 0.6;
+}
+
+@media (min-width: 992px) {
+  .holo-stage {
+    height: 180px;
+    grid-template-columns: minmax(300px, 1fr) 16px minmax(300px, 1fr);
+  }
+
+  .holo-cell.holo-guest {
+    grid-column: 1;
+  }
+
+  .holo-cell.holo-host {
+    grid-column: 3;
+  }
+
+  .holo-heard {
+    font-size: 12px;
+  }
+
+  .holo-translated {
+    font-size: 14px;
+    -webkit-line-clamp: 2;
+  }
+
+  .holo-silhouette {
+    width: 44px;
+    height: 62px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .holo-canvas-wrap {
+    transition: none;
+  }
+}
+
 @media (max-width: 360px) {
   .display-4 {
     font-size: 2.1rem;
@@ -599,4 +794,528 @@ body {
    inside the 3-minute grace. */
 .participant-avatar-away {
   opacity: 0.45;
+}
+
+/* Dec 10 (phone-test-3, reference layout): the call screen
+ * reproduces the reference image — header, mode pills,
+ * language cards, toggle row, chat-style feed cards, status
+ * banner, call controls, flow bar, settings sheet. Appended
+ * after the hologram rules; nothing above this block is touched.
+ * 390px is the primary target: pills scroll horizontally if
+ * they cannot fit, cards never overflow. */
+.ref-call-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  min-width: 0;
+}
+.ref-lang-icon {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 30px;
+}
+.ref-lang-icon-a {
+  position: absolute;
+  left: 0;
+  top: 0;
+  background: #2563eb;
+  color: #fff;
+  font-weight: 800;
+  font-size: 15px;
+  line-height: 1;
+  padding: 5px 6px;
+  border-radius: 8px 8px 8px 2px;
+}
+.ref-lang-icon-hi {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  background: #16a34a;
+  color: #fff;
+  font-weight: 700;
+  font-size: 12px;
+  line-height: 1;
+  padding: 4px 5px;
+  border-radius: 8px 8px 2px 8px;
+}
+.ref-call-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 20px;
+  font-weight: 800;
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ref-call-header .badge {
+  flex: 0 0 auto;
+}
+.ref-call-header [data-testid="timer"] {
+  flex: 0 0 auto;
+  font-size: 15px;
+}
+.ref-info-btn {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 2px solid #64748b;
+  background: transparent;
+  color: #334155;
+  font-weight: 700;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.ref-info-card {
+  border: 1px solid var(--bs-border-color);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  display: grid;
+  gap: 2px;
+  background: var(--bs-body-bg);
+}
+.ref-mode-pills {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 2px;
+}
+.ref-mode-pills::-webkit-scrollbar {
+  display: none;
+}
+.ref-mode-pill {
+  flex: 1 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #0f172a;
+  font-weight: 600;
+  font-size: 14px;
+  padding: 10px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.ref-mode-pill-active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+.ref-lang-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin: 10px 0;
+}
+.ref-lang-card {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 16px;
+  background: #fff;
+  padding: 10px 10px;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+}
+.ref-flag {
+  font-size: 26px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+.ref-lang-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.ref-lang-who {
+  font-size: 12px;
+  color: #334155;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ref-lang-name {
+  font-size: 16px;
+  font-weight: 800;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ref-lang-chevron {
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  font-size: 18px;
+  line-height: 1;
+  color: #0f172a;
+  cursor: pointer;
+  padding: 4px;
+}
+.ref-lang-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 20;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
+  padding: 4px;
+  display: grid;
+}
+.ref-lang-option {
+  text-align: left;
+  border: 0;
+  background: transparent;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.ref-lang-option:hover {
+  background: #eff6ff;
+}
+.ref-swap-btn {
+  flex: 0 0 auto;
+  align-self: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid #e2e8f0;
+  background: #fff;
+  color: #2563eb;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+.ref-swap-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.ref-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.ref-transcription-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #0f172a;
+  cursor: pointer;
+  margin: 0;
+}
+.ref-transcription-toggle .form-check-input {
+  width: 2.4em;
+  height: 1.35em;
+}
+.ref-feed {
+  margin-bottom: 12px;
+}
+.ref-feed-list {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  max-height: 46vh;
+}
+.ref-turns {
+  padding-top: 4px;
+}
+.ref-turn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 16px;
+  background: #fff;
+  padding: 10px;
+  margin-bottom: 10px;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05);
+}
+.ref-turn-guest {
+  border-left: 4px solid #2563eb;
+}
+.ref-turn-host {
+  border-right: 4px solid #2563eb;
+  flex-direction: row-reverse;
+}
+.ref-turn-live {
+  border-style: dashed;
+  opacity: 0.95;
+}
+.ref-avatar {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2px;
+}
+.ref-avatar-guest {
+  background: #dbeafe;
+  color: #2563eb;
+}
+.ref-avatar-host {
+  background: #2563eb;
+  color: #fff;
+}
+.ref-turn-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ref-turn-host .ref-turn-body {
+  align-items: flex-end;
+  text-align: right;
+}
+.ref-turn-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+  flex-wrap: wrap;
+}
+.ref-turn-host .ref-turn-head {
+  justify-content: flex-end;
+}
+.ref-lang-badge {
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 800;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+.ref-bubble {
+  border-radius: 12px;
+  padding: 8px 10px;
+  font-size: 15px;
+  line-height: 1.4;
+  overflow-wrap: break-word;
+  max-width: 100%;
+}
+.ref-bubble-heard {
+  background: #dbeafe;
+  color: #0f172a;
+}
+.ref-bubble-translated {
+  background: #dcfce7;
+  color: #0f172a;
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+}
+.ref-bubble-translate-icon {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 800;
+  background: #16a34a;
+  color: #fff;
+  border-radius: 6px;
+  padding: 2px 4px;
+  line-height: 1.2;
+  margin-top: 2px;
+}
+.ref-play-btn {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid #e2e8f0;
+  background: #f1f5f9;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  margin-top: 2px;
+}
+.ref-play-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.ref-status-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 999px;
+  padding: 12px 16px;
+  margin: 4px 0 16px;
+  background:
+    radial-gradient(120% 160% at 10% 0%, #dbeafe 0%, transparent 55%),
+    radial-gradient(120% 160% at 90% 100%, #bfdbfe 0%, transparent 55%),
+    #eff6ff;
+  color: #0f172a;
+  font-weight: 700;
+  font-size: 15px;
+}
+.ref-status-check {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #16a34a;
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+}
+.ref-call-controls {
+  display: flex;
+  justify-content: space-around;
+  align-items: flex-start;
+  margin-bottom: 4px;
+}
+.ref-ctrl-btn {
+  border: 0;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  padding: 0;
+}
+.ref-ctrl-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.ref-ctrl-circle {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 26px;
+}
+.ref-ctrl-end {
+  background: #ef4444;
+  border-color: #ef4444;
+  width: 76px;
+  height: 76px;
+  font-size: 30px;
+}
+.ref-ctrl-off {
+  background: #fef3c7;
+  border-color: #f59e0b;
+}
+.ref-ctrl-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: #0f172a;
+}
+.ref-flow-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  border-radius: 20px;
+  padding: 12px 14px;
+  margin: 12px 0;
+  background: linear-gradient(90deg, #1d4ed8, #2563eb 55%, #1e40af);
+  color: #fff;
+}
+.ref-flow-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.25;
+  min-width: 0;
+}
+.ref-flow-icon {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.18);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 800;
+}
+.ref-flow-arrow {
+  flex: 0 0 auto;
+  opacity: 0.8;
+}
+.ref-settings-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 1050;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.5);
+}
+.ref-settings-card {
+  width: 100%;
+  max-width: 480px;
+  background: var(--bs-body-bg);
+  border-radius: 16px 16px 0 0;
+  padding: 16px;
+}
+.ref-settings-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 17px;
+}
+.ref-settings-close {
+  border: 0;
+  background: transparent;
+  font-size: 18px;
+  cursor: pointer;
+  padding: 4px 8px;
+}
+@media (min-width: 992px) {
+  .ref-settings-sheet {
+    align-items: center;
+  }
+  .ref-settings-card {
+    border-radius: 16px;
+  }
+  .ref-feed-list {
+    max-height: 52vh;
+  }
+}
+.ref-speaking-dot {
+  font-size: 11px;
+  color: #198754;
+  font-weight: 700;
 }

@@ -210,6 +210,8 @@ test("1b. V4 starts first in every translation mode (Dec 8 — V4 is the engine 
   // Switch to Translated only — a V4 attempt must start (the
   // voice-over IS the product in the spoken modes).
   const before = (await hook(host)).engineAttempts.length;
+  // Dec 10 (reference layout): Hear translation lives in Settings — open the sheet first.
+  await host.getByTestId("settings-btn").click();
   await host.getByTestId("voice-mode-translated").click();
   await dismissEarphone(host);
   const after = await waitForHook(
@@ -314,6 +316,8 @@ test("1d. no repeats in the live page + the pill says wait while a translation i
 
   // Translated only: the spoken mode where the Dec 4 call lost
   // turns and repeated translations.
+  // Dec 10 (reference layout): Hear translation lives in Settings — open the sheet first.
+  await host.getByTestId("settings-btn").click();
   await host.getByTestId("voice-mode-translated").click();
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.voiceMode === "translated", 15_000);
@@ -1193,14 +1197,17 @@ test("1q. a host mode message with an old stamp still converges the joiner at on
   );
   const converged = await waitForHook(joiner, (h) => h.voiceMode === "moderated", 15_000);
   expect(converged.voiceMode).toBe("moderated");
-  // Exactly one mode looks selected: Take turns green, the
-  // others outline — no window with two greens.
-  await expect(joiner.getByTestId("voice-mode-moderated")).toHaveClass(/btn-success/);
-  await expect(joiner.getByTestId("voice-mode-call")).toHaveClass(/btn-outline-secondary/);
-  await expect(joiner.getByTestId("voice-mode-text")).toHaveClass(/btn-outline-secondary/);
-  await expect(joiner.getByTestId("voice-mode-translated")).toHaveClass(
-    /btn-outline-secondary/,
-  );
+  // Exactly one mode looks selected: Take turns pressed, the
+  // others not. Dec 10 (reference layout): the pills carry
+  // aria-pressed, not Bootstrap btn-success — and Hear
+  // translation lives in the Settings sheet, so its pressed
+  // state is read there (sheet opened, checked, closed).
+  await expect(joiner.getByTestId("voice-mode-moderated")).toHaveAttribute("aria-pressed", "true");
+  await expect(joiner.getByTestId("voice-mode-call")).toHaveAttribute("aria-pressed", "false");
+  await expect(joiner.getByTestId("voice-mode-text")).toHaveAttribute("aria-pressed", "false");
+  await joiner.getByTestId("settings-btn").click();
+  await expect(joiner.getByTestId("voice-mode-translated")).toHaveAttribute("aria-pressed", "false");
+  await joiner.getByTestId("settings-btn").click();
 });
 
 test("1r. a 'leaving' peer ends the survivor's call in seconds — a backgrounded peer still does not (Dec 5 follow-up #3)", async ({
@@ -1401,8 +1408,16 @@ test("1t. a stale roster never rewinds a newer host mode switch — exactly one 
   ): Promise<string[]> => {
     const active: string[] = [];
     for (const id of MODE_BTNS) {
-      const cls = (await page.getByTestId(id).getAttribute("class")) ?? "";
-      if (cls.includes("btn-success")) active.push(id);
+      const loc = page.getByTestId(id);
+      // Dec 10 (reference layout): Hear translation lives in
+      // the Settings sheet — absent from the DOM while the
+      // sheet is closed, which means "not the active pill
+      // here", not a missing button. The pills carry
+      // ref-mode-pill-active; the sheet button keeps
+      // btn-success.
+      if ((await loc.count()) === 0) continue;
+      const cls = (await loc.getAttribute("class")) ?? "";
+      if (cls.includes("btn-success") || cls.includes("ref-mode-pill-active")) active.push(id);
     }
     return active;
   };
@@ -1499,7 +1514,11 @@ test("1t. a stale roster never rewinds a newer host mode switch — exactly one 
   );
   const fresh = await waitForHook(joiner, (h) => h.voiceMode === "translated", 15_000);
   expect(fresh.modeFromHost).toBe(true);
+  // Dec 10: the translated button only exists while the
+  // Settings sheet is open — open it to read its active state.
+  await joiner.getByTestId("settings-btn").click();
   await expectSingleActive(joiner, "voice-mode-translated");
+  await joiner.getByTestId("settings-btn").click();
 });
 
 test("1u. a new tab auto-rejoins as the SAME participant, never an extra guest (Dec 5 round 3)", async ({
@@ -1626,6 +1645,8 @@ test("1v. a host reload mid-call keeps the mode and restores in-call — the gue
   const [host, joiner] = await twoPageCall(browser);
   const code = (await hook(host)).roomCode;
   // Host switches to Hear translation.
+  // Dec 10 (reference layout): Hear translation lives in Settings — open the sheet first.
+  await host.getByTestId("settings-btn").click();
   await host.getByTestId("voice-mode-translated").click();
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.voiceMode === "translated", 15_000);
@@ -1662,16 +1683,20 @@ test("1v. a host reload mid-call keeps the mode and restores in-call — the gue
   expect((await hook(host)).error ?? "").not.toContain("busy");
 });
 
-test("1w. the mode-button fill and the pressed state agree in the same frame — exactly one green button (Dec 5 round 4)", async ({ browser }) => {
+test("1w. the mode-button fill and the pressed state agree in the same frame — exactly one active button (Dec 5 round 4; Dec 10 reference pills)", async ({ browser }) => {
   test.setTimeout(120_000);
   // Dec 5 UAT, commit b20fc7a: after a remote mode switch the
-  // green fill briefly showed the PREVIOUS mode while the pressed
+  // active fill briefly showed the PREVIOUS mode while the pressed
   // state, banner and description already showed the new one
-  // (settled within ~2 s; two buttons were never green at once).
+  // (settled within ~2 s; two buttons were never active at once).
   // Root cause: Bootstrap's .btn animates background-color, so
   // the fill lags the class change. Fix: no transition on the
   // mode buttons — the computed fill flips in the same style
   // recalc as the class change.
+  // Dec 10 (reference layout): the fill is the active pill's
+  // blue (#2563eb), not Bootstrap green — and Hear translation
+  // has no pill (it lives in the Settings sheet), so its row
+  // reads null while the sheet is closed and never counts.
   // Dec 5 round 5: the round-4 proof was harness-only and WRONG
   // live — the round-4 CSS selector (`.voice-mode-toggle .btn`)
   // matched no element (that string is a data-testid, not a
@@ -1694,15 +1719,15 @@ test("1w. the mode-button fill and the pressed state agree in the same frame —
         return { id, pressed: el.getAttribute("aria-pressed"), bg: getComputedStyle(el).backgroundColor };
       });
     });
-  // Bootstrap .btn-success fill.
-  const GREEN = "rgb(25, 135, 84)";
+  // Dec 10: the active mode pill's fill (#2563eb blue).
+  const ACTIVE_FILL = "rgb(37, 99, 235)";
   const assertOneGreen = (rows: { id: string; pressed: string | null; bg: string | null }[], want: string) => {
     const pressed = rows.filter((r) => r.pressed === "true");
-    const green = rows.filter((r) => r.bg === GREEN);
+    const filled = rows.filter((r) => r.bg === ACTIVE_FILL);
     expect(pressed).toHaveLength(1);
-    expect(green).toHaveLength(1);
+    expect(filled).toHaveLength(1);
     expect(pressed[0].id).toBe(want);
-    expect(green[0].id).toBe(want);
+    expect(filled[0].id).toBe(want);
   };
   const [host, joiner] = await twoPageCall(browser);
   // Baseline: Original voice is the pressed + green one.
@@ -2184,6 +2209,8 @@ test("1ae. the mode pill agrees with the selected mode — no 'Translation off' 
   await joiner.getByTestId("joiner-lang-en").click();
   await waitForHook(joiner, (h) => h.screen === "calling", 30_000);
   await waitForHook(host, (h) => h.screen === "calling" && h.peerCount >= 2, 30_000);
+  // Dec 10 (reference layout): Hear translation lives in Settings — open the sheet first.
+  await host.getByTestId("settings-btn").click();
   await host.getByTestId("voice-mode-translated").click();
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.voiceMode === "translated", 15_000);

@@ -193,6 +193,15 @@ export class CallGroqSession {
   private state: GroqState = "connecting";
   private ended = false;
   private failed = false;
+  /** Dec 10 (Item 2): a non-English speechSynthesis voice-over
+   * is in flight — its end signal fires from the synth
+   * promise's .then, which can take up to 60 s after the
+   * session ends (iOS often never fires onend after cancel).
+   * end() clears the flag and fires onVoiceOverPlaying(false)
+   * at once, so the page's mic-mute bracket cannot outlive
+   * the session (the "voice is not enabled" window after
+   * switching back to Original voice). */
+  private voiceOverActive = false;
 
   private recorder: MediaRecorder | null = null;
   private recorderMime = "";
@@ -314,6 +323,14 @@ export class CallGroqSession {
     this.ended = true;
     this.stopCapture();
     this.processChain = Promise.resolve();
+    // Dec 10 (Item 2): an in-flight speechSynthesis voice-over
+    // must not hold the page's mic mute after the session ends
+    // — its promise may not settle for up to 60 s (see the
+    // flag's comment). Fire the end signal here, at once.
+    if (this.voiceOverActive) {
+      this.voiceOverActive = false;
+      this.callbacks.onVoiceOverPlaying?.(false);
+    }
     try {
       window.speechSynthesis?.cancel();
     } catch {
@@ -731,13 +748,23 @@ export class CallGroqSession {
         // Dec 9: the onStart hook is the audible proof — the
         // `voice-over-started` diag event (with turn id) fires
         // when audio actually begins.
+        // Dec 10 (Item 2): track the in-flight utterance so
+        // end() can release the page's mic-mute bracket at once
+        // instead of waiting out the synth promise.
+        this.voiceOverActive = true;
         speakWithSpeechSynthesis(text, this.targetLang, {
           onStart: () => {
             this.callbacks.onDiagEvent?.("voice-over-started", `groq voice-over started${turnId ? ` — turn ${turnId}` : ""}`);
           },
         }).then(
-          () => this.callbacks.onVoiceOverPlaying?.(false),
-          () => this.callbacks.onVoiceOverPlaying?.(false),
+          () => {
+            this.voiceOverActive = false;
+            this.callbacks.onVoiceOverPlaying?.(false);
+          },
+          () => {
+            this.voiceOverActive = false;
+            this.callbacks.onVoiceOverPlaying?.(false);
+          },
         );
       }
     } finally {

@@ -9,7 +9,9 @@
 //   - interim rows driven through the __BHASHACALL__ injectTurn seam
 //
 // Checks:
-//   S1 lane header shows HOST + GUEST 1 (with languages) on both tabs
+//   S1 language cards name both parties (with languages) on both tabs
+//      (Dec 10, reference layout: the pinned lane header is retired;
+//      each turn carries its own speaker chip + language badge)
 //   S2 a turn injected on the host (joiner's English) renders in the
 //      Guest lane on the host AND the host builds the right
 //      turn-sync messages; replaying those messages into the
@@ -186,17 +188,28 @@ try {
     fail("S5-zero-turn-caption", `count=${capCount} text="${capText.trim().slice(0, 80)}"`);
   }
 
-  // --- S1: lane header on both tabs.
-  for (const [name, page] of [["host", host], ["joiner", joiner]]) {
-    const header = page.locator(".transcript-lane-header");
-    await header.waitFor({ timeout: 10_000 });
-    const text = (await header.textContent()) ?? "";
-    const box = await header.boundingBox();
-    const clipped = box ? box.x < 0 || box.x + box.width > 390 : true;
-    if (/HOST/i.test(text) && /GUEST 1/i.test(text) && !clipped) {
-      pass(`S1-lane-header-${name}`, `"${text.trim().replace(/\s+/g, " ").slice(0, 80)}"`);
+  // --- S1: language cards name both parties on both tabs
+  // (Dec 10, reference layout). Host: peer = Guest 1 / English,
+  // me = You (Host) / Telugu. Joiner: peer = Host / Telugu,
+  // me = You (Guest) / English.
+  for (const [name, page, peerWho, peerLang, myWho, myLang] of [
+    ["host", host, "Guest 1", "English", "You (Host)", "Telugu"],
+    ["joiner", joiner, "Host", "Telugu", "You (Guest)", "English"],
+  ]) {
+    const peerCard = page.getByTestId("lang-card-peer");
+    const myCard = page.getByTestId("lang-card-mine");
+    await peerCard.waitFor({ timeout: 10_000 });
+    await myCard.waitFor({ timeout: 10_000 });
+    const peerText = ((await peerCard.textContent()) ?? "").replace(/\s+/g, " ");
+    const myText = ((await myCard.textContent()) ?? "").replace(/\s+/g, " ");
+    const peerBox = await peerCard.boundingBox();
+    const myBox = await myCard.boundingBox();
+    const clipped =
+      !peerBox || !myBox || peerBox.x < 0 || peerBox.x + peerBox.width > 390 || myBox.x < 0 || myBox.x + myBox.width > 390;
+    if (peerText.includes(peerWho) && peerText.includes(peerLang) && myText.includes(myWho) && myText.includes(myLang) && !clipped) {
+      pass(`S1-lang-cards-${name}`, `peer "${peerText.trim().slice(0, 40)}" / mine "${myText.trim().slice(0, 40)}"`);
     } else {
-      fail(`S1-lane-header-${name}`, `text="${text.trim().slice(0, 80)}" clipped=${clipped}`);
+      fail(`S1-lang-cards-${name}`, `peer="${peerText.trim().slice(0, 60)}" mine="${myText.trim().slice(0, 60)}" clipped=${clipped}`);
     }
   }
 
@@ -252,7 +265,7 @@ try {
     fail("S2-guest-turn-both-sides", `hostGuest=${hostGuestCount} joinerGuest=${joinerGuestCount} joinerPeerId=${joinerTurn?.peerId} self=${joinerOwnId}`);
   }
   // Chip on the turn itself, not just the header.
-  const chip = (await hostGuestRow.locator(".turn-chip").first().textContent()) ?? "";
+  const chip = (await hostGuestRow.locator('[data-testid="feed-turn-label"]').first().textContent()) ?? "";
   if (/GUEST 1/i.test(chip)) pass("S2-chip", `chip "${chip.trim()}"`);
   else fail("S2-chip", `chip "${chip.trim()}"`);
 
@@ -302,7 +315,7 @@ try {
   } else {
     fail("S3-host-turn-both-sides", `joinerHost=${joinerHostCount} hostHost=${hostHostCount} hostPeerId=${hostTurn?.peerId} self=${hostOwnId}`);
   }
-  const hostChip = (await hostHostRow.locator(".turn-chip").first().textContent()) ?? "";
+  const hostChip = (await hostHostRow.locator('[data-testid="feed-turn-label"]').first().textContent()) ?? "";
   if (/HOST/i.test(hostChip)) pass("S3-chip", `chip "${hostChip.trim()}"`);
   else fail("S3-chip", `chip "${hostChip.trim()}"`);
 
@@ -311,7 +324,7 @@ try {
   const interim = host.locator('[data-testid="feed-turn-interim"]', { hasText: "Good mor" });
   await interim.waitFor({ timeout: 10_000 });
   const interimId = await interim.getAttribute("data-turn-id");
-  const interimChip = (await interim.locator(".turn-chip").first().textContent()) ?? "";
+  const interimChip = (await interim.locator('[data-testid="feed-turn-label"]').first().textContent()) ?? "";
   const interimLive = /LIVE/.test(interimChip);
   await injectTurn(host, hostJoinerId, { heard: "Good morning again", heardFinal: true });
   await injectTurn(host, hostJoinerId, { translated: "శుభోదయం మళ్ళీ", translatedFinal: true });
@@ -369,13 +382,19 @@ try {
     fail("S6-lock-race", `screen=${afterLock.screen} — the call ended on a non-bye track end`);
   }
 
-  // Sticky bar: mode grid + End reachable without scrolling.
+  // Call controls (Dec 10): no sticky bar any more — the
+  // controls sit below the feed. They must exist and be
+  // reachable (scroll into view + visible + enabled).
   const endBtn = host.getByTestId("end-btn");
-  const endBox = await endBtn.boundingBox();
-  if (endBox && endBox.y + endBox.height <= 844) {
-    pass("sticky-bar", "End button within the 844px viewport (sticky bottom bar)");
+  await endBtn.scrollIntoViewIfNeeded();
+  const controlsVisible =
+    (await host.getByTestId("mute-btn").isVisible()) &&
+    (await endBtn.isVisible()) &&
+    (await host.getByTestId("speaker-btn").isVisible());
+  if (controlsVisible) {
+    pass("call-controls", "Mute / End / Speaker present and reachable");
   } else {
-    fail("sticky-bar", `endBtn box=${JSON.stringify(endBox)}`);
+    fail("call-controls", "a call control is missing or not visible");
   }
 
   await host.screenshot({ path: "v5-live-proof/repro-sidebyside-host.png" }).catch(() => {});

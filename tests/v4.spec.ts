@@ -421,6 +421,8 @@ test("V4-4. chunked fallback: no Live final → /api/v4/stt-live serves a valid 
 /** Switch the host to Translated mode and wait for the V4 engine
  * to be the first attempt and its Live leg to be up. */
 async function startV4TranslatedMode(host: Page): Promise<void> {
+  // Dec 10 (reference layout): Hear translation lives in Settings — open the sheet first.
+  await host.getByTestId("settings-btn").click();
   await host.getByTestId("voice-mode-translated").click();
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.engineAttempts[0] === "v4", 15_000);

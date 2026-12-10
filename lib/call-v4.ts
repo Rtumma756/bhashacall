@@ -619,6 +619,56 @@ export class CallV4Session {
    * (the first end unmutes the mic while the second still
    * plays). STT + translate run concurrently; speech does not. */
   private voiceOverChain: Promise<void> = Promise.resolve();
+  /** Dec 10 (phone-test-3, Item 1): ordered voice-over queue
+   * for the detached translate tail — translation completes out
+   * of order once it leaves the serial pump, but speech must
+   * still play in turn order (turn-record sequenceNumber).
+   * A detached task either enqueues its translation (to speak)
+   * or skips its sequence (failed / same-language / speak off)
+   * — every sequence is eventually enqueued or skipped, so the
+   * drain can never wedge on a missing turn. The drain only
+   * speaks the lowest outstanding sequence; a later turn waits
+   * for its predecessors. Lazily initialised to the first
+   * sequence seen (sequenceNumbers start at 1, not 0). */
+  private voiceOverNextSeq: number | null = null;
+  private voiceOverPending = new Map<
+    number,
+    { text: string; turnId: string; ttsStarted: number; onPlayed: () => void }
+  >();
+  private voiceOverSkipped = new Set<number>();
+  private voiceOverDraining = false;
+  /** Dec 10 (phone-test-3, Item 1): turns whose heard text the
+   * engine has already delivered (by pump or by rescue) — the
+   * second deliverer is a no-op. Without this, a rescued head
+   * turn would be delivered twice: once by the rescue, once
+   * when the pump's own resolveHeard returns. */
+  private heardDelivered = new Set<string>();
+  /** Dec 10 (phone-test-3, Item 1): the turn the serial pump is
+   * processing RIGHT NOW (dequeued, so the queued-turn rescue
+   * cannot see it). The stall watchdog rescues it too when it
+   * has been open past the 6 s threshold — a head turn stuck in
+   * chunked STT (grace + 3 legs x 8 s) no longer blocks every
+   * later turn for up to ~24 s. */
+  private activePumpTurn: {
+    turnId: string;
+    createdAt: number;
+    payload: {
+      audio: Blob;
+      turnRms: number;
+      liveFinals: LiveFinalEntry[];
+      livePartial: string;
+      record: V5TurnRecord;
+    };
+  } | null = null;
+  /** Dec 10 (phone-test-3, Item 2): end() resolves this — a
+   * voice-over awaiting its utterance (or the hold gate) is
+   * released at once instead of waiting out speechSynthesis'
+   * up-to-60 s safety timeout. Without it, ending a session
+   * mid-utterance left the page's voice-over source set (mic
+   * muted) until the safety timeout fired — the "voice is not
+   * enabled" window after switching back to Original voice. */
+  private endResolve: (() => void) | null = null;
+  private endPromise: Promise<void>;
   /** V5 Phase 3 (§4.5 D1–D3): committed-text registry — dedup by
    * segment identity + canonical text, no time expiry within a
    * conversation; failed turns arm dedup. Active in v5Mode; V4
@@ -700,6 +750,9 @@ export class CallV4Session {
   private lastFailureAll502 = false;
 
   constructor(opts: CallV4SessionOpts) {
+    this.endPromise = new Promise<void>((resolve) => {
+      this.endResolve = resolve;
+    });
     this.inputStream = opts.inputStream;
     this.audioCtx = opts.audioCtx;
     this.sourceLang = opts.sourceLang;
@@ -863,6 +916,15 @@ export class CallV4Session {
   end(_reason: string): void {
     if (this.ended) return;
     this.ended = true;
+    // Dec 10 (Item 2): release any voice-over awaiting its
+    // utterance — the finally in voiceOver() fires
+    // onVoiceOverPlaying(false) + releases the chain at once,
+    // so the page's mic-mute bracket cannot outlive the session.
+    // Also release any detached translate task waiting on its
+    // voice-over sequence turn.
+    this.endResolve?.();
+    this.voiceOverPending.clear();
+    this.voiceOverSkipped.clear();
     this.stopCapture();
     this.stopStallWatchdog();
     if (this.liveReconnectTimer) {
@@ -1642,11 +1704,87 @@ export class CallV4Session {
     void this.pumpQueue();
   }
 
+  /** Dec 10 (Item 1): enqueue one translated turn for ordered
+   * speech (see the voice-over queue fields above). `onPlayed`
+   * runs when this turn's utterance ends (or the session ends
+   * first) — that is when the turn closes as delivered. */
+  private enqueueVoiceOver(
+    seq: number,
+    text: string,
+    turnId: string,
+    opts: { ttsStarted: number; onPlayed: () => void },
+  ): void {
+    if (this.ended || this.failed) return;
+    if (this.voiceOverNextSeq === null) this.voiceOverNextSeq = seq;
+    this.voiceOverPending.set(seq, { text, turnId, ttsStarted: opts.ttsStarted, onPlayed: opts.onPlayed });
+    void this.drainVoiceOverQueue();
+  }
+
+  /** Dec 10 (Item 1): a sequence that will never speak (its
+   * translate failed, or speaking is off) still advances the
+   * ordered queue, so later turns are never wedged behind it. */
+  private skipVoiceOverSeq(seq: number): void {
+    if (this.voiceOverNextSeq === null) this.voiceOverNextSeq = seq;
+    this.voiceOverSkipped.add(seq);
+    void this.drainVoiceOverQueue();
+  }
+
+  private async drainVoiceOverQueue(): Promise<void> {
+    if (this.voiceOverDraining) return;
+    if (this.voiceOverNextSeq === null) return;
+    this.voiceOverDraining = true;
+    try {
+      for (;;) {
+        if (this.ended || this.failed) return;
+        if (this.voiceOverSkipped.has(this.voiceOverNextSeq)) {
+          this.voiceOverSkipped.delete(this.voiceOverNextSeq);
+          this.voiceOverNextSeq += 1;
+          continue;
+        }
+        const next = this.voiceOverPending.get(this.voiceOverNextSeq);
+        if (!next) return; // waiting on an earlier turn's translate
+        this.voiceOverPending.delete(this.voiceOverNextSeq);
+        this.voiceOverNextSeq += 1;
+        await this.voiceOver(next.text, next.turnId);
+        // The utterance ended (or the session ended mid-speech
+        // and voiceOver released via the end race) — close the
+        // turn out. Guarded: end() already terminated open
+        // records, so a late onPlayed is a no-op there.
+        try {
+          next.onPlayed();
+        } catch {
+          /* a turn-close callback must never break the drain */
+        }
+      }
+    } finally {
+      this.voiceOverDraining = false;
+      // A turn may have settled between the drain's last check
+      // and this flag clearing — re-drain if the next sequence
+      // is now available, or nobody ever will.
+      if (
+        this.voiceOverNextSeq !== null &&
+        (this.voiceOverPending.has(this.voiceOverNextSeq) ||
+          this.voiceOverSkipped.has(this.voiceOverNextSeq))
+      ) {
+        void this.drainVoiceOverQueue();
+      }
+    }
+  }
+
   private async pumpQueue(): Promise<void> {
     if (this.queueProcessing || this.ended || this.failed) return;
     const next = this.turnQueue.dequeue();
     if (!next) return;
     this.queueProcessing = true;
+    // Dec 10 (Item 1): the head turn is visible to the stall
+    // watchdog while the pump processes it (see
+    // rescueStalledQueuedTurns) — cleared in the finally below
+    // so a finished head turn is never rescued twice.
+    this.activePumpTurn = {
+      turnId: next.turnId,
+      createdAt: next.createdAt,
+      payload: next.payload,
+    };
     // Dec 9 (P1): bounded queue wait — while the head turn
     // processes, a queued turn that has already waited past
     // the 6 s stall threshold gets its STT attempted by the
@@ -1664,6 +1802,7 @@ export class CallV4Session {
     } catch {
       /* a single turn's failure is handled inside processTurn */
     } finally {
+      this.activePumpTurn = null;
       this.queueProcessing = false;
       if (!this.ended && !this.failed) void this.pumpQueue();
     }
@@ -1704,6 +1843,32 @@ export class CallV4Session {
       void this.rescueQueuedTurn(removed).catch(() => {
         /* a rescue failure is handled inside rescueQueuedTurn */
       });
+    }
+    // Dec 10 (Item 1): the HEAD turn — dequeued, so the loop
+    // above cannot see it — gets the same rescue. A head turn
+    // stuck in chunked STT (grace + 3 legs x 8 s) used to block
+    // every later turn for up to ~24 s with no rescue at all:
+    // the pump awaits it, and the watchdog only logged the
+    // stall. The rescue runs transcribeChunked concurrently;
+    // deliverHeardTurn's heardDelivered guard makes the
+    // pump's later delivery a no-op (and processTurn skips its
+    // own terminal drop for a rescued turn — see there).
+    const head = this.activePumpTurn;
+    if (head && !this.rescueInFlight.has(head.turnId)) {
+      if (now - head.createdAt > V5_WATCHDOG.turnNoTerminalMs) {
+        const lastAttempt = this.rescueAttemptedAt.get(head.turnId) ?? 0;
+        if (now - lastAttempt >= 10_000 && head.payload.record.outcome === null) {
+          this.rescueAttemptedAt.set(head.turnId, now);
+          this.rescueInFlight.add(head.turnId);
+          void this.rescueQueuedTurn({
+            turnId: head.turnId,
+            createdAt: head.createdAt,
+            payload: head.payload,
+          }).catch(() => {
+            /* handled inside rescueQueuedTurn */
+          });
+        }
+      }
     }
   }
 
@@ -1896,6 +2061,12 @@ export class CallV4Session {
 
     const heard = await this.resolveHeard(audio, turnRms, liveText, route, rec);
     if (rec) rec.stageWaits.sttMs = Date.now() - sttStarted;
+    // Dec 10 (Item 1): the head-turn rescue may already have
+    // delivered this turn's heard text while resolveHeard was
+    // still awaiting a slow leg — its translate tail is already
+    // running detached. Do NOT terminate the record here for a
+    // null heard: the turn is alive, not dropped.
+    if (heard === null && this.heardDelivered.has(turnId)) return;
     // V5 Phase 3 (D2): every silent-drop site maps to a named
     // `dropped-<reason>` in the ledger — never a bare return.
     // The classification is `classifyNoHeard` (energy-based —
@@ -1948,6 +2119,14 @@ export class CallV4Session {
     route: ReturnType<typeof routeSttLegs> = routeSttLegs(this.sourceLang),
   ): Promise<void> {
     const rec = record ?? this.turnRecords.get(turnId);
+    // Dec 10 (Item 1): first deliverer wins — the pump and the
+    // head-turn rescue race on the same turn; the second call is
+    // a no-op, never a duplicate line or a second translate.
+    // The claim is set here, before the guards: whichever caller
+    // claims the turn also delivers-or-terminates it, so a later
+    // null-heard in processTurn must not terminate it (see there).
+    if (this.heardDelivered.has(turnId)) return;
+    this.heardDelivered.add(turnId);
     // No-speech turn (Dec 6 UAT, room 6yec32): Whisper returns
     // " ." and Gemini "00" for silence/tone/noise — a turn with
     // no letters is NO SPEECH: never recorded, never translated,
@@ -2106,7 +2285,43 @@ export class CallV4Session {
     this.callbacks.onHeardText(displayText, true, meta);
     this.callbacks.onTurnState?.(turnId, "translating");
     if (rec) rec.lifecycle = "translating";
+    // Dec 10 (Item 1): translation LEAVES the serial pump.
+    // The translate leg (up to 10 s: 2 legs x 4 s + overhead)
+    // plus the voice-over used to hold the pump, so every later
+    // turn waited behind it — the compounding head-of-line
+    // blocking behind the Dec 9 host-side 5–16 s turns (the
+    // per-direction upstreams are symmetric — see the Dec 10
+    // probe: hi->en 501–619 ms vs en->hi 343–466 ms upstream,
+    // stt-live TTFT 760 vs 773 ms — so the lag was queueing,
+    // not Hindi). The heard text is already on screen; the
+    // translate tail runs detached, attaches its result by turn
+    // id, and the pump moves on to the next turn's STT at once.
+    // The page-level 6 s watchdog still rescues a translate
+    // that never lands.
+    void this.translateAndDeliver(turnId, heard, meta, audio, rec, route);
+  }
 
+  /**
+   * Dec 10 (Item 1) — the post-heard half of a turn, detached
+   * from the serial pump (see deliverHeardTurn). Runs translate,
+   * delivers the translated text by turn id, then speaks it in
+   * turn order through the ordered voice-over queue. Every exit
+   * advances the queue gate (speak, skip, or fail) so a dead
+   * translation can never wedge later speech.
+   */
+  private async translateAndDeliver(
+    turnId: string,
+    heard: { text: string; leg: V4SttLeg },
+    meta: EngineTurnMeta,
+    audio: Blob,
+    record?: V5TurnRecord,
+    route: ReturnType<typeof routeSttLegs> = routeSttLegs(this.sourceLang),
+  ): Promise<void> {
+    const rec = record ?? this.turnRecords.get(turnId);
+    const seq = rec?.sequenceNumber ?? 0;
+    const skipSpeech = (): void => {
+      if (this.speakTranslation) this.skipVoiceOverSeq(seq);
+    };
     const translateStarted = Date.now();
     const translated = await this.translate(heard.text, rec);
     if (rec) rec.stageWaits.translateMs = Date.now() - translateStarted;
@@ -2115,26 +2330,30 @@ export class CallV4Session {
     // terminal failures — `""` is never treated as a delivered
     // translation.
     if (translated === null) {
-      if (rec && rec.outcome === null) {
-        this.terminateTurn(rec, "dropped-translate-failed", "all translation legs failed");
-      }
-      return; // counted inside translate
+      // Counted inside translate() (the record is already
+      // terminated there); the speech gate still advances.
+      skipSpeech();
+      return;
     }
     if (!translated.trim()) {
-      if (rec) {
+      if (rec && rec.outcome === null) {
         this.terminateTurn(rec, "dropped-empty-translation", "translate() returned empty (starvation)");
-        // Engine-side failure (the translate chain starved):
-        // fail the session when the budget is exhausted. The
+        // Engine-side failure (the translate chain starved): fail
+        // the session when the budget is exhausted. The
         // `translate() === null` path is counted inside
         // translate() → countTurnFailure; this empty-string path
         // is the only live engine-failure branch that was
-        // terminating without the check (found by the V5-D2
-        // gate review).
+        // terminating without the check (found by the V5-D2 gate
+        // review).
         this.maybeFailOnBudget("translate");
       }
+      skipSpeech();
       return;
     }
-    if (this.ended || this.failed) return;
+    if (this.ended || this.failed) {
+      skipSpeech();
+      return;
+    }
     this.processedTurns++;
     this.lastDeliveredHeard = { raw: heard.text, at: Date.now() };
     if (this.v5Mode) {
@@ -2157,13 +2376,26 @@ export class CallV4Session {
     while (this.recentContext.length > 2) this.recentContext.shift();
     const ttsStarted = Date.now();
     if (this.speakTranslation) {
-      await this.voiceOver(translated, turnId);
-      if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(translated);
+      // Ordered speech: the queue speaks turns in sequence
+      // order and calls back when this turn's utterance ends
+      // (or the session ends first) — that is when the turn
+      // closes as delivered and the diag counts it played.
+      this.enqueueVoiceOver(seq, translated, turnId, {
+        ttsStarted,
+        onPlayed: () => {
+          if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(translated);
+          this.callbacks.onTurnState?.(turnId, "done");
+          if (rec) rec.stageWaits.ttsMs = Date.now() - ttsStarted;
+          if (rec && rec.outcome === null) this.terminateTurn(rec, "delivered");
+          this.consecutiveTurnFailures = 0;
+        },
+      });
+    } else {
+      if (rec) rec.stageWaits.ttsMs = Date.now() - ttsStarted;
+      this.callbacks.onTurnState?.(turnId, "done");
+      if (rec && rec.outcome === null) this.terminateTurn(rec, "delivered");
+      this.consecutiveTurnFailures = 0;
     }
-    if (rec) rec.stageWaits.ttsMs = Date.now() - ttsStarted;
-    this.callbacks.onTurnState?.(turnId, "done");
-    if (rec) this.terminateTurn(rec, "delivered");
-    this.consecutiveTurnFailures = 0;
     // Delayed Groq Whisper confirmatory (hi/en only — diag only).
     if (route.delayedConfirmatory === "groq-whisper") {
       this.scheduleWhisperConfirm(audio, heard.text);
@@ -2597,7 +2829,14 @@ export class CallV4Session {
     this.callbacks.onVoiceOverPlaying?.(true);
     this.setState("speaking");
     try {
-      await this.voiceOverGated(text, turnId);
+      // Dec 10 (Item 2): race the utterance against the session
+      // ending — end() cancels the synthesis, and on iOS the
+      // utterance's onend often never fires after a cancel, so
+      // without this race the await below (and the page's mic
+      // mute bracket) would hang until speechSynthesis' up-to-
+      // 60 s safety timeout. The finally still runs on either
+      // outcome: onVoiceOverPlaying(false) + chain release.
+      await Promise.race([this.voiceOverGated(text, turnId), this.endPromise]);
     } finally {
       this.callbacks.onVoiceOverPlaying?.(false);
       if (!this.ended && !this.failed) this.setState("listening");

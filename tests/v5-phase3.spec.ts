@@ -392,6 +392,8 @@ test("V5-D1. mode switch flips speakTranslation on a live V5 session, in place, 
   // restart (no new engine attempt), no new session.
   const attemptsBefore = (await hook(host)).engineAttempts;
   await dismissEarphone(host);
+  // Dec 10 (reference layout): Hear translation lives in Settings — open the sheet first.
+  await host.getByTestId("settings-btn").click();
   await host.getByTestId("voice-mode-translated").click();
   await waitForHook(host, (h) => h.v5.modeApplied?.speakTranslation === true, 15_000);
   dbg = await sessionDebug(host);

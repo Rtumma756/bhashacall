@@ -1,0 +1,272 @@
+{
+  "base": "https://bhashacall-1gv3np0oe-rtumma756.vercel.app",
+  "at": "2026-12-10T14:21:14.321Z",
+  "runs": [
+    {
+      "label": "GET /api/gemini-transcribe configured",
+      "ms": 1604,
+      "status": 200,
+      "body": "{\"configured\":true}"
+    },
+    {
+      "label": "GET /api/groq-transcribe configured",
+      "ms": 714,
+      "status": 200,
+      "body": "{\"configured\":true}"
+    },
+    {
+      "label": "GET /api/v4-live-token configured",
+      "ms": 623,
+      "status": 200,
+      "body": "{\"configured\":true}"
+    },
+    {
+      "label": "translate hi->en #1",
+      "ms": 6360,
+      "error": "TypeError: fetch failed"
+    },
+    {
+      "label": "translate hi->en #2",
+      "ms": 1320,
+      "status": 200,
+      "body": {
+        "translated": "What happened in yesterday's meeting? I arrived late.",
+        "via": "groq-b",
+        "ms": 619
+      }
+    },
+    {
+      "label": "translate hi->en #3",
+      "ms": 797,
+      "status": 200,
+      "body": {
+        "translated": "What happened in yesterday's meeting? I arrived late.",
+        "via": "groq-b",
+        "ms": 501
+      }
+    },
+    {
+      "label": "translate en->hi #1",
+      "ms": 506,
+      "status": 200,
+      "body": {
+        "translated": "तो कल की मीटिंग में क्या हुआ? मैं देर से आया था — क्या मैंने कुछ महत्वपूर्ण मिस किया?",
+        "via": "groq-b",
+        "ms": 391
+      }
+    },
+    {
+      "label": "translate en->hi #2",
+      "ms": 772,
+      "status": 200,
+      "body": {
+        "translated": "तो कल की मीटिंग में क्या हुआ? मैं देर से आया था — क्या मैंने कुछ महत्वपूर्ण मिस किया?",
+        "via": "groq-b",
+        "ms": 466
+      }
+    },
+    {
+      "label": "translate en->hi #3",
+      "ms": 517,
+      "status": 200,
+      "body": {
+        "translated": "तो कल की मीटिंग में क्या हुआ? मैं देर से पहुँचा—क्या मैंने कुछ महत्वपूर्ण मिस किया?",
+        "via": "groq-b",
+        "ms": 343
+      }
+    },
+    {
+      "label": "gemini-transcribe hi (auto)",
+      "ms": 1602,
+      "status": 200,
+      "body": {
+        "text": "कल की मीटिंग में क्या हुआ, मैं देर से आया था?"
+      }
+    },
+    {
+      "label": "gemini-transcribe en (auto)",
+      "ms": 1488,
+      "status": 200,
+      "body": {
+        "text": "So what happened at yesterday's meeting? I was late. Did I miss anything important?"
+      }
+    },
+    {
+      "label": "groq-transcribe hi (auto)",
+      "ms": 912,
+      "status": 200,
+      "body": {
+        "text": " कल की मीटिंग में क्या हुआ, मैं देर से आया था।",
+        "detectedLanguage": "Hindi"
+      }
+    },
+    {
+      "label": "groq-transcribe en (auto)",
+      "ms": 1193,
+      "status": 200,
+      "body": {
+        "text": " So what happened at yesterday's meeting? I was late. Did I miss anything important?",
+        "detectedLanguage": "English"
+      }
+    },
+    {
+      "label": "stt-live hi (16k)",
+      "ms": 5000,
+      "status": 200,
+      "body": {
+        "events": [
+          {
+            "tMs": 70,
+            "kind": "open"
+          },
+          {
+            "tMs": 192,
+            "kind": "setupComplete"
+          },
+          {
+            "tMs": 346,
+            "kind": "content:(empty)"
+          },
+          {
+            "tMs": 952,
+            "kind": "partial",
+            "text": "कल की"
+          },
+          {
+            "tMs": 1353,
+            "kind": "partial",
+            "text": "कल की"
+          },
+          {
+            "tMs": 1842,
+            "kind": "partial",
+            "text": "कल की मीटिंग में क्या"
+          },
+          {
+            "tMs": 2372,
+            "kind": "partial",
+            "text": "कल की मीटिंग में क्या हुआ?"
+          },
+          {
+            "tMs": 2873,
+            "kind": "partial",
+            "text": "कल की मीटिंग में क्या हुआ? मैं"
+          },
+          {
+            "tMs": 3365,
+            "kind": "partial",
+            "text": "कल की मीटिंग में क्या हुआ? मैं देर से"
+          },
+          {
+            "tMs": 3821,
+            "kind": "final",
+            "text": "कल की मीटिंग में क्या हुआ? मैं देर से आया था।"
+          },
+          {
+            "tMs": 3821,
+            "kind": "content:generationComplete"
+          },
+          {
+            "tMs": 3821,
+            "kind": "content:(empty)"
+          }
+        ],
+        "finalText": "कल की मीटिंग में क्या हुआ? मैं देर से आया था।",
+        "setupMs": 70,
+        "timeToFirstPartialMs": 760,
+        "audioEndToFinalMs": 304,
+        "turnComplete": false,
+        "ms": 3919,
+        "frames": 33,
+        "audioSec": 3.2426875
+      }
+    },
+    {
+      "label": "stt-live en (16k)",
+      "ms": 5882,
+      "status": 200,
+      "body": {
+        "events": [
+          {
+            "tMs": 16,
+            "kind": "open"
+          },
+          {
+            "tMs": 153,
+            "kind": "setupComplete"
+          },
+          {
+            "tMs": 321,
+            "kind": "content:(empty)"
+          },
+          {
+            "tMs": 926,
+            "kind": "partial",
+            "text": "So what"
+          },
+          {
+            "tMs": 1403,
+            "kind": "partial",
+            "text": "So what happened at"
+          },
+          {
+            "tMs": 1932,
+            "kind": "partial",
+            "text": "So what happened at yesterday's"
+          },
+          {
+            "tMs": 2346,
+            "kind": "partial",
+            "text": "So what happened at yesterday's meeting?"
+          },
+          {
+            "tMs": 2848,
+            "kind": "partial",
+            "text": "So what happened at yesterday's meeting?"
+          },
+          {
+            "tMs": 3386,
+            "kind": "partial",
+            "text": "So what happened at yesterday's meeting? I was late."
+          },
+          {
+            "tMs": 3874,
+            "kind": "partial",
+            "text": "So what happened at yesterday's meeting? I was late. Did"
+          },
+          {
+            "tMs": 4354,
+            "kind": "partial",
+            "text": "So what happened at yesterday's meeting? I was late. Did I miss"
+          },
+          {
+            "tMs": 4789,
+            "kind": "partial",
+            "text": "So what happened at yesterday's meeting? I was late. Did I miss anything"
+          },
+          {
+            "tMs": 5197,
+            "kind": "final",
+            "text": "So what happened at yesterday's meeting? I was late. Did I miss anything important?"
+          },
+          {
+            "tMs": 5197,
+            "kind": "content:generationComplete"
+          },
+          {
+            "tMs": 5197,
+            "kind": "content:(empty)"
+          }
+        ],
+        "finalText": "So what happened at yesterday's meeting? I was late. Did I miss anything important?",
+        "setupMs": 16,
+        "timeToFirstPartialMs": 773,
+        "audioEndToFinalMs": 312,
+        "turnComplete": false,
+        "ms": 5285,
+        "frames": 47,
+        "audioSec": 4.693375
+      }
+    }
+  ]
+}

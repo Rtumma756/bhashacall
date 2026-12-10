@@ -39,6 +39,8 @@ import {
   type TranscriptTurn,
   type TranscriptTurnPatch,
 } from "@/lib/transcript-turns";
+import { latestTurnsByLane } from "@/lib/holo-lane";
+import { HoloStage } from "@/components/holo/HoloStage";
 import { warmUpVoices, pickVoiceForLang } from "@/lib/voice-warmup";
 import {
   LANGS,
@@ -220,6 +222,16 @@ const LANG_META: Record<
   te: { glyph: "తె", glyphClass: "lang-glyph-te", flag: "🇮🇳", speech: "te-IN", hello: "నమస్తే" },
   gu: { glyph: "ગુ", glyphClass: "lang-glyph-gu", flag: "🇮🇳", speech: "gu-IN", hello: "નમસ્તે" },
   en: { glyph: "En", glyphClass: "lang-glyph-en", flag: "🇬🇧", speech: "en-US", hello: "Hello" },
+};
+
+/** Flag for the call-screen language cards (Dec 10, reference
+ * layout): the reference shows the US flag for English, where
+ * LANG_META above uses 🇬🇧 — the cards follow the reference. */
+const LANG_FLAG_CALL: Record<Lang, string> = {
+  hi: "🇮🇳",
+  te: "🇮🇳",
+  gu: "🇮🇳",
+  en: "🇺🇸",
 };
 
 function parseLang(value: string | null): Lang | null {
@@ -809,6 +821,16 @@ export default function Home() {
     }
   }, []);
   const [muted, setMuted] = useState(false);
+  // Dec 10 (phone-test-3, reference layout): Speaker — whether
+  // this phone plays call audio at all (remote voice + translation
+  // voice-over). ON by default. OFF mutes the remote <audio>
+  // elements and cancels any in-flight voice-over, so the call
+  // goes silent on this side only; the mic still transmits. This
+  // is the reference screen's third call control; the web has no
+  // earpiece/speaker routing API, so the control is a real
+  // hear/don't-hear toggle, not a routing switch.
+  const [speakerOn, setSpeakerOn] = useState(true);
+  const speakerOnRef = useRef(true);
   // P0-2 (Dec 3): the call is up but this phone has no mic
   // stream (blocked, or the device has none) — the user hears
   // the other side but cannot be heard. The banner offers a
@@ -835,6 +857,14 @@ export default function Home() {
   // an avatar strip; tap to expand the full list. Desktop always
   // shows the full list.
   const [participantsExpanded, setParticipantsExpanded] = useState(false);
+  // Dec 10 (phone-test-3, reference layout): the call screen's
+  // Settings sheet (holds Hear translation — the one mode with
+  // no pill), the info card (room code, participants, mode,
+  // languages), and which language card's dropdown is open
+  // ("mine" | "peer" | null). All local UI state, no call effect.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [langMenuOpen, setLangMenuOpen] = useState<"mine" | "peer" | null>(null);
   // P2-3 (Dec 3): the earphone nudge is a one-time modal on the
   // first connect in a translation mode — not a footer paragraph
   // nobody reads. localStorage flag, once per device.
@@ -1265,6 +1295,23 @@ export default function Home() {
   const lastModeSentRef = useRef<VoiceMode | null>(null);
   const pendingModeRef = useRef<VoiceMode | null>(null);
   const modeStampRef = useRef(0);
+  // Dec 10 (phone-test-3, Item 2): every mode switch must take
+  // effect — no silent veto. Two mechanisms made switches stick
+  // in the old mode: (a) the stale-drop in applyModeMessage
+  // compared wall-clock stamps across phones whose clocks can
+  // differ by seconds, so a joiner's switch looked "old" and was
+  // dropped; (b) the first-30-s host-wins roster rule rewound a
+  // joiner's tap on every heartbeat. The replacement rule is
+  // arrival-based: a switch counts as mine (a local tap) only if
+  // I tapped within the last 1.5 s — otherwise an incoming switch
+  // applies, whatever its stamp says. lastLocalTapAt records my
+  // last tap (set in setVoiceMode when the call is a tap, not a
+  // received switch); modeStartTimers holds the staggered
+  // translator-start timeouts a switch schedules, so a rapid
+  // switch back to Call only cancels them instead of letting a
+  // stale timer restart a translator after endLive().
+  const lastLocalTapAtRef = useRef(0);
+  const modeStartTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   // Dec 5 round 3 — which side authored my current mode. A
   // roster is a snapshot: it can lag a mode message that already
   // landed, and the first-30-s host-wins rule would then let an
@@ -2072,6 +2119,15 @@ export default function Home() {
   const screenRef = useRef<Screen>("home");
   const myLangRef = useRef<Lang>("te");
   const peerLangRef = useRef<Lang | null>(null);
+  // Dec 10 (phone-test-3, reference layout): the guest card's
+  // language dropdown is a LOCAL override of the peer's declared
+  // language — the peer's own app still declares its language,
+  // but this phone may correct it mid-call (wrong auto-detect,
+  // or the guest speaks another language today). The three
+  // session starts below read `peerLangOverrideRef.current ??
+  // rec.lang`, so an override takes effect on the next session
+  // start; the language-change helper restarts the sessions.
+  const peerLangOverrideRef = useRef<Lang | null>(null);
   const callStateRef = useRef<CallState>("idle");
   const liveStateRef = useRef<CallLiveState>("connecting");
   // The previous Live state, tracked in the onState callback
@@ -2617,6 +2673,36 @@ export default function Home() {
       // Dec 5 round 3: whether the current mode came from the
       // host (the roster guard's second source of truth).
       modeFromHost: modeFromHostRef.current,
+      // Dec 10 (phone-test-3, Item 2): the audio state a mode
+      // switch must land in — the Playwright transition-matrix
+      // repro reads it after every switch (UI state alone does
+      // not prove the defect is fixed: the Dec 10 bug was audio
+      // staying in the old mode while the UI showed the new one).
+      // micEnabled is the local mic track's enabled flag; the
+      // remote elements are the hidden <audio> elements carrying
+      // the peer's voice; policy is the recipient policy the D1
+      // applicator last applied.
+      audioState: () => ({
+        mode: voiceModeRef.current,
+        voiceOverSources: [...voiceOverSourcesRef.current],
+        micEnabled:
+          localStreamRef.current?.getAudioTracks().map((t) => t.enabled) ?? null,
+        // The hook object is built once on mount, so state values
+        // captured here would go stale — derive mute from the
+        // track itself (ground truth: muted ⟺ no track enabled).
+        muted:
+          localStreamRef.current
+            ? !localStreamRef.current.getAudioTracks().some((t) => t.enabled)
+            : null,
+        speakerOn: speakerOnRef.current,
+        remoteAudio: allRemoteAudioEls().map((el) => ({
+          muted: el.muted,
+          volume: el.volume,
+          paused: el.paused,
+        })),
+        remoteVolumeTarget: remoteVolumeTargetRef.current,
+        policy: modeAppliedRef.current,
+      }),
       // Test-only: simulate receiving a mode message from the other
       // side (the data channel never opens in the VM, so the wire
       // itself is untestable here — the two-phone test must confirm
@@ -3022,6 +3108,23 @@ export default function Home() {
   const syncRemoteAudioDuck = useCallback(() => {
     const els = allRemoteAudioEls();
     if (els.length === 0) return;
+    // Dec 10 (reference layout): Speaker OFF silences this
+    // side's call audio entirely — remote elements muted at
+    // volume 0 (the voice-over is cancelled by the toggle
+    // itself). The duck re-applies when Speaker turns back on.
+    if (!speakerOnRef.current) {
+      if (remoteVolumeTimerRef.current) {
+        clearInterval(remoteVolumeTimerRef.current);
+        remoteVolumeTimerRef.current = null;
+      }
+      remoteVolumeTargetRef.current = 0;
+      remoteVolumeRef.current = 0;
+      for (const el of els) {
+        el.volume = 0;
+        el.muted = true;
+      }
+      return;
+    }
     // Translated-only / Moderated modes: the raw voice is muted
     // entirely, at all times — one clean translated voice, no
     // ducking dance, no bleed under the voice-over. The elements
@@ -4148,6 +4251,41 @@ export default function Home() {
     setVoiceOverSource("live", liveState === "speaking");
   }, [liveState, setVoiceOverSource]);
 
+  // Dec 10 (phone-test-3, Item 2): clear every voice-over source
+  // at once — the mic-mute bracket must not outlive a mode switch
+  // into a mode where nothing may speak (Call only: sessions end;
+  // Read translation: speakTranslation is off). The engines
+  // release their own sources on end(), but an iOS utterance
+  // whose onend never fires after cancel() would leave the source
+  // set (and the mic muted) until speechSynthesis' up-to-60 s
+  // safety timeout. Cancelling the synthesis here + clearing the
+  // set + re-running the gates re-enables the mic synchronously
+  // on the switch. Only called for switches into "call"/"text":
+  // translated↔moderated keeps live sessions (and their
+  // in-flight utterances) running.
+  const clearVoiceOverSources = useCallback(() => {
+    if (voiceOverUnmuteTimerRef.current) {
+      clearTimeout(voiceOverUnmuteTimerRef.current);
+      voiceOverUnmuteTimerRef.current = null;
+    }
+    voiceOverSourcesRef.current.clear();
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      /* synthesis unavailable */
+    }
+    syncModeratedGates();
+  }, [syncModeratedGates]);
+
+  // Dec 10 (Item 2): cancel every pending staggered translator
+  // start a mode switch scheduled — a rapid switch back to Call
+  // only must not let an earlier switch's 800 ms timer restart a
+  // translator after endLive() ended the sessions.
+  const clearModeStartTimers = useCallback(() => {
+    for (const t of modeStartTimersRef.current) clearTimeout(t);
+    modeStartTimersRef.current = [];
+  }, []);
+
   useEffect(() => {
     syncModeratedGates();
   }, [floor, voiceMode, muted, syncModeratedGates]);
@@ -4855,20 +4993,19 @@ export default function Home() {
     return () => window.clearInterval(id);
   }, [screen]);
 
-  // Dec 9 (P2, side-by-side): ONE scroll container now — the
-  // transcript panel. The desktop side panel, the phone drawer
-  // and the caption history strip are all retired (the panel
-  // IS the transcript), so their three scroll refs go with
-  // them. The panel scrolls internally (bounded height, CSS)
-  // and follows the live edge: on every transcript change —
-  // including interim patches — if the panel is within 120px
-  // of the bottom, it scrolls to the bottom. Interim patches
-  // can arrive several times a second, so the scroll is
-  // coalesced through requestAnimationFrame (one scroll per
-  // frame, never one per word). Scrolling up stops the follow
-  // and shows the "↓ New turns" pill (transcriptBehind);
-  // tapping the pill scrolls to the live edge and resumes
-  // auto-follow.
+  // Dec 10 (phone-test-3, Item 3): the follow rule is "the user
+  // hasn't scrolled away", not "within 120px of the bottom".
+  // The 120px window was smaller than one turn (~140px), so a
+  // user who NEVER scrolled fell behind on the first overflowing
+  // turn and never recovered — the effect itself set behind=true
+  // because the new turn had pushed the bottom 139px away, and
+  // every later turn only pushed it further. The newest turn sat
+  // below the fold behind the pill, which is exactly the user's
+  // "latest timestamp rolling up" complaint. Now the effect
+  // scrolls whenever transcriptBehind is false, and behind is
+  // owned only by the user's own scrolling (onScroll below) and
+  // the pill tap — a deliberate scroll-up still holds the feed
+  // still, but merely watching never falls behind.
   const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
   const transcriptRafRef = useRef<number | null>(null);
   const [transcriptBehind, setTranscriptBehind] = useState(false);
@@ -4889,10 +5026,8 @@ export default function Home() {
     }
     transcriptRafRef.current = requestAnimationFrame(() => {
       transcriptRafRef.current = null;
-      if (isTranscriptNearBottom()) {
+      if (!transcriptBehind) {
         scrollTranscriptToLive();
-      } else {
-        setTranscriptBehind(true);
       }
     });
     return () => {
@@ -4901,7 +5036,7 @@ export default function Home() {
         transcriptRafRef.current = null;
       }
     };
-  }, [transcriptTurns, isTranscriptNearBottom, scrollTranscriptToLive]);
+  }, [transcriptTurns, transcriptBehind, scrollTranscriptToLive]);
 
   // The repair controls for one finished turn (Dec 2) — shared
   // by the feed rows and the live caption's latest turn, so the
@@ -4955,18 +5090,20 @@ export default function Home() {
   // call's dominant region, replacing the translation card
   // (big caption + 240px history strip), the desktop side
   // panel and the phone slide-over drawer. One rendering, one
-  // store, never two surfaces that can drift. 390px: stacked
-  // side-anchored lanes (Host right, Guest left) under a pinned
-  // two-cell lane header; >=992px the same list becomes a true
-  // two-column grid (CSS). Every turn carries its speaker chip
-  // (HOST / GUEST N · time, never bare "You"); an open turn
-  // renders in-lane as the interim row (dashed, ● LIVE, same
-  // node/key as the final turn it becomes — no remount, no
-  // duplicate). Exactly 2 lines per turn via twoLineFeedLines.
-  // `translated-caption` lives on exactly ONE node: the latest
-  // open turn's live line when one exists, else the zero-turn
-  // listening placeholder (the old fallback chain) — the suite
-  // tests that read it (session.spec.ts 4, 6) keep passing.
+  // store, never two surfaces that can drift. Dec 10
+  // (reference layout): the turns render as chat cards —
+  // guest left / host right, each with its own speaker chip
+  // ("Guest 1 · 9:14 AM" + language badge) instead of the
+  // retired pinned lane header; bottom-append + auto-scroll
+  // (the rAF follow effect below) is what "rolling" means.
+  // An open turn renders as the interim row (dashed, ● LIVE,
+  // same node/key as the final turn it becomes — no remount,
+  // no duplicate). Exactly 2 lines per turn via
+  // twoLineFeedLines. `translated-caption` lives on exactly
+  // ONE node: the latest open turn's live line when one
+  // exists, else the zero-turn listening placeholder (the old
+  // fallback chain) — the suite tests that read it
+  // (session.spec.ts 4, 6) keep passing.
   const renderTranscriptPanel = () => {
     const host = participants.find((p) => p.isHost) ?? null;
     const firstGuest = transcriptGuests[0] ?? null;
@@ -4981,14 +5118,49 @@ export default function Home() {
         : audioConnected && mediaFlowing
           ? "Listening…"
           : "Waiting for audio…");
+    // Dec 10 (V5 holograms): each hologram mirrors its lane's
+    // latest turn — the same turn object, the same
+    // twoLineFeedLines output as the feed. Pure render consumer:
+    // no engine calls, no new state. Hidden in Call-only mode
+    // (the early return below keeps the existing copy).
+    const laneTurns = latestTurnsByLane(feedTurns, (t) => turnLane(t));
+    const holoPropsFor = (lane: "host" | "guest") => {
+      const turn = laneTurns[lane];
+      const heardLang = turn ? (turn.detectedLang ?? turn.fromLang) : null;
+      const lines = turn ? twoLineFeedLines(turn, heardLang ? LANG_NAME[heardLang] : "") : [];
+      const laneLabel =
+        lane === "host"
+          ? `HOST${host?.isMe ? " · You" : ""}`
+          : firstGuest
+            ? `${turnRoleLabel({ peerId: firstGuest.id } as TranscriptTurn)}${firstGuest.isMe ? " · You" : ""}`
+            : "GUEST 1";
+      const langName = heardLang
+        ? LANG_NAME[heardLang]
+        : lane === "host"
+          ? host?.lang
+            ? LANG_NAME[host.lang]
+            : "—"
+          : firstGuest?.lang
+            ? LANG_NAME[firstGuest.lang]
+            : "—";
+      return {
+        // The chip names the turn's speaker (HOST / GUEST N, same
+        // as the feed chip); with no turn yet it names the lane.
+        label: turn ? turnRoleLabel(turn) : laneLabel,
+        langName,
+        turnId: turn?.id ?? null,
+        lines,
+        isInterim: turn ? !turn.final : false,
+        translating: turn ? turnFeedState(turn) === "translating" : false,
+        speaking: lane === "host" ? hostSpeaking : guestSpeaking,
+        showHeard: turn ? showOriginal && !originalHidden.has(turn.id) : false,
+        color: lane === "host" ? "#22d3ee" : "#8b5cf6",
+      };
+    };
     if (voiceMode === "call") {
       return (
-        <section className="transcript-panel" data-testid="transcript-panel" aria-label="Live transcript">
-          <div className="transcript-panel-head">
-            <div className="text-muted small">Translation — in {LANG_NAME[myLang]}</div>
-            {renderFeedFilterToggle()}
-          </div>
-          <div ref={transcriptScrollRef} className="transcript-lanes" data-testid="feed-list">
+        <section className="transcript-panel ref-feed" data-testid="transcript-panel" aria-label="Live transcript">
+          <div ref={transcriptScrollRef} className="transcript-lanes ref-feed-list" data-testid="feed-list">
             <p className="text-muted small mb-0" data-testid="feed-empty">
               No translations in Original voice mode — switch to Read translation, Hear translation or
               Take turns to see them here.
@@ -4998,48 +5170,15 @@ export default function Home() {
       );
     }
     return (
-      <section className="transcript-panel" data-testid="transcript-panel" aria-label="Live transcript">
-        <div className="transcript-panel-head">
-          <div className="text-muted small">Translation — in {LANG_NAME[myLang]}</div>
-          <div className="d-flex align-items-center gap-2">
-            {renderFeedFilterToggle()}
-            {/* P1-4: "Show what they said" — moved here from the
-              retired translation card; same wiring (gates the
-              heard line on every turn). */}
-            <label className="form-check form-switch mb-0 d-flex align-items-center gap-1">
-              <input
-                type="checkbox"
-                className="form-check-input"
-                role="switch"
-                data-testid="show-original-toggle"
-                checked={showOriginal}
-                onChange={(e) => setShowOriginal(e.target.checked)}
-              />
-              <span className="text-muted small">Show what they said</span>
-            </label>
-          </div>
-        </div>
+      <section className="transcript-panel ref-feed" data-testid="transcript-panel" aria-label="Live transcript">
+        <HoloStage guest={holoPropsFor("guest")} host={holoPropsFor("host")} />
         <div
           ref={transcriptScrollRef}
-          className="transcript-lanes"
+          className="transcript-lanes ref-feed-list"
           data-testid="feed-list"
           onScroll={() => setTranscriptBehind(!isTranscriptNearBottom())}
         >
-          <div className="transcript-lane-header">
-            <div className="lane-cell lane-guest">
-              <span className="lane-name">
-                {firstGuest ? `${turnRoleLabel({ peerId: firstGuest.id } as TranscriptTurn)}${firstGuest.isMe ? " · You" : ""}` : "GUEST 1"}
-              </span>
-              <span className="lane-lang"> — {firstGuest?.lang ? LANG_NAME[firstGuest.lang] : "—"}</span>
-              {guestSpeaking && <span className="lane-speaking">● Speaking</span>}
-            </div>
-            <div className="lane-cell lane-host">
-              <span className="lane-name">HOST{host?.isMe ? " · You" : ""}</span>
-              <span className="lane-lang"> — {host?.lang ? LANG_NAME[host.lang] : "—"}</span>
-              {hostSpeaking && <span className="lane-speaking">● Speaking</span>}
-            </div>
-          </div>
-          <div className="transcript-turns">
+          <div className="transcript-turns ref-turns">
             {feedTurns.length === 0 && (
               <>
                 {transcriptTurns.length === 0 && (
@@ -5047,22 +5186,11 @@ export default function Home() {
                     {listeningLine}
                   </p>
                 )}
-                <div className="turn turn-guest turn-placeholder">
-                  <div className="turn-chip">GUEST 1</div>
-                  <div className="text-muted small" data-testid="feed-empty">
-                    {feedFilter === "recent" && transcriptTurns.length > 0
-                      ? "Nothing in the last 5 minutes — switch to All to see the whole call."
-                      : "Nothing yet — translations appear here as people speak."}
-                  </div>
-                </div>
-                <div className="turn turn-host turn-placeholder">
-                  <div className="turn-chip">HOST</div>
-                  <div className="text-muted small">
-                    {transcriptTurns.length === 0
-                      ? "Speak to start — your turns appear here."
-                      : "Nothing in the last 5 minutes — switch to All to see the whole call."}
-                  </div>
-                </div>
+                <p className="text-muted small mb-0" data-testid="feed-empty">
+                  {feedFilter === "recent" && transcriptTurns.length > 0
+                    ? "Nothing in the last 5 minutes — switch to All to see the whole call."
+                    : "Nothing yet — translations appear here as people speak."}
+                </p>
               </>
             )}
             {feedTurns.map((t) => {
@@ -5072,6 +5200,13 @@ export default function Home() {
               // twoLineFeedLines, the single place the contract
               // lives. A turn still translating shows its heard
               // line with a spinner, never another turn's text.
+              // Dec 10 (reference layout): the same two lines
+              // render as chat cards — guest left-aligned with a
+              // blue left border, host right-aligned with a blue
+              // right border, each with avatar, "Speaker · time"
+              // + language badge, light-blue original bubble,
+              // light-green translation bubble, and a play button
+              // (repeatTurn — the reference's speaker icon).
               const heardLang = t.detectedLang ?? t.fromLang;
               const lines = twoLineFeedLines(t, heardLang ? LANG_NAME[heardLang] : "");
               const translating = turnFeedState(t) === "translating";
@@ -5079,47 +5214,89 @@ export default function Home() {
               const isInterim = !t.final;
               const isLiveLine = liveInterim !== null && t.id === liveInterim.id;
               const showHeard = showOriginal && !originalHidden.has(t.id);
+              const role = turnRoleLabel(t);
+              const cardLabel =
+                lane === "host"
+                  ? host?.isMe
+                    ? "You (Host)"
+                    : "Host"
+                  : role === "PEER"
+                    ? "Guest"
+                    : role.charAt(0) + role.slice(1).toLowerCase();
               return (
                 <article
                   key={t.id}
-                  className={`turn turn-${lane}${isInterim ? " turn-live" : ""}`}
+                  className={`ref-turn ref-turn-${lane}${isInterim ? " ref-turn-live" : ""}`}
                   data-testid={isInterim ? "feed-turn-interim" : "feed-turn"}
                   data-turn-id={t.id}
                   data-speaker={lane}
                 >
-                  <div className="turn-chip" data-testid="feed-turn-label">
-                    {turnRoleLabel(t)} · {formatTurnTime(t.at)}
-                    {isInterim && <span className="live-badge"> ● LIVE</span>}
-                    {translating ? " …" : ""}
+                  <span className={`ref-avatar ref-avatar-${lane}`} aria-hidden="true">
+                    <svg
+                      viewBox="0 0 24 24"
+                      width="22"
+                      height="22"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                    >
+                      <circle cx="12" cy="8" r="4" />
+                      <path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5" />
+                    </svg>
+                  </span>
+                  <div className="ref-turn-body">
+                    <div className="ref-turn-head">
+                      <span data-testid="feed-turn-label">
+                        {cardLabel} · {formatTurnTime(t.at)}
+                        {isInterim && <span className="live-badge"> ● LIVE</span>}
+                        {translating ? " …" : ""}
+                      </span>
+                      <span className="ref-lang-badge">{heardLang ? heardLang.toUpperCase() : "—"}</span>
+                      {lane === "guest" && guestSpeaking && <span className="lane-speaking">● Speaking</span>}
+                      {lane === "host" && hostSpeaking && <span className="lane-speaking">● Speaking</span>}
+                    </div>
+                    {lines[0] && showHeard && (
+                      <div
+                        className="ref-bubble ref-bubble-heard"
+                        data-testid={isLiveLine ? "heard-caption" : "feed-turn-heard"}
+                      >
+                        {lines[0]}
+                      </div>
+                    )}
+                    {lines[1] ? (
+                      <div
+                        className="ref-bubble ref-bubble-translated"
+                        data-testid={isLiveLine ? "translated-caption" : "feed-turn-text"}
+                      >
+                        <span className="ref-bubble-translate-icon" aria-hidden="true">
+                          A अ
+                        </span>
+                        <span>{renderRichText(lines[1])}</span>
+                      </div>
+                    ) : translating ? (
+                      <div
+                        className="ref-bubble ref-bubble-translated"
+                        data-testid={isLiveLine ? "translated-caption" : "feed-turn-text"}
+                      >
+                        Translating…
+                        <span
+                          className="spinner-grow spinner-grow-sm text-success ms-2"
+                          role="status"
+                          aria-label="Still translating"
+                        />
+                      </div>
+                    ) : null}
                   </div>
-                  {lines[0] && showHeard && (
-                    <div
-                      className="turn-heard"
-                      data-testid={isLiveLine ? "heard-caption" : "feed-turn-heard"}
-                    >
-                      {lines[0]}
-                    </div>
-                  )}
-                  {lines[1] ? (
-                    <div
-                      className="turn-text"
-                      data-testid={isLiveLine ? "translated-caption" : "feed-turn-text"}
-                    >
-                      {renderRichText(lines[1])}
-                    </div>
-                  ) : translating ? (
-                    <div
-                      className="turn-text"
-                      data-testid={isLiveLine ? "translated-caption" : "feed-turn-text"}
-                    >
-                      Translating…
-                      <span
-                        className="spinner-grow spinner-grow-sm text-success ms-2"
-                        role="status"
-                        aria-label="Still translating"
-                      />
-                    </div>
-                  ) : null}
+                  <button
+                    type="button"
+                    className="ref-play-btn"
+                    aria-label={`Hear this turn again (${cardLabel})`}
+                    disabled={voiceOverBusy || !t.final || !t.translated}
+                    onClick={() => repeatTurn(t)}
+                  >
+                    🔊
+                  </button>
                 </article>
               );
             })}
@@ -5175,6 +5352,10 @@ export default function Home() {
   }, []);
 
   const endLive = useCallback(() => {
+    // Dec 10 (Item 2): ending the sessions cancels every pending
+    // staggered translator start too — a timer scheduled by an
+    // earlier switch must not restart a translator after this.
+    clearModeStartTimers();
     for (const rec of peersRef.current.values()) {
       if (rec.live) {
         rec.live.end("user");
@@ -5207,7 +5388,7 @@ export default function Home() {
       setPeerTranslationState(id, "unknown", null, null);
     }
     setLiveState("connecting");
-  }, [setPeerTranslationState]);
+  }, [setPeerTranslationState, clearModeStartTimers]);
 
   // --- Dec 3 fallback chain: Live -> Groq -> Web Speech ------
   // Gemini Live is primary. When a Live session fails with
@@ -5342,8 +5523,8 @@ export default function Home() {
     if (webSpeechRef.current) return;
     if (voiceModeRef.current === "call") return;
     const targets = [...peersRef.current.values()]
-      .filter((r) => r.translatorKind === "webspeech" && r.lang)
-      .map((r) => r.lang as Lang);
+      .filter((r) => r.translatorKind === "webspeech" && (peerLangOverrideRef.current ?? r.lang))
+      .map((r) => (peerLangOverrideRef.current ?? r.lang) as Lang);
     if (targets.length === 0) return;
     const session = new CallWebSpeechSession({
       myLang: myLangRef.current,
@@ -5351,7 +5532,7 @@ export default function Home() {
       callbacks: {
         onMyTranslatedText: (text, targetLang, translated) => {
           for (const rec of peersRef.current.values()) {
-            if (rec.translatorKind === "webspeech" && rec.lang === targetLang) {
+            if (rec.translatorKind === "webspeech" && (peerLangOverrideRef.current ?? rec.lang) === targetLang) {
               sendWsText(rec.id, text, translated);
             }
           }
@@ -5454,7 +5635,7 @@ export default function Home() {
       // (re)start (see startV4For).
       if (!rec || rec.live || rec.groq || rec.v4) return;
       const remote = rec.stream;
-      const from = rec.lang;
+      const from = peerLangOverrideRef.current ?? rec.lang;
       if (!remote || !from) return;
       const audioCtx = sharedAudioCtxRef.current;
       if (!audioCtx) {
@@ -5603,7 +5784,7 @@ export default function Home() {
       const rec = peersRef.current.get(peerId);
       if (!rec || rec.v4) return;
       const remote = rec.stream;
-      const from = rec.lang;
+      const from = peerLangOverrideRef.current ?? rec.lang;
       if (!remote || !from) return;
       const audioCtx = sharedAudioCtxRef.current;
       if (!audioCtx) {
@@ -5917,7 +6098,7 @@ export default function Home() {
     const rec = peersRef.current.get(peerId);
     if (!rec || rec.live) return;
     const remote = rec.stream;
-    const from = rec.lang;
+    const from = peerLangOverrideRef.current ?? rec.lang;
     if (!remote || !from) return;
     // ROUND 2 (Dec 2, call mu6tvh): the live-started diagnostic
     // fired once per peer per call and never reset, so sessions
@@ -7207,21 +7388,20 @@ export default function Home() {
       msg.v > lastRosterVersionRef.current ||
       (msg.v === 0 && lastRosterVersionRef.current === 0);
     if (msg.mode && msg.modeAt !== undefined && msg.modeAt !== null && modeIsNew) {
-      const hostWinsFirst30s = Date.now() - joinedAtRef.current < 30000;
-      // Dec 5 round 3: a roster is a snapshot — it can lag a mode
-      // message that already landed (data channel vs media path
-      // race). When my mode came from the host, only a roster at
-      // least as new as that host mode may move me: a same-or-newer
-      // roster confirms the switch, an older one is the switch's
-      // own echo arriving late, and applying it rewinds the
-      // switch — the joiner showed two green buttons for ~8 s.
-      // When my mode is my own tap, the first-30-s host-wins rule
-      // and the stamp comparison apply exactly as before (a
-      // guest's default can never stick while the host is in
-      // another mode; after 30 s a newer local switch stands).
+      // Dec 10 (phone-test-3, Item 2): the first-30-s host-wins
+      // rule is REMOVED. It rewound a joiner's own tap on every
+      // 5 s heartbeat within the first 30 s after join (1q: the
+      // joiner tapped "text" and the heartbeat put it back on
+      // "call") — a switch that can never stick is a switch that
+      // never happens. The stamp comparison below already handles
+      // the 1q case: a joiner's default stamp is 0, a host modeAt
+      // of 0 ties and adopts the host (the modeAt-0 tie rule);
+      // a host switch at T>0 wins over a stamp of 0. Host-wins
+      // survives only for truly near-simultaneous taps, in
+      // applyModeMessage (local tap time, not clock stamps).
       const rosterWins = modeFromHostRef.current
         ? msg.modeAt >= lastHostModeAtRef.current
-        : hostWinsFirst30s || msg.modeAt >= modeStampRef.current;
+        : msg.modeAt >= modeStampRef.current;
       if (rosterWins) {
         applyModeMessageRef.current(
           { type: "mode", mode: msg.mode, at: msg.modeAt },
@@ -10629,6 +10809,26 @@ export default function Home() {
     setMuted(next);
   }, [muted]);
 
+  // Dec 10 (reference layout): Speaker — hear / don't-hear for
+  // this side's call audio. Turning it off cancels any in-flight
+  // translation voice-over and mutes the remote elements via the
+  // duck; turning it back on re-applies the duck (which also
+  // re-plays the remote audio).
+  const toggleSpeaker = useCallback(() => {
+    const next = !speakerOnRef.current;
+    speakerOnRef.current = next;
+    setSpeakerOn(next);
+    if (!next) {
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {
+        /* synthesis unavailable */
+      }
+      clearVoiceOverSources();
+    }
+    syncRemoteAudioDuck();
+  }, [clearVoiceOverSources, syncRemoteAudioDuck]);
+
   /**
    * Four call modes (user, Nov 30, confirmed; renamed Dec 3,
    * review P1-1 — default Hear translation since Dec 3):
@@ -10653,6 +10853,14 @@ export default function Home() {
   const setVoiceMode = useCallback(
     (mode: VoiceMode, opts?: { broadcast?: boolean }) => {
       const prev = voiceModeRef.current;
+      // Dec 10 (Item 2): a switch cancels every staggered
+      // translator start an earlier switch scheduled — a rapid
+      // switch back to Call only must not let a stale 800 ms
+      // timer restart a translator after endLive(). A tap (not
+      // a received switch) stamps lastLocalTapAt, so the sync
+      // rules can tell "I just tapped" from clock skew.
+      clearModeStartTimers();
+      if (opts?.broadcast !== false) lastLocalTapAtRef.current = Date.now();
       voiceModeRef.current = mode;
       setVoiceModeState(mode);
       // Dec 5 round 3: a mode set here is mine (local tap) or a
@@ -10732,85 +10940,9 @@ export default function Home() {
             updateWebSpeechSession();
             rec.liveRetries = 0;
             if (i === 0) maybeStartTranslatorFor(id);
-            else setTimeout(() => maybeStartTranslatorFor(id), i * 800);
+            else modeStartTimersRef.current.push(setTimeout(() => maybeStartTranslatorFor(id), i * 800));
           });
         }
-        // V5 Phase 3 (D1 / F-1): the mode lives on the
-        // RECIPIENT, not the session. One applicator pushes the
-        // derived policy into every live session (V4 + old Live)
-        // and records the acknowledged application — with a
-        // read-back from the recipient state — in `modeApplied`
-        // (diagnostics). No session carries its own policy: a
-        // session started later inherits the recipient's mode by
-        // construction (see startV4For). The old per-engine
-        // `rec.live?.setSpeakTranslation` call sites in the V5
-        // path are deleted, not supplemented — this loop IS the
-        // applicator. F-1: `rec.v4.setSpeakTranslation` is the
-        // V4-path half of the same application.
-        // NOTE: the restart loop above deliberately skips
-        // V4-only peers — the speak flip needs no restart, the
-        // applicator below flips the session in place.
-        for (const rec of peersRef.current.values()) {
-          const recipient =
-            recipientPolicyRef.current.get(rec.id) ??
-            newRecipientState(rec.id, mode as V5VoiceMode, floorRef.current as V5Floor);
-          recipientPolicyRef.current.set(rec.id, recipient);
-          const applied = applyModePolicy(
-            recipient,
-            mode as V5VoiceMode,
-            floorRef.current as V5Floor,
-            (policy) => {
-              rec.live?.setSpeakTranslation(policy.speakTranslation);
-              rec.v4?.setSpeakTranslation(policy.speakTranslation);
-              rec.v4?.setRemoteInputAllowed(policy.remoteInputAllowed);
-              rec.v4?.setUninterruptiblePlayback(policy.uninterruptiblePlayback);
-              // Dec 9: Groq was missing from this applicator — a
-              // Groq session built in Text-only mode stayed mute
-              // after a switch to Hear translation (its
-              // speakTranslation was construction-only). It is a
-              // live session for policy purposes, same as V4.
-              rec.groq?.setSpeakTranslation(policy.speakTranslation);
-              rec.groq?.setUninterruptiblePlayback(policy.uninterruptiblePlayback);
-            },
-          );
-          modeAppliedRef.current = applied;
-          // Bounded queue cap re-asserted on every mode switch
-          // (§7.8): the cap is a queue property, not a mode
-          // property, but the switch is the natural re-assert
-          // point for sessions that started before the cap was
-          // introduced.
-          rec.v4?.setQueueCap(isGroupCall() ? V4_QUEUE_CAP_GROUP : V4_QUEUE_CAP_1V1);
-        }
-        // Old-Live primary mirror (retained engine, not the V5
-        // path): keep its speak flag in step.
-        liveRef.current?.setSpeakTranslation(mode !== "text");
-        // Group lag fix (Dec 1), extended to 1:1 (Dec 3): a queued
-        // voice-over waits at most 5 s for a pause in Translated
-        // and Moderated calls — the Dec 3 test call's voice-overs
-        // waited 21–63 s in 1:1 because there was no wait cap at
-        // all (null = wait forever). In 1:1 the cap still waits
-        // for MY side to be quiet (the voice-over speaks in my
-        // ear); group keeps the old full bypass, where several
-        // peers' turns interleave. The queue holds 5 turns in
-        // group, 3 in 1:1.
-        const group = isGroupCall();
-        for (const rec of peersRef.current.values()) {
-          rec.live?.setQueuedTurnsMax(group ? 5 : 3);
-          rec.live?.setMaxQueueWaitMs(
-            mode === "translated" || mode === "moderated" ? GROUP_MAX_QUEUE_WAIT_MS : null,
-          );
-          // Dec 4 absolute ceiling: a voice-over that has waited
-          // 10 s plays even if both sides are still talking (the
-          // polite cap above needs my side quiet, which never
-          // happens in a two-phones-in-one-room test).
-          rec.live?.setMaxQueueWaitAbsoluteMs(
-            mode === "translated" || mode === "moderated" ? VOICE_OVER_MAX_WAIT_ABSOLUTE_MS : null,
-          );
-          rec.live?.setMaxQueueWaitNeedsLocalQuiet(!group);
-        }
-        liveRef.current?.setMaxQueueWaitAbsoluteMs(
-          mode === "translated" || mode === "moderated" ? VOICE_OVER_MAX_WAIT_ABSOLUTE_MS : null,
-        );
         // Leaving Call only for a translation mode: (re)start the
         // sessions. A no-op until the remote stream / peer language
         // is in — the onRemoteStream / hello paths start them then.
@@ -10822,7 +10954,7 @@ export default function Home() {
           const ids = [...peersRef.current.keys()];
           ids.forEach((id, i) => {
             if (i === 0) maybeStartTranslatorFor(id);
-            else setTimeout(() => maybeStartTranslatorFor(id), i * 800);
+            else modeStartTimersRef.current.push(setTimeout(() => maybeStartTranslatorFor(id), i * 800));
           });
           // The primary rides its staggered slot above when
           // connected; the wrapper only matters if it is not in
@@ -10832,6 +10964,100 @@ export default function Home() {
           if (!ids.includes(primaryPeerIdRef.current ?? "")) maybeStartTranslator();
         }
       }
+      // Dec 10 (Item 2): the D1 applicator runs for EVERY mode —
+      // it used to live inside the else above, so the "call"
+      // branch skipped it and left the recipient policy
+      // (speakTranslation=true, rawAudible=false) stale after a
+      // return to Original voice: a session started later
+      // inherited the wrong policy and the mode record lied.
+      // It runs after the else above, so in the prev==="call"
+      // case the sessions the else just started already exist
+      // and the applicator flips them in place; a session
+      // started later inherits the recipient policy by
+      // construction (see startV4For).
+      // V5 Phase 3 (D1 / F-1): the mode lives on the
+      // RECIPIENT, not the session. One applicator pushes the
+      // derived policy into every live session (V4 + old Live)
+      // and records the acknowledged application — with a
+      // read-back from the recipient state — in `modeApplied`
+      // (diagnostics). No session carries its own policy: a
+      // session started later inherits the recipient's mode by
+      // construction (see startV4For). The old per-engine
+      // `rec.live?.setSpeakTranslation` call sites in the V5
+      // path are deleted, not supplemented — this loop IS the
+      // applicator. F-1: `rec.v4.setSpeakTranslation` is the
+      // V4-path half of the same application.
+      // NOTE: the restart loop above deliberately skips
+      // V4-only peers — the speak flip needs no restart, the
+      // applicator below flips the session in place.
+      for (const rec of peersRef.current.values()) {
+        const recipient =
+          recipientPolicyRef.current.get(rec.id) ??
+          newRecipientState(rec.id, mode as V5VoiceMode, floorRef.current as V5Floor);
+        recipientPolicyRef.current.set(rec.id, recipient);
+        const applied = applyModePolicy(
+          recipient,
+          mode as V5VoiceMode,
+          floorRef.current as V5Floor,
+          (policy) => {
+            rec.live?.setSpeakTranslation(policy.speakTranslation);
+            rec.v4?.setSpeakTranslation(policy.speakTranslation);
+            rec.v4?.setRemoteInputAllowed(policy.remoteInputAllowed);
+            rec.v4?.setUninterruptiblePlayback(policy.uninterruptiblePlayback);
+            // Dec 9: Groq was missing from this applicator — a
+            // Groq session built in Text-only mode stayed mute
+            // after a switch to Hear translation (its
+            // speakTranslation was construction-only). It is a
+            // live session for policy purposes, same as V4.
+            rec.groq?.setSpeakTranslation(policy.speakTranslation);
+            rec.groq?.setUninterruptiblePlayback(policy.uninterruptiblePlayback);
+          },
+        );
+        modeAppliedRef.current = applied;
+        // Bounded queue cap re-asserted on every mode switch
+        // (§7.8): the cap is a queue property, not a mode
+        // property, but the switch is the natural re-assert
+        // point for sessions that started before the cap was
+        // introduced.
+        rec.v4?.setQueueCap(isGroupCall() ? V4_QUEUE_CAP_GROUP : V4_QUEUE_CAP_1V1);
+      }
+      // Old-Live primary mirror (retained engine, not the V5
+      // path): keep its speak flag in step.
+      liveRef.current?.setSpeakTranslation(mode !== "text");
+      // Group lag fix (Dec 1), extended to 1:1 (Dec 3): a queued
+      // voice-over waits at most 5 s for a pause in Translated
+      // and Moderated calls — the Dec 3 test call's voice-overs
+      // waited 21–63 s in 1:1 because there was no wait cap at
+      // all (null = wait forever). In 1:1 the cap still waits
+      // for MY side to be quiet (the voice-over speaks in my
+      // ear); group keeps the old full bypass, where several
+      // peers' turns interleave. The queue holds 5 turns in
+      // group, 3 in 1:1.
+      const group = isGroupCall();
+      for (const rec of peersRef.current.values()) {
+        rec.live?.setQueuedTurnsMax(group ? 5 : 3);
+        rec.live?.setMaxQueueWaitMs(
+          mode === "translated" || mode === "moderated" ? GROUP_MAX_QUEUE_WAIT_MS : null,
+        );
+        // Dec 4 absolute ceiling: a voice-over that has waited
+        // 10 s plays even if both sides are still talking (the
+        // polite cap above needs my side quiet, which never
+        // happens in a two-phones-in-one-room test).
+        rec.live?.setMaxQueueWaitAbsoluteMs(
+          mode === "translated" || mode === "moderated" ? VOICE_OVER_MAX_WAIT_ABSOLUTE_MS : null,
+        );
+        rec.live?.setMaxQueueWaitNeedsLocalQuiet(!group);
+      }
+      liveRef.current?.setMaxQueueWaitAbsoluteMs(
+        mode === "translated" || mode === "moderated" ? VOICE_OVER_MAX_WAIT_ABSOLUTE_MS : null,
+      );
+      // Dec 10 (Item 2): a switch INTO a mode where nothing may
+      // speak clears the voice-over bracket synchronously (see
+      // clearVoiceOverSources) — sessions end / restart on the
+      // switch, and an iOS utterance whose onend never fires
+      // after cancel() would otherwise keep the mic muted into
+      // the new mode.
+      if (prev !== mode && (mode === "call" || mode === "text")) clearVoiceOverSources();
       if (mode === "translated" || mode === "moderated") {
         rawFallbackRef.current = false;
         setRawFallback(false);
@@ -10876,27 +11102,141 @@ export default function Home() {
       if (roleRef.current === "host") rosterVersionRef.current += 1;
       broadcastRoster();
     },
-    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns, updateWebSpeechSession, broadcastRoster],
+    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns, updateWebSpeechSession, broadcastRoster, clearVoiceOverSources, clearModeStartTimers],
   );
+
+  // Dec 10 (phone-test-3, reference layout): restart every live
+  // translator session (the language cards changed a language,
+  // so the sessions must rebuild with the new source/target).
+  // Same steps as the text↔spoken restart loop inside
+  // setVoiceMode above — held state survives via the flap-recall
+  // handoff, open heard turns are translated before the old
+  // session dies. No-op in Call only (no sessions to restart).
+  const restartTranslators = useCallback(() => {
+    if (voiceModeRef.current === "call") return;
+    const ids = [...peersRef.current.keys()];
+    ids.forEach((id, i) => {
+      const rec = peersRef.current.get(id);
+      if (!rec?.live && !rec?.groq && rec?.translatorKind !== "webspeech") return;
+      const held = rec.live?.takeHeldState();
+      if (held && (held.queue.length > 0 || held.input.length > 0)) {
+        pendingHeldStateRef.current.set(id, held);
+      }
+      void catchUpPendingTurns(id);
+      endLiveFor(id);
+      updateWebSpeechSession();
+      rec.liveRetries = 0;
+      if (i === 0) maybeStartTranslatorFor(id);
+      else modeStartTimersRef.current.push(setTimeout(() => maybeStartTranslatorFor(id), i * 800));
+    });
+    if (!ids.includes(primaryPeerIdRef.current ?? "")) maybeStartTranslator();
+  }, [catchUpPendingTurns, endLiveFor, updateWebSpeechSession, maybeStartTranslatorFor, maybeStartTranslator]);
+
+  // Dec 10 (reference layout): the language cards. My card
+  // changes MY listening language — the sessions rebuild with
+  // the new target, and the new language is announced to the
+  // room (host: roster broadcast; joiner: a fresh hello over
+  // the data channel, which the host folds into the roster).
+  // The guest card changes the PEER's declared language as a
+  // LOCAL override (peerLangOverrideRef) — the peer's own app
+  // still declares its language, but this phone may correct it
+  // mid-call. Both restart the translators when a translation
+  // mode is live; in Call only they just re-label the cards.
+  const changeMyLang = useCallback(
+    (lang: Lang) => {
+      if (lang === myLangRef.current) return;
+      setMyLang(lang);
+      myLangRef.current = lang;
+      if (roleRef.current === "host") broadcastRoster();
+      else {
+        try {
+          sendToAllDataConns({ type: "hello", lang, deviceId: deviceIdRef.current });
+        } catch {
+          /* data channel down — the media-call metadata carries it on the next dial */
+        }
+      }
+      restartTranslators();
+    },
+    [broadcastRoster, sendToAllDataConns, restartTranslators],
+  );
+  const changePeerLang = useCallback(
+    (lang: Lang) => {
+      const firstGuest = [...peersRef.current.values()][0];
+      if (firstGuest) {
+        firstGuest.lang = lang;
+        peerLangOverrideRef.current = lang;
+        peerLangRef.current = lang;
+        setPeerLang(lang);
+        syncParticipants();
+        if (roleRef.current === "host") broadcastRoster();
+      } else {
+        // No peer connected yet (waiting room): remember the
+        // override for when they arrive.
+        peerLangOverrideRef.current = lang;
+        peerLangRef.current = lang;
+        setPeerLang(lang);
+      }
+      restartTranslators();
+    },
+    [broadcastRoster, restartTranslators, syncParticipants],
+  );
+  const swapLanguages = useCallback(() => {
+    const peer = peerLangOverrideRef.current ?? peerLangRef.current;
+    if (!peer) return;
+    const mine = myLangRef.current;
+    // Swap both at once, then restart once (not once per side).
+    setMyLang(peer);
+    myLangRef.current = peer;
+    peerLangOverrideRef.current = mine;
+    peerLangRef.current = mine;
+    setPeerLang(mine);
+    const firstGuest = [...peersRef.current.values()][0];
+    if (firstGuest) firstGuest.lang = mine;
+    syncParticipants();
+    if (roleRef.current === "host") broadcastRoster();
+    else {
+      try {
+        sendToAllDataConns({ type: "hello", lang: peer, deviceId: deviceIdRef.current });
+      } catch {
+        /* data channel down */
+      }
+    }
+    restartTranslators();
+  }, [broadcastRoster, sendToAllDataConns, restartTranslators, syncParticipants]);
+
+  // Dec 10 (reference layout): the status banner under the feed
+  // names what THIS mode actually does, so the screen never
+  // promises hearing a translation in a mode that does not speak
+  // one (the reference's fixed text is only true in Live
+  // Translation / Hear translation).
+  const modeBannerText =
+    voiceMode === "call"
+      ? "You're hearing their original voice — no translation in this mode."
+      : voiceMode === "text"
+        ? "You're hearing them and reading the translation in real time."
+        : voiceMode === "translated"
+          ? "You're hearing and reading the translation in real time."
+          : "You're taking turns — hearing the translation when it's your turn to listen.";
 
   /**
    * A mode switch arriving over the data channel (or via the
    * injectMode test hook — same handler). Rules, in order:
-   * 1. Stale: a switch older than my latest change by >1.5 s is a
-   *    late delivery — it must not rewind a newer switch.
-   *    EXCEPTION (Dec 5 follow-up): a message from the HOST is
-   *    the room's mode — it applies even when its stamp looks
-   *    older, because the two phones' clocks can differ by more
-   *    than the 1.5 s window (and a late re-delivery carries the
-   *    original stamp). My own newer switch already went to the
-   *    host, which re-asserts or adopts it, so no split results.
-   *    The stale-drop still guards messages from non-host peers.
-   * 2. Already there: same mode — nothing to do, and no notice
+   * 1. Already there: same mode — nothing to do, and no notice
    *    (a duplicate delivery must not re-show it).
-   * 3. Near-simultaneous switches (within 1.5 s): the HOST's
-   *    choice wins. The host keeps its mode and re-broadcasts it
-   *    so the joiner converges; the joiner always applies.
-   * 4. Otherwise apply the switch locally (which stops/starts
+   * 2. Near-simultaneous switches: the HOST's choice wins — but
+   *    ONLY when the host actually tapped within the last 1.5 s.
+   *    Dec 10 (phone-test-3, Item 2): the old rules compared the
+   *    message's wall-clock stamp against my stamp — the two
+   *    phones' clocks can differ by seconds, so a joiner's switch
+   *    looked "stale" (dt < -1500) and was silently dropped, and
+   *    the host-wins tie-break fired on clock skew rather than a
+   *    real near-simultaneous tap. The tap time is LOCAL, so it
+   *    cannot lie about whether I just tapped. Otherwise the
+   *    switch APPLIES — a wrongly applied switch is corrected by
+   *    the next roster heartbeat within 5 s; a wrongly dropped
+   *    switch stays stuck in the old mode, which is the defect
+   *    the user reported.
+   * 3. Otherwise apply the switch locally (which stops/starts
    *    the Live session as the mode requires) and show the
    *    transient "They switched to …" notice for 5 s.
    */
@@ -10905,8 +11245,6 @@ export default function Home() {
       // Any mode message received means the room's mode is known
       // (P0-1): the joiner's "syncing" state clears here too.
       markModeSynced();
-      const dt = msg.at - modeStampRef.current;
-      if (dt < -1500 && !(opts?.fromHost && roleRef.current !== "host")) return; // stale — my mode is newer
       if (msg.mode === voiceModeRef.current) {
         // Already there — but a host message still proves the
         // room's mode at this stamp, so a later stale roster
@@ -10918,12 +11256,12 @@ export default function Home() {
         return;
       }
       if (
-        Math.abs(dt) <= 1500 &&
         roleRef.current === "host" &&
-        voiceModeRef.current !== msg.mode
+        Date.now() - lastLocalTapAtRef.current < 1500
       ) {
-        // Near-simultaneous switch, and I am the host: my choice
-        // wins — re-assert it so the other side converges.
+        // Near-simultaneous switch, and I am the host and I just
+        // tapped: my choice wins — re-assert it so the other side
+        // converges.
         const at = Date.now();
         modeStampRef.current = at;
         sendMode(voiceModeRef.current, at);
@@ -11244,6 +11582,13 @@ export default function Home() {
   const groupLangs = [
     ...new Set(otherParticipants.filter((p) => p.lang).map((p) => p.lang as Lang)),
   ];
+  // Dec 10 (reference layout): the language cards name the two
+  // parties — "You (Host)" / "Guest 1 (Speaker)" from the host's
+  // side, "You (Guest)" / "Host (Speaker)" from the joiner's.
+  const meParticipant = participants.find((p) => p.isMe) ?? null;
+  const otherParticipant = otherParticipants[0] ?? null;
+  const myCardWho = meParticipant?.isHost ? "You (Host)" : "You (Guest)";
+  const otherCardWho = otherParticipant?.isHost ? "Host (Speaker)" : "Guest 1 (Speaker)";
   // P1-3: seconds since the open turn started — the pill's
   // "Translating (Ns)" ticks off the existing 1 s call timer
   // (elapsed re-renders every second), so no new interval.
@@ -11922,21 +12267,66 @@ export default function Home() {
       {screen === "calling" && (
         <div className="d-lg-flex gap-3 align-items-start">
           <div onClick={retryAudioOnTap} className="flex-grow-1" style={{ minWidth: 0 }}>
-          <div className="d-flex align-items-center justify-content-between mb-2">
+          {/* Dec 10 (phone-test-3, reference layout): the call
+            header — title + LIVE pill + timer + info. The timer
+            is NOT in the reference (deviation, kept: the call
+            length is the only in-call clock and the ended screen
+            deliberately shows no duration). */}
+          <header className="ref-call-header">
+            <span className="ref-lang-icon" aria-hidden="true">
+              <span className="ref-lang-icon-a">A</span>
+              <span className="ref-lang-icon-hi">अ</span>
+            </span>
+            <h1 className="ref-call-title">Live Translation Call</h1>
             <span
               className={`badge fs-6 ${livePill.cls}`}
               data-testid="live-pill"
               onClick={onLivePillTap}
               title="Tap 5 times to show diagnostics"
             >
-              {livePill.label}
+              {/* Dec 10 (phone-test-3): the header pill is the
+                reference's short "LIVE" — the old long status
+                ("Listening via V4 · …", ~280px) crushed the title
+                to 0px and pushed the info button 36px past the
+                390px edge. The detail lives in the diagnostics
+                line and the status banner, not the pill. */}
+              {reconnecting ? "Reconnecting…" : "LIVE"}
             </span>
-            {/* Dec 9 (P2): the feed is inline now (the transcript
-              panel below) — no slide-over button, no drawer. */}
-            <span className="fw-bold fs-5" data-testid="timer">
+            <span className="fw-bold" data-testid="timer">
               {formatElapsed(elapsed)}
             </span>
-          </div>
+            <button
+              type="button"
+              className="ref-info-btn"
+              data-testid="call-info-btn"
+              aria-label="Call info"
+              aria-expanded={infoOpen}
+              onClick={() => setInfoOpen((v) => !v)}
+            >
+              i
+            </button>
+          </header>
+          {infoOpen && (
+            <div className="ref-info-card" data-testid="call-info-card">
+              <div>
+                Room <strong>{roomCode.toUpperCase()}</strong>
+              </div>
+              <div>
+                Mode: <strong>{MODE_LABEL[voiceMode]}</strong>
+              </div>
+              <div>
+                You hear <strong>{LANG_NAME[myLang]}</strong>
+                {cardPeerLang ? (
+                  <>
+                    {" "}· They speak <strong>{LANG_NAME[cardPeerLang]}</strong>
+                  </>
+                ) : null}
+              </div>
+              <div className="text-muted small">
+                {participants.length} {participants.length === 1 ? "person" : "people"} in this call
+              </div>
+            </div>
+          )}
 
           {/* P0-4: hidden by default — ?debug=1 or 5 taps on the
             live pill. The pill is the human status line. */}
@@ -12045,60 +12435,210 @@ export default function Home() {
             </p>
           )}
 
-          <div className="card mb-3">
-            <div className="card-body text-center">
-              {audioConnected && mediaFlowing ? (
-                <>
-                  <div className="fs-5 fw-semibold mb-1">
-                    {participants.length > 2
-                      ? groupLangs.length > 0
-                        ? `${participants.length} people in this call — ${groupLangs.map((l) => LANG_NAME[l]).join(", ")}`
-                        : `${participants.length} people in this call`
-                      : cardPeerLang
-                        ? `They speak ${LANG_NAME[cardPeerLang]}`
-                        : "Connected"}
-                    {"  →  "}
-                    {`You hear ${LANG_NAME[myLang]}`}
-                  </div>
-                  <div className="text-muted small">
-                    {voiceMode === "call"
-                      ? "Just talk — a plain voice call, no translation."
-                      : voiceMode === "text"
-                        ? "Speak in short sentences — the translation shows as text."
-                        : voiceMode === "translated"
-                          ? "Speak in short sentences — you hear only the translated voice."
-                          : "Speak in short sentences — take turns, you hear only the translated voice."}
-                  </div>
-                </>
-              ) : audioConnected ? (
-                <>
-                  <div className="fw-semibold">Connected — waiting for audio…</div>
-                  <div className="text-muted small">The connection is up but no audio has arrived yet. Room {roomCode.toUpperCase()}</div>
-                </>
-              ) : (
-                <>
-                  <div className="spinner-border text-success mb-2" role="status" aria-label="Connecting" />
-                  <div className="fw-semibold">Connecting audio…</div>
-                  <div className="text-muted small">Room {roomCode.toUpperCase()}</div>
-                </>
+          {/* Dec 10 (phone-test-3, reference layout): mode pills.
+            "Live Translation" IS the Read-translation behavior
+            (hear them + read the translation). Hear translation
+            has no pill in the reference — it lives in Settings
+            (see the sheet below the flow bar), never dropped. */}
+          <div className="ref-mode-pills" role="group" aria-label="Translation mode" data-testid="voice-mode-toggle">
+            <button
+              type="button"
+              data-testid="voice-mode-text"
+              className={`ref-mode-pill${voiceMode === "text" ? " ref-mode-pill-active" : ""}`}
+              aria-pressed={voiceMode === "text"}
+              onClick={() => setVoiceMode("text")}
+            >
+              <span aria-hidden="true">🎧</span> Live Translation
+            </button>
+            <button
+              type="button"
+              data-testid="voice-mode-call"
+              className={`ref-mode-pill${voiceMode === "call" ? " ref-mode-pill-active" : ""}`}
+              aria-pressed={voiceMode === "call"}
+              onClick={() => setVoiceMode("call")}
+            >
+              <span aria-hidden="true">🎤</span> Original Voice
+            </button>
+            <button
+              type="button"
+              data-testid="voice-mode-moderated"
+              className={`ref-mode-pill${voiceMode === "moderated" ? " ref-mode-pill-active" : ""}`}
+              aria-pressed={voiceMode === "moderated"}
+              onClick={() => setVoiceMode("moderated")}
+            >
+              <span aria-hidden="true">👥</span> Take Turns
+            </button>
+            <button
+              type="button"
+              data-testid="settings-btn"
+              className="ref-mode-pill"
+              aria-expanded={settingsOpen}
+              onClick={() => setSettingsOpen((v) => !v)}
+            >
+              <span aria-hidden="true">⚙️</span> Settings
+            </button>
+          </div>
+          {!modeSynced && (
+            <p className="text-muted small text-center mt-1 mb-0" data-testid="mode-syncing-note">
+              Syncing the room&apos;s mode…
+            </p>
+          )}
+          <p className="text-muted small text-center mt-1 mb-2" data-testid="mode-description">
+            {voiceMode === "call"
+              ? "A plain voice call — no text, no translation."
+              : voiceMode === "text"
+                ? "You hear their voice and read the translation. Use this if the spoken translation sounds off."
+                : voiceMode === "translated"
+                  ? "You hear just the translated voice — the raw voice is muted. Cleanest when you talk over each other."
+                  : "One person speaks at a time — your mic is held while you wait, and your turn comes only after their full translation has played. You hear only the translated voice."}
+          </p>
+
+          {/* Dec 10 (reference layout): language cards — the
+            other party, a swap, and me. The chevron opens a
+            language menu: mine changes my listening language
+            (sessions restart with the new target); theirs is a
+            local correction of the peer's declared language;
+            the swap exchanges both at once. */}
+          <div className="ref-lang-row">
+            <div className="ref-lang-card" data-testid="lang-card-peer">
+              <span className="ref-flag" aria-hidden="true">
+                {cardPeerLang ? LANG_FLAG_CALL[cardPeerLang] : "🌐"}
+              </span>
+              <span className="ref-lang-text">
+                <span className="ref-lang-who">{otherCardWho}</span>
+                <span className="ref-lang-name">{cardPeerLang ? LANG_NAME[cardPeerLang] : "…"}</span>
+                {otherParticipant?.speaking && (
+                  <span className="ref-speaking-dot" data-testid="peer-speaking-dot">
+                    ● Speaking
+                  </span>
+                )}
+              </span>
+              <button
+                type="button"
+                className="ref-lang-chevron"
+                data-testid="peer-lang-btn"
+                aria-label="Change their language"
+                aria-expanded={langMenuOpen === "peer"}
+                onClick={() => setLangMenuOpen((v) => (v === "peer" ? null : "peer"))}
+              >
+                ⌄
+              </button>
+              {langMenuOpen === "peer" && (
+                <div className="ref-lang-menu" role="menu" aria-label="Their language">
+                  {LANGS.map((l) => (
+                    <button
+                      key={l.code}
+                      type="button"
+                      role="menuitem"
+                      className="ref-lang-option"
+                      onClick={() => {
+                        changePeerLang(l.code);
+                        setLangMenuOpen(null);
+                      }}
+                    >
+                      {LANG_FLAG_CALL[l.code]} {l.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              className="ref-swap-btn"
+              data-testid="swap-lang-btn"
+              aria-label="Swap languages"
+              title="Swap languages"
+              disabled={!cardPeerLang || cardPeerLang === myLang}
+              onClick={swapLanguages}
+            >
+              ⇄
+            </button>
+            <div className="ref-lang-card" data-testid="lang-card-mine">
+              <span className="ref-flag" aria-hidden="true">
+                {LANG_FLAG_CALL[myLang]}
+              </span>
+              <span className="ref-lang-text">
+                <span className="ref-lang-who">{myCardWho}</span>
+                <span className="ref-lang-name">{LANG_NAME[myLang]}</span>
+                {meParticipant?.speaking && (
+                  <span className="ref-speaking-dot" data-testid="my-speaking-dot">
+                    ● Speaking
+                  </span>
+                )}
+              </span>
+              <button
+                type="button"
+                className="ref-lang-chevron"
+                data-testid="my-lang-btn"
+                aria-label="Change my language"
+                aria-expanded={langMenuOpen === "mine"}
+                onClick={() => setLangMenuOpen((v) => (v === "mine" ? null : "mine"))}
+              >
+                ⌄
+              </button>
+              {langMenuOpen === "mine" && (
+                <div className="ref-lang-menu" role="menu" aria-label="My language">
+                  {LANGS.map((l) => (
+                    <button
+                      key={l.code}
+                      type="button"
+                      role="menuitem"
+                      className="ref-lang-option"
+                      onClick={() => {
+                        changeMyLang(l.code);
+                        setLangMenuOpen(null);
+                      }}
+                    >
+                      {LANG_FLAG_CALL[l.code]} {l.label}
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
           </div>
 
-          {/* Group calls: who is in this call (host + guests, with
-            a speaking indicator per participant). Shows once
-            anyone else is in. Peers have no names (no accounts)
-            — they are Host / Guest 1 / Guest 2, with their
-            language. Speaking indicator (Dec 1): a pulsing ring
-            + a "Speaking…" badge on the speaker's tile, obvious
-            at a glance on a phone — driven by the remote-audio
-            RMS on the incoming stream (measured BEFORE any
-            muting, so it works in Translated / Moderated even
-            though the raw playback is muted there), OR the
-            peer's own data-channel signal. Your own tile shows
-            your own mic level. In Moderated mode the floor
-            holder's tile also carries a "Has the floor" badge. */}
-          {participants.length > 1 && (
+          {/* Dec 10 (reference layout): the toggle row — the
+            "Show what they said" switch (moved here from the
+            transcript panel head) and the feed filter. The
+            reference shows the filter as a single "Last 5
+            minutes" pill; the existing All / Last 5 minutes
+            control is kept (same behavior, same testids) and
+            styled compact — see the fix report deviation list. */}
+          <div className="ref-toggle-row">
+            <label className="ref-transcription-toggle">
+              <span aria-hidden="true">👁</span>
+              <span>Show what they said (Transcription)</span>
+              <span className="form-check form-switch mb-0 d-inline-flex align-items-center">
+                <input
+                  type="checkbox"
+                  className="form-check-input m-0"
+                  role="switch"
+                  data-testid="show-original-toggle"
+                  checked={showOriginal}
+                  onChange={(e) => setShowOriginal(e.target.checked)}
+                />
+              </span>
+            </label>
+            {renderFeedFilterToggle()}
+          </div>
+
+
+          {/* Group calls (3–4 people): who is in this call (host
+            + guests, with a speaking indicator per participant).
+            In 1:1 the language cards above name the two parties,
+            so the card stays hidden there. Peers have no names
+            (no accounts) — they are Host / Guest 1 / Guest 2,
+            with their language. Speaking indicator (Dec 1): a
+            pulsing ring + a "Speaking…" badge on the speaker's
+            tile, obvious at a glance on a phone — driven by the
+            remote-audio RMS on the incoming stream (measured
+            BEFORE any muting, so it works in Translated /
+            Moderated even though the raw playback is muted
+            there), OR the peer's own data-channel signal. Your
+            own tile shows your own mic level. In Moderated mode
+            the floor holder's tile also carries a "Has the floor"
+            badge. */}
+          {participants.length > 2 && (
             <div className="card mb-3" data-testid="participants-list">
               <div className="card-body py-2">
                 <div className="text-muted small mb-1">In this call ({participants.length}/4)</div>
@@ -12246,69 +12786,6 @@ export default function Home() {
             button shares the joiner link (never ?host=1). At 4/4
             the call is full and the button is disabled. The
             pre-call share on the waiting screen is untouched. */}
-          <div className="card mb-3" data-testid="in-call-invite">
-            <div className="card-body py-2 text-center">
-              <div className="small text-muted mb-2">
-                Room code{" "}
-                <strong data-testid="in-call-room-code">{roomCode.toUpperCase()}</strong> — tell them
-                the code, or share the link
-              </div>
-              <button
-                type="button"
-                data-testid="add-someone-btn"
-                className="btn btn-outline-success w-100"
-                onClick={inviteInCall}
-                disabled={participants.length >= 4}
-              >
-                ➕ Add someone
-              </button>
-              {/* P1-7: invite by SMS from inside the call too —
-                same pre-filled text as the waiting screen. */}
-              <button
-                type="button"
-                data-testid="add-someone-sms-btn"
-                className="btn btn-outline-secondary w-100 mt-2"
-                onClick={shareSms}
-                disabled={participants.length >= 4}
-              >
-                Invite by SMS
-              </button>
-              {/* Dec 4 — Move to Safari, in-call: same as the
-                waiting screen — the call keeps running while the
-                user switches apps, which the in-app sheet cannot
-                do (it is destroyed on swipe-down). */}
-              <button
-                type="button"
-                data-testid="safari-move-btn"
-                className="btn btn-outline-secondary w-100 mt-2"
-                onClick={() => void copySafariMoveLink()}
-              >
-                {safariMoveCopied ? "✓ Link copied — paste it in Safari" : "Move call to Safari"}
-              </button>
-              {safariMoveCopied && (
-                <div className="text-muted small mt-1" data-testid="safari-move-note">
-                  Swipe this browser away first, then paste the link in Safari — the call keeps
-                  running while you switch apps.
-                </div>
-              )}
-              {participants.length >= 4 && (
-                <div className="text-muted small mt-1" data-testid="call-full-note">
-                  Call is full (4/4)
-                </div>
-              )}
-              {inviteShared && (
-                <div className="text-success small mt-1" data-testid="invite-shared-note">
-                  ✓ Link shared — they join with the link or the room code
-                </div>
-              )}
-              {inviteCopied && (
-                <div className="text-success small mt-1" data-testid="invite-copied-note">
-                  ✓ Link copied — send it to them, or read out room code {roomCode.toUpperCase()}
-                </div>
-              )}
-            </div>
-          </div>
-
           {/* Dec 9 (P2, side-by-side): the transcript panel —
             the call's dominant region. It replaces the
             translation card (big caption + 240px history
@@ -12618,102 +13095,200 @@ export default function Home() {
             </div>
           )}
 
-          {/* Dec 9 (P2): the sticky bottom bar — mode grid +
-            End (+Mute) in one always-reachable container, so
-            the End control never sits below the fold after the
-            alert stack. The mode description + syncing note
-            ride inside it, as before. */}
-          <div className="mb-3 voice-mode-sticky" data-testid="voice-mode-toggle">
-            {/* Four call modes (renamed Dec 3, review P1-1):
-              Original voice (a plain voice call), Read translation
-              (the fallback when the spoken translation sounds off),
-              Hear translation (default — one clean translated voice,
-              raw muted) and Take turns (a real mic handover). SHARED,
-              not per-phone: a switch on either phone applies on both,
-              over the data channel. Each button carries its own
-              one-line hint, so the choice is clear before tapping.
-              Dec 9 (P2): the mode grid shares this sticky bar with
-              the Mute + End buttons, so End is always reachable
-              without scrolling past the alert stack. */}
-            <div className="d-grid gap-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
-              <button
-                type="button"
-                data-testid="voice-mode-call"
-                className={`btn btn-sm ${voiceMode === "call" ? "btn-success" : "btn-outline-secondary"}`}
-                aria-pressed={voiceMode === "call"}
-                onClick={() => setVoiceMode("call")}
-              >
-                <span className="d-block fw-bold">Original voice</span>
-                <span className="d-block small fw-normal">{MODE_HINT.call}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="voice-mode-text"
-                className={`btn btn-sm ${voiceMode === "text" ? "btn-success" : "btn-outline-secondary"}`}
-                aria-pressed={voiceMode === "text"}
-                onClick={() => setVoiceMode("text")}
-              >
-                <span className="d-block fw-bold">Read translation</span>
-                <span className="d-block small fw-normal">{MODE_HINT.text}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="voice-mode-translated"
-                className={`btn btn-sm ${voiceMode === "translated" ? "btn-success" : "btn-outline-secondary"}`}
-                aria-pressed={voiceMode === "translated"}
-                onClick={() => setVoiceMode("translated")}
-              >
-                <span className="d-block fw-bold">Hear translation</span>
-                <span className="d-block small fw-normal">{MODE_HINT.translated}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="voice-mode-moderated"
-                className={`btn btn-sm ${voiceMode === "moderated" ? "btn-success" : "btn-outline-secondary"}`}
-                aria-pressed={voiceMode === "moderated"}
-                onClick={() => setVoiceMode("moderated")}
-              >
-                <span className="d-block fw-bold">Take turns</span>
-                <span className="d-block small fw-normal">{MODE_HINT.moderated}</span>
-              </button>
-            </div>
-            {!modeSynced && (
-              <p className="text-muted small text-center mt-1 mb-0" data-testid="mode-syncing-note">
-                Syncing the room&apos;s mode…
-              </p>
-            )}
-            <p className="text-muted small text-center mt-1 mb-0">
-              {voiceMode === "call"
-                ? "A plain voice call — no text, no translation."
-                : voiceMode === "text"
-                  ? "You hear their voice and read the translation. Use this if the spoken translation sounds off."
-                  : voiceMode === "translated"
-                    ? "You hear just the translated voice — the raw voice is muted. Cleanest when you talk over each other."
-                    : "One person speaks at a time — your mic is held while you wait, and your turn comes only after their full translation has played. You hear only the translated voice."}
-            </p>
-            <div className="d-flex gap-2 mt-2">
-              <button
-                type="button"
-                data-testid="mute-btn"
-                className={`btn btn-lg flex-fill ${muted ? "btn-warning" : "btn-outline-secondary"}`}
-                onClick={toggleMute}
-                disabled={callState !== "connected"}
-              >
-                {muted ? "🔇 Unmute" : "🎙️ Mute"}
-              </button>
-              <button
-                type="button"
-                data-testid="end-btn"
-                className="btn btn-danger btn-lg flex-fill fw-bold"
-                onClick={() => endCall("You ended the call.")}
-              >
-                📵 End call
-              </button>
-            </div>
-            <p className="text-muted small text-center mt-2 mb-0">
-              Earphones give the clearest translation — speakerphone can echo it back.
-            </p>
+          {/* Dec 10 (phone-test-3, reference layout): the status
+            banner — mode-reflective (the reference's fixed text
+            is only true in the live/hear modes) — then the call
+            controls (Mute / End / Speaker), then the flow bar.
+            The old sticky bar's mode grid is gone: the pills at
+            the top replaced it. Mute / End keep their testids. */}
+          <div className="ref-status-banner" role="status" data-testid="mode-status-banner">
+            <span className="ref-status-check" aria-hidden="true">✓</span>
+            <span>{modeBannerText}</span>
           </div>
+
+          <div className="ref-call-controls">
+            <button
+              type="button"
+              data-testid="mute-btn"
+              className="ref-ctrl-btn"
+              onClick={toggleMute}
+              disabled={callState !== "connected"}
+              aria-pressed={muted}
+            >
+              <span className={`ref-ctrl-circle${muted ? " ref-ctrl-off" : ""}`} aria-hidden="true">
+                {muted ? "🔇" : "🎙️"}
+              </span>
+              <span className="ref-ctrl-label">{muted ? "Unmute" : "Mute"}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="end-btn"
+              className="ref-ctrl-btn"
+              onClick={() => endCall("You ended the call.")}
+            >
+              <span className="ref-ctrl-circle ref-ctrl-end" aria-hidden="true">📵</span>
+              <span className="ref-ctrl-label">End Call</span>
+            </button>
+            <button
+              type="button"
+              data-testid="speaker-btn"
+              className="ref-ctrl-btn"
+              onClick={toggleSpeaker}
+              aria-pressed={speakerOn}
+            >
+              <span className={`ref-ctrl-circle${speakerOn ? "" : " ref-ctrl-off"}`} aria-hidden="true">
+                🔊
+              </span>
+              <span className="ref-ctrl-label">Speaker</span>
+            </button>
+          </div>
+          <p className="text-muted small text-center mt-2 mb-2">
+            Earphones give the clearest translation — speakerphone can echo it back.
+          </p>
+
+          <div className="ref-flow-bar">
+            <span className="ref-flow-step">
+              <span className="ref-flow-icon" aria-hidden="true">📞</span>
+              <span>
+                <strong>1. Talk</strong>
+                <br />
+                in your language
+              </span>
+            </span>
+            <span className="ref-flow-arrow" aria-hidden="true">→</span>
+            <span className="ref-flow-step">
+              <span className="ref-flow-icon" aria-hidden="true">A अ</span>
+              <span>
+                <strong>2. We translate</strong>
+                <br />
+                instantly
+              </span>
+            </span>
+            <span className="ref-flow-arrow" aria-hidden="true">→</span>
+            <span className="ref-flow-step">
+              <span className="ref-flow-icon" aria-hidden="true">📄</span>
+              <span>
+                <strong>3. Hear &amp; read</strong>
+                <br />
+                the translation live
+              </span>
+            </span>
+          </div>
+
+          {/* Dec 10: the in-call invite moved here (below the
+            flow bar) — the reference screen ends with the flow
+            bar, and the invite must not sit between the toggle
+            row and the feed. Same card, same testids. */}
+          <div className="card mb-3" data-testid="in-call-invite">
+            <div className="card-body py-2 text-center">
+              <div className="small text-muted mb-2">
+                Room code{" "}
+                <strong data-testid="in-call-room-code">{roomCode.toUpperCase()}</strong> — tell them
+                the code, or share the link
+              </div>
+              <button
+                type="button"
+                data-testid="add-someone-btn"
+                className="btn btn-outline-success w-100"
+                onClick={inviteInCall}
+                disabled={participants.length >= 4}
+              >
+                ➕ Add someone
+              </button>
+              {/* P1-7: invite by SMS from inside the call too —
+                same pre-filled text as the waiting screen. */}
+              <button
+                type="button"
+                data-testid="add-someone-sms-btn"
+                className="btn btn-outline-secondary w-100 mt-2"
+                onClick={shareSms}
+                disabled={participants.length >= 4}
+              >
+                Invite by SMS
+              </button>
+              {/* Dec 4 — Move to Safari, in-call: same as the
+                waiting screen — the call keeps running while the
+                user switches apps, which the in-app sheet cannot
+                do (it is destroyed on swipe-down). */}
+              <button
+                type="button"
+                data-testid="safari-move-btn"
+                className="btn btn-outline-secondary w-100 mt-2"
+                onClick={() => void copySafariMoveLink()}
+              >
+                {safariMoveCopied ? "✓ Link copied — paste it in Safari" : "Move call to Safari"}
+              </button>
+              {safariMoveCopied && (
+                <div className="text-muted small mt-1" data-testid="safari-move-note">
+                  Swipe this browser away first, then paste the link in Safari — the call keeps
+                  running while you switch apps.
+                </div>
+              )}
+              {participants.length >= 4 && (
+                <div className="text-muted small mt-1" data-testid="call-full-note">
+                  Call is full (4/4)
+                </div>
+              )}
+              {inviteShared && (
+                <div className="text-success small mt-1" data-testid="invite-shared-note">
+                  ✓ Link shared — they join with the link or the room code
+                </div>
+              )}
+              {inviteCopied && (
+                <div className="text-success small mt-1" data-testid="invite-copied-note">
+                  ✓ Link copied — send it to them, or read out room code {roomCode.toUpperCase()}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Dec 10 (reference layout): Settings sheet — Hear
+            translation lives here (the reference's pill row has
+            no room for it). Tapping it switches mode and closes
+            the sheet. */}
+          {settingsOpen && (
+            <div
+              className="ref-settings-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Settings"
+              data-testid="settings-sheet"
+            >
+              <div className="ref-settings-card">
+                <div className="ref-settings-head">
+                  <strong>Settings</strong>
+                  <button
+                    type="button"
+                    className="ref-settings-close"
+                    aria-label="Close settings"
+                    onClick={() => setSettingsOpen(false)}
+                  >
+                    ✕
+                  </button>
+                </div>
+                <p className="text-muted small mb-2">
+                  Current mode: <strong>{MODE_LABEL[voiceMode]}</strong>
+                </p>
+                <button
+                  type="button"
+                  data-testid="voice-mode-translated"
+                  className={`btn btn-sm w-100 text-start ${voiceMode === "translated" ? "btn-success" : "btn-outline-secondary"}`}
+                  aria-pressed={voiceMode === "translated"}
+                  onClick={() => {
+                    setVoiceMode("translated");
+                    setSettingsOpen(false);
+                  }}
+                >
+                  <span className="d-block fw-bold">Hear translation</span>
+                  <span className="d-block small fw-normal">{MODE_HINT.translated}</span>
+                </button>
+                <p className="text-muted small mt-2 mb-0">
+                  Hear translation speaks the translation aloud and mutes the original voice. It is
+                  the cleanest mode when both sides talk at once.
+                </p>
+              </div>
+            </div>
+          )}
           </div>
           {/* Dec 9 (P2): the desktop side panel is retired —
             the transcript panel above is the full-width

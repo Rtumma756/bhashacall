@@ -342,6 +342,8 @@ test("3. mode sync — the host mode wins, guests adopt it", async ({ browser })
   // the wire uses. Send half: the host switches; the switch is
   // queued (modePending) because the channel is down, and the
   // host is on the new mode at once.
+  // Dec 10 (reference layout): Hear translation lives in Settings — open the sheet first.
+  await host.getByTestId("settings-btn").click();
   await host.getByTestId("voice-mode-translated").click();
   await waitForHook(host, (h) => h.voiceMode === "translated" && h.modePending, 10_000);
   // The first entry into a translation mode opens the one-time
@@ -393,10 +395,6 @@ test("4. host sees who is talking — ring, badge and caption react at once", as
   await host.getByTestId("voice-mode-text").click();
   await waitForHook(host, (h) => h.voiceMode === "text", 10_000);
   await dismissEarphone(host);
-  // The joiner's tile is the first non-me row — never the host's
-  // own tile (the host's own speaking state can light that one).
-  const idx = (await hook(host)).participants.findIndex((p) => !p.isMe);
-  expect(idx).toBeGreaterThanOrEqual(0);
   // Drive the host's render through the same handler the wire
   // uses (injectSpeaking): deterministic in the VM, where real
   // speech never happens. The data channel itself now opens in
@@ -409,17 +407,18 @@ test("4. host sees who is talking — ring, badge and caption react at once", as
     },
     [joinerId as string],
   );
-  // The speaking ring + badge appear on the joiner's tile…
-  await expect(host.getByTestId(`participant-speaking-${idx}`)).toHaveText(/Speaking/, {
+  // The speaking indicator appears on the peer's language
+  // card (Dec 10, reference layout: the participants card is
+  // group-only, so in 1:1 the card is where "they are speaking"
+  // shows)…
+  await expect(host.getByTestId("peer-speaking-dot")).toBeVisible({
     timeout: 5_000,
   });
-  // …the avatar strip shows the ring on the joiner's avatar too
-  // (mobile viewport)…
+  // …and it is still there at 390px (mobile viewport)…
   await host.setViewportSize({ width: 390, height: 844 });
-  await expect(host.getByTestId(`participant-avatar-${idx}`)).toHaveClass(
-    /participant-avatar-speaking/,
-    { timeout: 5_000 },
-  );
+  await expect(host.getByTestId("peer-speaking-dot")).toBeVisible({
+    timeout: 5_000,
+  });
   // …and the big caption reacts at once ("Listening to …")
   // instead of sitting on a static "Listening…" until the first
   // translated text lands seconds later. Re-inject first: the

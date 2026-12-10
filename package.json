@@ -1,31 +1,35 @@
 {
   "name": "bhashacall",
   "version": "1.0.0",
-  "description": "BhashaCall — free live translated voice calls between two people. Hindi, Telugu, Gujarati, English. WebRTC + Gemini Live translation, both ends.",
+  "description": "BhashaCall \u2014 free live translated voice calls between two people. Hindi, Telugu, Gujarati, English. WebRTC + Gemini Live translation, both ends.",
   "private": true,
   "scripts": {
     "build": "next build",
     "dev": "next dev",
     "start": "next start",
     "test": "playwright test",
-    "test:unit": "node tests/unit/voice-warmup.test.mjs && node tests/unit/translate-chain.test.mjs && node tests/unit/gemini-client.test.mjs && node tests/unit/transcript-turns.test.mjs && node tests/unit/diag-pairing.test.mjs && node tests/unit/no-speech.test.mjs && node tests/unit/v4-engine.test.mjs && node tests/unit/v5-lid.test.mjs && node tests/unit/v5-scorer.test.mjs && node tests/unit/v5-phase3.test.mjs && node tests/unit/v5-seamless.test.mjs"
+    "test:unit": "node tests/unit/voice-warmup.test.mjs && node tests/unit/translate-chain.test.mjs && node tests/unit/gemini-client.test.mjs && node tests/unit/transcript-turns.test.mjs && node tests/unit/diag-pairing.test.mjs && node tests/unit/no-speech.test.mjs && node tests/unit/v4-engine.test.mjs && node tests/unit/v5-lid.test.mjs && node tests/unit/v5-scorer.test.mjs && node tests/unit/v5-phase3.test.mjs && node tests/unit/v5-seamless.test.mjs && node tests/unit/holo-lane.test.mjs && node tests/unit/v5-phonetest3.test.mjs"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@react-three/fiber": "9.8.2",
     "bootstrap": "^5.3.9",
+    "framer-motion": "15.0.2",
     "next": "^16.4.6",
     "peerjs": "^1.5.5",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "three": "0.187.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",
     "@types/node": "^22.20.7",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "@types/three": "0.187.0",
     "peer": "^1.0.2",
     "typescript": "^5.9.3"
   }

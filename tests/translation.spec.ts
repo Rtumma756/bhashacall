@@ -183,6 +183,8 @@ test.skip("4. translation works end to end — Live session starts on a real cal
   const code = await createRoom(host);
   await joinRoom(joiner, code, "en");
   await waitForHook(host, (h) => h.peerCount >= 2, 30_000);
+  // Dec 10 (reference layout): Hear translation lives in Settings — open the sheet first.
+  await host.getByTestId("settings-btn").click();
   await host.getByTestId("voice-mode-translated").click();
   // The session starts and does not fail outright (no-key /
   // rate-limited would surface as liveFailed).
