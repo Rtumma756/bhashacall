@@ -244,6 +244,13 @@ export const V4_LIVE_WATCHDOG_MS = 8000;
 /** Grace for a late Live final after the turn flushed (server
  * VAD endpointing lags the client silence flush). */
 export const V4_LATE_FINAL_GRACE_MS = 1500;
+/** Dec 9 (phone-test #2, P1): the grace when NO Live partial
+ * streamed for this turn at all — the model produced nothing
+ * for it, so a final arriving inside the window is unlikely
+ * and the 1.5 s mostly burns before the chunked legs run.
+ * With a partial (the model IS transcribing this turn) the
+ * full grace stands: the final is imminent. */
+export const V4_LATE_FINAL_GRACE_NO_PARTIAL_MS = 500;
 /** A translate fetch that hasn't answered in this long is
  * abandoned (the route bounds each leg at 4 s; B→D worst case is
  * 8 s + overhead). The page's 6 s lag watchdog + rescue take the
@@ -597,6 +604,21 @@ export class CallV4Session {
     record: V5TurnRecord;
   }>(V5_WATCHDOG.queueCapOneToOne);
   private queueProcessing = false;
+  /** Dec 9 (P1): turns whose STT is being rescued from the
+   * queue right now (bounded-wait rescue) — never rescue the
+   * same turn twice, and never while it is already rescued. */
+  private rescueInFlight = new Set<string>();
+  /** Dec 9 (P1): last bounded-wait rescue attempt per turn
+   * (ms epoch) — a turn left queued (chunked legs cooling
+   * down) is not re-probed every watchdog tick. */
+  private rescueAttemptedAt = new Map<string, number>();
+  /** Dec 9 (P1): voice-overs serialize through this chain —
+   * the rescue path can deliver a turn while the head turn is
+   * still speaking, and two concurrent speechSynthesis
+   * utterances would bracket the mic-mute signal wrong
+   * (the first end unmutes the mic while the second still
+   * plays). STT + translate run concurrently; speech does not. */
+  private voiceOverChain: Promise<void> = Promise.resolve();
   /** V5 Phase 3 (§4.5 D1–D3): committed-text registry — dedup by
    * segment identity + canonical text, no time expiry within a
    * conversation; failed turns arm dedup. Active in v5Mode; V4
@@ -1288,24 +1310,29 @@ export class CallV4Session {
         return;
       }
       // Live down: watch the serving (chunked) legs via turn
-      // records — a turn with no terminal event past the 8 s
+      // records — a turn with no terminal event past the 6 s
       // stall threshold is a chunked stall, diagnosed, never
       // silently stalled. The oldest OPEN record is the signal:
       // a single scalar "open since" marker is wrong here — any
       // other turn terminating (a queue shed, a flush drop)
       // would clear it while the stalled turn is still open,
       // so the watchdog could never fire while turns churn.
+      // Dec 9 (P1): the watchdog RESCUES the stall, not just
+      // logs it — a queued turn with no terminal outcome gets
+      // its chunked STT attempted now (rescueStalledQueuedTurns)
+      // instead of waiting behind a head turn that may never
+      // clear. The page-level 6 s watchdog rescues heard-final
+      // turns; this one rescues STT-stage stalls.
       const oldestOpen = this.oldestOpenTurnRecord();
-      if (
-        oldestOpen !== null &&
-        Date.now() - oldestOpen.createdAt > V4_LIVE_WATCHDOG_MS &&
-        oldestOpen.turnId !== this.lastStallNotedTurnId
-      ) {
-        this.lastStallNotedTurnId = oldestOpen.turnId;
-        this.callbacks.onDiagEvent?.(
-          "stall-detected",
-          `v4 serving legs stalled — turn ${oldestOpen.turnId} open > 8 s with no terminal event`,
-        );
+      if (oldestOpen !== null && Date.now() - oldestOpen.createdAt > V5_WATCHDOG.turnNoTerminalMs) {
+        if (oldestOpen.turnId !== this.lastStallNotedTurnId) {
+          this.lastStallNotedTurnId = oldestOpen.turnId;
+          this.callbacks.onDiagEvent?.(
+            "stall-detected",
+            `v4 serving legs stalled — turn ${oldestOpen.turnId} open > 6 s with no terminal event`,
+          );
+        }
+        this.rescueStalledQueuedTurns();
       }
     }, 1000);
   }
@@ -1620,6 +1647,16 @@ export class CallV4Session {
     const next = this.turnQueue.dequeue();
     if (!next) return;
     this.queueProcessing = true;
+    // Dec 9 (P1): bounded queue wait — while the head turn
+    // processes, a queued turn that has already waited past
+    // the 6 s stall threshold gets its STT attempted by the
+    // rescue path instead of waiting behind the head (the
+    // serial queue's head-of-line blocking: one slow turn —
+    // grace + chunked timeouts + a 10 s translate — blocked
+    // every later turn in the Dec 9 call). Fire-and-forget:
+    // the rescue removes its turn from the queue, so the pump
+    // never processes it again.
+    this.rescueStalledQueuedTurns();
     try {
       const { audio, turnRms, liveFinals, livePartial, record } = next.payload;
       record.queueWaitMs = Date.now() - next.createdAt;
@@ -1629,6 +1666,83 @@ export class CallV4Session {
     } finally {
       this.queueProcessing = false;
       if (!this.ended && !this.failed) void this.pumpQueue();
+    }
+  }
+
+  /**
+   * Dec 9 (P1) — bounded queue wait / rescue-path STT. A turn
+   * still queued past the 6 s stall threshold (V5_WATCHDOG.
+   * turnNoTerminalMs) is rescued: its chunked STT runs NOW,
+   * concurrently with whatever the head turn is doing, instead
+   * of waiting for the head to clear. The turn is removed from
+   * the queue first, so the pump never processes it twice; a
+   * rescue whose legs all fail terminates the turn as
+   * dropped-stt-all-legs-failed (counted — the pump would have
+   * done exactly the same). While the chunked legs cool down
+   * after all-502 the turn stays queued (no re-probe) and is
+   * not re-attempted for 10 s. Called from pumpQueue and from
+   * the engine stall watchdog.
+   */
+  private rescueStalledQueuedTurns(): void {
+    if (this.ended || this.failed) return;
+    // While the chunked legs cool down after all-502, no rescue
+    // can help (its legs are the cooled-down ones) — leave the
+    // turns queued; the pump processes them after the cooldown.
+    if (this.isChunkedCoolingDown()) return;
+    const now = Date.now();
+    for (const entry of this.turnQueue.queued()) {
+      if (this.ended || this.failed) return;
+      if (now - entry.createdAt <= V5_WATCHDOG.turnNoTerminalMs) continue;
+      if (this.rescueInFlight.has(entry.turnId)) continue;
+      const lastAttempt = this.rescueAttemptedAt.get(entry.turnId) ?? 0;
+      if (now - lastAttempt < 10_000) continue;
+      if (entry.payload.record.outcome !== null) continue;
+      this.rescueAttemptedAt.set(entry.turnId, now);
+      const removed = this.turnQueue.remove(entry.turnId);
+      if (!removed) continue;
+      this.rescueInFlight.add(entry.turnId);
+      void this.rescueQueuedTurn(removed).catch(() => {
+        /* a rescue failure is handled inside rescueQueuedTurn */
+      });
+    }
+  }
+
+  private async rescueQueuedTurn(
+    entry: {
+      turnId: string;
+      createdAt: number;
+      payload: {
+        audio: Blob;
+        turnRms: number;
+        liveFinals: LiveFinalEntry[];
+        livePartial: string;
+        record: V5TurnRecord;
+      };
+    },
+  ): Promise<void> {
+    const { turnId, createdAt, payload } = entry;
+    const { audio, turnRms, record } = payload;
+    try {
+      if (this.ended || this.failed || record.outcome !== null) return;
+      const queueWaitMs = Date.now() - createdAt;
+      const sttStarted = Date.now();
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `v4 queue rescue — turn ${turnId} waited ${Math.round(queueWaitMs / 1000)}s, running chunked STT now`,
+      );
+      const decodeState = { decodeTimedOut: false };
+      const chunked = await this.transcribeChunked(audio, turnRms, { decodeState });
+      if (this.ended || this.failed || record.outcome !== null) return;
+      record.stageWaits.sttMs = Date.now() - sttStarted;
+      if (!chunked) {
+        // All legs failed at rescue time — counted, same as the
+        // pump would have counted it (see countTurnFailure).
+        this.countTurnFailure("transcribe", record, decodeState.decodeTimedOut);
+        return;
+      }
+      await this.deliverHeardTurn(turnId, chunked, turnRms, audio, record);
+    } finally {
+      this.rescueInFlight.delete(turnId);
     }
   }
 
@@ -1756,8 +1870,17 @@ export class CallV4Session {
     // Late-final grace: the server VAD endpointing lags the
     // client silence flush — a final straggling up to 1.5 s
     // behind still belongs to this turn.
+    // Dec 9 (P1): the grace is cut to 500 ms when NO Live
+    // partial streamed for this turn — the model produced
+    // nothing for it, so a final arriving inside the window is
+    // unlikely and the 1.5 s mostly burns before the chunked
+    // legs run. With a partial (the model IS transcribing this
+    // turn) the full grace stands: the final is imminent.
     if (!liveText && turnRms >= V4_SILENCE_RMS && this.liveUp && !this.liveDegraded) {
-      const graceMs = v4TestOverrides().lateFinalGraceMs ?? V4_LATE_FINAL_GRACE_MS;
+      const baseGraceMs = v4TestOverrides().lateFinalGraceMs ?? V4_LATE_FINAL_GRACE_MS;
+      const graceMs = _livePartial.trim()
+        ? baseGraceMs
+        : Math.min(baseGraceMs, V4_LATE_FINAL_GRACE_NO_PARTIAL_MS);
       const deadline = Date.now() + graceMs;
       while (Date.now() < deadline) {
         await sleep(100);
@@ -1803,6 +1926,28 @@ export class CallV4Session {
     }
     if (this.ended || this.failed) return;
 
+    await this.deliverHeardTurn(turnId, heard, turnRms, audio, rec, route);
+  }
+
+  /**
+   * Dec 9 (P1): the post-STT half of a turn — shared by the
+   * serial pump (processTurn) and the bounded-wait rescue
+   * (rescueQueuedTurn), so a rescued turn gets the exact
+   * same guards as a pumped one: no-speech, dedup, LID,
+   * bleed, hallucination, same-language, translate,
+   * voice-over, terminal outcome. The caller owns STT
+   * (resolveHeard for the pump, transcribeChunked for the
+   * rescue) and the stageWaits.sttMs stamp.
+   */
+  private async deliverHeardTurn(
+    turnId: string,
+    heard: { text: string; leg: V4SttLeg },
+    turnRms: number,
+    audio: Blob,
+    record?: V5TurnRecord,
+    route: ReturnType<typeof routeSttLegs> = routeSttLegs(this.sourceLang),
+  ): Promise<void> {
+    const rec = record ?? this.turnRecords.get(turnId);
     // No-speech turn (Dec 6 UAT, room 6yec32): Whisper returns
     // " ." and Gemini "00" for silence/tone/noise — a turn with
     // no letters is NO SPEECH: never recorded, never translated,
@@ -2101,9 +2246,14 @@ export class CallV4Session {
       );
       return this.countTurnFailure("transcribe", record);
     }
-    const chunked = await this.transcribeChunked(audio, turnRms);
+    // Dec 9 (P1): the decode-timeout flag is per-turn state,
+    // not an instance field — the bounded-wait rescue runs
+    // transcribeChunked concurrently with the head turn, and a
+    // shared flag would misclassify the head turn's failure.
+    const decodeState = { decodeTimedOut: false };
+    const chunked = await this.transcribeChunked(audio, turnRms, { decodeState });
     if (chunked) return chunked;
-    return this.countTurnFailure("transcribe", record);
+    return this.countTurnFailure("transcribe", record, decodeState.decodeTimedOut);
   }
 
   /** te/gu confirmation: the turn blob through OpenRouter, behind
@@ -2144,14 +2294,14 @@ export class CallV4Session {
    * discarded (generation-guarded — the timed-out promise is
    * never awaited again). If no later leg produces text, the
    * turn's terminal outcome is `dropped-decode-timeout`. */
-  private decodeTimedOutForTurn = false;
-
   private async transcribeChunked(
     audio: Blob,
     turnRms: number,
-    opts?: { confirmOnly?: boolean },
+    opts?: { confirmOnly?: boolean; decodeState?: { decodeTimedOut: boolean } },
   ): Promise<{ text: string; leg: V4SttLeg } | null> {
-    this.decodeTimedOutForTurn = false;
+    // Dec 9 (P1): the decode-timeout flag rides an out-param,
+    // never an instance field — see resolveHeard.
+    if (opts?.decodeState) opts.decodeState.decodeTimedOut = false;
     // Dec 9: per-leg HTTP statuses — an all-502 turn arms the
     // 60 s chunked backoff (see the tail of this function).
     // Timeouts / network errors are recorded as such, never as
@@ -2189,7 +2339,7 @@ export class CallV4Session {
       // record's diagnostics and becomes the terminal cause only
       // if no later leg produces text.
       if ((err as Error & { code?: string })?.code === "V5_TIMEOUT") {
-        this.decodeTimedOutForTurn = true;
+        if (opts?.decodeState) opts.decodeState.decodeTimedOut = true;
         this.callbacks.onDiagEvent?.(
           "quiet-note",
           `v4 decode timeout (${decodeTimeoutMs} ms) — falling through to OpenRouter on the original blob`,
@@ -2345,15 +2495,18 @@ export class CallV4Session {
    * branches that terminate directly in processTurn.
    */
   private maybeFailOnBudget(step: V4FailedStep): void {
-    if (this.ledger.snapshot().budgetExhausted) {
+    // Dec 9 (P1): only the ENGINE budget fails the session —
+    // quiet/no-speech drops accrue the total (diagnostic)
+    // weight but never kill a healthy engine.
+    if (this.ledger.snapshot().engineBudgetExhausted) {
       this.fail("unavailable", `v4 ${step} failed — budget exhausted`, step);
     }
   }
 
-  private countTurnFailure(step: V4FailedStep, record?: V5TurnRecord): null {
+  private countTurnFailure(step: V4FailedStep, record?: V5TurnRecord, decodeTimedOut = false): null {
     const outcome: V5TurnOutcome =
       step === "transcribe"
-        ? this.decodeTimedOutForTurn
+        ? decodeTimedOut
           ? "dropped-decode-timeout"
           : "dropped-stt-all-legs-failed"
         : "dropped-translate-failed";
@@ -2367,7 +2520,7 @@ export class CallV4Session {
       "quiet-note",
       `v4 ${step} failed — consecutive weight ${this.ledger.snapshot().consecutiveWeight.toFixed(2)}/3`,
     );
-    if (this.ledger.snapshot().budgetExhausted) {
+    if (this.ledger.snapshot().engineBudgetExhausted) {
       this.fail("unavailable", `v4 ${step} failed — budget exhausted`, step);
     }
     return null;
@@ -2420,6 +2573,21 @@ export class CallV4Session {
   // -- voice-over (device speechSynthesis, exactly as V3) --------
 
   private async voiceOver(text: string, turnId?: string): Promise<void> {
+    // Dec 9 (P1): voice-overs SERIALIZE through the chain — the
+    // bounded-wait rescue can deliver a turn while the head
+    // turn is still speaking, and two concurrent utterances
+    // would bracket the mic-mute signal wrong (the first end
+    // unmutes the mic while the second still plays, and the
+    // second's audio re-enters the mic as bleed). STT and
+    // translate run concurrently; speech does not. Each caller
+    // awaits its predecessor, then holds the chain until its
+    // own utterance ends (its release fires in the finally).
+    const predecessor = this.voiceOverChain;
+    let release!: () => void;
+    this.voiceOverChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await predecessor.catch(() => {});
     // Dec 4: the page mutes the mic while a voice-over plays —
     // the signal brackets the actual audio. The speechSynthesis
     // path stays non-blocking (the next turn's text must not wait
@@ -2433,6 +2601,7 @@ export class CallV4Session {
     } finally {
       this.callbacks.onVoiceOverPlaying?.(false);
       if (!this.ended && !this.failed) this.setState("listening");
+      release();
     }
   }
 

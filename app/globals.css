@@ -342,51 +342,195 @@ body {
   }
 }
 
-/* ---- Rolling translation feed (user, Dec 1): a sidebar of what
-   was said earlier — newest at the bottom, older lines scrolling
-   up. On wide screens it sits beside the call; on a phone it
-   slides over from the right, opened with the Feed button. The
-   list scrolls internally and follows new lines to the bottom. */
-.translation-feed-list {
-  max-height: 60vh;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
-.translation-feed-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.4);
-  z-index: 1040;
-}
-
-.translation-feed-drawer {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: min(88vw, 360px);
-  background: #fff;
-  z-index: 1050;
-  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.25);
-  animation: feedSlideIn 0.25s ease-out both;
+/* ---- Transcript panel (Dec 9, P2 side-by-side): the call's
+   dominant region — one chronological column of side-anchored
+   lanes under a pinned two-cell lane header. 390px: stacked
+   lanes (Guest left, Host right), NOT true two columns (a
+   179px column would wrap a normal sentence to 5–7 lines).
+   >=992px the same list becomes a true two-column grid.
+   The panel is a bounded region (clamp 320px–52vh–640px) that
+   scrolls internally, so the page never grows unboundedly
+   with turns. Colour is never the only signal: side + rail +
+   text chip carry speaker identity. */
+.transcript-panel {
   display: flex;
   flex-direction: column;
-  padding-bottom: env(safe-area-inset-bottom);
+  flex: 1 1 auto;
+  min-height: 320px;
+  height: clamp(320px, 52vh, 640px);
+  min-width: 0;
+  margin-bottom: 1rem;
 }
 
-@keyframes feedSlideIn {
-  from {
-    transform: translateX(100%);
-  }
-  to {
-    transform: translateX(0);
-  }
+.transcript-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .translation-feed-drawer {
-    animation: none;
+.transcript-lanes {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--bs-border-color);
+  border-radius: 12px;
+  padding: 0 12px 12px;
+  background: var(--bs-body-bg);
+}
+
+.transcript-lane-header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  background: var(--bs-body-bg);
+  border-bottom: 1px solid var(--bs-border-color);
+  padding: 8px 0;
+  font-size: 12px;
+  margin: 0 -12px;
+  padding-left: 12px;
+  padding-right: 12px;
+}
+
+.lane-cell {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.lane-cell.lane-host {
+  text-align: right;
+}
+
+.lane-name {
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.lane-lang {
+  color: var(--bs-secondary-color);
+}
+
+.lane-speaking {
+  display: block;
+  color: #198754;
+  font-weight: 700;
+  font-size: 11px;
+}
+
+.transcript-turns {
+  padding-top: 8px;
+}
+
+.transcript-listening {
+  font-size: 1.1rem;
+  margin: 12px 0;
+  min-height: 2rem;
+}
+
+.turn {
+  max-width: 86%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--bs-border-color);
+  background: var(--bs-body-bg);
+  margin-bottom: 8px;
+  overflow-wrap: break-word;
+}
+
+.turn-guest {
+  margin-right: auto;
+  border-left: 4px solid #198754;
+}
+
+.turn-host {
+  margin-left: auto;
+  border-right: 4px solid #6c757d;
+}
+
+.turn-live {
+  border-style: dashed;
+  opacity: 0.92;
+}
+
+.turn-placeholder {
+  opacity: 0.75;
+}
+
+.turn-chip {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 2px;
+}
+
+.live-badge {
+  color: #198754;
+}
+
+.turn-heard {
+  font-size: 13px;
+  color: var(--bs-secondary-color);
+}
+
+.turn-text {
+  font-size: 15px;
+}
+
+.new-turns-pill {
+  position: sticky;
+  bottom: 8px;
+  float: right;
+  border: 1px solid var(--bs-border-color);
+  border-radius: 999px;
+  background: var(--bs-body-bg);
+  color: var(--bs-body-color);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 4px 12px;
+  box-shadow: var(--bs-box-shadow-sm);
+  cursor: pointer;
+  z-index: 6;
+}
+
+/* >=992px: true two-column grid — Guest lane left, Host lane
+   right, each >=300px, 16px gutter with a faint centre rule.
+   Chronology is grid row order: each turn occupies one row in
+   its own column, the other cell stays empty. */
+@media (min-width: 992px) {
+  .transcript-turns {
+    display: grid;
+    grid-template-columns: minmax(300px, 1fr) 16px minmax(300px, 1fr);
+    align-items: start;
+  }
+
+  .transcript-listening {
+    grid-column: 1 / -1;
+  }
+
+  .turn-guest {
+    grid-column: 1;
+    max-width: 100%;
+  }
+
+  .turn-host {
+    grid-column: 3;
+    max-width: 100%;
+  }
+
+  .turn-placeholder.turn-guest {
+    grid-column: 1;
+  }
+
+  .turn-placeholder.turn-host {
+    grid-column: 3;
   }
 }
 

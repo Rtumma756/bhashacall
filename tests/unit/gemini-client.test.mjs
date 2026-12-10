@@ -163,13 +163,37 @@ function geminiJson(text) {
   assert.deepEqual(r, { ok: true, text: "" });
 }
 
-// 9. Transcribe: 429 — rate-limited.
+// 9. Transcribe: 429 — rate-limited. Dec 9 (P0): the
+//    failure carries the upstream status, so the route can log
+//    it and return it in the 502 reason.
 {
   const { fn } = stubFetch([{ status: 429, json: {} }]);
   const r = await geminiTranscribeAudio({
     apiKey: "gem-test-key", audioBase64: "aGVsbG8=", mimeType: "audio/webm", fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: false, rateLimited: true });
+  assert.deepEqual(r, { ok: false, rateLimited: true, status: 429 });
+}
+
+// 9b. Transcribe: 500 — the upstream status rides the
+//     failure (Dec 9, P0: the route logs it instead of
+//     collapsing every upstream failure into one 502).
+{
+  const { fn } = stubFetch([{ status: 500, json: {} }]);
+  const r = await geminiTranscribeAudio({
+    apiKey: "gem-test-key", audioBase64: "aGVsbG8=", mimeType: "audio/webm", fetchFn: fn,
+  });
+  assert.deepEqual(r, { ok: false, rateLimited: false, status: 500 });
+}
+
+// 9c. Transcribe: an aborted fetch (the route's 4 s timeout)
+//     is a failure with NO status — the route reports it as
+//     timeout-or-unreachable, never as a made-up status.
+{
+  const { fn } = stubFetch([{ thrown: true }]);
+  const r = await geminiTranscribeAudio({
+    apiKey: "gem-test-key", audioBase64: "aGVsbG8=", mimeType: "audio/webm", fetchFn: fn,
+  });
+  assert.deepEqual(r, { ok: false, rateLimited: false });
 }
 
 // 10. Transcribe: the iOS mime type rides through unchanged

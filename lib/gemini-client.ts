@@ -58,7 +58,12 @@ export function geminiModelUrl(model: string): string {
 
 export type GeminiResult =
   | { ok: true; text: string }
-  | { ok: false; rateLimited: boolean };
+  // Dec 9 (P0): a failed result carries the upstream HTTP
+  // status when known, so the route can log it and return it
+  // in the 502 reason instead of collapsing every upstream
+  // failure into one opaque "upstream_error". Never any key
+  // material, never a body — status only.
+  | { ok: false; rateLimited: boolean; status?: number };
 
 function parseGeminiText(data: unknown): string | null {
   if (!data || typeof data !== "object" || !("candidates" in data)) return null;
@@ -150,6 +155,12 @@ export async function geminiTranscribeAudio(opts: {
   audioBase64: string;
   mimeType: string;
   fetchFn?: typeof fetch;
+  /** Dec 9 (phone-test #2, P0): the caller's timeout aborts a
+   * stalled Gemini call — the same 4 s per-leg bound the
+   * translate leg has (lib/translate-chain.ts LEG_TIMEOUT_MS).
+   * The route passes it; without it a hung Gemini call hung
+   * the function until Vercel's cap. */
+  signal?: AbortSignal;
 }): Promise<GeminiResult> {
   const fetchFn = opts.fetchFn ?? fetch;
   const r = await callGemini(
@@ -177,9 +188,14 @@ export async function geminiTranscribeAudio(opts: {
       generationConfig: { temperature: 0, maxOutputTokens: 2048 },
     },
     fetchFn,
+    opts.signal,
   );
   if ("thrown" in r) return { ok: false, rateLimited: false };
-  if (r.status !== 200) return { ok: false, rateLimited: r.status === 429 };
+  // Dec 9 (P0): the upstream status is diagnosable, not
+  // swallowed — the route logs it and returns it in the 502
+  // reason (a 400/403/500/503/overloaded/model-not-found all
+  // used to become the same opaque 502).
+  if (r.status !== 200) return { ok: false, rateLimited: r.status === 429, status: r.status };
   const text = parseGeminiText(r.data);
   // Empty = no speech in the clip (the prompt's contract) —
   // returned as an empty success, exactly like Whisper's "".

@@ -65,6 +65,7 @@ import {
   isReturnedMessage,
   isRosterMessage,
   isSpeakingMessage,
+  isTurnSyncMessage,
   isValidRoomCode,
   isWsTextMessage,
   getOrCreateDeviceId,
@@ -89,6 +90,7 @@ import {
   type RosterMessage,
   type RosterPeer,
   type SpeakingMessage,
+  type TurnSyncMessage,
   type VoiceMode,
   type WsTextMessage,
 } from "@/lib/peer";
@@ -763,14 +765,13 @@ export default function Home() {
   // primary per mode (Dec 3: Text only starts Groq, the spoken
   // modes start Live). Test-only read path; capped, no UI.
   const engineAttemptsRef = useRef<string[]>([]);
-  // Rolling translation feed (user, Dec 1): a sidebar of what was
-  // said earlier — the per-peer rolling transcript as a feed,
-  // newest at the bottom, each line labelled with who said it.
-  // Memory-only: it derives from transcriptTurns (no second
-  // store), keeps the WHOLE session, and dies with the call.
-  // feedOpen is the phone slide-over; on wide screens the
-  // panel is always visible.
-  const [feedOpen, setFeedOpen] = useState(false);
+  // Rolling translation feed (user, Dec 1): the per-peer
+  // rolling transcript as a feed, newest at the bottom, each
+  // line labelled with who said it. Memory-only: it derives
+  // from transcriptTurns (no second store), keeps the WHOLE
+  // session, and dies with the call. Dec 9 (P2): the feed is
+  // the inline transcript panel — the slide-over drawer and
+  // its feedOpen state are retired.
   // P0-4 (Dec 3): the diagnostics strip (mic rms / RTP / Rx /
   // Play) is hidden by default — the live pill above it is the
   // human status line. It appears with ?debug=1 in the URL, or
@@ -1485,8 +1486,43 @@ export default function Home() {
   const sendBackgrounded = useCallback(() => {
     if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
     if (callStateRef.current !== "connected" && callStateRef.current !== "connecting") return;
-    sendToAllDataConnsRef.current({ type: "backgrounded", at: Date.now() });
-    diagRef.current?.noteEngineEvent("backgrounded", "tab hidden — peers told");
+    // Dec 9 (P3): the send's success is LOGGED, not ignored —
+    // the Dec 9 lock drop was diagnosed as "the backgrounded
+    // signal never got out", and the old code could not tell a
+    // dead channel from a signal that never fired.
+    const sent = sendToAllDataConnsRef.current({ type: "backgrounded", at: Date.now() });
+    diagRef.current?.noteEngineEvent(
+      "backgrounded",
+      sent ? "tab hidden — peers told" : "tab hidden — data channel dead, peers NOT told",
+    );
+    if (!sent) {
+      // Server-side triage evidence (sendBeacon survives
+      // pagehide, where fetch would be cancelled): the beacon
+      // CANNOT reach the peer — there is no server relay for
+      // peer signals (PeerJS brokers signalling; the app has
+      // no peer-signal store) — but it leaves a server-side
+      // record that this tab backgrounded with a dead channel,
+      // so the next lock-drop diagnosis can tell a dead channel
+      // from a signal that never fired. The survivor-side
+      // recovery (track.onended → startRecovery, 3-minute
+      // grace) is what actually saves the call.
+      try {
+        const callId = diagRef.current?.callId ?? "noroom";
+        navigator.sendBeacon(
+          "/api/diag",
+          JSON.stringify({
+            kind: "event",
+            callId,
+            event: "backgrounded",
+            detail: "tab hidden — data channel dead, beacon sent",
+            peer: shortPeerId(myPeerIdRef.current ?? ""),
+            at: Date.now(),
+          }),
+        );
+      } catch {
+        /* best-effort only */
+      }
+    }
   }, []);
   // Ref mirror (same pattern as startRecoveryRef): the
   // visibilitychange/pagehide effects have [] deps and must reach
@@ -1534,6 +1570,72 @@ export default function Home() {
   }, []);
   const sendLeavingRef = useRef(sendLeaving);
   sendLeavingRef.current = sendLeaving;
+
+  // Dec 9 (P3, screen lock): keep the screen awake during a
+  // call — a locked screen kills the audio track on iOS and
+  // the survivor's side must recover, not end. The Wake Lock
+  // API (navigator.wakeLock) is the only in-page defence; it
+  // is requested when the call screen opens, re-acquired when
+  // the tab returns to visible (the OS releases the lock on
+  // hide), and released when the call ends. It cannot keep
+  // audio running while the screen IS locked — the promise is
+  // "the screen stays awake so the call is not interrupted",
+  // and when the lock cannot be held the note below says so
+  // plainly instead of claiming background calling works.
+  // Defensive cast: the API is not in every browser's types,
+  // and unsupported browsers take the note path, never a crash.
+  type WakeLockSentinelLike = {
+    release: () => Promise<void>;
+    addEventListener?: (type: string, listener: () => void) => void;
+  };
+  const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
+  const [wakeLockNote, setWakeLockNote] = useState<string | null>(null);
+  const requestWakeLock = useCallback(async (): Promise<void> => {
+    if (wakeLockRef.current) return; // already held
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinelLike> };
+    };
+    if (!nav.wakeLock?.request) {
+      setWakeLockNote(
+        "This browser can't keep the screen awake — if the screen locks, the call will pause and resume when you unlock.",
+      );
+      return;
+    }
+    try {
+      const sentinel = await nav.wakeLock.request("screen");
+      wakeLockRef.current = sentinel;
+      setWakeLockNote(null);
+      sentinel.addEventListener?.("release", () => {
+        wakeLockRef.current = null;
+      });
+    } catch {
+      // Refused (low battery, OS policy) — the call still
+      // works; the note says so plainly.
+      setWakeLockNote(
+        "The screen couldn't be kept awake — if the screen locks, the call will pause and resume when you unlock.",
+      );
+    }
+  }, []);
+  const releaseWakeLock = useCallback((): void => {
+    const sentinel = wakeLockRef.current;
+    wakeLockRef.current = null;
+    if (sentinel) void sentinel.release().catch(() => {});
+  }, []);
+  // Ref mirror (same pattern as sendBackgroundedRef): the
+  // visibilitychange effect has [] deps and must reach the
+  // current requester without re-subscribing.
+  const requestWakeLockRef = useRef(requestWakeLock);
+  requestWakeLockRef.current = requestWakeLock;
+  // Hold the lock while the call screen is up; release it when
+  // the call ends (or the screen leaves "calling").
+  useEffect(() => {
+    if (screen === "calling") {
+      void requestWakeLock();
+    } else {
+      releaseWakeLock();
+      setWakeLockNote(null);
+    }
+  }, [screen, requestWakeLock, releaseWakeLock]);
   // A peer told us they backgrounded the app: mark them away
   // (the "stepped away" note) and remember the timestamp — the
   // recovery grace for them is 3 minutes while the flag is set.
@@ -1922,6 +2024,24 @@ export default function Home() {
   // twice. A claim is dropped again when the fetch fails, so a
   // later rescue can retry it.
   const rescueClaimedRef = useRef(new Set<string>());
+  // Dec 9 (P2, turn sync): last interim sync sent per engine
+  // turn id (ms epoch) — interim heard/translated sync at most
+  // once per 500 ms per turn, so the receiver's interim row
+  // rolls without flooding the data channel; finals always sync.
+  const turnSyncThrottleRef = useRef(new Map<string, number>());
+  // Dec 9 (P2, turn sync): the last turn-sync send attempt —
+  // recorded even when the channel is down (same pattern as
+  // lastSpeakingSent), so a harness can prove the sender built
+  // the right message when the VM's data channel never opens.
+  const turnSyncSendsRef = useRef<{
+    count: number;
+    last: TurnSyncMessage | null;
+    lastSent: boolean;
+    // Every message built this session (oldest first, capped
+    // at 50) — the harness replays them into the other tab to
+    // prove the receive path when the wire is down.
+    sent: TurnSyncMessage[];
+  }>({ count: 0, last: null, lastSent: false, sent: [] });
   // Voice-over sources currently playing on this phone (Dec 4):
   // "live" (the model's audio), "groq" (Groq TTS / synth), "synth"
   // (speechSynthesis voice-overs + Repeat). While any source is
@@ -2385,10 +2505,9 @@ export default function Home() {
       // is never overwritten by another peer's.
       transcriptTurns,
       // Rolling translation feed (user, Dec 1): the feed's visible
-      // turns (the whole session) and whether the phone slide-over
-      // is open. The suite reads these to prove the keep + wipe.
+      // turns (the whole session). The suite reads these to prove
+      // the keep + wipe.
       feedTurns,
-      feedOpen,
       muted,
       elapsed,
       error,
@@ -2535,6 +2654,11 @@ export default function Home() {
       // handler as the wire.
       localSpeaking,
       lastSpeakingSent: lastSpeakingSentRef.current,
+      // Turn sync (Dec 9 P2): the last turn-sync send attempt
+      // (message + whether any data conn was open) — recorded
+      // even when the channel is down, so a harness can prove
+      // the sender built the right message.
+      turnSyncSends: { ...turnSyncSendsRef.current },
       injectSpeaking: (from: string, speaking: boolean) =>
         applySpeakingMessageRef.current(from, speaking, Date.now()),
       // Test-only (Dec 3 translation fix): drive one transcript
@@ -2611,6 +2735,13 @@ export default function Home() {
       // data channel never opens in the VM). Goes through the same
       // applyRoster as the wire, including the version check.
       injectRoster: (msg: RosterMessage) => applyRoster(msg),
+      // Test-only (Dec 9 P2): simulate receiving a turn-sync
+      // message from the other phone (the data channel never
+      // opens in the VM, so the wire itself is untestable here —
+      // the two-phone test must confirm real sync). Goes through
+      // the same applyTurnSync as the wire, including the own-side
+      // mapping and the sync-<id> namespacing.
+      injectTurnSync: (msg: TurnSyncMessage) => applyTurnSync(msg),
       // Test-only: simulate the host saying the room is full.
       injectFull: () => handleFull(),
       // Test-only (group Moderated): simulate receiving a
@@ -4084,6 +4215,99 @@ export default function Home() {
     [],
   );
 
+  // Dec 9 (P2, turn sync): send one side's turn to the speaker's
+  // phone over the data channel, so both phones render both
+  // sides (the host's own turns never enter the host's
+  // transcript otherwise — each phone transcribes only the
+  // remote peer). Called from the V4/Groq onHeardText /
+  // onTranslatedText callbacks with the speaker's peer id and
+  // the engine turn meta. Finals sync unthrottled; interims
+  // throttle to one per 500 ms per turn id. 1:1 calls only:
+  // in a group call every phone transcribes every remote peer,
+  // so a sync would render each turn twice on the third phone.
+  // The receiver never diag-counts or re-syncs a synced turn.
+  const sendTurnSync = useCallback(
+    (
+      speakerPeerId: string,
+      meta: EngineTurnMeta | undefined,
+      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal">,
+    ): void => {
+      const turnId = meta?.turnId;
+      if (!turnId) return;
+      if (peersRef.current.size !== 1) return;
+      const isFinal = patch.heardFinal === true || patch.translatedFinal === true;
+      if (!isFinal) {
+        const last = turnSyncThrottleRef.current.get(turnId) ?? 0;
+        if (Date.now() - last < 500) return;
+        turnSyncThrottleRef.current.set(turnId, Date.now());
+      }
+      const msg: TurnSyncMessage = {
+        type: "turn-sync",
+        from: myPeerIdRef.current ?? "",
+        speaker: speakerPeerId,
+        turnId,
+        at: Date.now(),
+        ...(patch.heard !== undefined ? { heard: patch.heard, heardFinal: patch.heardFinal === true } : {}),
+        ...(patch.translated !== undefined
+          ? { translated: patch.translated, translatedFinal: patch.translatedFinal === true }
+          : {}),
+        ...(meta?.detectedLang !== undefined ? { detectedLang: meta.detectedLang } : {}),
+        ...(meta?.turnRms !== undefined ? { turnRms: meta.turnRms } : {}),
+        ...(meta?.sameLanguage !== undefined ? { sameLanguage: meta.sameLanguage } : {}),
+      };
+      // Via the ref (same pattern as sendBackgrounded): the
+      // real sender is declared below this callback, and the
+      // ref is assigned it at render. Recorded even when the
+      // channel is down (see turnSyncSendsRef) — the harness
+      // reads it to prove the message was built right.
+      const sent = sendToAllDataConnsRef.current(msg);
+      const sentList = [...turnSyncSendsRef.current.sent, msg].slice(-50);
+      turnSyncSendsRef.current = {
+        count: turnSyncSendsRef.current.count + 1,
+        last: msg,
+        lastSent: sent,
+        sent: sentList,
+      };
+    },
+    [],
+  );
+
+  // Dec 9 (P2, turn sync): apply a synced turn from the other
+  // phone. The speaker is the peer whose speech it is — when it
+  // is me, the turn renders on MY side (peer id = my own id, so
+  // the role label reads HOST/GUEST for me, never "Peer"). The
+  // stored turn id is namespaced `sync:<engine turn id>` so it
+  // can never collide with a turn my own engine creates for a
+  // different peer (both sides number turns v4-1, v4-2, …). The
+  // patch rides updateTranscriptTurn, so by-id pairing, the
+  // 2-line contract and the delivered-finals dedup all apply —
+  // and the diag is never touched (the transcriber counted it).
+  const applyTurnSync = useCallback(
+    (msg: TurnSyncMessage): void => {
+      const localPeerId =
+        msg.speaker === myPeerIdRef.current ? (myPeerIdRef.current ?? msg.speaker) : msg.speaker;
+      // The speaker's language: my own language when the turn
+      // is mine (the roster never lists me in peersRef), the
+      // peer record's language otherwise. The detected language
+      // on the patch is what the feed label reads first anyway.
+      const fromLang =
+        msg.speaker === myPeerIdRef.current
+          ? myLangRef.current
+          : (peersRef.current.get(msg.speaker)?.lang ?? null);
+      updateTranscriptTurn(localPeerId, fromLang, {
+        heard: msg.heard,
+        heardFinal: msg.heardFinal,
+        translated: msg.translated,
+        translatedFinal: msg.translatedFinal,
+        turnId: `sync-${msg.turnId}`,
+        detectedLang: msg.detectedLang,
+        turnRms: msg.turnRms,
+        sameLanguage: msg.sameLanguage,
+      });
+    },
+    [updateTranscriptTurn],
+  );
+
   // Missed-turn rescue (Dec 3 catch-up, Dec 4 lag watchdog): an
   // open (heard but untranslated) turn must not be silently
   // dropped. Two triggers share this one function, so a turn is
@@ -4171,6 +4395,16 @@ export default function Home() {
             clearTimeout(timer);
           }
           if (!res.ok) {
+            // Dec 9 (phone-test #2, P0): a dead rescue is
+            // diagnosable, not silent — the Dec 9 call showed
+            // zero lag-rescue/catch-up successes with 8 lags and
+            // no trace of any attempt. The claim is still
+            // released so a later rescue can retry.
+            diagRef.current?.noteEngineEvent(
+              opts?.reason ?? "catch-up",
+              `rescue fetch failed — turn ${turn.id} via /api/v4/translate HTTP ${res.status}`,
+              shortPeerId(peerId),
+            );
             rescueClaimedRef.current.delete(turn.id);
             continue;
           }
@@ -4184,6 +4418,11 @@ export default function Home() {
             showLegNotice("translate", data.via);
           }
           if (!translated) {
+            diagRef.current?.noteEngineEvent(
+              opts?.reason ?? "catch-up",
+              `rescue empty translation — turn ${turn.id} via /api/v4/translate`,
+              shortPeerId(peerId),
+            );
             rescueClaimedRef.current.delete(turn.id);
             continue;
           }
@@ -4220,15 +4459,24 @@ export default function Home() {
             turnId: turn.id,
           });
           if (!dropped) {
-            diagRef.current?.noteTranslated(translated, true, shortPeerId(peerId));
+            diagRef.current?.noteTranslated(translated, true, shortPeerId(peerId), turn.id);
             diagRef.current?.noteEngineEvent(
               opts?.reason ?? "catch-up",
               turn.heard.slice(0, 60),
               shortPeerId(peerId),
             );
           }
-        } catch {
-          /* best-effort — the turn stays missed, as today */
+        } catch (err) {
+          /* Dec 9 (P0): a rescue that throws (abort, network)
+             is logged, not swallowed — a hung route releases
+             the claim for a later retry, but the attempt must
+             leave a trace or the next diagnosis cannot tell a
+             dead rescue from a rescue that never ran. */
+          diagRef.current?.noteEngineEvent(
+            opts?.reason ?? "catch-up",
+            `rescue fetch threw — turn ${turn.id} via /api/v4/translate (${err instanceof Error && err.name === "AbortError" ? "aborted after 8s" : "network"})`,
+            shortPeerId(peerId),
+          );
           rescueClaimedRef.current.delete(turn.id);
         }
       }
@@ -4366,6 +4614,43 @@ export default function Home() {
       return peerLabel(t.peerId);
     },
     [participants, peerLabel],
+  );
+
+  // Dec 9 (P2, side-by-side): the transcript's own guest
+  // numbering — ALL non-host participants in roster order,
+  // INCLUDING me when I am a guest. The participants card
+  // numbers guests excluding me (peerLabel), so in a group call
+  // the transcript's GUEST N can differ from the roster card's
+  // by the me-offset; in a 1:1 call they are identical (the
+  // non-host side is always GUEST 1). The transcript numbering
+  // is the one that matters here: a turn's chip must say which
+  // SIDE spoke, and "You" alone does not say whether I am the
+  // host or a guest.
+  const transcriptGuests = useMemo(
+    () => participants.filter((p) => !p.isHost),
+    [participants],
+  );
+  /** Role name for a turn's chip / lane — HOST, GUEST 1… —
+   * never bare "You". A turn whose peer left the roster reads
+   * PEER (honest, not a guessed name). */
+  const turnRoleLabel = useCallback(
+    (t: TranscriptTurn): string => {
+      const p = participants.find((q) => q.id === t.peerId);
+      if (!p) return "PEER";
+      if (p.isHost) return "HOST";
+      const idx = transcriptGuests.findIndex((q) => q.id === p.id);
+      return `GUEST ${idx + 1}`;
+    },
+    [participants, transcriptGuests],
+  );
+  /** Which lane a turn belongs to: the host's lane (right) or
+   * the guests' lane (left). */
+  const turnLane = useCallback(
+    (t: TranscriptTurn): "host" | "guest" => {
+      const p = participants.find((q) => q.id === t.peerId);
+      return p?.isHost ? "host" : "guest";
+    },
+    [participants],
   );
 
   // Time a turn was spoken (Dec 2, user: track who spoke what,
@@ -4507,31 +4792,33 @@ export default function Home() {
   // feed keeps everything, and the filter shows only what was
   // said in the last 5 minutes — the quick view for tracking
   // what was just said, timestamps included. An unfinished turn
-  // that is NOT the latest always shows (its speaker hasn't
-  // finished yet); the latest open turn is in the live caption
-  // instead (P1-5), so it never shows twice.
+  // always shows (its speaker hasn't finished yet) — Dec 9
+  // (P2) it renders in-lane as the interim row, and the live
+  // caption is retired, so the same turn never shows twice.
   const FEED_RECENT_MS = 5 * 60 * 1000;
   const [feedFilter, setFeedFilter] = useState<"all" | "recent">("all");
   const [feedNow, setFeedNow] = useState(() => Date.now());
   const feedTurns = useMemo(() => {
     if (voiceMode === "call") return [];
-    // P1-5 (Dec 3): the latest OPEN turn lives in the live
-    // caption — the feed drops it, so the same turn never shows
-    // twice. Once it finalises it appears here. (An open turn
-    // that is NOT the latest — a group peer mid-turn — still
-    // shows in the recent view, as before.)
+    // Dec 9 (P2, side-by-side): the P1-5 exclusion is GONE —
+    // the latest open turn no longer lives in the live caption
+    // only; it renders in-lane as the interim row (§4.4), and
+    // when it finalises it stays in place as a finalised turn
+    // (same node, same key — never rendered twice). The
+    // "both lines or translating spinner" gating stays.
     const turns = transcriptTurns;
-    const deduped =
-      turns.length > 0 && !turns[turns.length - 1].final ? turns.slice(0, -1) : turns;
     // Dec 9 (V5 seamless fix): a turn is not shown until BOTH
     // lines exist (or the heard line with a translating spinner)
     // — a final turn with no translation and no same-language
     // flag is hidden, never paired with another turn's text.
-    const ready = deduped.filter((t) => turnFeedState(t) !== "hidden");
+    const ready = turns.filter((t) => turnFeedState(t) !== "hidden");
     if (feedFilter === "all") return ready;
     const recentMs =
       (window as unknown as { __BHASHACALL_TEST__?: { feedRecentMs?: number } })
         .__BHASHACALL_TEST__?.feedRecentMs ?? FEED_RECENT_MS;
+    // An open turn is never filtered out (the interim row is
+    // always live); a finalised turn leaves the recent view
+    // after 5 minutes.
     return ready.filter((t) => !t.final || feedNow - t.at < recentMs);
   }, [transcriptTurns, feedNow, voiceMode, feedFilter]);
 
@@ -4545,37 +4832,53 @@ export default function Home() {
     return () => window.clearInterval(id);
   }, [screen]);
 
-  const feedDesktopScrollRef = useRef<HTMLDivElement | null>(null);
-  const feedDrawerScrollRef = useRef<HTMLDivElement | null>(null);
-  // Inline history strip (Dec 2): the live caption card keeps
-  // its turns in a bounded scrollable strip instead of growing
-  // without limit — on a phone the old turns used to scroll off
-  // the top and the newest one sat below the fold, so by the
-  // time the next person spoke the old translation looked gone.
-  // The strip shows the last few turns; older ones scroll up,
-  // newest at the bottom. The drawer / side panel keep the full
-  // session feed; this strip is the same transcriptTurns, just
-  // a bounded view of it (never trimmed, wiped at call end
-  // with the rest of the transcript).
-  const captionScrollRef = useRef<HTMLDivElement | null>(null);
-  // Rolling titles: when a new line lands, the feed follows it to
-  // the bottom — but only if the reader is already near the
-  // bottom, so scrolling up to re-read an earlier line is never
-  // yanked away.
-  useEffect(() => {
-    for (const el of [feedDesktopScrollRef.current, feedDrawerScrollRef.current]) {
-      if (!el) continue;
-      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-      if (nearBottom) el.scrollTop = el.scrollHeight;
-    }
-  }, [feedTurns]);
-  // Same rule for the inline history strip.
-  useEffect(() => {
-    const el = captionScrollRef.current;
+  // Dec 9 (P2, side-by-side): ONE scroll container now — the
+  // transcript panel. The desktop side panel, the phone drawer
+  // and the caption history strip are all retired (the panel
+  // IS the transcript), so their three scroll refs go with
+  // them. The panel scrolls internally (bounded height, CSS)
+  // and follows the live edge: on every transcript change —
+  // including interim patches — if the panel is within 120px
+  // of the bottom, it scrolls to the bottom. Interim patches
+  // can arrive several times a second, so the scroll is
+  // coalesced through requestAnimationFrame (one scroll per
+  // frame, never one per word). Scrolling up stops the follow
+  // and shows the "↓ New turns" pill (transcriptBehind);
+  // tapping the pill scrolls to the live edge and resumes
+  // auto-follow.
+  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
+  const transcriptRafRef = useRef<number | null>(null);
+  const [transcriptBehind, setTranscriptBehind] = useState(false);
+  const isTranscriptNearBottom = useCallback((): boolean => {
+    const el = transcriptScrollRef.current;
+    if (!el) return true;
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  }, []);
+  const scrollTranscriptToLive = useCallback((): void => {
+    const el = transcriptScrollRef.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-    if (nearBottom) el.scrollTop = el.scrollHeight;
-  }, [transcriptTurns]);
+    el.scrollTop = el.scrollHeight;
+    setTranscriptBehind(false);
+  }, []);
+  useEffect(() => {
+    if (transcriptRafRef.current !== null) {
+      cancelAnimationFrame(transcriptRafRef.current);
+    }
+    transcriptRafRef.current = requestAnimationFrame(() => {
+      transcriptRafRef.current = null;
+      if (isTranscriptNearBottom()) {
+        scrollTranscriptToLive();
+      } else {
+        setTranscriptBehind(true);
+      }
+    });
+    return () => {
+      if (transcriptRafRef.current !== null) {
+        cancelAnimationFrame(transcriptRafRef.current);
+        transcriptRafRef.current = null;
+      }
+    };
+  }, [transcriptTurns, isTranscriptNearBottom, scrollTranscriptToLive]);
 
   // The repair controls for one finished turn (Dec 2) — shared
   // by the feed rows and the live caption's latest turn, so the
@@ -4625,77 +4928,191 @@ export default function Home() {
     );
   };
 
-  // The feed list itself — one rendering, used by both the desktop
-  // side panel and the phone slide-over, so the two can never drift
-  // apart. Newest at the bottom; an open (still streaming) turn
-  // grows in place, exactly like the translation card — one row,
-  // never a new row per chunk.
-  const renderFeedList = (
-    scrollRef: RefObject<HTMLDivElement | null>,
-    listStyle?: CSSProperties,
-  ) => {
+  // Dec 9 (P2, side-by-side): THE transcript panel — the
+  // call's dominant region, replacing the translation card
+  // (big caption + 240px history strip), the desktop side
+  // panel and the phone slide-over drawer. One rendering, one
+  // store, never two surfaces that can drift. 390px: stacked
+  // side-anchored lanes (Host right, Guest left) under a pinned
+  // two-cell lane header; >=992px the same list becomes a true
+  // two-column grid (CSS). Every turn carries its speaker chip
+  // (HOST / GUEST N · time, never bare "You"); an open turn
+  // renders in-lane as the interim row (dashed, ● LIVE, same
+  // node/key as the final turn it becomes — no remount, no
+  // duplicate). Exactly 2 lines per turn via twoLineFeedLines.
+  // `translated-caption` lives on exactly ONE node: the latest
+  // open turn's live line when one exists, else the zero-turn
+  // listening placeholder (the old fallback chain) — the suite
+  // tests that read it (session.spec.ts 4, 6) keep passing.
+  const renderTranscriptPanel = () => {
+    const host = participants.find((p) => p.isHost) ?? null;
+    const firstGuest = transcriptGuests[0] ?? null;
+    const hostSpeaking = host?.speaking ?? false;
+    const guestSpeaking = transcriptGuests.some((p) => p.speaking);
+    const openTurns = feedTurns.filter((t) => !t.final);
+    const liveInterim = openTurns.length > 0 ? openTurns[openTurns.length - 1] : null;
+    const listeningLine =
+      translatedCaption ||
+      (speakingLabel
+        ? `Listening to ${speakingLabel}…`
+        : audioConnected && mediaFlowing
+          ? "Listening…"
+          : "Waiting for audio…");
     if (voiceMode === "call") {
       return (
-        <p className="text-muted small mb-0" data-testid="feed-empty">
-          No translations in Original voice mode — switch to Read translation, Hear translation or
-          Take turns to see them here.
-        </p>
-      );
-    }
-    if (feedTurns.length === 0) {
-      return (
-        <p className="text-muted small mb-0" data-testid="feed-empty">
-          {feedFilter === "recent" && transcriptTurns.length > 0
-            ? "Nothing in the last 5 minutes — switch to All to see the whole call."
-            : "Nothing yet — translations appear here as people speak."}
-        </p>
+        <section className="transcript-panel" data-testid="transcript-panel" aria-label="Live transcript">
+          <div className="transcript-panel-head">
+            <div className="text-muted small">Translation — in {LANG_NAME[myLang]}</div>
+            {renderFeedFilterToggle()}
+          </div>
+          <div ref={transcriptScrollRef} className="transcript-lanes" data-testid="feed-list">
+            <p className="text-muted small mb-0" data-testid="feed-empty">
+              No translations in Original voice mode — switch to Read translation, Hear translation or
+              Take turns to see them here.
+            </p>
+          </div>
+        </section>
       );
     }
     return (
-      <div
-        ref={scrollRef}
-        data-testid="feed-list"
-        className="translation-feed-list"
-        style={listStyle}
-      >
-        {feedTurns.map((t) => {
-          // Dec 9 (V5 seamless fix): exactly TWO lines per turn
-          // — line 1 `{detectedLangName}: {heard}`, line 2 the
-          // translation — computed by twoLineFeedLines, the
-          // single place the contract lives. Nothing else in the
-          // feed: no repair buttons, no timestamps, no extra
-          // metadata. A turn still translating shows its heard
-          // line with a spinner, never another turn's text.
-          const heardLang = t.detectedLang ?? t.fromLang;
-          const lines = twoLineFeedLines(t, heardLang ? LANG_NAME[heardLang] : "");
-          const translating = turnFeedState(t) === "translating";
-          return (
-            <div key={t.id} className="mb-2" data-testid="feed-turn" data-turn-id={t.id}>
-              <div className="small fw-semibold" data-testid="feed-turn-label">
-                {turnLabel(t)}
-                {translating ? " …" : ""}
-              </div>
-              {lines[0] && (
-                <div className="text-muted small" data-testid="feed-turn-heard">
-                  {lines[0]}
-                </div>
-              )}
-              {lines[1] ? (
-                <div data-testid="feed-turn-text">{renderRichText(lines[1])}</div>
-              ) : translating ? (
-                <div data-testid="feed-turn-text">
-                  Translating…
-                  <span
-                    className="spinner-grow spinner-grow-sm text-success ms-2"
-                    role="status"
-                    aria-label="Still translating"
-                  />
-                </div>
-              ) : null}
+      <section className="transcript-panel" data-testid="transcript-panel" aria-label="Live transcript">
+        <div className="transcript-panel-head">
+          <div className="text-muted small">Translation — in {LANG_NAME[myLang]}</div>
+          <div className="d-flex align-items-center gap-2">
+            {renderFeedFilterToggle()}
+            {/* P1-4: "Show what they said" — moved here from the
+              retired translation card; same wiring (gates the
+              heard line on every turn). */}
+            <label className="form-check form-switch mb-0 d-flex align-items-center gap-1">
+              <input
+                type="checkbox"
+                className="form-check-input"
+                role="switch"
+                data-testid="show-original-toggle"
+                checked={showOriginal}
+                onChange={(e) => setShowOriginal(e.target.checked)}
+              />
+              <span className="text-muted small">Show what they said</span>
+            </label>
+          </div>
+        </div>
+        <div
+          ref={transcriptScrollRef}
+          className="transcript-lanes"
+          data-testid="feed-list"
+          onScroll={() => setTranscriptBehind(!isTranscriptNearBottom())}
+        >
+          <div className="transcript-lane-header">
+            <div className="lane-cell lane-guest">
+              <span className="lane-name">
+                {firstGuest ? `${turnRoleLabel({ peerId: firstGuest.id } as TranscriptTurn)}${firstGuest.isMe ? " · You" : ""}` : "GUEST 1"}
+              </span>
+              <span className="lane-lang"> — {firstGuest?.lang ? LANG_NAME[firstGuest.lang] : "—"}</span>
+              {guestSpeaking && <span className="lane-speaking">● Speaking</span>}
             </div>
-          );
-        })}
-      </div>
+            <div className="lane-cell lane-host">
+              <span className="lane-name">HOST{host?.isMe ? " · You" : ""}</span>
+              <span className="lane-lang"> — {host?.lang ? LANG_NAME[host.lang] : "—"}</span>
+              {hostSpeaking && <span className="lane-speaking">● Speaking</span>}
+            </div>
+          </div>
+          <div className="transcript-turns">
+            {feedTurns.length === 0 && (
+              <>
+                {transcriptTurns.length === 0 && (
+                  <p className="transcript-listening" data-testid="translated-caption">
+                    {listeningLine}
+                  </p>
+                )}
+                <div className="turn turn-guest turn-placeholder">
+                  <div className="turn-chip">GUEST 1</div>
+                  <div className="text-muted small" data-testid="feed-empty">
+                    {feedFilter === "recent" && transcriptTurns.length > 0
+                      ? "Nothing in the last 5 minutes — switch to All to see the whole call."
+                      : "Nothing yet — translations appear here as people speak."}
+                  </div>
+                </div>
+                <div className="turn turn-host turn-placeholder">
+                  <div className="turn-chip">HOST</div>
+                  <div className="text-muted small">
+                    {transcriptTurns.length === 0
+                      ? "Speak to start — your turns appear here."
+                      : "Nothing in the last 5 minutes — switch to All to see the whole call."}
+                  </div>
+                </div>
+              </>
+            )}
+            {feedTurns.map((t) => {
+              // Dec 9 (V5 seamless fix): exactly TWO lines per
+              // turn — line 1 `{detectedLangName}: {heard}`,
+              // line 2 the translation — computed by
+              // twoLineFeedLines, the single place the contract
+              // lives. A turn still translating shows its heard
+              // line with a spinner, never another turn's text.
+              const heardLang = t.detectedLang ?? t.fromLang;
+              const lines = twoLineFeedLines(t, heardLang ? LANG_NAME[heardLang] : "");
+              const translating = turnFeedState(t) === "translating";
+              const lane = turnLane(t);
+              const isInterim = !t.final;
+              const isLiveLine = liveInterim !== null && t.id === liveInterim.id;
+              const showHeard = showOriginal && !originalHidden.has(t.id);
+              return (
+                <article
+                  key={t.id}
+                  className={`turn turn-${lane}${isInterim ? " turn-live" : ""}`}
+                  data-testid={isInterim ? "feed-turn-interim" : "feed-turn"}
+                  data-turn-id={t.id}
+                  data-speaker={lane}
+                >
+                  <div className="turn-chip" data-testid="feed-turn-label">
+                    {turnRoleLabel(t)} · {formatTurnTime(t.at)}
+                    {isInterim && <span className="live-badge"> ● LIVE</span>}
+                    {translating ? " …" : ""}
+                  </div>
+                  {lines[0] && showHeard && (
+                    <div
+                      className="turn-heard"
+                      data-testid={isLiveLine ? "heard-caption" : "feed-turn-heard"}
+                    >
+                      {lines[0]}
+                    </div>
+                  )}
+                  {lines[1] ? (
+                    <div
+                      className="turn-text"
+                      data-testid={isLiveLine ? "translated-caption" : "feed-turn-text"}
+                    >
+                      {renderRichText(lines[1])}
+                    </div>
+                  ) : translating ? (
+                    <div
+                      className="turn-text"
+                      data-testid={isLiveLine ? "translated-caption" : "feed-turn-text"}
+                    >
+                      Translating…
+                      <span
+                        className="spinner-grow spinner-grow-sm text-success ms-2"
+                        role="status"
+                        aria-label="Still translating"
+                      />
+                    </div>
+                  ) : null}
+                </article>
+              );
+            })}
+          </div>
+          {transcriptBehind && (
+            <button
+              type="button"
+              className="new-turns-pill"
+              data-testid="new-turns-pill"
+              onClick={scrollTranscriptToLive}
+            >
+              ↓ {liveInterim ? "Live" : "New turns"}
+            </button>
+          )}
+        </div>
+      </section>
     );
   };
 
@@ -5039,7 +5456,7 @@ export default function Home() {
             // second net). The script guard above passes
             // letter-less text by design, so this check is separate.
             if (text.trim() && !hasSpeechText(text)) return;
-            diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId));
+            diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId), meta?.turnId);
             if (text.trim() && isFinal === true) {
               setHeardAny(true);
               rec.lastTurnActivityAt = Date.now();
@@ -5055,6 +5472,10 @@ export default function Home() {
               turnRms: meta?.turnRms,
               sameLanguage: meta?.sameLanguage,
             });
+            // Dec 9 (P2): sync this turn to the speaker's phone
+            // (finals unthrottled, interims 500 ms) — both
+            // phones render both sides.
+            sendTurnSync(peerId, meta, { heard: text, heardFinal: isFinal === true });
           },
           onTranslatedText: (text, isFinal, meta) => {
             if (text.trim() && isFinal === true) setSpokeAny(true);
@@ -5064,7 +5485,7 @@ export default function Home() {
               if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
             }
             if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
-            if (text.trim()) diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
+            if (text.trim()) diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId), meta?.turnId);
             // Dec 9: a translated final arrived — the
             // "Listening — nothing to translate yet" note clears.
             if (isFinal === true && text.trim()) setListeningEmpty(false);
@@ -5076,6 +5497,9 @@ export default function Home() {
               turnRms: meta?.turnRms,
               sameLanguage: meta?.sameLanguage,
             });
+            // Dec 9 (P2): sync this turn to the speaker's phone
+            // — see the heard half above.
+            sendTurnSync(peerId, meta, { translated: text, translatedFinal: isFinal === true });
           },
           onFailure: (kind, step) => {
             rec.groq = null;
@@ -5139,7 +5563,7 @@ export default function Home() {
       aggregateLiveStateRef.current();
       void session.start();
     },
-    [advanceFallbackFor, setPeerTranslationState, setVoiceOverSource, showLegNotice, updateTranscriptTurn],
+    [advanceFallbackFor, setPeerTranslationState, setVoiceOverSource, showLegNotice, updateTranscriptTurn, sendTurnSync],
   );
 
   // V4 engine (Dec 8, 2026) — one CallV4Session per remote peer:
@@ -5188,7 +5612,7 @@ export default function Home() {
             // second net). The script guard above passes
             // letter-less text by design, so this check is separate.
             if (text.trim() && !hasSpeechText(text)) return;
-            diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId));
+            diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId), meta?.turnId);
             if (text.trim() && isFinal === true) {
               setHeardAny(true);
               rec.lastTurnActivityAt = Date.now();
@@ -5204,6 +5628,10 @@ export default function Home() {
               turnRms: meta?.turnRms,
               sameLanguage: meta?.sameLanguage,
             });
+            // Dec 9 (P2): sync this turn to the speaker's phone
+            // (finals unthrottled, interims 500 ms) — both
+            // phones render both sides.
+            sendTurnSync(peerId, meta, { heard: text, heardFinal: isFinal === true });
           },
           onTranslatedText: (text, isFinal, meta) => {
             if (text.trim() && isFinal === true) setSpokeAny(true);
@@ -5213,7 +5641,7 @@ export default function Home() {
               if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
             }
             if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
-            if (text.trim()) diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
+            if (text.trim()) diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId), meta?.turnId);
             // Dec 9: a translated final arrived — the
             // "Listening — nothing to translate yet" note clears.
             if (isFinal === true && text.trim()) setListeningEmpty(false);
@@ -5225,6 +5653,9 @@ export default function Home() {
               turnRms: meta?.turnRms,
               sameLanguage: meta?.sameLanguage,
             });
+            // Dec 9 (P2): sync this turn to the speaker's phone
+            // — see the heard half above.
+            sendTurnSync(peerId, meta, { translated: text, translatedFinal: isFinal === true });
           },
           onFailure: (kind, step) => {
             // V5 Phase 3 (D2): stash the dead session's ledger
@@ -5435,6 +5866,7 @@ export default function Home() {
       catchUpPendingTurns,
       endGroqFor,
       engineFlag,
+      sendTurnSync,
       setPeerTranslationState,
       setVoiceOverSource,
       showLegNotice,
@@ -5644,6 +6076,8 @@ export default function Home() {
           // updates are cumulative repeats of the same turn) —
           // attributed to this peer, so a group call's log can
           // pair each heard turn with its own translation.
+          // Dec 9 (P0): the legacy Live writer carries no engine
+          // turn id, so the diag keeps the FIFO fallback for it.
           diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId));
           // Dec 2 round 3: "Heard them" flips ONLY on a FINAL
           // heard turn. Interim text (a fragment like "mo")
@@ -7098,13 +7532,8 @@ export default function Home() {
       // when the other side closes its peer connection, our inbound
       // track ends. (PeerJS MediaConnection.close() is local-only and
       // the server does not broadcast LEAVE, so the media 'close'
-      // event alone cannot carry a hangup.) A track ending is only a
-      // hangup when ICE is still healthy: after an ICE failure
-      // PeerJS closes the connection itself, which closes the pc and
-      // ends the track as a side effect — that is the local close
-      // cascade, not the other person hanging up, so it recovers
-      // instead of ending (round 5). In a group call a peer leaving
-      // only removes that peer — the call goes on without them.
+      // event alone cannot carry a hangup.) In a group call a peer
+      // leaving only removes that peer — the call goes on without them.
       for (const track of stream.getAudioTracks()) {
         track.onended = () => {
           if (tearingDownRef.current) return;
@@ -7117,10 +7546,10 @@ export default function Home() {
             // it too; the track path must, or a leave read as a flap
             // never re-dials and never gives up — Dec 1, group leave).
             recNow.mediaConn = null;
-            const ice = isPrimary ? mediaIceRef.current : recNow.iceState;
-            const iceBad = ice === "failed" || ice === "disconnected" || ice === "closed";
             const bye = isPrimary ? byeReceivedRef.current : recNow.byeReceived;
-            if (bye || !iceBad) {
+            if (bye) {
+              // An explicit goodbye (or "leaving") is the ONLY
+              // signal that ends the call on the spot.
               if (isGroupCall()) {
                 removePeer(peerId, "left");
                 // They were the last peer — the call is over.
@@ -7128,7 +7557,25 @@ export default function Home() {
                   endCall("The other person left the call.");
                 }
               } else endCall("The other person left the call.");
-            } else if (isGroupCall()) {
+              return;
+            }
+            // Dec 9 (P3, phone-test #2): a track ending WITHOUT a
+            // bye is NOT a hangup — it is a flap, a screen lock,
+            // or the OS killing the track while ICE still reads
+            // "connected". The old rule ended the call whenever
+            // ICE looked healthy (!iceBad), so a locked phone
+            // killed the call on the survivor's side even though
+            // the peer was coming back (the Dec 9 lock drop).
+            // Now every non-bye track end starts recovery (1:1)
+            // or re-dials (group) — startRecovery consults
+            // backgroundedPeersRef for the 3-minute grace, and
+            // the recovery budget + lone-peer watchdog end the
+            // call with the honest "didn't come back" reason if
+            // the peer never returns. A real close still ends
+            // fast via the separate "leaving" + 10 s grace path
+            // (QUALITY-BAR 26/31). The group re-dial gives up
+            // after 10 attempts and prunes the peer.
+            if (isGroupCall()) {
               // My link to the host flapped (joiner) — global
               // recovery re-calls the host. A peer-to-peer flap
               // just re-dials that peer.
@@ -8255,6 +8702,12 @@ export default function Home() {
           // their phone into my language (or the original, when
           // their keyless MT failed).
           applyWsText(data);
+        } else if (isTurnSyncMessage(data)) {
+          // Dec 9 (P2): the other phone transcribed MY speech
+          // (or a third peer's) and synced the turn — it renders
+          // on my side of the transcript. Never diag-counted
+          // (the transcriber counted it), never re-synced.
+          applyTurnSync(data);
         } else if (isFullMessage(data)) {
           // The host says the room is full.
           handleFull();
@@ -8344,7 +8797,7 @@ export default function Home() {
     // P0-2: scheduleHostDial is intentionally absent — it is
     // defined below (after getMic) and is only ever invoked from
     // a data event, long after the component has rendered.
-    [maybeStartTranslatorFor, applyRoster, enqueueFloorTake, applyFloorHolder, removePeer, handleFull, ensurePeerRecord, isGroupCall, currentRosterMessage, syncParticipants, replacePeerId, setRosterLang],
+    [maybeStartTranslatorFor, applyRoster, enqueueFloorTake, applyFloorHolder, removePeer, handleFull, ensurePeerRecord, isGroupCall, currentRosterMessage, syncParticipants, replacePeerId, setRosterLang, applyTurnSync],
   );
 
   wireDataConnRef.current = wireDataConn;
@@ -8588,9 +9041,8 @@ export default function Home() {
     // call too — stale turns from the last call must never greet
     // the next one.
     setTranscriptTurns([]);
-    // Rolling feed (user, Dec 1): the feed dies with the call —
-    // the slide-over closes too, so nothing lingers after.
-    setFeedOpen(false);
+    // Rolling feed (user, Dec 1): the feed dies with the call,
+    // so nothing lingers after.
     // Moderated mode: the floor dies with the call.
     floorRef.current = "open";
     setFloor("open");
@@ -8999,6 +9451,10 @@ export default function Home() {
       if (document.visibilityState !== "visible") return;
       if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
       everVisibleRef.current = true;
+      // Dec 9 (P3): the OS releases the wake lock on hide —
+      // re-acquire it on return, so the screen stays awake for
+      // the rest of the call.
+      void requestWakeLockRef.current();
       // Dec 5 follow-up: I am back — tell the peers, so a
       // "stepped away" note from my earlier hide clears at once
       // instead of waiting for a speaking signal or media
@@ -10675,13 +11131,12 @@ export default function Home() {
   // heard). "Speaking" = the voice-over is playing now; "queued" =
   // a finished turn waits for the next pause; "Listening" = waiting
   // for the peer to speak.
-  // P1-2 (Dec 3): the live caption is the LATEST turn — open
-  // (still streaming) or the last final one. The history strip
-  // below holds every older turn. The feed (P1-5) drops the open
-  // turn, but the caption keeps it: this is where streaming is
-  // watched.
+  // Dec 9 (P2): the LATEST turn — open (still streaming) or
+  // the last final one. It feeds the pill's translating clock
+  // and the transcript panel's live line (the latest open turn
+  // carries `translated-caption`); the caption card and history
+  // strip that used to render it are retired.
   const liveTurn = transcriptTurns.length > 0 ? transcriptTurns[transcriptTurns.length - 1] : null;
-  const historyTurns = liveTurn ? transcriptTurns.slice(0, -1) : [];
   // Dec 3 (host sees who is talking): who is speaking RIGHT NOW
   // — the first speaking remote participant, else me. The caption
   // shows "Listening to <label>…" the moment speech starts (the
@@ -11390,18 +11845,8 @@ export default function Home() {
             >
               {livePill.label}
             </span>
-            {/* Rolling feed (user, Dec 1): on a phone the feed is a
-              slide-over opened here. On a wide screen the side
-              panel is always visible, so this button hides there. */}
-            <button
-              type="button"
-              data-testid="feed-open-btn"
-              className="btn btn-sm btn-outline-secondary d-lg-none"
-              onClick={() => setFeedOpen(true)}
-              aria-label="Open translation feed"
-            >
-              📜 Feed
-            </button>
+            {/* Dec 9 (P2): the feed is inline now (the transcript
+              panel below) — no slide-over button, no drawer. */}
             <span className="fw-bold fs-5" data-testid="timer">
               {formatElapsed(elapsed)}
             </span>
@@ -11456,6 +11901,19 @@ export default function Home() {
           {listeningEmpty && (voiceMode === "translated" || voiceMode === "moderated") && (
             <div className="alert alert-info" role="status" data-testid="listening-empty-note">
               Listening — nothing to translate yet
+            </div>
+          )}
+
+          {/* Dec 9 (P3, screen lock): the wake lock could not be
+            held on this browser — say so plainly. The honest
+            limit: audio cannot continue while the screen is
+            locked; the promise is resume on unlock (the
+            survivor-side recovery + 3-minute grace), not
+            background calling. Shown only when the lock failed
+            or is unsupported — never when it is held. */}
+          {wakeLockNote && (
+            <div className="alert alert-warning" role="status" data-testid="wake-lock-note">
+              {wakeLockNote}
             </div>
           )}
 
@@ -11765,244 +12223,13 @@ export default function Home() {
             </div>
           </div>
 
-          {/* Call only has no translation UI at all — no Live
-            session, no captions. The other three modes show the
-            translation card. P1-2 (Dec 3): the ACTIVE turn is a
-            big live caption at the TOP — its text grows in place
-            as partials stream in, with a pulsing dot while it is
-            still open — and the history strip below holds the
-            older turns, newest at the bottom. */}
-          {voiceMode !== "call" && (
-            <div className="card mb-3" style={{ minHeight: 180 }}>
-              <div className="card-body">
-                <div className="d-flex align-items-center justify-content-between mb-1">
-                  <div className="text-muted small">Translation — in {LANG_NAME[myLang]}</div>
-                  {/* P1-4: "Show what they said" — the heard line
-                    under each translation, everywhere at once. */}
-                  <label className="form-check form-switch mb-0 d-flex align-items-center gap-1">
-                    <input
-                      type="checkbox"
-                      className="form-check-input"
-                      role="switch"
-                      data-testid="show-original-toggle"
-                      checked={showOriginal}
-                      onChange={(e) => setShowOriginal(e.target.checked)}
-                    />
-                    <span className="text-muted small">Show what they said</span>
-                  </label>
-                </div>
-                {/* Big live caption: the latest turn (open or the
-                  last final one), or the listening placeholder. */}
-                <p className="fs-4 mb-2" data-testid="translated-caption" style={{ minHeight: 60 }}>
-                  {liveTurn
-                    ? liveTurn.sameLanguage && liveTurn.heard
-                      ? // Dec 9: heard-only turn — the big line IS
-                        // what they said (no translate leg ran).
-                        renderRichText(liveTurn.heard)
-                      : renderRichText(
-                        liveTurn.translated ||
-                          (liveTurn.heard
-                            ? `Listening to ${turnLabel(liveTurn)}…`
-                            : speakingLabel
-                              ? `Listening to ${speakingLabel}…`
-                              : "…"),
-                      )
-                    : translatedCaption ||
-                      // A live speaking signal IS the proof someone
-                      // is talking — show it at once, without
-                      // waiting for the media-flow latch (the
-                      // signal can arrive a beat before the path
-                      // is marked flowing; on a phone the text is
-                      // identical either way, since media is
-                      // flowing while anyone speaks).
-                      (speakingLabel
-                        ? `Listening to ${speakingLabel}…`
-                        : audioConnected && mediaFlowing
-                          ? "Listening…"
-                          : "Waiting for audio…")}
-                  {liveTurn && !liveTurn.final && (
-                    <span
-                      className="spinner-grow spinner-grow-sm text-success ms-2"
-                      role="status"
-                      aria-label="Still translating"
-                      data-testid="caption-streaming-indicator"
-                    />
-                  )}
-                </p>
-                {liveTurn && liveTurn.heard && !liveTurn.sameLanguage && showOriginal && !originalHidden.has(liveTurn.id) && (
-                  <p className="text-muted small mb-0" data-testid="heard-caption">
-                    {liveTurn.detectedLang ?? liveTurn.fromLang
-                      ? `${LANG_NAME[liveTurn.detectedLang ?? liveTurn.fromLang ?? "en"]}: `
-                      : ""}
-                    {liveTurn.heard}
-                  </p>
-                )}
-                {liveTurn && (
-                  <div className="small text-muted mb-1">
-                    {turnLabel(liveTurn)}
-                    <span data-testid="translation-turn-time">
-                      {" "}
-                      · {formatTurnTime(liveTurn.at)}
-                    </span>
-                  </div>
-                )}
-                {/* Dec 9: per-turn repair buttons are dropped
-                  from the 2-line feed and caption (the target is
-                  "2 lines, that's all") — renderRepairButtons
-                  below is retained for a future Feed-drawer
-                  re-add, not rendered here. */}
-                {/* History strip: every turn before the live one. */}
-                {historyTurns.length > 0 && (
-                  <div
-                    ref={captionScrollRef}
-                    data-testid="translation-history-strip"
-                    className="mt-2"
-                    style={{ maxHeight: 240, overflowY: "auto" }}
-                  >
-                    {historyTurns.map((t) => {
-                      const label = turnLabel(t);
-                      // Dec 9: the same 2-line contract as the
-                      // feed — never another turn's translation,
-                      // never a "…" placeholder for a missing one.
-                      const heardLang = t.detectedLang ?? t.fromLang;
-                      const lines = twoLineFeedLines(t, heardLang ? LANG_NAME[heardLang] : "");
-                      const translating = turnFeedState(t) === "translating";
-                      if (lines.length === 0) return null;
-                      return (
-                        <div key={t.id} data-testid="translation-turn" className="opacity-75">
-                          <div className="small text-muted mb-0">
-                            {label}
-                            <span data-testid="translation-turn-time">
-                              {" "}
-                              · {formatTurnTime(t.at)}
-                            </span>
-                          </div>
-                          <p className="text-muted small mb-0" data-testid="translation-turn-heard">
-                            {lines[0]}
-                          </p>
-                          {lines[1] ? (
-                            <p className="mb-2">{renderRichText(lines[1])}</p>
-                          ) : translating ? (
-                            <p className="mb-2">Translating…</p>
-                          ) : null}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Four call modes (renamed Dec 3, review P1-1):
-            Original voice (a plain voice call), Read translation
-            (the fallback when the spoken translation sounds off),
-            Hear translation (default — one clean translated voice,
-            raw muted) and Take turns (a real mic handover: one
-            person speaks at a time, the waiting side's mic is held,
-            the turn passes only after the full translation has
-            played). SHARED, not per-phone: a switch on either phone
-            applies on both, over the data channel, with a "They
-            switched to …" notice. Each button carries its own
-            one-line hint, so the choice is clear before tapping. */}
-          <div className="mb-3 voice-mode-sticky" data-testid="voice-mode-toggle">
-            <div className="d-grid gap-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
-              <button
-                type="button"
-                data-testid="voice-mode-call"
-                className={`btn btn-sm ${voiceMode === "call" ? "btn-success" : "btn-outline-secondary"}`}
-                aria-pressed={voiceMode === "call"}
-                onClick={() => setVoiceMode("call")}
-              >
-                <span className="d-block fw-bold">Original voice</span>
-                <span className="d-block small fw-normal">{MODE_HINT.call}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="voice-mode-text"
-                className={`btn btn-sm ${voiceMode === "text" ? "btn-success" : "btn-outline-secondary"}`}
-                aria-pressed={voiceMode === "text"}
-                onClick={() => setVoiceMode("text")}
-              >
-                <span className="d-block fw-bold">Read translation</span>
-                <span className="d-block small fw-normal">{MODE_HINT.text}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="voice-mode-translated"
-                className={`btn btn-sm ${voiceMode === "translated" ? "btn-success" : "btn-outline-secondary"}`}
-                aria-pressed={voiceMode === "translated"}
-                onClick={() => setVoiceMode("translated")}
-              >
-                <span className="d-block fw-bold">Hear translation</span>
-                <span className="d-block small fw-normal">{MODE_HINT.translated}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="voice-mode-moderated"
-                className={`btn btn-sm ${voiceMode === "moderated" ? "btn-success" : "btn-outline-secondary"}`}
-                aria-pressed={voiceMode === "moderated"}
-                onClick={() => setVoiceMode("moderated")}
-              >
-                <span className="d-block fw-bold">Take turns</span>
-                <span className="d-block small fw-normal">{MODE_HINT.moderated}</span>
-              </button>
-            </div>
-            {!modeSynced && (
-              <p className="text-muted small text-center mt-1 mb-0" data-testid="mode-syncing-note">
-                Syncing the room&apos;s mode…
-              </p>
-            )}
-            <p className="text-muted small text-center mt-1 mb-0">
-              {voiceMode === "call"
-                ? "A plain voice call — no text, no translation."
-                : voiceMode === "text"
-                  ? "You hear their voice and read the translation. Use this if the spoken translation sounds off."
-                  : voiceMode === "translated"
-                    ? "You hear just the translated voice — the raw voice is muted. Cleanest when you talk over each other."
-                    : "One person speaks at a time — your mic is held while you wait, and your turn comes only after their full translation has played. You hear only the translated voice."}
-            </p>
-          </div>
-
-          {/* Moderated mode — the floor, BIG. The waiting side must
-            not be able to miss it: when the other person holds the
-            floor, the whole card says so in large type, with the
-            mic-held fact underneath. Green: my turn. Amber, large:
-            their turn — I wait, my mic is held. Grey: nobody is
-            speaking. */}
-          {voiceMode === "moderated" && (
-            <div
-              className={`alert text-center ${floor === "mine" ? "alert-success" : floor === "theirs" ? "alert-warning" : "alert-secondary"}`}
-              role="status"
-              data-testid="floor-indicator"
-              data-floor={floor}
-            >
-              {floor === "mine" ? (
-                <>
-                  <div className="fs-3 fw-bold">Your turn — speak now</div>
-                  <div className="fs-6">They&apos;ll hear the translation when your turn is done.</div>
-                </>
-              ) : floor === "theirs" ? (
-                <>
-                  <div className="fs-3 fw-bold">
-                    🎙️{" "}
-                    {participants.length > 2 && floorHolderRef.current
-                      ? `${LANG_NAME[participants.find((p) => p.id === floorHolderRef.current)?.lang ?? "en"]} speaker is talking`
-                      : "They're talking"}{" "}
-                    — please wait for your turn
-                  </div>
-                  <div className="fs-6 fw-semibold">
-                    Your microphone is held until your turn. You&apos;ll speak once their translation has finished.
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="fs-4 fw-bold">No one is speaking</div>
-                  <div className="fs-6">Speak to take your turn.</div>
-                </>
-              )}
-            </div>
-          )}
+          {/* Dec 9 (P2, side-by-side): the transcript panel —
+            the call's dominant region. It replaces the
+            translation card (big caption + 240px history
+            strip), the desktop side panel and the phone
+            slide-over drawer: one rendering, one store. The
+            panel shows the Call-only copy in Call-only mode. */}
+          {renderTranscriptPanel()}
 
           {/* Mode sync: the other side switched the mode — a
             transient notice, gone after 5 s. */}
@@ -12265,97 +12492,153 @@ export default function Home() {
             </div>
           )}
 
-          <div className="d-flex gap-2">
-            <button
-              type="button"
-              data-testid="mute-btn"
-              className={`btn btn-lg flex-fill ${muted ? "btn-warning" : "btn-outline-secondary"}`}
-              onClick={toggleMute}
-              disabled={callState !== "connected"}
+          {/* Moderated mode — the floor, BIG. The waiting side must
+            not be able to miss it: when the other person holds the
+            floor, the whole card says so in large type, with the
+            mic-held fact underneath. Green: my turn. Amber, large:
+            their turn — I wait, my mic is held. Grey: nobody is
+            speaking. */}
+          {voiceMode === "moderated" && (
+            <div
+              className={`alert text-center ${floor === "mine" ? "alert-success" : floor === "theirs" ? "alert-warning" : "alert-secondary"}`}
+              role="status"
+              data-testid="floor-indicator"
+              data-floor={floor}
             >
-              {muted ? "🔇 Unmute" : "🎙️ Mute"}
-            </button>
-            <button
-              type="button"
-              data-testid="end-btn"
-              className="btn btn-danger btn-lg flex-fill fw-bold"
-              onClick={() => endCall("You ended the call.")}
-            >
-              📵 End call
-            </button>
-          </div>
-          <p className="text-muted small text-center mt-2">
-            Earphones give the clearest translation — speakerphone can echo it back.
-          </p>
-          </div>
-          {/* Rolling feed — desktop side panel (user, Dec 1):
-            always visible on wide screens, beside the call. The
-            same turns as the phone slide-over below, never a
-            second store. Sticky, so it stays put while the call
-            column scrolls. */}
-          <aside
-            className="d-none d-lg-block flex-shrink-0"
-            style={{ width: 320, position: "sticky", top: 12 }}
-            data-testid="translation-feed-panel"
-            aria-label="Translation feed"
-          >
-            <div className="card">
-              <div className="card-body">
-                <div className="d-flex justify-content-between align-items-baseline">
-                  <h2 className="h6 fw-bold mb-0">Feed</h2>
-                  <span className="text-muted small">Whole call</span>
-                </div>
-                <p className="text-muted small mb-2">
-                  What was said earlier — clears when the call ends.
-                </p>
-                <div className="mb-2">{renderFeedFilterToggle()}</div>
-                {renderFeedList(feedDesktopScrollRef)}
-              </div>
+              {floor === "mine" ? (
+                <>
+                  <div className="fs-3 fw-bold">Your turn — speak now</div>
+                  <div className="fs-6">They&apos;ll hear the translation when your turn is done.</div>
+                </>
+              ) : floor === "theirs" ? (
+                <>
+                  <div className="fs-3 fw-bold">
+                    🎙️{" "}
+                    {participants.length > 2 && floorHolderRef.current
+                      ? `${LANG_NAME[participants.find((p) => p.id === floorHolderRef.current)?.lang ?? "en"]} speaker is talking`
+                      : "They're talking"}{" "}
+                    — please wait for your turn
+                  </div>
+                  <div className="fs-6 fw-semibold">
+                    Your microphone is held until your turn. You&apos;ll speak once their translation has finished.
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="fs-4 fw-bold">No one is speaking</div>
+                  <div className="fs-6">Speak to take your turn.</div>
+                </>
+              )}
             </div>
-          </aside>
+          )}
+
+          {/* Dec 9 (P2): the sticky bottom bar — mode grid +
+            End (+Mute) in one always-reachable container, so
+            the End control never sits below the fold after the
+            alert stack. The mode description + syncing note
+            ride inside it, as before. */}
+          <div className="mb-3 voice-mode-sticky" data-testid="voice-mode-toggle">
+            {/* Four call modes (renamed Dec 3, review P1-1):
+              Original voice (a plain voice call), Read translation
+              (the fallback when the spoken translation sounds off),
+              Hear translation (default — one clean translated voice,
+              raw muted) and Take turns (a real mic handover). SHARED,
+              not per-phone: a switch on either phone applies on both,
+              over the data channel. Each button carries its own
+              one-line hint, so the choice is clear before tapping.
+              Dec 9 (P2): the mode grid shares this sticky bar with
+              the Mute + End buttons, so End is always reachable
+              without scrolling past the alert stack. */}
+            <div className="d-grid gap-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
+              <button
+                type="button"
+                data-testid="voice-mode-call"
+                className={`btn btn-sm ${voiceMode === "call" ? "btn-success" : "btn-outline-secondary"}`}
+                aria-pressed={voiceMode === "call"}
+                onClick={() => setVoiceMode("call")}
+              >
+                <span className="d-block fw-bold">Original voice</span>
+                <span className="d-block small fw-normal">{MODE_HINT.call}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="voice-mode-text"
+                className={`btn btn-sm ${voiceMode === "text" ? "btn-success" : "btn-outline-secondary"}`}
+                aria-pressed={voiceMode === "text"}
+                onClick={() => setVoiceMode("text")}
+              >
+                <span className="d-block fw-bold">Read translation</span>
+                <span className="d-block small fw-normal">{MODE_HINT.text}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="voice-mode-translated"
+                className={`btn btn-sm ${voiceMode === "translated" ? "btn-success" : "btn-outline-secondary"}`}
+                aria-pressed={voiceMode === "translated"}
+                onClick={() => setVoiceMode("translated")}
+              >
+                <span className="d-block fw-bold">Hear translation</span>
+                <span className="d-block small fw-normal">{MODE_HINT.translated}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="voice-mode-moderated"
+                className={`btn btn-sm ${voiceMode === "moderated" ? "btn-success" : "btn-outline-secondary"}`}
+                aria-pressed={voiceMode === "moderated"}
+                onClick={() => setVoiceMode("moderated")}
+              >
+                <span className="d-block fw-bold">Take turns</span>
+                <span className="d-block small fw-normal">{MODE_HINT.moderated}</span>
+              </button>
+            </div>
+            {!modeSynced && (
+              <p className="text-muted small text-center mt-1 mb-0" data-testid="mode-syncing-note">
+                Syncing the room&apos;s mode…
+              </p>
+            )}
+            <p className="text-muted small text-center mt-1 mb-0">
+              {voiceMode === "call"
+                ? "A plain voice call — no text, no translation."
+                : voiceMode === "text"
+                  ? "You hear their voice and read the translation. Use this if the spoken translation sounds off."
+                  : voiceMode === "translated"
+                    ? "You hear just the translated voice — the raw voice is muted. Cleanest when you talk over each other."
+                    : "One person speaks at a time — your mic is held while you wait, and your turn comes only after their full translation has played. You hear only the translated voice."}
+            </p>
+            <div className="d-flex gap-2 mt-2">
+              <button
+                type="button"
+                data-testid="mute-btn"
+                className={`btn btn-lg flex-fill ${muted ? "btn-warning" : "btn-outline-secondary"}`}
+                onClick={toggleMute}
+                disabled={callState !== "connected"}
+              >
+                {muted ? "🔇 Unmute" : "🎙️ Mute"}
+              </button>
+              <button
+                type="button"
+                data-testid="end-btn"
+                className="btn btn-danger btn-lg flex-fill fw-bold"
+                onClick={() => endCall("You ended the call.")}
+              >
+                📵 End call
+              </button>
+            </div>
+            <p className="text-muted small text-center mt-2 mb-0">
+              Earphones give the clearest translation — speakerphone can echo it back.
+            </p>
+          </div>
+          </div>
+          {/* Dec 9 (P2): the desktop side panel is retired —
+            the transcript panel above is the full-width
+            section in the main column (>=992px it becomes a
+            true two-column grid). */}
         </div>
       )}
 
-      {/* Rolling feed — phone slide-over (user, Dec 1): opened with
-        the Feed button, closed here or by tapping the backdrop.
-        d-lg-none, so it never appears on a wide screen even if
-        it was left open. */}
-      {screen === "calling" && feedOpen && (
-        <div className="d-lg-none">
-          <div
-            className="translation-feed-backdrop"
-            data-testid="feed-backdrop"
-            onClick={() => setFeedOpen(false)}
-            aria-hidden="true"
-          />
-          <aside
-            className="translation-feed-drawer"
-            data-testid="translation-feed-drawer"
-            role="dialog"
-            aria-label="Translation feed"
-          >
-            <div className="d-flex justify-content-between align-items-center p-3 pb-2">
-              <div>
-                <h2 className="h6 fw-bold mb-0">Feed</h2>
-                <div className="text-muted small">Whole call — clears when the call ends.</div>
-              </div>
-              <button
-                type="button"
-                data-testid="feed-close-btn"
-                className="btn btn-sm btn-outline-secondary"
-                onClick={() => setFeedOpen(false)}
-                aria-label="Close translation feed"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="px-3 pb-2">{renderFeedFilterToggle()}</div>
-            <div className="px-3 pb-3 d-flex flex-column flex-grow-1" style={{ minHeight: 0 }}>
-              {renderFeedList(feedDrawerScrollRef, { maxHeight: "none", flex: "1 1 auto", minHeight: 0 })}
-            </div>
-          </aside>
-        </div>
-      )}
+      {/* Dec 9 (P2): the phone slide-over drawer is retired —
+        the feed is inline now (the transcript panel above);
+        the 📜 Feed button and feedOpen state are gone with it. */}
 
       {screen === "ended" && (
         <div className="text-center">

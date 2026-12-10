@@ -85,7 +85,6 @@ export type Hook = {
   // V4 (Dec 8): the feed's visible turns — the page exposes
   // feedTurns at runtime; the type was missing until now.
   feedTurns: Array<{ peerId: string; heard?: string; heardFinal?: boolean; translated?: string; final?: boolean }>;
-  feedOpen: boolean;
   // Dec 4 swipe-down fix: whether a restore card is showing, for
   // which room/role, and where it came from ("session" | "local" |
   // "url" — the URL source is the Move-to-Safari host restore).
@@ -121,6 +120,54 @@ export type Hook = {
     mode?: string;
     modeAt?: number;
     host?: string;
+  }) => void;
+  // Dec 9 P2: turn sync — the last send attempt (recorded even
+  // when the channel is down) and the receive-path seam.
+  turnSyncSends: {
+    count: number;
+    last: {
+      type: "turn-sync";
+      from: string;
+      speaker: string;
+      turnId: string;
+      heard?: string;
+      heardFinal?: boolean;
+      translated?: string;
+      translatedFinal?: boolean;
+      detectedLang?: string | null;
+      turnRms?: number;
+      sameLanguage?: boolean;
+      at: number;
+    } | null;
+    lastSent: boolean;
+    sent: Array<{
+      type: "turn-sync";
+      from: string;
+      speaker: string;
+      turnId: string;
+      heard?: string;
+      heardFinal?: boolean;
+      translated?: string;
+      translatedFinal?: boolean;
+      detectedLang?: string | null;
+      turnRms?: number;
+      sameLanguage?: boolean;
+      at: number;
+    }>;
+  };
+  injectTurnSync: (msg: {
+    type: "turn-sync";
+    from: string;
+    speaker: string;
+    turnId: string;
+    heard?: string;
+    heardFinal?: boolean;
+    translated?: string;
+    translatedFinal?: boolean;
+    detectedLang?: string | null;
+    turnRms?: number;
+    sameLanguage?: boolean;
+    at: number;
   }) => void;
   injectBackgrounded: (from: string) => void;
   injectReturned: (from: string) => void;

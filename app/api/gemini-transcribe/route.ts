@@ -34,6 +34,12 @@ import { geminiTranscribeAudio } from "@/lib/gemini-client";
  */
 export const dynamic = "force-dynamic";
 
+/** Dec 9 (phone-test #2, P0): the per-leg timeout, matching
+ * the translate leg's LEG_TIMEOUT_MS (lib/translate-chain.ts,
+ * 4 s). A hung Gemini call used to hang the function until
+ * Vercel's cap; now it aborts and the chain falls through. */
+const GEMINI_TRANSCRIBE_TIMEOUT_MS = 4000;
+
 function geminiApiKey(): string | null {
   return process.env.GEMINI_API_KEY ?? null;
 }
@@ -68,13 +74,26 @@ export async function POST(req: Request): Promise<NextResponse> {
   } catch {
     return NextResponse.json({ error: "bad_request", reason: "file_unreadable" }, { status: 400 });
   }
-  // The language pin is informational for Gemini (it detects
-  // the spoken language itself); "auto" is the normal path.
-  const result = await geminiTranscribeAudio({
-    apiKey,
-    audioBase64,
-    mimeType: file.type || "audio/webm",
-  });
+  // Dec 9 (P0): the upstream status is logged server-side
+  // (status only — never key material, never a body) and
+  // returned in the 502 reason, so the next outage is
+  // diagnosable: the Dec 9 test-window 502s carried no cause
+  // in any log the app writes (a 400/403/500/503/overloaded
+  // all became the same opaque 502). The call aborts at the
+  // translate leg's 4 s bound instead of hanging the function.
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), GEMINI_TRANSCRIBE_TIMEOUT_MS);
+  let result: Awaited<ReturnType<typeof geminiTranscribeAudio>>;
+  try {
+    result = await geminiTranscribeAudio({
+      apiKey,
+      audioBase64,
+      mimeType: file.type || "audio/webm",
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
   if (!result.ok) {
     if (result.rateLimited) {
       return NextResponse.json(
@@ -82,8 +101,20 @@ export async function POST(req: Request): Promise<NextResponse> {
         { status: 429 },
       );
     }
+    // A timeout aborts the fetch (thrown → no status), as does
+    // a network error reaching Gemini — the route cannot tell
+    // them apart, so the reason says so instead of claiming a
+    // timeout it did not observe.
+    const upstreamStatus = result.status ?? null;
+    console.log(
+      `[gemini-transcribe] upstream failure status=${upstreamStatus ?? "thrown"}`,
+    );
     return NextResponse.json(
-      { error: "gemini_unavailable", reason: "upstream_error" },
+      {
+        error: "gemini_unavailable",
+        reason: upstreamStatus === null ? "upstream_timeout_or_unreachable" : "upstream_error",
+        ...(upstreamStatus !== null ? { upstreamStatus } : {}),
+      },
       { status: 502 },
     );
   }

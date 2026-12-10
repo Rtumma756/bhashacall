@@ -50,6 +50,13 @@ export interface DiagLine {
    * several peers; without this a missed translation cannot be
    * blamed on a peer. Undefined in 1:1 (single peer). */
   peer?: string;
+  /** Dec 9 (phone-test #2, P0): the engine turn id (v4-N /
+   * groq-N) this line belongs to. The feed already pairs by
+   * id; the diag paired FIFO and mis-attributed every lagged
+   * turn in the Dec 9 call (each host turn from 23:38:30 UTC
+   * carried the NEXT turn's translation). Pairing by id makes
+   * the diag agree with the feed. */
+  turnId?: string;
 }
 
 export type DiagEventKind =
@@ -346,9 +353,14 @@ export class CallDiag {
   private log: DiagCallLog | null = null;
   private startedAtWall = 0;
   /** Heard-final turns still awaiting their translation (pairing),
-   * per peer — a translated turn pairs with the oldest pending
-   * heard turn from the SAME peer, never another peer's. */
-  private pendingHeard: { text: string; at: number; peer?: string }[] = [];
+   * per peer — Dec 9 (P0): keyed by engine turn id, the same
+   * rule as the feed. A translated turn pairs with the pending
+   * heard turn carrying the SAME id from the SAME peer, never
+   * the oldest pending turn (the old FIFO rule mis-paired every
+   * lagged turn when the V4 session and the Groq fallback ran
+   * concurrently on one peer). Id-less writers (Web Speech,
+   * ws-text) keep the FIFO fallback. */
+  private pendingHeard: { text: string; at: number; peer?: string; turnId?: string }[] = [];
   /** Last speaking state per source ("me" / peer id) — transitions only. */
   private lastSpeaking = new Map<string, boolean>();
   private finalized = false;
@@ -364,6 +376,13 @@ export class CallDiag {
     } catch {
       return [];
     }
+  }
+
+  /** Dec 9 (P3): the current call's id (null before start) —
+   * the backgrounded beacon needs it to post an "event" to
+   * /api/diag (the route rejects a payload without one). */
+  get callId(): string | null {
+    return this.log?.callId ?? null;
   }
 
   start(meta: DiagStartMeta): void {
@@ -417,7 +436,7 @@ export class CallDiag {
     }
   }
 
-  private addLine(kind: "heard" | "translated", text: string, peer?: string): void {
+  private addLine(kind: "heard" | "translated", text: string, peer?: string, turnId?: string): void {
     if (!this.log) return;
     try {
       const clean = (text ?? "").trim().slice(0, DIAG_MAX_LINE_CHARS);
@@ -426,7 +445,7 @@ export class CallDiag {
         this.log.summary.truncatedLines++;
         return;
       }
-      this.log.lines.push({ at: this.at(), kind, text: clean, peer });
+      this.log.lines.push({ at: this.at(), kind, text: clean, peer, turnId });
     } catch {
       /* capture only — never break the call */
     }
@@ -466,8 +485,10 @@ export class CallDiag {
   /** One Live callback turn. Only FINAL text is stored — interim
    * updates are cumulative repeats of the same turn, not new words.
    * Per-peer: a heard turn pairs with a translated turn from the
-   * SAME peer only. */
-  noteHeard(text: string, isFinal: boolean, peer?: string): void {
+   * SAME peer only. Dec 9 (P0): `turnId` is the engine turn id
+   * (v4-N / groq-N) — carried through so the translation pairs
+   * by id, the same rule as the feed. */
+  noteHeard(text: string, isFinal: boolean, peer?: string, turnId?: string): void {
     if (!this.log || !isFinal) return;
     try {
       const clean = (text ?? "").trim();
@@ -486,15 +507,15 @@ export class CallDiag {
         this.addEvent("translation-lag", first?.text.slice(0, 120), peer);
       }
       this.log.summary.turnsHeard++;
-      this.pendingHeard.push({ text: clean, at: this.at(), peer });
-      this.addLine("heard", clean, peer);
+      this.pendingHeard.push({ text: clean, at: this.at(), peer, turnId });
+      this.addLine("heard", clean, peer, turnId);
       this.persist();
     } catch {
       /* ignore */
     }
   }
 
-  noteTranslated(text: string, isFinal: boolean, peer?: string): void {
+  noteTranslated(text: string, isFinal: boolean, peer?: string, turnId?: string): void {
     if (!this.log || !isFinal) return;
     try {
       const clean = (text ?? "").trim();
@@ -502,9 +523,18 @@ export class CallDiag {
       const stats = this.peerStats(peer);
       if (stats) stats.translated++;
       this.log.summary.turnsTranslated++;
-      // Pair with the oldest heard turn still waiting FROM THE
-      // SAME PEER — never another peer's turn (group calls mix
-      // turns; the old global pairing blamed the wrong peer).
+      // Dec 9 (P0): pair BY ENGINE TURN ID (same rule as the
+      // feed), never FIFO — the V4 session and the Groq
+      // fallback run concurrently on one peer, so a translation
+      // for turn N+1 can arrive before turn N's heard-final is
+      // even noted; FIFO attached it to the oldest still-open
+      // turn and every lagged turn in the Dec 9 call was
+      // triaged as the wrong pair. With an id, only the pending
+      // heard turn carrying that id pairs — a translation whose
+      // id has no pending heard pairs with NOTHING (no latency
+      // entry, heard null in the post): it must never steal
+      // another turn's original. Id-less writers keep the old
+      // FIFO fallback (oldest pending heard from the same peer).
       // Record the turn's translation latency (heard-final ->
       // translated-final): the regression signal for the Dec 2
       // host-slowness fix — if this array's p50/p95 climbs, the
@@ -515,7 +545,10 @@ export class CallDiag {
       // original, so every lagged turn was logged (and triaged)
       // as the wrong pair (live call e6e826: "Mom." logged
       // against "Tell me").
-      const idx = this.pendingHeard.findIndex((p) => p.peer === peer);
+      const idx =
+        turnId !== undefined
+          ? this.pendingHeard.findIndex((p) => p.peer === peer && p.turnId === turnId)
+          : this.pendingHeard.findIndex((p) => p.peer === peer);
       let pairedHeard: string | null = null;
       if (idx >= 0) {
         const latencyMs = this.at() - this.pendingHeard[idx].at;
@@ -524,22 +557,22 @@ export class CallDiag {
         }
         pairedHeard = this.pendingHeard[idx].text;
         this.pendingHeard.splice(idx, 1);
-      } else this.pendingHeard.shift();
-      this.addLine("translated", clean, peer);
+      }
+      this.addLine("translated", clean, peer, turnId);
       this.persist();
       // Realtime triage: a completed turn goes to the endpoint now,
       // so Muse sees each turn as it happens, not only at call end.
+      // Dec 9 (P0): an unpaired translation posts heard null —
+      // never another turn's text (the old latest-heard-line
+      // fallback mis-paired lagged turns in the post too).
       this.post({
         kind: "turn",
         callId: this.log.callId,
         seq: ++this.seq,
         at: this.startedAtWall + this.at(),
         peer: peer ?? null,
-        heard:
-          pairedHeard ??
-          this.log.lines.filter((l) => l.kind === "heard" && l.peer === peer).slice(-1)[0]?.text ??
-          this.log.lines.filter((l) => l.kind === "heard").slice(-1)[0]?.text ??
-          null,
+        turnId: turnId ?? null,
+        heard: pairedHeard,
         translated: clean,
         turnsHeard: this.log.summary.turnsHeard,
         turnsTranslated: this.log.summary.turnsTranslated,

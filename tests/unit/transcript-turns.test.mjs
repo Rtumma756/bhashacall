@@ -317,25 +317,53 @@ assert.equal(turns[0].heard, "");
   assert.equal(turns[0].final, true);
 }
 
-// 18. Two-line feed contract (Dec 9): a complete turn is
-// exactly 2 lines with the DETECTED language name; a
-// same-language turn is 1 line (heard only); a turn still
-// translating is 1 line (heard — the feed shows a spinner,
-// never another turn's translation); a final turn with no
-// translation is hidden, never shown half-paired.
+// 19. Interim rules (Dec 9 phone-test #2, P1): an interim
+// patch NEVER closes a turn, NEVER overwrites a final, and
+// NEVER pairs to another turn.
+// (a) interim translated streams in but the turn stays open.
 {
-  const complete = { id: "t1", peerId: peer, fromLang: "hi", detectedLang: "en", heard: "Thank you.", translated: "धन्यवाद।", final: true, at: 1 };
-  assert.deepEqual(twoLineFeedLines(complete, "English"), ["English: Thank you.", "धन्यवाद।"]);
-  assert.equal(turnFeedState(complete), "complete");
-  const sameLang = { id: "t2", peerId: peer, fromLang: "hi", detectedLang: "en", heard: "Thank you.", translated: "", final: true, sameLanguage: true, at: 2 };
-  assert.deepEqual(twoLineFeedLines(sameLang, "English"), ["English: Thank you."]);
-  assert.equal(turnFeedState(sameLang), "heard-only");
-  const translating = { id: "t3", peerId: peer, fromLang: "hi", heard: "नमस्ते", translated: "", final: false, heardFinal: true, at: 3 };
-  assert.deepEqual(twoLineFeedLines(translating, "Hindi"), ["Hindi: नमस्ते"]);
-  assert.equal(turnFeedState(translating), "translating");
-  const halfPaired = { id: "t4", peerId: peer, fromLang: "hi", heard: "नमस्ते", translated: "", final: true, at: 4 };
-  assert.deepEqual(twoLineFeedLines(halfPaired, "Hindi"), []);
-  assert.equal(turnFeedState(halfPaired), "hidden");
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Namaste", heardFinal: true, turnId: "v4-40" }, makeId);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Hel", translatedFinal: false, turnId: "v4-40" }, makeId);
+  turns = r.turns;
+  assert.equal(turns[0].translated, "Hel");
+  assert.equal(turns[0].final, false, "interim translated never closes the turn");
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Hello", translatedFinal: true, turnId: "v4-40" }, makeId);
+  turns = r.turns;
+  assert.equal(turns[0].translated, "Hello");
+  assert.equal(turns[0].final, true, "only the final closes it");
+}
+// (b) a late interim for an already-CLOSED turn is dropped —
+// it never overwrites the final text.
+{
+  const before = JSON.stringify(turns);
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Hel", translatedFinal: false, turnId: "v4-40" }, makeId);
+  assert.equal(r.dropped, true, "late interim onto a closed turn is dropped");
+  assert.equal(JSON.stringify(r.turns), before, "dropped interim changes nothing");
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Nam", heardFinal: false, turnId: "v4-40" }, makeId);
+  assert.equal(r.dropped, true, "late interim heard onto a closed turn is dropped");
+  assert.equal(JSON.stringify(r.turns), before, "dropped interim heard changes nothing");
+}
+// (c) an interim pairs to ITS turn id only, never to the
+// oldest open turn — two turns in flight, the interim for
+// the second must not land on the first.
+{
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "One", heardFinal: true, turnId: "v4-50" }, makeId);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Two", heardFinal: true, turnId: "v4-51" }, makeId);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Tw", translatedFinal: false, turnId: "v4-51" }, makeId);
+  turns = r.turns;
+  assert.equal(turns[0].translated, "", "turn 1 keeps no translation from turn 2's interim");
+  assert.equal(turns[1].translated, "Tw", "turn 2's interim lands on turn 2");
+  assert.equal(turns[1].final, false);
+  // And an interim heard for turn 2 never overwrites turn 1.
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Two more", heardFinal: false, turnId: "v4-51" }, makeId);
+  turns = r.turns;
+  assert.equal(turns[0].heard, "One");
+  assert.equal(turns[1].heard, "Two more");
 }
 
 console.log("transcript-turns: 17 scenarios pass");

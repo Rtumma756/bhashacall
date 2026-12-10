@@ -738,6 +738,43 @@ export type WsTextMessage = {
   at: number;
 };
 
+/** Dec 9 (phone-test #2, P2 — side-by-side): one side's turns,
+ * synced to the other phone over the data channel, so BOTH
+ * phones render BOTH sides. Each phone transcribes only the
+ * REMOTE peer's audio (its Live session runs on the incoming
+ * stream; the local mic is never transcribed) — so without a
+ * sync the host's own turns never enter the host's transcript
+ * (the Dec 9 screenshot: every visible turn is Guest 1). The
+ * transcriber syncs its turns to the speaker's phone, which
+ * renders them as its own side (`speaker === myPeerId` → the
+ * local participant). Finals sync unthrottled; interim heard /
+ * translated sync throttled (~500 ms per turn id) so the
+ * receiver's interim row rolls too. Synced turns are never
+ * diag-counted on the receiver (the transcriber counted them)
+ * and never re-synced. 1:1 calls only — in a group call every
+ * phone transcribes every remote peer, so a sync would double
+ * every turn (see sendTurnSync). The engine turn id rides
+ * along, so the receiver patches by id, never FIFO. */
+export type TurnSyncMessage = {
+  type: "turn-sync";
+  /** The sender (the transcriber). */
+  from: string;
+  /** The peer whose speech this turn is (the remote peer from
+   * the sender's side; the receiver maps it to its local
+   * participant when it is itself). */
+  speaker: string;
+  /** The engine's turn id (v4-N / groq-N). */
+  turnId: string;
+  heard?: string;
+  heardFinal?: boolean;
+  translated?: string;
+  translatedFinal?: boolean;
+  detectedLang?: Lang | null;
+  turnRms?: number;
+  sameLanguage?: boolean;
+  at: number;
+};
+
 export type PeerMessage =
   | HelloMessage
   | ByeMessage
@@ -753,7 +790,8 @@ export type PeerMessage =
   | ReturnedMessage
   | ReplacedMessage
   | LeavingMessage
-  | WsTextMessage;
+  | WsTextMessage
+  | TurnSyncMessage;
 
 export function isFloorMessage(m: unknown): m is FloorMessage {
   if (!m || typeof m !== "object") return false;
@@ -874,6 +912,43 @@ export function isWsTextMessage(m: unknown): m is WsTextMessage {
     typeof o.from === "string" &&
     typeof o.text === "string" &&
     typeof o.translated === "boolean" &&
+    typeof o.at === "number"
+  );
+}
+
+export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as {
+    type?: unknown;
+    from?: unknown;
+    speaker?: unknown;
+    turnId?: unknown;
+    heard?: unknown;
+    heardFinal?: unknown;
+    translated?: unknown;
+    translatedFinal?: unknown;
+    detectedLang?: unknown;
+    turnRms?: unknown;
+    sameLanguage?: unknown;
+    at?: unknown;
+  };
+  return (
+    o.type === "turn-sync" &&
+    typeof o.from === "string" &&
+    typeof o.speaker === "string" &&
+    typeof o.turnId === "string" &&
+    (o.heard === undefined || typeof o.heard === "string") &&
+    (o.heardFinal === undefined || typeof o.heardFinal === "boolean") &&
+    (o.translated === undefined || typeof o.translated === "string") &&
+    (o.translatedFinal === undefined || typeof o.translatedFinal === "boolean") &&
+    (o.detectedLang === undefined ||
+      o.detectedLang === null ||
+      o.detectedLang === "hi" ||
+      o.detectedLang === "te" ||
+      o.detectedLang === "gu" ||
+      o.detectedLang === "en") &&
+    (o.turnRms === undefined || typeof o.turnRms === "number") &&
+    (o.sameLanguage === undefined || typeof o.sameLanguage === "boolean") &&
     typeof o.at === "number"
   );
 }

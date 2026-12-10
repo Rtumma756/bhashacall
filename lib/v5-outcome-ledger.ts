@@ -65,7 +65,29 @@ export type V5DropReason = (typeof V5_DROP_REASONS)[number];
  * forever either. Dedup consumes 0 (a genuine repeat the user
  * already heard is not a failure) but is still a surfaced
  * terminal event.
- */
+ *
+ * Dec 9 (phone-test #2, P1): ENGINE failures are tracked
+ * separately from input conditions. Quiet speech and true
+ * silence are input conditions, not engine failures — they
+ * accrue the total weight (the diagnostic number) but must
+ * never fail a healthy session on their own: the Dec 9 call
+ * showed the weight at 11.00/3 on the guest side, i.e. a
+ * budget "exhausted" many times over by quiet turns while the
+ * engine itself was still serving. Only engine-side drops
+ * (all STT legs failed, decode timeout, translate failed,
+ * empty translation, no audio blobs, empty STT) accrue the
+ * engine weight, and only the engine budget fails the session.
+ * Queue sheds and stale drops are queue/session conditions,
+ * not engine failures, so they stay out of the engine budget
+ * too. */
+export const V5_ENGINE_DROP_REASONS: ReadonlySet<V5DropReason> = new Set([
+  "dropped-stt-all-legs-failed",
+  "dropped-decode-timeout",
+  "dropped-translate-failed",
+  "dropped-empty-translation",
+  "dropped-no-audio-blobs",
+  "dropped-empty-stt",
+]);
 export const V5_DROP_WEIGHTS: Record<V5DropReason, number> = {
   "dropped-no-speech-detected": 1 / 3,
   "dropped-quiet-speech": 1,
@@ -128,12 +150,21 @@ export interface V5LedgerEntry {
 
 export interface V5LedgerSnapshot {
   consecutiveWeight: number;
+  /** Dec 9 (P1): weight accrued by ENGINE failures only
+   * (V5_ENGINE_DROP_REASONS) — the session-fail budget. Quiet
+   * speech, silence, dedup, bleed, queue sheds and stale drops
+   * never accrue here, so a bad minute of quiet input cannot
+   * kill a healthy engine. */
+  consecutiveEngineWeight: number;
   consecutiveDrops: number;
   delivered: number;
   deliveredOriginalOnly: number;
   dropped: number;
   byReason: Record<string, number>;
   budgetExhausted: boolean;
+  /** Dec 9 (P1): the engine budget (3.0 engine weight) is
+   * exhausted — the only budget that fails the session. */
+  engineBudgetExhausted: boolean;
   entries: V5LedgerEntry[];
 }
 
@@ -146,6 +177,10 @@ export interface V5LedgerSnapshot {
 export class V5OutcomeLedger {
   private entries: V5LedgerEntry[] = [];
   private consecutiveWeight = 0;
+  /** Dec 9 (P1): engine-failure weight only — see
+   * V5_ENGINE_DROP_REASONS. Capped at the budget like the
+   * total weight, so the diag never reports 11.00/3 again. */
+  private consecutiveEngineWeight = 0;
   private consecutiveDrops = 0;
   private delivered = 0;
   private deliveredOriginalOnly = 0;
@@ -162,15 +197,31 @@ export class V5OutcomeLedger {
     if (outcome === "delivered") {
       this.delivered++;
       this.consecutiveWeight = 0;
+      this.consecutiveEngineWeight = 0;
       this.consecutiveDrops = 0;
     } else if (outcome === "delivered-original-only") {
       this.deliveredOriginalOnly++;
       this.consecutiveWeight = 0;
+      this.consecutiveEngineWeight = 0;
       this.consecutiveDrops = 0;
     } else {
       this.dropped++;
       this.consecutiveDrops++;
-      this.consecutiveWeight += weight;
+      // Dec 9 (P1): the total weight is CAPPED at the budget —
+      // it is a diagnostic ("how far behind is the pipeline"),
+      // and 11.00/3 told triage nothing the 3.00/3 did not.
+      // Capping preserves every existing budget assertion
+      // (9 silences still read exactly 3.0; 8 silences 2.67).
+      this.consecutiveWeight = Math.min(
+        V5_FAILURE_BUDGET,
+        this.consecutiveWeight + weight,
+      );
+      if (V5_ENGINE_DROP_REASONS.has(outcome as V5DropReason)) {
+        this.consecutiveEngineWeight = Math.min(
+          V5_FAILURE_BUDGET,
+          this.consecutiveEngineWeight + weight,
+        );
+      }
       this.byReason[outcome] = (this.byReason[outcome] ?? 0) + 1;
     }
     return entry;
@@ -180,15 +231,22 @@ export class V5OutcomeLedger {
     return this.consecutiveWeight >= V5_FAILURE_BUDGET;
   }
 
+  /** Dec 9 (P1): the session-fail budget — engine failures only. */
+  get engineBudgetExhausted(): boolean {
+    return this.consecutiveEngineWeight >= V5_FAILURE_BUDGET;
+  }
+
   snapshot(): V5LedgerSnapshot {
     return {
       consecutiveWeight: this.consecutiveWeight,
+      consecutiveEngineWeight: this.consecutiveEngineWeight,
       consecutiveDrops: this.consecutiveDrops,
       delivered: this.delivered,
       deliveredOriginalOnly: this.deliveredOriginalOnly,
       dropped: this.dropped,
       byReason: { ...this.byReason },
       budgetExhausted: this.budgetExhausted,
+      engineBudgetExhausted: this.engineBudgetExhausted,
       entries: [...this.entries],
     };
   }
@@ -645,6 +703,28 @@ export class V5TurnQueue<T> {
   /** Take the head for processing (it is no longer sheddable). */
   dequeue(): V5QueuedTurn<T> | undefined {
     return this.items.shift();
+  }
+
+  /** Dec 9 (P1): is this turn still queued (not yet started)? */
+  has(turnId: string): boolean {
+    return this.items.some((t) => t.turnId === turnId);
+  }
+
+  /** Dec 9 (P1): remove a queued turn WITHOUT processing it —
+   * the bounded-wait rescue takes a stalled turn out of the
+   * queue and runs its STT immediately, so the pump must never
+   * process it again later. Returns the removed entry, if any. */
+  remove(turnId: string): V5QueuedTurn<T> | null {
+    const idx = this.items.findIndex((t) => t.turnId === turnId);
+    if (idx < 0) return null;
+    return this.items.splice(idx, 1)[0];
+  }
+
+  /** Dec 9 (P1): the queued turns, oldest first — the
+   * bounded-wait check scans them for a turn that has waited
+   * past the stall threshold while the head is still busy. */
+  queued(): Array<V5QueuedTurn<T>> {
+    return [...this.items];
   }
 
   peek(): V5QueuedTurn<T> | undefined {

@@ -159,6 +159,50 @@ check("D2: dropped-bleed weighs 0 and never exhausts the budget", () => {
   assert.equal(l.snapshot().byReason["dropped-bleed"], 10);
 });
 
+// Dec 9 (phone-test #2, P1): the consecutive weight is CAPPED
+// at the budget — the Dec 9 guest side showed 11.00/3, a
+// number that told triage nothing 3.00/3 did not. Capping
+// preserves the 9-silences-read-3.0 assertion above.
+check("D2: consecutive weight caps at the budget (never 11.00/3)", () => {
+  const l = new V5OutcomeLedger();
+  for (let i = 0; i < 12; i++) l.record(`q${i}`, "dropped-quiet-speech");
+  assert.equal(l.snapshot().consecutiveWeight, 3);
+  assert.equal(l.snapshot().budgetExhausted, true);
+  assert.equal(l.snapshot().byReason["dropped-quiet-speech"], 12);
+  // A delivery still resets the capped weight to zero.
+  l.record("d1", "delivered");
+  assert.equal(l.snapshot().consecutiveWeight, 0);
+  assert.equal(l.snapshot().budgetExhausted, false);
+});
+
+// Dec 9 (phone-test #2, P1): quiet speech and silence are
+// input conditions, not engine failures — any number of them
+// must never exhaust the ENGINE budget (the only budget that
+// fails the session). Only engine-side drops accrue it.
+check("D2: quiet/no-speech drops never exhaust the engine budget", () => {
+  const l = new V5OutcomeLedger();
+  for (let i = 0; i < 12; i++) l.record(`q${i}`, "dropped-quiet-speech");
+  for (let i = 0; i < 9; i++) l.record(`s${i}`, "dropped-no-speech-detected");
+  assert.equal(l.snapshot().budgetExhausted, true, "total weight still exhausts (diagnostic)");
+  assert.equal(l.snapshot().consecutiveEngineWeight, 0);
+  assert.equal(l.snapshot().engineBudgetExhausted, false);
+  // Queue sheds and stale drops are queue/session conditions too.
+  l.record("qs1", "dropped-queue-shed");
+  l.record("st1", "dropped-stale");
+  assert.equal(l.snapshot().engineBudgetExhausted, false);
+  // Three engine failures DO exhaust it.
+  l.record("e1", "dropped-stt-all-legs-failed");
+  l.record("e2", "dropped-translate-failed");
+  assert.equal(l.snapshot().engineBudgetExhausted, false);
+  l.record("e3", "dropped-decode-timeout");
+  assert.equal(l.snapshot().consecutiveEngineWeight, 3);
+  assert.equal(l.snapshot().engineBudgetExhausted, true);
+  // A delivery resets the engine weight too.
+  l.record("d1", "delivered");
+  assert.equal(l.snapshot().consecutiveEngineWeight, 0);
+  assert.equal(l.snapshot().engineBudgetExhausted, false);
+});
+
 // D2 classification fix (found by the V5-D2 Playwright gate):
 // the no-heard classification is by AUDIO ENERGY, never by
 // blob presence — a silence-flush turn (RMS ~0, blobs of
