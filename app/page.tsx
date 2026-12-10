@@ -2276,6 +2276,14 @@ export default function Home() {
       const savedMode = saved.mode ?? "call";
       voiceModeRef.current = savedMode;
       setVoiceModeState(savedMode);
+      // Dec 9 (V5 fix round): the restore path assigned the mode
+      // directly, bypassing setVoiceMode, so
+      // translatedModeEnteredAtRef stayed 0 and the
+      // "Listening — nothing to translate yet" note could never
+      // fire for a restored call.
+      if (savedMode === "translated" || savedMode === "moderated") {
+        translatedModeEnteredAtRef.current = Date.now();
+      }
       modeStampRef.current = saved.modeAt ?? 0;
       if (saved.role === "host") {
         modeFromHostRef.current = true;
@@ -3646,23 +3654,9 @@ export default function Home() {
           );
         }
       }
-      // Dec 9 (V5 seamless fix): Hear translation / Take turns
-      // entered, but no translated turn has arrived within 10 s
-      // — say "Listening — nothing to translate yet" instead of
-      // silence. The Dec 9 phone test sat in translated mode
-      // with zero turns and no signal at all. Clears the moment
-      // a translated final lands (see the engine callbacks) or
-      // the mode changes.
-      {
-        const enteredAt = translatedModeEnteredAtRef.current;
-        const inSpokenMode =
-          voiceModeRef.current === "translated" || voiceModeRef.current === "moderated";
-        const noTurnSinceEntry =
-          enteredAt > 0 && diagTranslatedFinalAtRef.current < enteredAt;
-        if (inSpokenMode && noTurnSinceEntry && Date.now() - enteredAt > 10000) {
-          if (!listeningEmpty) setListeningEmpty(true);
-        }
-      }
+      // (Dec 9 V5 fix round: the listening-empty check lived
+      // here, inside this tick — it has moved to its own
+      // interval just below, decoupled from callState.)
       // Dec 6 UAT — remote gone quiet (Call only / Text only):
       // sound was heard before, but the remote stream has produced
       // nothing audible for 10 s. The peer likely stepped away or
@@ -3696,6 +3690,35 @@ export default function Home() {
     }, 1000);
     return () => clearInterval(id);
   }, [screen, callState, ensureLocalAnalyser, tryPlayRemoteAudio, kickRemoteAudio]);
+
+  // Dec 9 (V5 fix round): the "Listening — nothing to translate
+  // yet" check, decoupled from the 1 s diagnostics tick above.
+  // The tick is gated on callState === "connected", which never
+  // happens in a mic-blocked call when the data channel also
+  // never opens — no remote stream, no data open — so the note
+  // could never fire for exactly the call that needs it (the
+  // Dec 9 phone test sat in translated mode with zero turns and
+  // no signal at all). The check needs nothing from the media
+  // path — only the spoken-mode entry stamp and the last
+  // non-empty translated final — so it runs on its own 1 s
+  // interval whenever the call screen is up, in any call state.
+  // Single owner now: the tick's copy is removed. Clears the
+  // moment a non-empty translated final lands (engine callbacks)
+  // or the mode changes, as before.
+  useEffect(() => {
+    if (screen !== "calling") return;
+    const id = setInterval(() => {
+      const enteredAt = translatedModeEnteredAtRef.current;
+      const inSpokenMode =
+        voiceModeRef.current === "translated" || voiceModeRef.current === "moderated";
+      const noTurnSinceEntry =
+        enteredAt > 0 && diagTranslatedFinalAtRef.current < enteredAt;
+      if (inSpokenMode && noTurnSinceEntry && Date.now() - enteredAt > 10000) {
+        setListeningEmpty(true);
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [screen]);
 
   // Moderated mode — the floor tick, and the REAL mic handover
   // (user, Nov 30). Every 200 ms while the call is connected and
@@ -5484,7 +5507,7 @@ export default function Home() {
               rec.lastTurnActivityAt = Date.now();
               if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
             }
-            if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
+            if (isFinal === true && text.trim()) diagTranslatedFinalAtRef.current = Date.now();
             if (text.trim()) diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId), meta?.turnId);
             // Dec 9: a translated final arrived — the
             // "Listening — nothing to translate yet" note clears.
@@ -5640,7 +5663,7 @@ export default function Home() {
               rec.lastTurnActivityAt = Date.now();
               if (peerId === primaryPeerIdRef.current) lastTurnActivityAtRef.current = Date.now();
             }
-            if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
+            if (isFinal === true && text.trim()) diagTranslatedFinalAtRef.current = Date.now();
             if (text.trim()) diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId), meta?.turnId);
             // Dec 9: a translated final arrived — the
             // "Listening — nothing to translate yet" note clears.
@@ -6118,7 +6141,7 @@ export default function Home() {
           }
           // Silent diagnostics: the translated-final timestamp is
           // the start of the voice-over delay measurement.
-          if (isFinal === true) diagTranslatedFinalAtRef.current = Date.now();
+          if (isFinal === true && text.trim()) diagTranslatedFinalAtRef.current = Date.now();
           diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
           updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
         },
@@ -6774,10 +6797,32 @@ export default function Home() {
     // arrives. With both mics blocked no track ever arrives, so
     // the stream-gated flip left the host on "Waiting…" forever
     // while the joiner was already on the call screen. The timer
-    // still starts on the first stream (media proof); the call
-    // screen shows the mic/audio state honestly until then.
+    // now starts on admission too (see below), not only on the
+    // first stream; the call screen shows the mic/audio state
+    // honestly until then.
     if (screenRef.current === "waiting") setScreen("calling");
-  }, [broadcastRoster, syncParticipants]);
+    // Dec 9 (V5 fix round): admission IS the connection proof
+    // the data-channel-open handler (Fix A) was meant to give —
+    // an incoming media call arrived via signaling, so the peer
+    // is live even though no remote stream (mic blocked) and no
+    // data channel (never opens at all in the VM; flaky in
+    // production) will ever confirm it. Without this, callState
+    // stays "connecting" mic-blocked and the diagnostics tick,
+    // media diagnostics, lag watchdog and timer never start.
+    // Same audit as Fix A (see FIX-REPORT-2026-12-09-UAT-FAILS.md):
+    // mic-dead / remote-quiet watchdogs stay inert without a live
+    // track or heard sound, the lag watchdog stays inert without
+    // sessions/turns, the floor ticks cannot take without mic
+    // level, and media-ICE failures go through the recovery
+    // effect instead of the 5 s pre-connect end. everConnectedRef
+    // is deliberately NOT set here — only a real remote stream
+    // sets it — so the media-down / dropped-call labels keep
+    // their stream-based meaning.
+    if (callStateRef.current !== "connected") {
+      setCallState("connected");
+      startTimer();
+    }
+  }, [broadcastRoster, syncParticipants, startTimer]);
 
   const removeFromRoster = useCallback((id: string) => {
     if (roleRef.current !== "host") return;
@@ -7194,6 +7239,19 @@ export default function Home() {
     // in the roster the host sends them (addToRoster runs before
     // the return call carrying it).
     if (!msg.peers.some((p) => p.id === myPeerIdRef.current)) return;
+    // Dec 9 (V5 fix round): a roster that lists me is proof the
+    // host is alive — the joiner-side twin of the addToRoster
+    // admission above, and of the data-channel-open handler (Fix
+    // A). The roster rides the media-call metadata, the channel
+    // that actually works when the data channel never opens and
+    // no remote stream arrives (mic blocked). Without this the
+    // joiner stays "connecting" forever in exactly that call.
+    // Same audit as Fix A (see FIX-REPORT-2026-12-09-UAT-FAILS.md);
+    // everConnectedRef is deliberately NOT set here.
+    if (screenRef.current === "calling" && callStateRef.current !== "connected") {
+      setCallState("connected");
+      startTimer();
+    }
     lastRosterVersionRef.current = msg.v;
     rosterVersionRef.current = msg.v;
     rosterRef.current = msg.peers;
@@ -7223,7 +7281,7 @@ export default function Home() {
       if (!msg.peers.some((p) => p.id === id)) removePeerRef.current(id, "left");
     }
     syncParticipants();
-  }, [maybeStartTranslatorFor, syncParticipants]);
+  }, [maybeStartTranslatorFor, syncParticipants, startTimer]);
 
   // Dec 3 host-drop resilience: roster heartbeat (host) + silence
   // watchdog (joiners), on a 2 s tick while the call is up. The
@@ -8503,6 +8561,27 @@ export default function Home() {
       conn.on("open", () => {
         dataOpenCountRef.current += 1;
         setDataReady(true);
+        // Dec 9 (V5 fix round): a data channel opened — the other
+        // side IS there, so the call is connected even if no media
+        // stream ever arrives (mic blocked ⇒ onRemoteStream never
+        // fires). Without this, callState stays "connecting" and
+        // the diagnostics tick, media diagnostics, lag watchdog
+        // and timer never start. Idempotent: startTimer and the
+        // onRemoteStream guard make a later stream a no-op.
+        // Audit (see FIX-REPORT-2026-12-09-UAT-FAILS.md): every
+        // callState === "connected" dependent was checked —
+        // earphone nudge / mute enable / speaking signals are
+        // desirable once the channel is open; mic-dead and
+        // remote-quiet watchdogs stay inert without a live track
+        // or heard sound; the lag watchdog stays inert without
+        // sessions/turns; the floor ticks cannot take without mic
+        // level; media-ICE failures now go through the recovery
+        // effect (:9406, re-dial + grace) instead of the 5 s
+        // pre-connect end (:9557).
+        if (screenRef.current === "calling" && callStateRef.current !== "connected") {
+          setCallState("connected");
+          startTimer();
+        }
         // P0-3: a data channel opened — the other side IS there,
         // so the join retry (if any) is over.
         setJoinRetryBoth(0);
@@ -10134,7 +10213,7 @@ export default function Home() {
         setScreen("home");
       }
     });
-  }, [getMic, handleIncomingCall, teardown, unlockAudio, wireDataConn, syncParticipants, failRejoin, ensurePeerRecord, scheduleHostDial]);
+  }, [getMic, handleIncomingCall, teardown, unlockAudio, wireDataConn, syncParticipants, failRejoin, ensurePeerRecord, scheduleHostDial, startTimer]);
 
   const joinCall = useCallback(
     async (
@@ -10202,6 +10281,13 @@ export default function Home() {
       setRoomCode(code);
       setCallState("connecting");
       setScreen("calling");
+      // Dec 9 (V5 fix round, issue 3 minimal alternative):
+      // start the timer on entering the calling screen, not only
+      // on the first remote stream — mic blocked ⇒ no stream ⇒
+      // the timer stayed 00:00 for the whole call. Idempotent
+      // (timerRef guard), and onRemoteStream still starts it for
+      // the normal path.
+      startTimer();
       const myId = peerIdOverride ?? makeJoinerId();
       // Same signaling-config race as createCall (see there): the
       // mount fetch may not have resolved yet. Resolve it as a

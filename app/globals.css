@@ -540,18 +540,18 @@ body {
   }
 }
 
-/* P1-6 (Dec 3): on a phone the mode control sticks to the bottom
-   of the screen so it is always reachable mid-call; on wide
-   screens it stays in flow. */
-@media (max-width: 991.98px) {
-  .voice-mode-sticky {
-    position: sticky;
-    bottom: 0;
-    z-index: 20;
-    background: var(--bs-body-bg);
-    padding: 0.5rem 0;
-    margin-bottom: 0;
-  }
+/* P1-6 (Dec 3): the mode control sticks to the bottom of the
+   screen so it is always reachable mid-call. Dec 9 (V5 fix
+   round): the rule used to live ONLY inside the <=991.98px
+   media query, so at desktop widths the bar was position:
+   static and scrolled away — lifted out, unchanged. */
+.voice-mode-sticky {
+  position: sticky;
+  bottom: 0;
+  z-index: 20;
+  background: var(--bs-body-bg);
+  padding: 0.5rem 0;
+  margin-bottom: 0;
 }
 
 /* Dec 5 round 4: the mode buttons' green fill must follow the
