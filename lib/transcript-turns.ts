@@ -59,6 +59,15 @@ export interface TranscriptTurn {
    * so no translate leg ran — the turn is heard-only (one line,
    * never shown as a translation). */
   sameLanguage?: boolean;
+  /** Dec 10 (guest-stall fix): the translate leg FAILED for this
+   * turn (upstream 502/429, empty starvation, or the page rescue
+   * exhausting its bounded attempts). Terminal: the turn is
+   * final AND failed — the feed shows "Translation unavailable
+   * — tap to retry" instead of "Translating…" forever. A
+   * per-turn retry clears it (failed=false reopens the turn);
+   * a late translation for an already-failed turn is dropped,
+   * never written over the failure. */
+  failed?: boolean;
 }
 
 export interface TranscriptTurnPatch {
@@ -78,6 +87,15 @@ export interface TranscriptTurnPatch {
   /** Dec 9: heard is already the target language — no
    * translate leg ran; the turn closes heard-only. */
   sameLanguage?: boolean;
+  /** Dec 10 (guest-stall fix): mark the turn's translate leg
+   * FAILED (terminal) or clear a failure on retry. `failed:
+   * true` also closes the turn (final=true); `failed: false`
+   * reopens it (final=false) so the rescue can re-translate it.
+   * Only applies to an EXISTING turn (by id) — a failed patch
+   * for an unknown id is dropped, never a new turn: no-speech /
+   * dedup / bleed drops never entered the feed, so there is no
+   * turn to mark. */
+  failed?: boolean;
 }
 
 /** Dec 9: the engine turn id carried through a callback, plus
@@ -96,10 +114,14 @@ export interface EngineTurnMeta {
  * null for a heard-only (same-language) turn. A turn whose
  * translation is still in flight has state "translating" and
  * line 2 null — the feed shows the heard line with a spinner,
- * never another turn's translation. */
-export type TurnFeedState = "complete" | "translating" | "heard-only" | "hidden";
+ * never another turn's translation. Dec 10: a turn whose
+ * translate leg FAILED has state "failed" and line 2 null — the
+ * feed shows the heard line with "Translation unavailable —
+ * tap to retry" instead of the spinner, forever. */
+export type TurnFeedState = "complete" | "translating" | "heard-only" | "hidden" | "failed";
 
 export function turnFeedState(t: TranscriptTurn): TurnFeedState {
+  if (t.failed) return "failed";
   if (t.sameLanguage) return "heard-only";
   if (t.final && t.translated.trim()) return "complete";
   if (t.final && !t.translated.trim()) return "hidden";
@@ -124,6 +146,9 @@ export function twoLineFeedLines(t: TranscriptTurn, heardLangName: string): stri
   const line1 = heardLangName ? `${heardLangName}: ${t.heard.trim()}` : t.heard.trim();
   if (state === "heard-only") return [line1];
   if (state === "translating") return [line1];
+  // Dec 10: a failed turn shows its heard line only — the
+  // render adds the "Translation unavailable" block itself.
+  if (state === "failed") return [line1];
   return [line1, t.translated.trim()];
 }
 
@@ -188,6 +213,44 @@ export function applyTranscriptTurnPatch(
       return { turns: next, patched: last, dropped: true };
     }
     patch = { ...patch, heard: undefined };
+  }
+  // Dec 10 (guest-stall fix): a failed / un-failed patch only
+  // ever touches an EXISTING turn, by id. It never creates one
+  // — a failed patch for an unknown id is dropped (no-speech /
+  // dedup / bleed drops never entered the feed, so there is no
+  // turn to mark; a synced failure whose heard sync never
+  // arrived has no turn either). `failed: true` closes the turn
+  // (final=true); `failed: false` reopens a FAILED turn only —
+  // it never un-finals a completed turn. A failure for a turn
+  // already closed with a translation is stale and dropped.
+  if (patch.failed !== undefined) {
+    const fidx = patch.turnId
+      ? next.findIndex((t) => t.peerId === peerId && t.id === patch.turnId)
+      : -1;
+    if (fidx < 0) {
+      const last = next[next.length - 1];
+      return {
+        turns: next,
+        patched: last ?? { id: "none", peerId, fromLang, heard: "", translated: "", final: false, at: Date.now() },
+        dropped: true,
+      };
+    }
+    const ftarget = next[fidx];
+    if (patch.failed === true) {
+      if (ftarget.final) return { turns: next, patched: ftarget, dropped: true };
+      ftarget.failed = true;
+      ftarget.final = true;
+    } else {
+      if (!ftarget.failed) return { turns: next, patched: ftarget, dropped: true };
+      ftarget.failed = false;
+      ftarget.final = false;
+    }
+    // A failed patch carries no heard/translated half — return
+    // here. (No caller combines failed with text today; if one
+    // ever does, the halves below run on the updated target.)
+    if (patch.heard === undefined && patch.translated === undefined) {
+      return { turns: next, patched: ftarget };
+    }
   }
   const openIndices = (): number[] => {
     const idx: number[] = [];

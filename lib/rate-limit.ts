@@ -127,11 +127,24 @@ export function checkRateLimitWindow(
  * for the expensive routes (`/api/v4/translate`,
  * `/api/v4/stt-openrouter`, `/api/v4/stt-live`, trial routes).
  * Origin check first (foreign Origin/Referer → 403, before any
- * provider call), then the per-IP buckets: 60/hour sustained,
- * burst 10/minute (design starting values from §7.10.1, to be
- * validated against real-call traffic in Phase 8). A legit call
- * makes a handful of requests per turn; the caps leave headroom
- * for that and still bound abuse.
+ * provider call), then the per-IP buckets: sustained hourly cap
+ * plus a burst cap. The caps were recalibrated Dec 10
+ * (guest-stall fix, item 6) against MEASURED real-call traffic
+ * (v5-live-proof/probe-translate-rate.mjs/.json, local two-phone
+ * call, healthy upstream): a fast pace (a turn every 4 s) makes
+ * 15.0 translate POSTs/min, a normal pace (a turn every 8 s)
+ * 7.5/min — exactly 1 POST per turn, 0 rescue POSTs while the
+ * upstream is healthy (the rescue only fires for stale turns).
+ * The old 60/hr + 10/min burst were "design starting values…
+ * to be validated against real-call traffic" — and they fail
+ * that validation: a normal call exceeds 10/min by design, and
+ * the old rescue loop (1 POST/s per stuck turn) blew the burst
+ * cap on its own. The new budgets leave headroom over measured
+ * traffic: burst 30/min (2× the fastest measured pace, and room
+ * for the bounded rescue's ≤3 attempts per stuck turn), hourly
+ * 600 (10/min sustained — an hour-long call at the fast pace
+ * plus rescue headroom). The guard stays — rate limiting is not
+ * removed — but it no longer throttles a legit call.
  *
  * Honest limits (stated, not hidden): buckets are
  * per-serverless-instance in-memory, so a burst spread across N
@@ -146,10 +159,14 @@ export function checkRateLimitWindow(
  * treated identically today — the parameter exists so a future
  * split needs no route change (shared-route discipline §1.3).
  */
+/** Burst cap for the expensive routes (per IP, per minute). */
+export const EXPENSIVE_ROUTE_BURST_PER_MIN = 30;
+/** Sustained cap for the expensive routes (per IP, per hour). */
+export const EXPENSIVE_ROUTE_HOURLY = 600;
 export function guardExpensiveRoute(
   req: Request,
   key: string,
-  hourlyLimit = 60,
+  hourlyLimit = EXPENSIVE_ROUTE_HOURLY,
 ): { ok: true } | { ok: false; status: number; error: string } {
   if (!isAllowedOrigin(req)) {
     return { ok: false, status: 403, error: "forbidden_origin" };
@@ -157,7 +174,7 @@ export function guardExpensiveRoute(
   if (!checkRateLimit(req, key, hourlyLimit).ok) {
     return { ok: false, status: 429, error: "rate_limited" };
   }
-  if (!checkRateLimitWindow(req, `${key}:burst`, 10, 60_000, burstBuckets).ok) {
+  if (!checkRateLimitWindow(req, `${key}:burst`, EXPENSIVE_ROUTE_BURST_PER_MIN, 60_000, burstBuckets).ok) {
     return { ok: false, status: 429, error: "rate_limited" };
   }
   return { ok: true };

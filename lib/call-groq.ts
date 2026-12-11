@@ -41,7 +41,7 @@
  * Speech fallback instead of retrying a missing key.
  */
 
-import { LANG_BCP47, hasSpeechText, type Lang } from "./peer";
+import { LANG_BCP47, hasSpeechText, isFillerOnly, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
 import { tagStableSegment, type LidContextSegment } from "./v5-lid";
@@ -512,7 +512,13 @@ export class CallGroqSession {
     // "English: ." turns that then ran the translate chain and
     // counted as missed. A turn with no letters is NO SPEECH:
     // never recorded, never translated, never counted.
-    if (!hasSpeechText(heard)) return;
+    // Dec 10 (guest-stall fix): a FILLER-ONLY turn ("हम्म हम्म
+    // हम्म") is the same shape — the translate chain 502s on it
+    // deterministically (the route's prompt answers empty for
+    // fillers and empty is starvation failure), so it must never
+    // reach translate either. Same narrow lexicon as the V4
+    // engine (lib/peer.ts isFillerOnly).
+    if (!hasSpeechText(heard) || isFillerOnly(heard)) return;
     if (this.ended || this.failed) return;
     // Dec 9: LID-tag the heard text — the feed label reads the
     // detected language, never the peer's declared language.
@@ -699,16 +705,20 @@ export class CallGroqSession {
     }
   }
 
-  /** A turn-level HTTP failure on the translate chain: no-key /
-   * rate-limited fail the session at once (the page advances
-   * the chain); anything else counts toward the
+  /** A turn-level HTTP failure on the translate chain: no-key
+   * fails the session at once (the page advances the chain).
+   * Dec 10 (guest-stall fix, item 7 — DEMOTED, same as the V4
+   * engine): a 429 used to fail the session at once too — but a
+   * throttle the app's own rescue loop may have caused must not
+   * nuke a healthy STT session. A 429 now counts toward the
    * consecutive-failure budget and only fails the session after
-   * 3 in a row. Returns null (the turn is dropped either way).
+   * 3 in a row, exactly like a 502. Anything else counts the
+   * same way. Returns null (the turn is dropped either way).
    * The route's 502 now means the WHOLE chain failed
    * (Groq + ERNIE + Gemini), not just Groq — the diag says so. */
   private handleTurnHttpError(status: number, step: string): null {
     const kind = mapGroqHttpToFailure(status);
-    if (kind === "no-key" || kind === "rate-limited") {
+    if (kind === "no-key") {
       this.fail(kind, `translate chain HTTP ${status}`, "translate");
       return null;
     }

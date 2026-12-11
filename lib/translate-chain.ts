@@ -40,6 +40,13 @@
  * failed, so an empty answer on a real sentence is far more
  * likely starvation than non-speech (non-speech is answered
  * empty by Groq at layer 1 and never reaches ERNIE).
+ * Dec 10 (guest-stall fix): the same rule now applies to GROQ
+ * itself — an empty Groq answer is starvation, never a
+ * successful empty translation (the live probe proved it on a
+ * real guest sentence). The old "empty = non-speech success"
+ * contract returned the empty answer as a 200 success, which
+ * the Groq fallback session silently dropped: no fallback, no
+ * failure, turn stuck at "Translating…" forever.
  *
  * Rate-limit rule: if ANY layer was rate-limited, the result
  * is rate_limited — the client advances to Web Speech instead of
@@ -203,11 +210,21 @@ async function tryGroq(
   if (r === null) return { ok: false, rateLimited: false };
   if ("thrown" in r) return { ok: false, rateLimited: false };
   if (r.status !== 200) return { ok: false, rateLimited: r.status === 429 };
-  // A 200 with empty content is the route's existing contract
-  // (non-speech input answers empty) — returned as-is, no ERNIE
-  // attempt: the caller drops the turn, the session stays alive.
+  // Dec 10 (guest-stall fix): a 200 with empty content is
+  // reasoning starvation on REAL speech — the live probe proved
+  // Groq gpt-oss-120b returns empty for the exact guest sentence
+  // "One sentence I translated was there." (1 of 2 samples), and
+  // the old code returned it as a 200 success, which the Groq
+  // fallback session silently dropped: no fallback, no failure,
+  // turn stuck. Empty now falls through to ERNIE/Gemini, like
+  // tryErnie/tryGemini and groqTranslateLlama already do.
+  // The old "empty = non-speech success" contract is wrong for
+  // real speech: non-speech never reaches translate (the STT
+  // no-speech guards drop it first — and the filler guard drops
+  // filler-only turns in the engines before any leg runs).
   const translated = parseContent(r.data);
-  return { ok: true, translated: translated ?? "" };
+  if (!translated) return { ok: false, rateLimited: false };
+  return { ok: true, translated };
 }
 
 async function tryErnie(

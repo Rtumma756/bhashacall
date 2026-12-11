@@ -1169,6 +1169,14 @@ body {
   gap: 6px;
   align-items: flex-start;
 }
+/* Dec 10 (guest-stall fix): a failed translation reads as a
+ * failure, not a translation — amber, not green. */
+.ref-bubble-failed {
+  background: #fef3c7;
+  color: #92400e;
+  align-items: center;
+  flex-wrap: wrap;
+}
 .ref-bubble-translate-icon {
   flex: 0 0 auto;
   font-size: 11px;

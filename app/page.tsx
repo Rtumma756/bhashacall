@@ -390,6 +390,25 @@ const LIVE_RETRY_DELAYS_MS = [5000, 15000, 30000];
  * First-wins: whichever engine delivers first shows; the late
  * final is dropped as a duplicate. */
 const LAG_RESCUE_MS = 6000;
+/** Dec 10 (guest-stall fix): the rescue loop is BOUNDED. A turn
+ * gets at most this many rescue translate attempts; when they
+ * run out the turn is marked FAILED (terminal) instead of
+ * re-firing ~1/s forever. The engine tail is NOT counted here —
+ * this bounds the page-level rescue only. */
+const RESCUE_MAX_ATTEMPTS = 3;
+/** Dec 10: backoff between rescue attempts — attempt N waits
+ * this long after attempt N-1 fails (5 s, then 10 s). A stuck
+ * turn is re-tried at ~6 s, ~11 s and ~21 s after its
+ * heard-final, then marked failed. */
+const RESCUE_BACKOFF_BASE_MS = 5000;
+/** Dec 10: a 429 parks the turn for a full burst window
+ * (the guard's burst window is 60 s) instead of re-firing next
+ * second — the old loop tripped the route's own 10/min burst
+ * cap and rate-limited itself (and the engine) into 429s. The
+ * parked attempt still counts toward RESCUE_MAX_ATTEMPTS, so a
+ * persistently throttled turn still reaches a terminal failed
+ * state (after at most 3 parks) instead of parking forever. */
+const RESCUE_429_PARK_MS = 60000;
 /** Per-peer jitter, 0–3 s, stable per peer id: three sessions
  * failing together used to retry at the same instant and 429
  * again as one — the jitter spreads the retries so they do not
@@ -2071,6 +2090,16 @@ export default function Home() {
   // twice. A claim is dropped again when the fetch fails, so a
   // later rescue can retry it.
   const rescueClaimedRef = useRef(new Set<string>());
+  // Dec 10 (guest-stall fix): per-turn rescue attempts — the
+  // rescue loop is BOUNDED, not 1/s forever. Each turn gets at
+  // most RESCUE_MAX_ATTEMPTS translate attempts (the engine tail
+  // is separate — this counts rescue fetches only), with
+  // exponential backoff between them; a 429 parks the turn for
+  // a full burst window instead of re-firing next second. When
+  // the attempts run out the turn is marked FAILED (terminal)
+  // instead of spinning forever. A per-turn retry or the Retry
+  // button clears the entry, re-arming the turn.
+  const rescueAttemptsRef = useRef(new Map<string, { attempts: number; nextAt: number }>());
   // Dec 9 (P2, turn sync): last interim sync sent per engine
   // turn id (ms epoch) — interim heard/translated sync at most
   // once per 500 ms per turn, so the receiver's interim row
@@ -4391,12 +4420,14 @@ export default function Home() {
     (
       speakerPeerId: string,
       meta: EngineTurnMeta | undefined,
-      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal">,
+      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed">,
     ): void => {
       const turnId = meta?.turnId;
       if (!turnId) return;
       if (peersRef.current.size !== 1) return;
-      const isFinal = patch.heardFinal === true || patch.translatedFinal === true;
+      // Dec 10: a failed turn is terminal, like a final — it
+      // always syncs (never throttled as an interim).
+      const isFinal = patch.heardFinal === true || patch.translatedFinal === true || patch.failed === true;
       if (!isFinal) {
         const last = turnSyncThrottleRef.current.get(turnId) ?? 0;
         if (Date.now() - last < 500) return;
@@ -4412,6 +4443,7 @@ export default function Home() {
         ...(patch.translated !== undefined
           ? { translated: patch.translated, translatedFinal: patch.translatedFinal === true }
           : {}),
+        ...(patch.failed !== undefined ? { failed: patch.failed } : {}),
         ...(meta?.detectedLang !== undefined ? { detectedLang: meta.detectedLang } : {}),
         ...(meta?.turnRms !== undefined ? { turnRms: meta.turnRms } : {}),
         ...(meta?.sameLanguage !== undefined ? { sameLanguage: meta.sameLanguage } : {}),
@@ -4464,6 +4496,11 @@ export default function Home() {
         detectedLang: msg.detectedLang,
         turnRms: msg.turnRms,
         sameLanguage: msg.sameLanguage,
+        // Dec 10: a synced failure marks the receiver's copy
+        // failed (terminal). A failed patch for a turn the
+        // receiver never got (heard sync lost) is dropped in
+        // applyTranscriptTurnPatch — never a phantom turn.
+        failed: msg.failed,
       });
     },
     [updateTranscriptTurn],
@@ -4524,11 +4561,66 @@ export default function Home() {
         .slice(-2)
         .map((t) => `${t.heard.trim().slice(0, 120)} => ${t.translated.trim().slice(0, 120)}`);
       for (const turn of pending) {
+        // Dec 10 (guest-stall fix): BOUNDED rescue. A turn gets
+        // at most RESCUE_MAX_ATTEMPTS rescue attempts with
+        // backoff between them; a 429 parks it for a full burst
+        // window. When the attempts run out the turn is marked
+        // FAILED (terminal) — the old loop re-fired ~1/s per
+        // stuck turn forever, tripping the guarded route's own
+        // 10/min burst cap and rate-limiting itself (and the
+        // engine) into 429s. A turn that already exhausted its
+        // attempts is marked failed here (safety net — the
+        // normal path marks it at the failing attempt itself);
+        // a parked/backed-off turn is skipped until its nextAt.
+        const attemptState = rescueAttemptsRef.current.get(turn.id);
+        if (attemptState && attemptState.attempts >= RESCUE_MAX_ATTEMPTS) {
+          updateTranscriptTurn(peerId, from, { failed: true, turnId: turn.id });
+          rescueAttemptsRef.current.delete(turn.id);
+          rescueClaimedRef.current.delete(turn.id);
+          continue;
+        }
+        if (attemptState && now < attemptState.nextAt) continue;
         // First-wins claim: the watchdog and the catch-up race
         // each other (and the watchdog re-fires every second) —
         // only the first caller translates a given turn.
         if (rescueClaimedRef.current.has(turn.id)) continue;
         rescueClaimedRef.current.add(turn.id);
+        // This fetch is rescue attempt N for the turn (the
+        // engine tail is separate and not counted here).
+        const attempts = (attemptState?.attempts ?? 0) + 1;
+        rescueAttemptsRef.current.set(turn.id, { attempts, nextAt: 0 });
+        // Record a failed rescue attempt: backoff (or a 429
+        // park), release the claim, and mark the turn FAILED
+        // when the attempts run out — the terminal state that
+        // ends the loop instead of spinning forever.
+        const recordFailure = (status?: number): void => {
+          const parked = status === 429;
+          if (attempts >= RESCUE_MAX_ATTEMPTS) {
+            rescueAttemptsRef.current.delete(turn.id);
+            rescueClaimedRef.current.delete(turn.id);
+            updateTranscriptTurn(peerId, from, { failed: true, turnId: turn.id });
+            diagRef.current?.noteEngineEvent(
+              opts?.reason ?? "catch-up",
+              `rescue exhausted ${attempts} attempts — turn ${turn.id} marked failed`,
+              shortPeerId(peerId),
+            );
+          } else {
+            rescueAttemptsRef.current.set(turn.id, {
+              attempts,
+              nextAt:
+                Date.now() +
+                (parked ? RESCUE_429_PARK_MS : RESCUE_BACKOFF_BASE_MS * 2 ** (attempts - 1)),
+            });
+            rescueClaimedRef.current.delete(turn.id);
+            if (parked) {
+              diagRef.current?.noteEngineEvent(
+                opts?.reason ?? "catch-up",
+                `rescue 429 — turn ${turn.id} parked ${Math.round(RESCUE_429_PARK_MS / 1000)}s (attempt ${attempts}/${RESCUE_MAX_ATTEMPTS})`,
+                shortPeerId(peerId),
+              );
+            }
+          }
+        };
         try {
           // Dec 5: the fetch is time-boxed to 8 s (the Vercel
           // function cap is 10 s) so a hung route releases the
@@ -4560,13 +4652,14 @@ export default function Home() {
             // diagnosable, not silent — the Dec 9 call showed
             // zero lag-rescue/catch-up successes with 8 lags and
             // no trace of any attempt. The claim is still
-            // released so a later rescue can retry.
+            // released so a later rescue can retry — within the
+            // bound (recordFailure), never 1/s forever.
             diagRef.current?.noteEngineEvent(
               opts?.reason ?? "catch-up",
               `rescue fetch failed — turn ${turn.id} via /api/v4/translate HTTP ${res.status}`,
               shortPeerId(peerId),
             );
-            rescueClaimedRef.current.delete(turn.id);
+            recordFailure(res.status);
             continue;
           }
           const data = (await res.json()) as { translated?: unknown; via?: string };
@@ -4584,7 +4677,10 @@ export default function Home() {
               `rescue empty translation — turn ${turn.id} via /api/v4/translate`,
               shortPeerId(peerId),
             );
-            rescueClaimedRef.current.delete(turn.id);
+            // Dec 10: an empty rescue answer is a failed
+            // attempt (same bound as an HTTP failure), not a
+            // free retry next second.
+            recordFailure();
             continue;
           }
           // Dec 5: the turn may have closed via Live while the
@@ -4606,6 +4702,10 @@ export default function Home() {
               `wasted rescue POST — turn ${turn.id} already final (${rescueWastedPostsRef.current} total)`,
               shortPeerId(peerId),
             );
+            // Dec 10: the turn closed — its rescue state is
+            // moot. Release the claim and clear the attempts so
+            // a later reopen (per-turn retry) starts clean.
+            rescueAttemptsRef.current.delete(turn.id);
             rescueClaimedRef.current.delete(turn.id);
             continue;
           }
@@ -4627,6 +4727,10 @@ export default function Home() {
               shortPeerId(peerId),
             );
           }
+          // Dec 10: the turn closed — release the claim and
+          // clear the attempts (same as the wasted-POST path).
+          rescueAttemptsRef.current.delete(turn.id);
+          rescueClaimedRef.current.delete(turn.id);
         } catch (err) {
           /* Dec 9 (P0): a rescue that throws (abort, network)
              is logged, not swallowed — a hung route releases
@@ -4638,7 +4742,9 @@ export default function Home() {
             `rescue fetch threw — turn ${turn.id} via /api/v4/translate (${err instanceof Error && err.name === "AbortError" ? "aborted after 8s" : "network"})`,
             shortPeerId(peerId),
           );
-          rescueClaimedRef.current.delete(turn.id);
+          // Dec 10: a throw is a failed attempt (same bound as
+          // an HTTP failure), not a free retry next second.
+          recordFailure();
         }
       }
     },
@@ -5210,6 +5316,10 @@ export default function Home() {
               const heardLang = t.detectedLang ?? t.fromLang;
               const lines = twoLineFeedLines(t, heardLang ? LANG_NAME[heardLang] : "");
               const translating = turnFeedState(t) === "translating";
+              // Dec 10 (guest-stall fix): a failed turn is final
+              // with no translation — it renders the failure
+              // block with a per-turn retry, never the spinner.
+              const failed = turnFeedState(t) === "failed";
               const lane = turnLane(t);
               const isInterim = !t.final;
               const isLiveLine = liveInterim !== null && t.id === liveInterim.id;
@@ -5285,6 +5395,23 @@ export default function Home() {
                           role="status"
                           aria-label="Still translating"
                         />
+                      </div>
+                    ) : failed ? (
+                      <div
+                        className="ref-bubble ref-bubble-translated ref-bubble-failed"
+                        data-testid="feed-turn-failed"
+                        data-turn-id={t.id}
+                      >
+                        Translation unavailable — tap to retry
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-outline-secondary ms-2 py-0 px-1"
+                          data-testid="retry-turn-btn"
+                          data-turn-id={t.id}
+                          onClick={() => retryTurn(t.id)}
+                        >
+                          Try again
+                        </button>
                       </div>
                     ) : null}
                   </div>
@@ -5998,12 +6125,36 @@ export default function Home() {
           onTurnRecord: (record) => {
             v5TurnRecordsRef.current.set(record.turnId, { peerId, record });
           },
-          onTurnOutcome: (turnId, outcome) => {
+          onTurnOutcome: (turnId, outcome, detail) => {
             v5TurnOutcomesRef.current.set(turnId, { outcome, at: Date.now() });
             const entry = v5TurnRecordsRef.current.get(turnId);
             if (entry) {
               entry.record.outcome = outcome;
               entry.record.outcomeAtMs = Date.now();
+              // Dec 10 (guest-stall fix): the terminal detail
+              // ("filler-only heard text", "v4 translate failed")
+              // belongs on the record too — the creation-time
+              // copy stored here never gets it otherwise, so a
+              // harness reading turnRecords could not tell WHY a
+              // turn dropped.
+              entry.record.outcomeDetail = detail ?? null;
+            }
+            // Dec 10 (guest-stall fix): a failed translate gets a
+            // TERMINAL UI state — the transcript turn is marked
+            // failed instead of sitting on "Translating…" forever.
+            // Only translate failures mark the turn: no-speech /
+            // dedup / bleed turns never entered the feed, and an
+            // STT failure has no heard text to show (there is no
+            // turn with that id, so the patch is dropped — see
+            // applyTranscriptTurnPatch). The failure also syncs
+            // to the other phone, so its copy of the turn fails
+            // instead of spinning too.
+            if (outcome === "dropped-translate-failed" || outcome === "dropped-empty-translation") {
+              const turn = transcriptTurnsRef.current.find((t) => t.id === turnId);
+              if (turn && !turn.final) {
+                updateTranscriptTurn(turn.peerId, turn.fromLang, { failed: true, turnId });
+                sendTurnSync(turn.peerId, { turnId }, { failed: true });
+              }
             }
           },
           onTranslationState: (state) => {
@@ -6491,6 +6642,25 @@ export default function Home() {
     if (pid) maybeStartTranslatorFor(pid);
   }, [maybeStartTranslatorFor]);
 
+  // Dec 10 (guest-stall fix): re-translate ONE failed turn.
+  // The turn is reopened (failed cleared), its bounded-rescue
+  // state is reset, and the rescue re-issues translate for it
+  // at once. Works for a turn this phone transcribed AND for a
+  // synced copy (the rescue is just an HTTP translate of the
+  // heard text — it needs no engine session). A turn that is
+  // not failed is a no-op: only failed turns have a retry.
+  const retryTurn = useCallback(
+    (turnId: string): void => {
+      const turn = transcriptTurnsRef.current.find((t) => t.id === turnId);
+      if (!turn || !turn.failed) return;
+      updateTranscriptTurn(turn.peerId, turn.fromLang, { failed: false, turnId });
+      rescueAttemptsRef.current.delete(turnId);
+      rescueClaimedRef.current.delete(turnId);
+      void rescuePendingTurns(turn.peerId, { reason: "catch-up" });
+    },
+    [rescuePendingTurns, updateTranscriptTurn],
+  );
+
   const retryTranslation = useCallback(() => {
     // Clear the primary peer's record too — maybeStartTranslatorFor
     // refuses to start a session while rec.live is set, so leaving
@@ -6546,7 +6716,26 @@ export default function Home() {
     lastSpokeAtRef.current = 0;
     connectedAtRef.current = Date.now();
     maybeStartTranslator();
-  }, [endWebSpeech, maybeStartTranslator, setPeerTranslationState]);
+    // Dec 10 (guest-stall fix): the button used to restart the
+    // SESSION only — the stuck turns stayed stuck (repro S3:
+    // 10 s after Retry, all 3 turns still untranslated). A retry
+    // now also rescues the stuck turns: every FAILED turn is
+    // reopened (failed cleared, rescue attempts reset) and the
+    // catch-up re-translates the open turns for EVERY peer.
+    // The rescue is session-independent (an HTTP translate of
+    // the heard text), so it runs as soon as the session
+    // restart is dispatched — it does not wait for the new
+    // session to reach listening.
+    for (const peerId of peersRef.current.keys()) {
+      for (const t of transcriptTurnsRef.current) {
+        if (t.peerId !== peerId || !t.failed) continue;
+        updateTranscriptTurn(peerId, t.fromLang, { failed: false, turnId: t.id });
+        rescueAttemptsRef.current.delete(t.id);
+        rescueClaimedRef.current.delete(t.id);
+      }
+      void catchUpPendingTurns(peerId);
+    }
+  }, [catchUpPendingTurns, endWebSpeech, maybeStartTranslator, setPeerTranslationState, updateTranscriptTurn]);
 
   // ------------------------------------------------------------------
   // Group calls (max 4, mesh). Forward refs for the media/data

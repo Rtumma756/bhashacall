@@ -1,0 +1,118 @@
+{
+  "phases": {
+    "fast-4s": {
+      "turns": 15,
+      "windowMs": 60000,
+      "posts": 15,
+      "postsPerMin": 15
+    },
+    "normal-8s": {
+      "turns": 8,
+      "windowMs": 64000,
+      "posts": 8,
+      "postsPerMin": 7.5
+    }
+  },
+  "v4TranslatePosts": [
+    {
+      "at": 1796956128092,
+      "body": ""
+    },
+    {
+      "at": 1796956128180,
+      "body": ""
+    },
+    {
+      "at": 1796956130260,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number one.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956134158,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number two.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number one. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956138169,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number three.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number one. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number two. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956142159,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number four.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number two. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number three. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956146166,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number five.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number three. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number four. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956150156,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number six.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number four. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number five. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956154157,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number seven.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number five. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number six. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956158158,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number eight.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number six. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number seven. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956162290,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number nine.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number seven. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number eight. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956166165,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number ten.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number eight. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number nine. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956170155,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number eleven.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number nine. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number ten. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956174241,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number twelve.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number ten. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number eleven. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956178158,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number thirteen.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number eleven. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number twelve. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956182156,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number fourteen.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number twelve. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number thirteen. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956186247,
+      "body": "{\"text\":\"Rate probe fast-4s sentence number fifteen.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number thirteen. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number fourteen. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956190199,
+      "body": "{\"text\":\"Rate probe normal-8s sentence number one.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number fourteen. => हिन्दी अनुवाद\",\"Rate probe fast-4s sentence number fifteen. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956198243,
+      "body": "{\"text\":\"Rate probe normal-8s sentence number two.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe fast-4s sentence number fifteen. => हिन्दी अनुवाद\",\"Rate probe normal-8s sentence number one. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956206441,
+      "body": "{\"text\":\"Rate probe normal-8s sentence number three.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe normal-8s sentence number one. => हिन्दी अनुवाद\",\"Rate probe normal-8s sentence number two. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956214379,
+      "body": "{\"text\":\"Rate probe normal-8s sentence number four.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe normal-8s sentence number two. => हिन्दी अनुवाद\",\"Rate probe normal-8s sentence number three. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956222298,
+      "body": "{\"text\":\"Rate probe normal-8s sentence number five.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe normal-8s sentence number three. => हिन्दी अनुवाद\",\"Rate probe normal-8s sentence number four. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956230253,
+      "body": "{\"text\":\"Rate probe normal-8s sentence number six.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe normal-8s sentence number four. => हिन्दी अनुवाद\",\"Rate probe normal-8s sentence number five. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956238365,
+      "body": "{\"text\":\"Rate probe normal-8s sentence number seven.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe normal-8s sentence number five. => हिन्दी अनुवाद\",\"Rate probe normal-8s sentence number six. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796956246178,
+      "body": "{\"text\":\"Rate probe normal-8s sentence number eight.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Rate probe normal-8s sentence number six. => हिन्दी अनुवाद\",\"Rate probe normal-8s sentence number seven. => हिन्दी अनुवाद\"],\"engine\":\"v4\"}"
+    }
+  ]
+}

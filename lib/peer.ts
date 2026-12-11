@@ -140,6 +140,40 @@ export function hasSpeechText(text: string): boolean {
   return /\p{L}/u.test(text);
 }
 
+/**
+ * Is this transcription ONLY filler sounds — a thinking noise
+ * repeated ("हम्म हम्म हम्म", "um um", "hmm hmm")? Dec 10
+ * (guest-stall fix): the V4 translate route's prompt tells the
+ * model to output empty for fillers, and the chain then treats
+ * empty as starvation failure — so every filler cost a FULL
+ * failure (weight 1) toward the 3-failure session budget, and
+ * the live probe proved "हम्म हम्म हम्म" DETERMINISTICALLY 502s.
+ * A filler is not speech to translate: it terminates as
+ * `dropped-no-speech-detected` (1/3 weight) before translate,
+ * never reaching any leg.
+ *
+ * Deliberately narrow: EVERY token must be a filler token. A
+ * repeated meaningful word ("no no no", "हाँ हाँ") is real
+ * speech and passes — only the small filler lexicon below
+ * (Latin hmm/um/uh/ah/oh/mmm + Devanagari हम्म/अं/अम्म/उं/उम्म)
+ * counts. A single filler token ("hmm") also counts — a whole
+ * turn of one thinking noise is still not a sentence.
+ */
+const FILLER_TOKEN_LATIN = /^(h+m+|u+m+|uh+|ah+|oh+|eh+|m+m+|hm+)$/i;
+// Devanagari: "हम्म" is ह + म + ् + म, "हम्म्म" adds another
+// ् + म — so the pattern is ह + म + one-or-more (् + म) +
+// optional trailing virama: covers हम्म, हम्म्म, हम्म्.
+// अं/अम्म/उं/उम्म/म्म are the other thinking noises.
+const FILLER_TOKEN_DEVANAGARI = /^(हम(्म)+्?|अं|अम्म|उं|उम्म|म्म+)$/;
+export function isFillerOnly(text: string): boolean {
+  const tokens = text
+    .split(/[\s,.;:!?…—–\-–—'"()\[\]{}]+/u)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return false;
+  return tokens.every((t) => FILLER_TOKEN_LATIN.test(t) || FILLER_TOKEN_DEVANAGARI.test(t));
+}
+
 const CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"; // no 0/o/1/l
 const RAND_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -772,6 +806,12 @@ export type TurnSyncMessage = {
   detectedLang?: Lang | null;
   turnRms?: number;
   sameLanguage?: boolean;
+  /** Dec 10 (guest-stall fix): the translate leg failed for this
+   * turn — the receiver marks its copy failed (terminal) instead
+   * of showing "Translating…" forever. Only ever sent for a turn
+   * the receiver already has (the heard sync came first); a
+   * failed patch for an unknown turn id is dropped. */
+  failed?: boolean;
   at: number;
 };
 
@@ -930,6 +970,7 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
     detectedLang?: unknown;
     turnRms?: unknown;
     sameLanguage?: unknown;
+    failed?: unknown;
     at?: unknown;
   };
   return (
@@ -949,6 +990,7 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
       o.detectedLang === "en") &&
     (o.turnRms === undefined || typeof o.turnRms === "number") &&
     (o.sameLanguage === undefined || typeof o.sameLanguage === "boolean") &&
+    (o.failed === undefined || typeof o.failed === "boolean") &&
     typeof o.at === "number"
   );
 }

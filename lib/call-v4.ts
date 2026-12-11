@@ -78,7 +78,7 @@
  */
 
 import { GoogleGenAI } from "@google/genai";
-import { LANG_BCP47, hasSpeechText, type Lang } from "./peer";
+import { LANG_BCP47, hasSpeechText, isFillerOnly, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
 import type { CallLiveState } from "./call-live";
@@ -2135,8 +2135,20 @@ export class CallV4Session {
     // V5 Phase 3 (D2): it is still a COUNTED terminal outcome
     // (`dropped-no-speech-detected`, 1/3 weight) — the gate
     // stays a routing rule, never a free outcome.
-    if (!hasSpeechText(heard.text)) {
-      if (rec) this.terminateTurn(rec, "dropped-no-speech-detected", `heard text has no speech: "${heard.text.slice(0, 40)}"`);
+    // Dec 10 (guest-stall fix): a FILLER-ONLY turn ("हम्म हम्म
+    // हम्म", "um um") is the same shape — a thinking noise, not
+    // a sentence. The V4 route's prompt tells the model to output
+    // empty for fillers and the chain treats empty as starvation
+    // failure, so every filler cost a FULL failure (weight 1)
+    // toward the 3-failure budget (live probe: the filler 502s
+    // deterministically). It terminates here as
+    // `dropped-no-speech-detected` (1/3 weight) and never
+    // reaches translate. The lexicon is deliberately narrow
+    // (lib/peer.ts isFillerOnly): a repeated meaningful word
+    // ("no no no") is real speech and still translates.
+    const fillerOnly = isFillerOnly(heard.text);
+    if (!hasSpeechText(heard.text) || fillerOnly) {
+      if (rec) this.terminateTurn(rec, "dropped-no-speech-detected", fillerOnly ? `filler-only heard text: "${heard.text.slice(0, 40)}"` : `heard text has no speech: "${heard.text.slice(0, 40)}"`);
       return;
     }
 
@@ -2689,9 +2701,24 @@ export class CallV4Session {
           this.fail("no-key", "v4 translate chain not configured", "translate");
           return null;
         }
+        // Dec 10 (guest-stall fix, item 7 — DEMOTED): a single
+        // 429 used to kill the whole session at once
+        // (this.fail("rate-limited")), starting a 15 s+ retry
+        // cycle with a fresh token mint — for a throttle the
+        // app's own rescue loop may have caused, on a session
+        // whose STT is still perfectly healthy. A 429 is now a
+        // TURN failure (dropped-translate-failed, weight 1):
+        // the turn shows "Translation unavailable — tap to
+        // retry", the per-turn retry and the page rescue can
+        // re-translate it when the throttle clears, and the
+        // Groq fallback still engages — via the existing 3.0
+        // engine budget (countTurnFailure fails the session
+        // when three consecutive translate failures accrue),
+        // not on the first throttled turn. A 503 (no key) still
+        // fails the session at once: no key means no translate
+        // leg can ever serve, so retrying turns is pointless.
         if (res.status === 429) {
-          this.fail("rate-limited", "v4 translate chain rate-limited", "translate");
-          return null;
+          return this.countTurnFailure("translate", record);
         }
         return this.countTurnFailure("translate", record);
       }

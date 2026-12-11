@@ -1,0 +1,914 @@
+{
+  "checks": {
+    "S1-heard": {
+      "pass": true,
+      "detail": "guest sentence delivered as heard text in 1550ms (final=true, translated=\"\")"
+    },
+    "S1-terminal-failed": {
+      "pass": true,
+      "detail": "after 20s turn is final=true, failed=true, no translation; \"Translation unavailable — tap to retry\" shown with a per-turn retry button; \"Translating…\" gone; 1 /api/v4/translate POSTs in the window (was 16 before the fix)"
+    },
+    "S2-retry-banner": {
+      "pass": true,
+      "detail": "\"Translation paused — retrying\" banner appeared: \"Translation paused — retrying (1/3)\" at +35892ms"
+    },
+    "S3-retry-rescues": {
+      "pass": true,
+      "detail": "10s after Retry translation, all 3 stuck turns complete with translations: [\"हिन्दी अनुवाद\",\"हिन्दी अनुवाद\",\"हिन्दी अनुवाद\"]"
+    },
+    "S4-rescue-bounded": {
+      "pass": true,
+      "detail": "sync turn (no engine owner) got 3 rescue POSTs in 30s (max 3, was ~1/s forever) and ended failed=true, final=true"
+    },
+    "S5-filler-dropped": {
+      "pass": true,
+      "detail": "filler turn made 0 translate POSTs, never appeared in the feed, recorded as dropped-no-speech-detected at 1/3 weight (turn v4-26)"
+    },
+    "S6-429-parks": {
+      "pass": true,
+      "detail": "429'd rescue made exactly 1 POST in 25s (parked 60s, not 1/s) and the turn stays open, not failed"
+    }
+  },
+  "consoleErrors": [],
+  "apiPosts": [
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957000478
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957000760
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957014974
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957015569
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957016155
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957016779
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957017499
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957017549
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957018442
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957018686
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957019481
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957019690
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957020580
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957020880
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957021577
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957022090
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957022715
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957023201
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957024145
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957024273
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957025178
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957025291
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957026179
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957026652
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957027547
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957027778
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957028657
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957028772
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957029677
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957029953
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957030775
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957031080
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957031869
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957032272
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957033144
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957033748
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957034288
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957034967
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957035356
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957035982
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957036455
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957037079
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957037683
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957038189
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957038880
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957039360
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957039767
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957039770
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957040548
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957040984
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957041555
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957042593
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957043066
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957043100
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957043148
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957043149
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957043683
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957044701
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957046153
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957047501
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957048589
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957048876
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957049682
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957050382
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957050846
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957052088
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957052089
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957052491
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957053652
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957054151
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957054151
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957054664
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957054788
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957054792
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957054792
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957054792
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957055350
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957055764
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957056572
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957056942
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957058456
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957058763
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957059493
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957059776
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957060561
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957060777
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957061745
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957061783
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957062786
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957062968
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957063785
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957064153
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957065152
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957065479
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957066465
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957067380
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957067656
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957068754
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957069459
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957069948
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957071358
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957071779
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957072356
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957073169
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957073944
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957075160
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957075853
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957076169
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957077466
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957077498
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957078262
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957079151
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957079205
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957079264
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957080395
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957080866
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957081944
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957082171
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957083121
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957083268
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957084645
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957084682
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957085776
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957086168
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957086775
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957087484
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957087846
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957088960
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957089184
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957089680
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957089686
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957090181
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957090845
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957091592
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957092465
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957092657
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957093676
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957093744
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957094684
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957094884
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957095794
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957095971
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957097175
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957097862
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957098270
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957099457
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957099749
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957100744
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957102058
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957102254
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957103181
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957104365
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957104456
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957105571
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957105586
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957106685
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957107170
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957107776
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957108749
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957108759
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957108766
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957108790
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957109945
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957110054
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957111064
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957111077
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957112186
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957112190
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957113183
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957113285
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957114271
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957114365
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957115444
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957115566
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957116563
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957116683
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957117579
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957118060
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957118646
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957119182
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957119747
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957120545
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957120777
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957121489
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957121778
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957122804
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957122848
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957123779
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957124386
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957124780
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957125450
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957125875
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957126562
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957127046
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957127562
+    },
+    {
+      "url": "http://localhost:3000/api/diag",
+      "at": 1796957128075
+    }
+  ],
+  "v4TranslatePosts": [
+    {
+      "at": 1796957012164,
+      "body": ""
+    },
+    {
+      "at": 1796957013154,
+      "body": ""
+    },
+    {
+      "at": 1796957017039,
+      "body": "{\"text\":\"One sentence I translated was there.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796957039640,
+      "body": "{\"text\":\"Second test sentence, still in English.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796957042775,
+      "body": "{\"text\":\"Third test sentence, also English.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[],\"engine\":\"v4\"}"
+    },
+    {
+      "at": 1796957053465,
+      "body": ""
+    },
+    {
+      "at": 1796957053465,
+      "body": "{\"text\":\"One sentence I translated was there.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[]}"
+    },
+    {
+      "at": 1796957054069,
+      "body": "{\"text\":\"Second test sentence, still in English.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[]}"
+    },
+    {
+      "at": 1796957054156,
+      "body": "{\"text\":\"Third test sentence, also English.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[]}"
+    },
+    {
+      "at": 1796957071763,
+      "body": "{\"text\":\"Rescue bound probe sentence, still in English.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Second test sentence, still in English. => हिन्दी अनुवाद\",\"Third test sentence, also English. => हिन्दी अनुवाद\"]}"
+    },
+    {
+      "at": 1796957078769,
+      "body": "{\"text\":\"Rescue bound probe sentence, still in English.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Second test sentence, still in English. => हिन्दी अनुवाद\",\"Third test sentence, also English. => हिन्दी अनुवाद\"]}"
+    },
+    {
+      "at": 1796957089478,
+      "body": "{\"text\":\"Rescue bound probe sentence, still in English.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Second test sentence, still in English. => हिन्दी अनुवाद\",\"Third test sentence, also English. => हिन्दी अनुवाद\"]}"
+    },
+    {
+      "at": 1796957108745,
+      "body": "{\"text\":\"Rescue park probe sentence, still in English.\",\"from\":\"auto\",\"to\":\"hi\",\"context\":[\"Second test sentence, still in English. => हिन्दी अनुवाद\",\"Third test sentence, also English. => हिन्दी अनुवाद\"]}"
+    }
+  ],
+  "groqTranslatePosts": [],
+  "rescueBoundPosts": 3,
+  "fillerPosts": 0,
+  "parkPosts": 1,
+  "finalFeedTurns": [
+    {
+      "heard": "One sentence I translated was there.",
+      "final": true,
+      "failed": false,
+      "translated": "हिन्दी अनुवाद",
+      "detectedLang": "en"
+    },
+    {
+      "heard": "Second test sentence, still in English.",
+      "final": true,
+      "failed": false,
+      "translated": "हिन्दी अनुवाद",
+      "detectedLang": "en"
+    },
+    {
+      "heard": "Third test sentence, also English.",
+      "final": true,
+      "failed": false,
+      "translated": "हिन्दी अनुवाद",
+      "detectedLang": "en"
+    },
+    {
+      "heard": "Rescue bound probe sentence, still in English.",
+      "final": true,
+      "failed": true,
+      "translated": ""
+    },
+    {
+      "heard": "Rescue park probe sentence, still in English.",
+      "final": false,
+      "failed": false,
+      "translated": ""
+    }
+  ],
+  "v4TranslatePostCount": 13,
+  "groqTranslatePostCount": 0
+}

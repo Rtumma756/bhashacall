@@ -187,16 +187,84 @@ function okJson(translated, extra = {}) {
   assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429, rateLimitedLeg: "groq" });
 }
 
-// 8. Groq 200 with an empty answer (non-speech) — returned as-is,
-//    no ERNIE attempt: the existing contract is unchanged.
+// 8. Groq 200 with an empty answer (Dec 10 guest-stall fix) —
+//    reasoning starvation on real speech, NOT a non-speech
+//    success: the chain falls through and ERNIE serves. The old
+//    contract returned the empty answer as a 200 success, which
+//    the Groq fallback session silently dropped (no fallback, no
+//    failure, turn stuck at "Translating…" forever — the live
+//    probe proved Groq returns empty for a real guest sentence).
 {
-  const { fn, calls } = stubFetch([{ status: 200, json: okJson("") }]);
+  const { fn, calls } = stubFetch([
+    { status: 200, json: okJson("") },
+    { status: 200, json: okJson("శుభోదయం") },
+  ]);
   const r = await translateWithFallback({
     systemPrompt: SYSTEM, userText: TEXT,
     groqKey: "groq-test-key", openRouterKey: "or-test-key", fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: true, translated: "", via: "groq" });
+  assert.deepEqual(r, { ok: true, translated: "శుభోదయం", via: "ernie" });
+  assert.equal(calls.length, 2);
+}
+
+// 8b. Groq empty + ERNIE empty — the chain falls through to
+//     Gemini, which serves.
+{
+  const { fn, calls } = stubFetch([
+    { status: 200, json: okJson("") },
+    { status: 200, json: okJson("") },
+    { status: 200, json: geminiJson("శుభోదయం") },
+  ]);
+  const r = await translateWithFallback({
+    systemPrompt: SYSTEM, userText: TEXT,
+    groqKey: "groq-test-key", openRouterKey: "or-test-key", geminiKey: "gem-test-key", fetchFn: fn,
+  });
+  assert.deepEqual(r, { ok: true, translated: "శుభోదయం", via: "gemini" });
+  assert.equal(calls.length, 3);
+}
+
+// 8c. Groq empty + ERNIE empty + Gemini empty — every leg
+//     starved: unavailable (never a silent empty turn).
+{
+  const { fn, calls } = stubFetch([
+    { status: 200, json: okJson("") },
+    { status: 200, json: okJson("") },
+    { status: 200, json: geminiJson("") },
+  ]);
+  const r = await translateWithFallback({
+    systemPrompt: SYSTEM, userText: TEXT,
+    groqKey: "groq-test-key", openRouterKey: "or-test-key", geminiKey: "gem-test-key", fetchFn: fn,
+  });
+  assert.deepEqual(r, { ok: false, error: "unavailable", status: 502 });
+  assert.equal(calls.length, 3);
+}
+
+// 8d. Groq empty with no ERNIE/Gemini key — nothing to fall
+//     through to: unavailable, 1 call.
+{
+  const { fn, calls } = stubFetch([{ status: 200, json: okJson("") }]);
+  const r = await translateWithFallback({
+    systemPrompt: SYSTEM, userText: TEXT,
+    groqKey: "groq-test-key", openRouterKey: null, geminiKey: null, fetchFn: fn,
+  });
+  assert.deepEqual(r, { ok: false, error: "unavailable", status: 502 });
   assert.equal(calls.length, 1);
+}
+
+// 8e. Groq empty + ERNIE 429 — the empty Groq answer is not a
+//     rate limit, but ERNIE is throttled, so the answer is
+//     rate_limited with ERNIE named.
+{
+  const { fn, calls } = stubFetch([
+    { status: 200, json: okJson("") },
+    { status: 429, json: {} },
+  ]);
+  const r = await translateWithFallback({
+    systemPrompt: SYSTEM, userText: TEXT,
+    groqKey: "groq-test-key", openRouterKey: "or-test-key", geminiKey: null, fetchFn: fn,
+  });
+  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429, rateLimitedLeg: "ernie" });
+  assert.equal(calls.length, 2);
 }
 
 // --- Gemini leg (Dec 6) -------------------------------------------
@@ -449,4 +517,4 @@ function timeoutStub(behaviors) {
   assert.equal(calls[2].signal.aborted, true, "the hung Gemini fetch is aborted at the timeout");
 }
 
-console.log("translate-chain: all 22 stubbed-fallback checks green (Groq first, ERNIE second, Gemini third, rate-limit advances the chain, slow legs time out at 4 s, throttled leg named).");
+console.log("translate-chain: all 26 stubbed-fallback checks green (Groq first, ERNIE second, Gemini third, rate-limit advances the chain, slow legs time out at 4 s, throttled leg named, empty Groq falls through).");
