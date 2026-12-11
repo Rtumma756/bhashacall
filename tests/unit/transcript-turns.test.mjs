@@ -325,17 +325,18 @@ assert.equal(turns[0].heard, "");
 // translation is hidden, never shown half-paired.
 {
   const complete = { id: "t1", peerId: peer, fromLang: "hi", detectedLang: "en", heard: "Thank you.", translated: "धन्यवाद।", final: true, at: 1 };
-  assert.deepEqual(twoLineFeedLines(complete, "English"), ["English: Thank you.", "धन्यवाद।"]);
+  assert.deepEqual(twoLineFeedLines(complete, "English"), ["Thank you.", "धन्यवाद।"]); // Dec 11 hold: no "English:" prefix in bubble
   assert.equal(turnFeedState(complete), "complete");
   const sameLang = { id: "t2", peerId: peer, fromLang: "hi", detectedLang: "en", heard: "Thank you.", translated: "", final: true, sameLanguage: true, at: 2 };
-  assert.deepEqual(twoLineFeedLines(sameLang, "English"), ["English: Thank you."]);
+  assert.deepEqual(twoLineFeedLines(sameLang, "English"), ["Thank you."]);
   assert.equal(turnFeedState(sameLang), "heard-only");
   const translating = { id: "t3", peerId: peer, fromLang: "hi", heard: "नमस्ते", translated: "", final: false, heardFinal: true, at: 3 };
-  assert.deepEqual(twoLineFeedLines(translating, "Hindi"), ["Hindi: नमस्ते"]);
+  assert.deepEqual(twoLineFeedLines(translating, "Hindi"), ["नमस्ते"]);
   assert.equal(turnFeedState(translating), "translating");
   const halfPaired = { id: "t4", peerId: peer, fromLang: "hi", heard: "नमस्ते", translated: "", final: true, at: 4 };
-  assert.deepEqual(twoLineFeedLines(halfPaired, "Hindi"), []);
-  assert.equal(turnFeedState(halfPaired), "hidden");
+  // Dec 11 hold: final heard-only is failed+visible, never hidden.
+  assert.deepEqual(twoLineFeedLines(halfPaired, "Hindi"), ["नमस्ते"]);
+  assert.equal(turnFeedState(halfPaired), "failed");
 }
 
 // 19. Interim rules (Dec 9 phone-test #2, P1): an interim
@@ -399,7 +400,7 @@ assert.equal(turns[0].heard, "");
   turns = r.turns;
   assert.equal(turns.length, 1);
   assert.equal(turnFeedState(turns[0]), "complete", "interim row is open/live before the drop");
-  r = applyTranscriptTurnPatch(turns, peer, "hi", { remove: true, turnId: "v4-60" }, makeId);
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { remove: true, removeForce: true, turnId: "v4-60" }, makeId); // Dec 11 hold: filler/no-speech force-remove; plain remove holds
   turns = r.turns;
   assert.equal(turns.length, 0, "dropped final leaves no open row");
   // Unknown id: dropped, no phantom.

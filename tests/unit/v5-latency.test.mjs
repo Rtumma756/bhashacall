@@ -525,9 +525,11 @@ check("D3 speculative guards: filler/same-language blocked, code-mix exempt", ()
   assert.ok(maybe.includes("isFillerOnly(text)"), "maybeSpeculate checks filler");
   assert.ok(maybe.includes("speculativeBlockedReason"), "maybeSpeculate applies guards");
   assert.ok(maybe.includes("isBleedSegment"), "maybeSpeculate checks bleed");
-  // Dropped final removes the interim row (page outcome handler).
+  // Dec 11 hold round: dropped turn HOLDS (promote/rescue);
+  // only no-speech/bleed force-removes (page outcome handler).
   const page = readFileSync(join(ROOT, "app/page.tsx"), "utf8");
-  assert.ok(page.includes("{ remove: true, turnId }"), "dropped final removes interim row");
+  assert.ok(page.includes("holdActionForDroppedTurn(turn, outcome)"), "dropped turn holds, not vanishes");
+  assert.ok(page.includes("{ remove: true, removeForce: true, turnId }"), "no-speech/bleed force-remove only");
 });
 
 check("D5 Roman Telugu/Gujarati code-mix detected (QA case 8 + Gujarati)", () => {

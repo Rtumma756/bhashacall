@@ -32,6 +32,8 @@ import {
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
   applyTranscriptTurnPatch,
+  holdActionForDroppedTurn,
+  shouldAutoScrollFeed,
   turnFeedState,
   twoLineFeedLines,
   type DeliveredFinals,
@@ -43,8 +45,12 @@ import { latestTurnsByLane } from "@/lib/holo-lane";
 import {
   buildConversationContext,
   createConcurrencyLimiter,
+  deriveStatusBanner,
   isRescuableHeardFinal,
+  isTranslationQuiet,
+  RAW_DUCKED_VOLUME,
   RESCUE_MAX_CONCURRENT,
+  TRANSLATION_TTS_VOLUME,
 } from "@/lib/v5-latency";
 import { HoloStage } from "@/components/holo/HoloStage";
 import { warmUpVoices, pickVoiceForLang } from "@/lib/voice-warmup";
@@ -254,6 +260,7 @@ function speakHello(lang: Lang): void {
     synth.cancel();
     const u = new SpeechSynthesisUtterance(LANG_META[lang].hello);
     u.lang = LANG_META[lang].speech;
+    u.volume = TRANSLATION_TTS_VOLUME;
     // Dec 3 voice-pick fix: the voice comes from the warmed-up
     // cache (loaded at app start), so the greeting speaks in the
     // right voice immediately instead of racing iOS's async load.
@@ -2083,6 +2090,10 @@ export default function Home() {
   // translation last spoke.
   const connectedAtRef = useRef(0);
   const lastSpokeAtRef = useRef(0);
+  // Dec 11 hold round: last translation FINAL landed (any peer) —
+  // the truthful quiet signal. Audio-based quiet fired forever in
+  // Read-translation mode, where translation never speaks.
+  const lastTranslationFinalAtRef = useRef(0);
   const rawFallbackRef = useRef(false);
   // Delivered translation finals, shared by every engine (Dec 4):
   // normalised translated text -> the heard text it was delivered
@@ -3138,7 +3149,7 @@ export default function Home() {
    * of flipping, and the element itself is never muted or paused.
    * If translation fails, raw is never ducked.
    */
-  const DUCKED_VOLUME = 0.2;
+  const DUCKED_VOLUME = RAW_DUCKED_VOLUME;
   const VOLUME_RAMP_STEP = 0.1;
   const VOLUME_RAMP_TICK_MS = 30;
   const remoteVolumeRef = useRef(1);
@@ -3763,36 +3774,38 @@ export default function Home() {
       // Refresh the participants card (speaking dots + peer count)
       // once a second — the tick is the only 1 s clock in a call.
       syncParticipants();
+      // Dec 11 hold round: truthful quiet — remote speech is
+      // arriving but no translation FINAL has landed for the
+      // threshold (isTranslationQuiet). The old signal ("no
+      // translation audio 10s") fired permanently in
+      // Read-translation mode, where translation never speaks,
+      // and contradicted the real-time banner. Applies to every
+      // translation mode; the single derived banner renders it.
+      // Clears the moment a final lands (updateTranscriptTurn).
       if (
         !liveFailedRef.current &&
-        liveStateRef.current !== "speaking" &&
         remoteStreamRef.current &&
         !rawFallbackRef.current &&
-        // Only Text-only mode has both a raw voice to hear AND a
-        // translation to fall back from. In Call only there is no
-        // translation at all; in Translated-only / Moderated the raw
-        // is muted by design — the note would be a lie in all three.
-        voiceModeRef.current === "text" &&
-        // Only when remote sound has actually arrived at some point:
-        // "Hearing them directly" while nothing was ever heard is a
-        // lie (round-3 screenshot: the note showed, silence reigned).
+        voiceModeRef.current !== "call" &&
         everHeardSoundRef.current
       ) {
         const silenceMs =
           (window as unknown as { __BHASHACALL_TEST__?: { silenceMs?: number } })
-            .__BHASHACALL_TEST__?.silenceMs ?? 10000;
-        const since = Date.now() - Math.max(lastSpokeAtRef.current, connectedAtRef.current);
-        if (since > silenceMs) {
+            .__BHASHACALL_TEST__?.silenceMs;
+        const quiet = isTranslationQuiet({
+          nowMs: Date.now(),
+          lastTranslationFinalMs: lastTranslationFinalAtRef.current,
+          lastRemoteSoundMs: lastSoundAtRef.current,
+          connectedMs: connectedAtRef.current,
+          quietMs: silenceMs,
+        });
+        if (quiet) {
           setRawFallback(true);
-          // Silent diagnostics: the "translation is quiet" note is
-          // the user-visible face of a stalled pipeline — log when
-          // it fires (once per episode: this block only runs while
-          // the note is off) so the next call's log says whether
-          // translation stalled and for how long, instead of the
-          // user only reporting "no speech".
+          const since =
+            Date.now() - Math.max(lastTranslationFinalAtRef.current, connectedAtRef.current);
           diagRef.current?.noteEngineEvent(
             "quiet-note",
-            `${Math.round(since / 1000)}s without translation audio`,
+            `${Math.round(since / 1000)}s of remote speech without a translation final`,
             shortPeerId(primaryPeerIdRef.current ?? ""),
           );
         }
@@ -4408,6 +4421,10 @@ export default function Home() {
       // the next turn's translate (and speculative partials)
       // resolve pronouns/names/code-mix against BOTH sides with
       // zero added roundtrips.
+      if (patch.translatedFinal === true && patch.translated?.trim()) {
+        lastTranslationFinalAtRef.current = Date.now();
+        if (rawFallbackRef.current) setRawFallback(false);
+      }
       if (patch.translatedFinal === true) {
         const lines = buildConversationContext(turns, myPeerIdRef.current);
         if (lines.length > 0) {
@@ -4446,7 +4463,7 @@ export default function Home() {
     (
       speakerPeerId: string,
       meta: EngineTurnMeta | undefined,
-      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove">,
+      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce">,
     ): void => {
       const turnId = meta?.turnId;
       if (!turnId) return;
@@ -4475,6 +4492,7 @@ export default function Home() {
           : {}),
         ...(patch.failed !== undefined ? { failed: patch.failed } : {}),
         ...(patch.remove !== undefined ? { remove: patch.remove } : {}),
+        ...(patch.removeForce !== undefined ? { removeForce: patch.removeForce } : {}),
         ...(meta?.detectedLang !== undefined ? { detectedLang: meta.detectedLang } : {}),
         ...(meta?.turnRms !== undefined ? { turnRms: meta.turnRms } : {}),
         ...(meta?.sameLanguage !== undefined ? { sameLanguage: meta.sameLanguage } : {}),
@@ -4533,6 +4551,7 @@ export default function Home() {
         // applyTranscriptTurnPatch — never a phantom turn.
         failed: msg.failed,
         remove: msg.remove,
+        removeForce: msg.removeForce,
       });
     },
     [updateTranscriptTurn],
@@ -5065,6 +5084,9 @@ export default function Home() {
         synth.cancel(); // a second tap restarts, never stacks
         const u = new SpeechSynthesisUtterance(text);
         u.lang = LANG_BCP47[myLang];
+        u.volume = TRANSLATION_TTS_VOLUME;
+        u.rate = 1;
+        u.pitch = 1;
         // Dec 4: the repeat is a voice-over on this phone too —
         // mute the mic while it plays, so it is never picked up
         // and translated again.
@@ -5198,13 +5220,26 @@ export default function Home() {
     el.scrollTop = el.scrollHeight;
     setTranscriptBehind(false);
   }, []);
+  const prevFeedCountsRef = useRef({ finalCount: 0, turnCount: 0 });
   useEffect(() => {
     if (transcriptRafRef.current !== null) {
       cancelAnimationFrame(transcriptRafRef.current);
     }
     transcriptRafRef.current = requestAnimationFrame(() => {
       transcriptRafRef.current = null;
-      if (!transcriptBehind) {
+      // Dec 11 hold round: a new final/turn always pins to live
+      // (latest never left below the fold behind an old card);
+      // interim growth respects a deliberate scroll-up.
+      const finalCount = transcriptTurns.filter((t) => t.final).length;
+      const should = shouldAutoScrollFeed({
+        behind: transcriptBehind,
+        prevFinalCount: prevFeedCountsRef.current.finalCount,
+        finalCount,
+        prevTurnCount: prevFeedCountsRef.current.turnCount,
+        turnCount: transcriptTurns.length,
+      });
+      prevFeedCountsRef.current = { finalCount, turnCount: transcriptTurns.length };
+      if (should) {
         scrollTranscriptToLive();
       }
     });
@@ -6250,18 +6285,45 @@ export default function Home() {
                 }
               }
             } else if (outcome.startsWith("dropped-")) {
-              // Dec 11 fix round (D3): a guard-dropped final
-              // (filler / dedup / bleed / quiet / no-speech /
-              // stale / shed) whose interim heard + speculative
-              // translated row is already open must not leave
-              // that LIVE row open forever — remove it (and sync
-              // the removal to the speaker's phone). Only a
-              // non-final, not-heard-final row is removed: a
-              // heard-final turn is rescue's, never removal's.
+              // Dec 11 hold round (supersedes D3 removal): a
+              // dropped turn the user already saw must HOLD, not
+              // vanish — that deletion was "translation doesn't
+              // hold / misses some". Only true no-speech/bleed
+              // rows remove. Shown speculative promotes to final;
+              // heard-only speech is heard-finalised and rescued
+              // (bounded; exhaustion marks failed+retry). Synced
+              // so the speaker's phone holds the same turn.
               const turn = transcriptTurnsRef.current.find((t) => t.id === turnId);
-              if (turn && !turn.final && !turn.heardFinal) {
-                updateTranscriptTurn(turn.peerId, turn.fromLang, { remove: true, turnId });
-                sendTurnSync(turn.peerId, { turnId }, { remove: true });
+              if (turn && !turn.final) {
+                const action = holdActionForDroppedTurn(turn, outcome);
+                if (action === "remove") {
+                  if (!turn.heardFinal) {
+                    updateTranscriptTurn(turn.peerId, turn.fromLang, { remove: true, removeForce: true, turnId });
+                    sendTurnSync(turn.peerId, { turnId }, { remove: true, removeForce: true });
+                  }
+                } else if (action === "promote-final") {
+                  updateTranscriptTurn(turn.peerId, turn.fromLang, {
+                    heard: turn.heard,
+                    heardFinal: true,
+                    translated: turn.translated,
+                    translatedFinal: true,
+                    turnId,
+                  });
+                  sendTurnSync(turn.peerId, { turnId }, {
+                    heard: turn.heard,
+                    heardFinal: true,
+                    translated: turn.translated,
+                    translatedFinal: true,
+                  });
+                } else {
+                  updateTranscriptTurn(turn.peerId, turn.fromLang, {
+                    heard: turn.heard,
+                    heardFinal: true,
+                    turnId,
+                  });
+                  sendTurnSync(turn.peerId, { turnId }, { heard: turn.heard, heardFinal: true });
+                  void catchUpPendingTurns(peerId);
+                }
               }
             }
           },
@@ -11552,14 +11614,17 @@ export default function Home() {
   // promises hearing a translation in a mode that does not speak
   // one (the reference's fixed text is only true in Live
   // Translation / Hear translation).
-  const modeBannerText =
-    voiceMode === "call"
-      ? "You're hearing their original voice — no translation in this mode."
-      : voiceMode === "text"
-        ? "You're hearing them and reading the translation in real time."
-        : voiceMode === "translated"
-          ? "You're hearing and reading the translation in real time."
-          : "You're taking turns — hearing the translation when it's your turn to listen.";
+  // Dec 11 hold round: ONE truthful banner from actual state —
+  // quiet/failure override the real-time claim in the same box
+  // (the screenshot showed "translation is quiet" AND "reading
+  // the translation in real time" stacked together).
+  const statusBanner = deriveStatusBanner({
+    mode: voiceMode,
+    translationQuiet: rawFallback,
+    liveFailed: liveFailed !== null,
+    chainDead: chainDead !== null,
+  });
+  const modeBannerText = statusBanner.text;
 
   /**
    * A mode switch arriving over the data channel (or via the
@@ -13395,11 +13460,9 @@ export default function Home() {
             </div>
           )}
 
-          {rawFallback && voiceMode === "text" && !liveFailed && !audioStuck && (
-            <div className="alert alert-info" role="note" data-testid="raw-fallback-note">
-              Hearing them directly — translation is quiet right now.
-            </div>
-          )}
+          {/* Dec 11 hold round: the quiet state renders in the
+              single derived status banner below — no second,
+              contradicting note. data-testid kept on the banner. */}
 
           {/* Tap-to-hear is for the raw voice. In Translated-only /
             Moderated the raw is muted by design — there is nothing
@@ -13473,7 +13536,7 @@ export default function Home() {
             controls (Mute / End / Speaker), then the flow bar.
             The old sticky bar's mode grid is gone: the pills at
             the top replaced it. Mute / End keep their testids. */}
-          <div className="ref-status-banner" role="status" data-testid="mode-status-banner">
+          <div className="ref-status-banner" role="status" data-testid="mode-status-banner" data-banner-kind={statusBanner.kind} {...(statusBanner.kind === "quiet" ? { "data-quiet": "true" } : {})}>
             <span className="ref-status-check" aria-hidden="true">✓</span>
             <span>{modeBannerText}</span>
           </div>

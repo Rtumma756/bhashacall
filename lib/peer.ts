@@ -817,6 +817,8 @@ export type TurnSyncMessage = {
    * already synced — the receiver removes its copy of the row
    * instead of leaving a stale LIVE row open forever. */
   remove?: boolean;
+  /** Dec 11 hold round: force-remove (no-speech/bleed only). */
+  removeForce?: boolean;
   at: number;
 };
 
@@ -977,6 +979,7 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
     sameLanguage?: unknown;
     failed?: unknown;
     remove?: unknown;
+    removeForce?: unknown;
     at?: unknown;
   };
   return (
@@ -998,6 +1001,7 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
     (o.sameLanguage === undefined || typeof o.sameLanguage === "boolean") &&
     (o.failed === undefined || typeof o.failed === "boolean") &&
     (o.remove === undefined || typeof o.remove === "boolean") &&
+    (o.removeForce === undefined || typeof o.removeForce === "boolean") &&
     typeof o.at === "number"
   );
 }

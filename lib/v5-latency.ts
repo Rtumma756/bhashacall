@@ -670,3 +670,99 @@ export function isReasoningEffortRejection(status: number, body: unknown): boole
         : "";
   return /reasoning_effort/.test(text);
 }
+
+// ----------------------------------------------------------------
+// Dec 11 hold round (phone test 5:32pm): one truthful banner,
+// full-volume translation TTS, voice-queue watchdog.
+// ----------------------------------------------------------------
+
+/** Translation TTS loudness (both sides reported very low).
+ * speechSynthesis volume is capped at 1 — there is no gain above
+ * it — so every utterance pins volume=1 explicitly instead of
+ * relying on a default a ducked/interrupted iOS session may not
+ * honour. The raw remote voice ducks UNDER it to RAW_DUCKED_VOLUME
+ * (page syncRemoteAudioDuck); ducking never touches the TTS. */
+export const TRANSLATION_TTS_VOLUME = 1;
+export const RAW_DUCKED_VOLUME = 0.2;
+
+export type StatusBannerMode = "call" | "text" | "translated" | "moderated";
+
+/** Is translation actually quiet? Remote speech arrived recently
+ * but no translation final landed for the threshold. The old
+ * signal was "no translation AUDIO for 10s" — in Read-translation
+ * (text) mode translation never speaks, so the quiet note fired
+ * permanently ~10s into every text call and contradicted the
+ * real-time banner (Dec 11 screenshot: both at once). */
+export const TRANSLATION_QUIET_MS = 12_000;
+export function isTranslationQuiet(opts: {
+  nowMs: number;
+  lastTranslationFinalMs: number;
+  lastRemoteSoundMs: number;
+  connectedMs: number;
+  quietMs?: number;
+}): boolean {
+  const quietMs = opts.quietMs ?? TRANSLATION_QUIET_MS;
+  if (opts.lastRemoteSoundMs <= 0) return false;
+  if (opts.nowMs - opts.lastRemoteSoundMs > quietMs) return false; // peer silent, not stalled
+  const since = opts.nowMs - Math.max(opts.lastTranslationFinalMs, opts.connectedMs);
+  return since > quietMs;
+}
+
+/** THE single status banner, derived from actual state. Exactly
+ * one message renders: failure/quiet states override the mode's
+ * real-time claim instead of contradicting it in a second box. */
+export function deriveStatusBanner(opts: {
+  mode: StatusBannerMode;
+  translationQuiet: boolean;
+  liveFailed: boolean;
+  chainDead: boolean;
+}): { text: string; kind: "ok" | "quiet" | "failed" } {
+  if (opts.mode === "call") {
+    return { text: "You're hearing their original voice — no translation in this mode.", kind: "ok" };
+  }
+  if (opts.chainDead || opts.liveFailed) {
+    return {
+      text: "Translation stopped right now — you're hearing them directly. Tap Retry translation above.",
+      kind: "failed",
+    };
+  }
+  if (opts.translationQuiet) {
+    // Text mode hears the raw voice; translated/moderated mute it,
+    // so "hearing them directly" would be a lie there.
+    return {
+      text:
+        opts.mode === "text"
+          ? "Hearing them directly — translation is quiet right now. Turns still land in the transcript when it catches up."
+          : "Translation is quiet right now — turns still land in the transcript when it catches up.",
+      kind: "quiet",
+    };
+  }
+  if (opts.mode === "text") {
+    return { text: "You're hearing them and reading the translation in real time.", kind: "ok" };
+  }
+  if (opts.mode === "translated") {
+    return { text: "You're hearing and reading the translation in real time.", kind: "ok" };
+  }
+  return {
+    text: "You're taking turns — hearing the translation when it's your turn to listen.",
+    kind: "ok",
+  };
+}
+
+/** Voice-queue watchdog (host voice stopped after a few minutes):
+ * speech is queued but the drain made no progress past the
+ * threshold — an utterance whose onend never fired (iOS cancel /
+ * interruption), a paused synth, or a gate waiting on a sequence
+ * that will never enqueue. Recovery (engine): cancel+resume the
+ * synth, advance the gate to the oldest pending entry, re-drain.
+ * The call itself is never dropped. */
+export const VOICE_QUEUE_STALL_MS = 15_000;
+export function voiceQueueNeedsRecovery(opts: {
+  pendingCount: number;
+  lastProgressMs: number;
+  nowMs: number;
+  stallMs?: number;
+}): boolean {
+  if (opts.pendingCount <= 0) return false;
+  return opts.nowMs - opts.lastProgressMs > (opts.stallMs ?? VOICE_QUEUE_STALL_MS);
+}

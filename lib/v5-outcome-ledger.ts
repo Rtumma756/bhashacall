@@ -816,6 +816,15 @@ export class V5CommittedRegistry {
     // D2(b): same text, different segment, non-overlapping audio,
     // separated by other speech — the speaker really said it twice.
     if (opts.otherSpeechSince) return "genuine-repeat";
+    // Dec 11 hold round: dedup expires. The registry had NO time
+    // expiry, so saying "yes please" again minutes later (no
+    // other committed speech in between on this direction) was
+    // dropped as a duplicate forever — a missed turn. A system
+    // re-delivery arrives within seconds; after the same 10s
+    // window the V4 path uses, it is a genuine repeat.
+    const nowMs = opts.audioEndMs ?? Date.now();
+    const latestPrior = Math.max(...prior.map((e) => e.committedAt));
+    if (nowMs - latestPrior > 10_000) return "genuine-repeat";
     return "duplicate";
   }
 }

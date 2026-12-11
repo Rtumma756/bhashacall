@@ -126,7 +126,7 @@ function openHeardTurn(heard) {
   assert.equal(turns[0].final, true);
   assert.equal(turnFeedState(turns[0]), "failed");
   assert.notEqual(turnFeedState(turns[0]), "hidden", "a failed turn stays visible in the feed");
-  assert.deepEqual(twoLineFeedLines(turns[0], "English"), ["English: One sentence I translated was there."]);
+  assert.deepEqual(twoLineFeedLines(turns[0], "English"), ["One sentence I translated was there."]);
 }
 
 // 2b. A failed patch for an unknown turn id is dropped — it must

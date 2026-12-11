@@ -104,6 +104,10 @@ export interface TranscriptTurnPatch {
    * ever applies to an existing, non-final turn — a completed
    * turn is never removed, and an unknown id is dropped. */
   remove?: boolean;
+  /** Dec 11 hold round: force removal even if text was shown —
+   * ONLY for true no-speech/bleed rows (never the speaker's
+   * turn). A plain remove holds/promotes instead of deleting. */
+  removeForce?: boolean;
 }
 
 /** Dec 9: the engine turn id carried through a callback, plus
@@ -132,10 +136,59 @@ export function turnFeedState(t: TranscriptTurn): TurnFeedState {
   if (t.failed) return "failed";
   if (t.sameLanguage) return "heard-only";
   if (t.final && t.translated.trim()) return "complete";
-  if (t.final && !t.translated.trim()) return "hidden";
-  if (t.heard.trim() && t.translated.trim()) return "complete";
+  // Dec 11 hold round: a final turn with heard text but no
+  // translation is FAILED (visible + retry), never hidden — the
+  // old "hidden" state silently swallowed real spoken turns
+  // (phone test: old turn stuck on screen, newer ones missing).
+  if (t.final && t.heard.trim()) return "failed";
+  if (t.final) return "hidden";
+  if (t.translated.trim()) return "complete";
   if (t.heard.trim()) return "translating";
   return "hidden";
+}
+
+/** Dec 11 hold round: strip a leaked language-label prefix
+ * ("English: …" / "Hindi: …") from transcript text. The speaker
+ * chip + language badge already name the language; the prefix
+ * inside the bubble is STT/LLM label leakage (Dec 11 screenshot). */
+const LANG_LABEL_PREFIX_RE = /^(english|hindi|telugu|gujarati)\s*:\s*/i;
+export function stripLangLabelPrefix(text: string): string {
+  return text.trim().replace(LANG_LABEL_PREFIX_RE, "").trim();
+}
+
+/** Dec 11 hold round: what the page must do with an interim row
+ * whose engine turn terminally dropped. Only true no-speech /
+ * bleed rows may be removed (they were never the speaker's turn);
+ * a row whose speculative translation was already shown promotes
+ * to final (the user read it — it must hold); a heard-only row
+ * becomes failed+retry. Never silent loss. */
+export type HoldAction = "remove" | "promote-final" | "hold-failed";
+export function holdActionForDroppedTurn(
+  turn: Pick<TranscriptTurn, "heard" | "translated" | "final">,
+  outcome: string,
+): HoldAction {
+  if (outcome === "dropped-no-speech-detected" || outcome === "dropped-bleed") {
+    return "remove";
+  }
+  if (turn.translated.trim()) return "promote-final";
+  if (turn.heard.trim()) return "hold-failed";
+  return "remove";
+}
+
+/** Dec 11 hold round: auto-scroll decision. A new final turn (or
+ * a brand-new turn) always pins the feed to live — the latest
+ * turn is never left below the fold showing an old translation.
+ * Interim growth of the same turn respects a deliberate
+ * scroll-up (behind) so reading history is not yanked away. */
+export function shouldAutoScrollFeed(opts: {
+  behind: boolean;
+  prevFinalCount: number;
+  finalCount: number;
+  prevTurnCount: number;
+  turnCount: number;
+}): boolean {
+  if (!opts.behind) return true;
+  return opts.finalCount > opts.prevFinalCount || opts.turnCount > opts.prevTurnCount;
 }
 
 /**
@@ -151,13 +204,18 @@ export function turnFeedState(t: TranscriptTurn): TurnFeedState {
 export function twoLineFeedLines(t: TranscriptTurn, heardLangName: string): string[] {
   const state = turnFeedState(t);
   if (state === "hidden") return [];
-  const line1 = heardLangName ? `${heardLangName}: ${t.heard.trim()}` : t.heard.trim();
+  // Dec 11 hold round: NO "{Lang}: " prefix inside the bubble —
+  // the card chip + EN/HI badge carry the language (reference
+  // layout). heardLangName stays in the signature for callers;
+  // a leaked label in the text itself is stripped.
+  void heardLangName;
+  const line1 = stripLangLabelPrefix(t.heard);
   if (state === "heard-only") return [line1];
   if (state === "translating") return [line1];
   // Dec 10: a failed turn shows its heard line only — the
   // render adds the "Translation unavailable" block itself.
   if (state === "failed") return [line1];
-  return [line1, t.translated.trim()];
+  return [line1, stripLangLabelPrefix(t.translated)];
 }
 
 /** Normalise text for duplicate comparison: case, spacing and
@@ -237,6 +295,31 @@ export function applyTranscriptTurnPatch(
         dropped: true,
       };
     }
+    // Dec 11 hold round: a remove must never delete a row the
+    // user already read. Shown speculative translation promotes
+    // to final (immutable from here); heard-only speech becomes
+    // failed + heardFinal (retry/rescue can still land it);
+    // only a row with neither is actually removed. The page
+    // still sends remove only for true no-speech/bleed outcomes
+    // (holdActionForDroppedTurn) — this is the store-level net
+    // for sync/remove races from the other phone.
+    const row = next[ridx];
+    if (patch.removeForce === true) {
+      const [forced] = next.splice(ridx, 1);
+      return { turns: next, patched: forced };
+    }
+    if (row.translated.trim()) {
+      row.final = true;
+      row.heardFinal = true;
+      return { turns: next, patched: row };
+    }
+    if (row.heard.trim() && hasSpeechText(row.heard)) {
+      row.failed = true;
+      row.final = true;
+      row.heardFinal = true;
+      row.heardFinalAt = row.heardFinalAt ?? Date.now();
+      return { turns: next, patched: row };
+    }
     const [removed] = next.splice(ridx, 1);
     return { turns: next, patched: removed };
   }
@@ -295,7 +378,27 @@ export function applyTranscriptTurnPatch(
       final: false,
       at: Date.now(),
     };
-    next.push(t);
+    // Dec 11 hold round: insert in engine-sequence order. A
+    // late-arriving earlier turn (sync throttle, rescue, late
+    // final creating its row) must land BEFORE later turns of
+    // the same peer, not append after them — append-only made
+    // the feed show turns out of order and the "latest" card
+    // was not the latest spoken. Ids are v4-N / groq-N /
+    // sync-v4-N; id-less rows keep append order.
+    const seqOf = (id: string): number | null => {
+      const m = /(?:^|-)(?:v4|groq)-(\d+)$/.exec(id);
+      return m ? Number(m[1]) : null;
+    };
+    const seq = seqOf(t.id);
+    let insertAt = next.length;
+    if (seq !== null) {
+      for (let i = 0; i < next.length; i++) {
+        if (next[i].peerId !== peerId) continue;
+        const other = seqOf(next[i].id);
+        if (other !== null && other > seq) { insertAt = i; break; }
+      }
+    }
+    next.splice(insertAt, 0, t);
     return t;
   };
   // Dec 9: attach BY ENGINE TURN ID when the patch carries one.
@@ -360,7 +463,18 @@ export function applyTranscriptTurnPatch(
       }
       target = idx < 0 ? newTurn() : next[idx];
     }
-    target.heard = patch.heard;
+    // Dec 11 hold round: an interim heard revision never shrinks
+    // text already on screen (partial revisions flickered the
+    // bubble); the heard-final is authoritative and replaces.
+    if (
+      patch.heardFinal === true ||
+      !target.heard.trim() ||
+      patch.heard.trim().length >= target.heard.trim().length ||
+      // Legacy caption-clear: an id-less empty heard still clears.
+      (patch.heard === "" && !patch.turnId)
+    ) {
+      target.heard = patch.heard;
+    }
     if (patch.heardFinal === true) {
       target.heardFinal = true;
       target.heardFinalAt = now;
@@ -457,7 +571,22 @@ export function applyTranscriptTurnPatch(
         }
       }
     }
-    target.translated = patch.translated;
+    // Dec 11 hold round: an interim translated patch never
+    // blanks or shrinks a translation already shown — stream
+    // resets emit ""/shorter replacement text and stale
+    // speculative results land after fresher streaming text;
+    // both made the translation vanish/flicker instead of
+    // holding (Dec 11 phone test). The final is authoritative
+    // and always replaces, even when shorter.
+    if (
+      (patch.translatedFinal === true && patch.translated.trim()) ||
+      !target.translated.trim() ||
+      patch.translated.trim().length >= target.translated.trim().length
+    ) {
+      target.translated = patch.translated;
+    }
+    // An empty final (same-language / starved leg) never erases a
+    // speculative translation already on screen — it holds.
     if (patch.translatedFinal === true) {
       target.final = true;
       if (delivered && patch.translated.trim()) {

@@ -112,6 +112,7 @@ import {
   raceFirstSuccess,
   shouldCondenseVoiceQueue,
   joinVoiceTexts,
+  voiceQueueNeedsRecovery,
   type SpeculativeGateState,
 } from "./v5-latency";
 import type { EngineTurnMeta } from "./transcript-turns";
@@ -713,6 +714,11 @@ export class CallV4Session {
    * forever. A skip now only RECORDS the sequence; the drain
    * advances past it when the gate reaches it. */
   private voiceGate: VoiceGateState = newVoiceGateState(1);
+  /** Dec 11 hold round: last voice-queue progress (enqueue, part
+   * spoken, entry closed) — the stall watchdog's clock. Host
+   * voice stopped minutes into a call while text kept landing:
+   * a wedged utterance/gate must recover, never silently queue. */
+  private lastVoiceProgressAt = Date.now();
   private voiceOverPending = new Map<
     number,
     {
@@ -1640,6 +1646,39 @@ export class CallV4Session {
     this.stopStallWatchdog();
     this.stallTimer = setInterval(() => {
       if (this.ended || this.failed) return;
+      // Dec 11 hold round: voice-queue watchdog, independent of
+      // Live up/down. Queued speech with no drain progress past
+      // the stall threshold = wedged utterance (onend never
+      // fired), paused synth (iOS interruption), or a gate
+      // waiting on a sequence that will never enqueue. Recover
+      // seamlessly: cancel+resume synth, jump the gate to the
+      // oldest pending entry, re-drain. Call never drops.
+      if (
+        voiceQueueNeedsRecovery({
+          pendingCount: this.voiceOverPending.size,
+          lastProgressMs: this.lastVoiceProgressAt,
+          nowMs: Date.now(),
+        })
+      ) {
+        const oldest = Math.min(...this.voiceOverPending.keys());
+        this.callbacks.onDiagEvent?.(
+          "stall-detected",
+          `v4 voice queue stalled ${Math.round((Date.now() - this.lastVoiceProgressAt) / 1000)}s with ${this.voiceOverPending.size} pending — recovering (gate -> seq ${oldest})`,
+        );
+        try {
+          window.speechSynthesis?.cancel();
+          window.speechSynthesis?.resume();
+        } catch { /* synth unavailable */ }
+        if (oldest > this.voiceGate.nextSeq) this.voiceGate.nextSeq = oldest;
+        this.voiceOverDraining = false;
+        this.lastVoiceProgressAt = Date.now();
+        void this.drainVoiceOverQueue();
+      }
+      // AudioContext suspension (iOS interruption/background):
+      // capture + analysers die silently. Resume on the tick.
+      if (this.audioCtx && this.audioCtx.state === "suspended") {
+        void this.audioCtx.resume().catch(() => undefined);
+      }
       // V5 Phase 3 (S3): the watchdog NEVER disables itself.
       // `liveDegraded` is not a watchdog-off switch any more —
       // when Live is down the watchdog watches the serving legs
@@ -2032,6 +2071,7 @@ export class CallV4Session {
         onPlayed: opts.onPlayed,
       });
     }
+    this.lastVoiceProgressAt = Date.now();
     void this.drainVoiceOverQueue();
   }
 
@@ -2151,6 +2191,7 @@ export class CallV4Session {
         const skipGate = next.started;
         next.started = true;
         await this.voiceOver(part, next.turnId, skipGate);
+        this.lastVoiceProgressAt = Date.now();
         // Loop: more parts (clauses), completion, or the next
         // sequence — the entry closes via the parts-empty path
         // above once complete, which fires onPlayed.

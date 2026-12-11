@@ -46,6 +46,7 @@
 import { LANG_BCP47, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { pickVoiceForLang } from "./voice-warmup";
+import { TRANSLATION_TTS_VOLUME } from "./v5-latency";
 
 export type WebSpeechState = "connecting" | "listening" | "failed" | "ended";
 /** "service-unavailable" (Dec 5): the recognition SERVICE
@@ -162,9 +163,20 @@ export function speakWithSpeechSynthesis(
       }
       const synth = window.speechSynthesis;
       synth.cancel();
+      // Dec 11 hold round: an iOS audio interruption (call, Siri,
+      // backgrounding) leaves speechSynthesis PAUSED — every later
+      // utterance queues silently and the translation voice "stops
+      // after a few minutes" while text keeps landing. Resume
+      // before speaking and keep resuming while this utterance is
+      // in flight.
+      try { synth.resume(); } catch { /* no-op */ }
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = LANG_BCP47[lang];
       utterance.rate = 1;
+      utterance.pitch = 1;
+      // Full volume, pinned (both sides reported translation very
+      // low; volume caps at 1, ducking touches only raw audio).
+      utterance.volume = TRANSLATION_TTS_VOLUME;
       const voice = pickVoiceForLang(LANG_BCP47[lang]);
       if (voice) utterance.voice = voice;
       utterance.onstart = () => hooks?.onStart?.();
@@ -172,8 +184,21 @@ export function speakWithSpeechSynthesis(
       utterance.onerror = finish;
       // A missing onend (detached synthesis) must not hold the
       // mic mute forever: resolve on a generous duration estimate.
+      // Dec 11: the safety path also CANCELS + resumes the synth —
+      // resolving alone left a wedged/paused queue that swallowed
+      // every later utterance (voice dies, text continues).
       const safetyMs = Math.min(60_000, Math.ceil(text.length / 12) * 1000 + 5000);
-      setTimeout(finish, safetyMs);
+      const resumeTick = setInterval(() => {
+        if (done) { clearInterval(resumeTick); return; }
+        try { if (synth.paused) synth.resume(); } catch { /* no-op */ }
+      }, 1000);
+      setTimeout(() => {
+        clearInterval(resumeTick);
+        if (!done) {
+          try { synth.cancel(); synth.resume(); } catch { /* no-op */ }
+        }
+        finish();
+      }, safetyMs);
       synth.speak(utterance);
     } catch {
       /* speechSynthesis unavailable — text stays on screen */
