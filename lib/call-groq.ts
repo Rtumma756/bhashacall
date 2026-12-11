@@ -96,10 +96,15 @@ export interface CallGroqSessionOpts {
   fetchFn?: typeof fetch;
 }
 
-/** Trailing silence that closes a turn (same VAD as Live). */
-export const GROQ_SILENCE_MS = 500;
-/** Minimum audio in a turn — shorter blips are noise, not speech. */
-export const GROQ_MIN_TURN_MS = 1000;
+/** Trailing silence that closes a turn (same VAD as Live).
+ * Dec 11 latency-first: 500 -> 350 ms, matching V4 (see
+ * lib/call-v4.ts V4_SILENCE_MS for the splitting-risk note).
+ * This engine is chunked-only — no partials, so no speculative
+ * translation here; the earlier flush is its latency win. */
+export const GROQ_SILENCE_MS = 350;
+/** Minimum audio in a turn — shorter blips are noise, not speech.
+ * Dec 11: 1000 -> 600 ms, matching V4. */
+export const GROQ_MIN_TURN_MS = 600;
 /** A turn is forced out at 15 s even if the speaker never pauses
  * (was 10 s — a long sentence was cut mid-thought, and the
  * fragment then translated without its ending; the silence close
@@ -110,7 +115,7 @@ export const GROQ_MAX_TURN_MS = 15000;
 export const GROQ_SILENCE_RMS = 0.02;
 /** Voice-over pause gate: hold the spoken turn while the peer is
  * talking, up to this long, then play anyway. */
-export const GROQ_TTS_MAX_HOLD_MS = 8000;
+export const GROQ_TTS_MAX_HOLD_MS = 1500; // Dec 11: 8000 -> 1500, matching V4
 /** Orpheus refuses input over 200 characters — chunk with margin. */
 export const GROQ_TTS_CHUNK_CHARS = 180;
 /** Consecutive un-mappable turn failures before the session gives
@@ -235,6 +240,9 @@ export class CallGroqSession {
    * meaning"). Kept to 2 turns, truncated, so the prompt stays
    * small. */
   private recentContext: string[] = [];
+  /** Dec 11 (E): both-sides context pushed by the page; preferred
+   * over own-direction recentContext when set. */
+  private conversationContext: string[] | null = null;
   /** Dec 9: engine turn ids (`groq-N`) carried through the
    * callbacks so the page attaches by id, never FIFO. */
   private turnSeq = 0;
@@ -363,6 +371,15 @@ export class CallGroqSession {
    * spoken mode it goes quiet in Text only). */
   setSpeakTranslation(v: boolean): void {
     this.speakTranslation = v;
+  }
+
+  /** Dec 11 (E): page-pushed both-sides conversation context. */
+  setConversationContext(lines: string[]): void {
+    this.conversationContext = lines.length > 0 ? [...lines] : null;
+  }
+
+  private effectiveContext(): string[] {
+    return this.conversationContext ?? this.recentContext;
   }
 
   /** Dec 9: uninterruptible playback (translated/moderated) —
@@ -539,7 +556,7 @@ export class CallGroqSession {
     const meta: EngineTurnMeta = { turnId, detectedLang, turnRms, sameLanguage: false };
     // Dec 9 bleed guard: the other peer's voice at bleed-level
     // RMS, detected in the other peer's language — filtered.
-    if (detectedLang !== null && isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms })) {
+    if (detectedLang !== null && !lid.codeSwitch && isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms })) {
       this.callbacks.onDiagEvent?.(
         "quiet-note",
         `groq bleed dropped — "${heard.slice(0, 60)}" detected ${detectedLang} at rms ${turnRms.toFixed(3)}`,
@@ -548,7 +565,12 @@ export class CallGroqSession {
     }
     // Dec 9 same-language: heard is already the target language
     // — no translate leg runs; the turn is heard-only.
-    if (detectedLang !== null && detectedLang === this.targetLang) {
+    // Dec 11 code-mix: a code-switched turn whose DOMINANT
+    // language equals the target still translates — the mixed
+    // words carry meaning the listener needs rendered (Roman
+    // Hinglish dominant-en into an English target was passing
+    // through untranslated). Same-language is pure target only.
+    if (detectedLang !== null && detectedLang === this.targetLang && !lid.codeSwitch) {
       this.callbacks.onHeardText(heard, true, { ...meta, sameLanguage: true });
       this.callbacks.onTranslatedText("", true, { ...meta, sameLanguage: true });
       this.processedTurns++;
@@ -686,7 +708,7 @@ export class CallGroqSession {
         // (or mixed) — the route detects it instead of trusting
         // the peer's declared language. Context is the last two
         // turns, so a fragment resolves against the conversation.
-        body: JSON.stringify({ text, from: "auto", to: this.targetLang, context: this.recentContext }),
+        body: JSON.stringify({ text, from: "auto", to: this.targetLang, context: this.effectiveContext() }),
       });
       if (!res.ok) {
         return this.handleTurnHttpError(res.status, "translate");
@@ -839,8 +861,9 @@ export class CallGroqSession {
       while (!this.ended && !this.failed && Date.now() - started < maxHoldMs) {
         if (this.isSilentNow()) {
           // One quiet tick is not a pause — wait for a sustained
-          // 300 ms of silence before speaking over them.
-          await sleep(300);
+          // 150 ms of silence before speaking over them (Dec 11:
+          // 300 -> 150, matching V4).
+          await sleep(150);
           if (this.isSilentNow()) break;
         } else {
           await sleep(100);

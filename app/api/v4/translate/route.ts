@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
-import { translateV4 } from "@/lib/v4-translate";
+import { translateV4, translateV4Stream } from "@/lib/v4-translate";
 import { guardExpensiveRoute } from "@/lib/rate-limit";
+import { buildInterpreterPrompt } from "@/lib/v5-latency";
 
 /**
  * POST /api/v4/translate — JusTalk V4 translation (Dec 8, 2026).
@@ -98,7 +99,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     ? context
         .filter((c): c is string => typeof c === "string" && !!c.trim())
         .slice(-4)
-        .map((c) => c.trim().slice(0, 200))
+        .map((c) => c.trim().slice(0, 160))
     : [];
   const contextBlock =
     contextLines.length > 0
@@ -108,9 +109,76 @@ export async function POST(req: Request): Promise<NextResponse> {
 
   const fromName = from === "auto" ? "whatever language was spoken (it may mix languages)" : LANG_NAME[from];
   const toName = LANG_NAME[to];
-  const systemPrompt = `You translate spoken ${fromName} into ${toName} for a live phone call. Preserve the meaning and essence of what the speaker is saying — not word-for-word. Keep the speaker's tone and intent. Translate the whole sentence with its meaning — if the input is a fragment, use the conversation context to resolve what it refers to instead of guessing from the fragment alone. Output ONLY the translation: no explanation, no quotes, no preamble. If the input is not speech (noise, a filler sound), output an empty string.${contextBlock}`;
+  // Dec 11 latency-first: compact interpreter prompt. Meaning +
+  // tone, pronouns/names/code-mix resolved from the both-sides
+  // context, ONLY the new input translated, ONLY the translation
+  // out. Shorter than the previous prompt (measured in the fix
+  // report) — every prompt token is prefill latency on a live
+  // call, and the context is precomputed by the page, so this
+  // adds zero roundtrips.
+  const systemPrompt = buildInterpreterPrompt(fromName, toName, contextBlock);
 
   const started = Date.now();
+  const wantStream =
+    !!body && typeof body === "object" && (body as { stream?: unknown }).stream === true;
+  const speculative =
+    !!body && typeof body === "object" && (body as { speculative?: unknown }).speculative === true;
+  if (wantStream) {
+    // Dec 11 latency-first stream mode: NDJSON events, one per
+    // line — {"t":"delta","text":…} as Groq generates,
+    // {"t":"reset"} if the stream dies mid-flight and the
+    // OpenRouter fallback replaces it whole, then
+    // {"t":"done","via":…} or {"t":"error",…}. JSON mode below
+    // stays backward-compatible for rescue/other callers.
+    // Speculative calls are Groq-only (never burn OpenRouter
+    // credit on a half-spoken sentence).
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const send = (event: Record<string, unknown>) => {
+          try {
+            controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+          } catch {
+            /* client went away — the leg timeout bounds the work */
+          }
+        };
+        try {
+          const result = await translateV4Stream({
+            systemPrompt,
+            userText: text,
+            groqKey,
+            openRouterKey,
+            fetchFn: fetch,
+            groqOnly: speculative,
+            onDelta: (delta) => send({ t: "delta", text: delta }),
+            onReset: () => send({ t: "reset" }),
+          });
+          if (result.ok) {
+            send({ t: "done", via: result.via, ms: Date.now() - started });
+          } else {
+            send({
+              t: "error",
+              error: result.error,
+              status: result.status,
+              ms: Date.now() - started,
+              ...(result.rateLimitedLeg ? { rateLimitedLeg: result.rateLimitedLeg } : {}),
+            });
+          }
+        } catch {
+          send({ t: "error", error: "unavailable", status: 502, ms: Date.now() - started });
+        } finally {
+          try {
+            controller.close();
+          } catch {
+            /* already closed */
+          }
+        }
+      },
+    });
+    return new NextResponse(stream, {
+      headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" },
+    });
+  }
   let result;
   try {
     result = await translateV4({
@@ -119,6 +187,7 @@ export async function POST(req: Request): Promise<NextResponse> {
       groqKey,
       openRouterKey,
       fetchFn: fetch,
+      groqOnly: speculative,
     });
   } catch {
     return NextResponse.json(

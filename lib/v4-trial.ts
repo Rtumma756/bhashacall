@@ -16,6 +16,8 @@
  * read from process.env inside the routes only.
  */
 
+import { createSseDeltaParser } from "./v5-latency";
+
 export const GEMINI_API_BASE =
   "https://generativelanguage.googleapis.com/v1beta/models";
 export const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
@@ -170,45 +172,141 @@ export async function groqTranslateLlama(opts: {
   signal?: AbortSignal;
 }): Promise<TrialLlmResult> {
   const fetchFn = opts.fetchFn ?? fetch;
-  let res: Response;
-  try {
-    res = await fetchFn(GROQ_CHAT_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${opts.apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: GROQ_LLAMA_MODEL,
-        temperature: 0.2,
-        max_completion_tokens: 512,
-        messages: [
-          { role: "system", content: opts.systemPrompt },
-          { role: "user", content: opts.userText },
-        ],
-      }),
-      signal: opts.signal,
-    });
-  } catch {
-    return { ok: false, rateLimited: false };
+  // Dec 11 latency-first: gpt-oss is a reasoning model and the
+  // default reasoning_effort (medium) spends tokens — and wall
+  // time — thinking before it translates a phone-call sentence.
+  // reasoning_effort "low" (Groq's documented values for gpt-oss:
+  // low | medium | high) is the latency setting. Guard: if the
+  // upstream ever 400s on the parameter, retry once WITHOUT it
+  // (still Groq, still fastest) before the chain falls through
+  // to OpenRouter — a parameter rejection must never cost the
+  // turn its primary leg.
+  for (const withEffort of [true, false]) {
+    let res: Response;
+    try {
+      res = await fetchFn(GROQ_CHAT_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${opts.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: GROQ_LLAMA_MODEL,
+          temperature: 0.2,
+          max_completion_tokens: 512,
+          ...(withEffort ? { reasoning_effort: "low" } : {}),
+          messages: [
+            { role: "system", content: opts.systemPrompt },
+            { role: "user", content: opts.userText },
+          ],
+        }),
+        signal: opts.signal,
+      });
+    } catch {
+      return { ok: false, rateLimited: false };
+    }
+    let data: unknown = null;
+    try {
+      data = await res.json();
+    } catch {
+      /* non-JSON upstream body is a failure */
+    }
+    if (res.status === 400 && withEffort) continue; // retry sans param
+    if (res.status !== 200) {
+      return {
+        ok: false,
+        rateLimited: res.status === 429,
+        status: res.status,
+        errorDetail: errorDetail(data),
+      };
+    }
+    const text = parseChatContent(data);
+    if (!text) return { ok: false, rateLimited: false, status: res.status };
+    return { ok: true, text, usage: parseUsage(data) };
   }
-  let data: unknown = null;
-  try {
-    data = await res.json();
-  } catch {
-    /* non-JSON upstream body is a failure */
+  return { ok: false, rateLimited: false };
+}
+
+/**
+ * Streaming variant (Dec 11 latency-first): same model/prompt,
+ * `stream: true` + reasoning_effort "low", deltas delivered via
+ * onDelta as they arrive so the client can show (and start
+ * speaking) the translation while it generates. Returns the
+ * assembled text. A 400 before any delta retries once without
+ * reasoning_effort; any other failure returns ok:false and the
+ * caller falls through the chain (emitting a reset first if
+ * deltas already went out).
+ */
+export async function groqTranslateLlamaStream(opts: {
+  apiKey: string;
+  systemPrompt: string;
+  userText: string;
+  fetchFn?: typeof fetch;
+  signal?: AbortSignal;
+  onDelta: (text: string) => void;
+}): Promise<TrialLlmResult & { deltas: number }> {
+  const fetchFn = opts.fetchFn ?? fetch;
+  for (const withEffort of [true, false]) {
+    let res: Response;
+    try {
+      res = await fetchFn(GROQ_CHAT_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${opts.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: GROQ_LLAMA_MODEL,
+          temperature: 0.2,
+          max_completion_tokens: 512,
+          stream: true,
+          ...(withEffort ? { reasoning_effort: "low" } : {}),
+          messages: [
+            { role: "system", content: opts.systemPrompt },
+            { role: "user", content: opts.userText },
+          ],
+        }),
+        signal: opts.signal,
+      });
+    } catch {
+      return { ok: false, rateLimited: false, deltas: 0 };
+    }
+    if (res.status === 400 && withEffort) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        /* ignore */
+      }
+      continue;
+    }
+    if (res.status !== 200 || !res.body) {
+      return { ok: false, rateLimited: res.status === 429, status: res.status, deltas: 0 };
+    }
+    const parser = createSseDeltaParser();
+    const decoder = new TextDecoder();
+    const reader = res.body.getReader();
+    let assembled = "";
+    let deltas = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (const delta of parser.push(decoder.decode(value, { stream: true }))) {
+          assembled += delta;
+          deltas += 1;
+          opts.onDelta(delta);
+        }
+      }
+    } catch {
+      // Mid-stream abort/failure: report what went out so the
+      // caller can reset + fall through.
+      return { ok: false, rateLimited: false, deltas };
+    }
+    const text = assembled.trim();
+    if (!text) return { ok: false, rateLimited: false, status: res.status, deltas };
+    return { ok: true, text, deltas };
   }
-  if (res.status !== 200) {
-    return {
-      ok: false,
-      rateLimited: res.status === 429,
-      status: res.status,
-      errorDetail: errorDetail(data),
-    };
-  }
-  const text = parseChatContent(data);
-  if (!text) return { ok: false, rateLimited: false, status: res.status };
-  return { ok: true, text, usage: parseUsage(data) };
+  return { ok: false, rateLimited: false, deltas: 0 };
 }
 
 /**

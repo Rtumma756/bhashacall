@@ -159,10 +159,26 @@ export function checkRateLimitWindow(
  * treated identically today — the parameter exists so a future
  * split needs no route change (shared-route discipline §1.3).
  */
-/** Burst cap for the expensive routes (per IP, per minute). */
-export const EXPENSIVE_ROUTE_BURST_PER_MIN = 30;
-/** Sustained cap for the expensive routes (per IP, per hour). */
-export const EXPENSIVE_ROUTE_HOURLY = 600;
+/** Burst cap for the expensive routes (per IP, per minute).
+ * Dec 11 latency-first recalibration (speculative partial
+ * translation): a normal-pace direction now makes 7.5 final +
+ * <=8 speculative (client-capped, lib/v5-latency.ts
+ * SPEC_MAX_PER_MIN) = ~15.5 translate POSTs/min; both phones on
+ * one household IP = ~31/min. Fast pace (turn/4 s/direction):
+ * 15 final + 8 speculative = 23/min/direction, 46/min per IP,
+ * plus bounded-rescue headroom. Burst 60/min covers the fast
+ * measured pace with headroom; the client speculative cap +
+ * 429 shed keep finals prioritised under Groq's 30 req/min
+ * upstream cap. The guard stays — it is recalibrated to the
+ * new measured-by-construction traffic, not removed. */
+export const EXPENSIVE_ROUTE_BURST_PER_MIN = 60;
+/** Sustained cap for the expensive routes (per IP, per hour).
+ * Dec 11: a normal hour-long 1:1 call from one IP is
+ * ~31/min sustained = ~1,860/hr; 2,400 (40/min sustained)
+ * covers it plus rescue headroom without throttling a legit
+ * call. (The old 600 would have tripped mid-call once
+ * speculative translation landed.) */
+export const EXPENSIVE_ROUTE_HOURLY = 2400;
 export function guardExpensiveRoute(
   req: Request,
   key: string,

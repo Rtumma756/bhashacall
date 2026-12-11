@@ -38,7 +38,7 @@
  * (tests/unit/v4-engine.test.mjs).
  */
 import { openRouterTranslateText } from "./openrouter-client";
-import { groqTranslateLlama } from "./v4-trial";
+import { groqTranslateLlama, groqTranslateLlamaStream } from "./v4-trial";
 
 export const V4_LEG_TIMEOUT_MS = 4000;
 
@@ -65,6 +65,12 @@ export interface V4TranslateOpts {
   legTimeoutMs?: number;
   /** Tests only — defaults to the global fetch. */
   fetchFn?: typeof fetch;
+  /** Dec 11: speculative partial translation — Groq ONLY. A
+   * speculative call must never burn OpenRouter credit on a
+   * half-spoken sentence; if Groq fails the speculation is
+   * silently dropped and the authoritative final translation
+   * runs the full B→D chain as today. */
+  groqOnly?: boolean;
 }
 
 async function runWithTimeout<T>(
@@ -124,7 +130,7 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
     // b === null is a timeout: plain failure, fall through to D.
   }
 
-  if (opts.openRouterKey) {
+  if (opts.openRouterKey && !opts.groqOnly) {
     const d = await runWithTimeout(
       (signal) =>
         openRouterTranslateText({
@@ -144,6 +150,86 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
       if (d.rateLimited) rateLimitedLeg = "openrouter-d";
     }
     // Empty D answer: starvation — a failure, never a translation.
+  }
+
+  return {
+    ok: false,
+    error: sawRateLimit ? "rate_limited" : "unavailable",
+    status: sawRateLimit ? 429 : 502,
+    ...(rateLimitedLeg ? { rateLimitedLeg } : {}),
+  };
+}
+
+/**
+ * translateV4Stream — Dec 11 latency-first streaming variant.
+ * Groq streams deltas via onDelta as they generate; if Groq
+ * fails BEFORE the first token, OpenRouter (non-streaming, as
+ * today) serves the whole text as one delta. If Groq fails
+ * MID-stream, onReset fires (the client keeps the partial on
+ * screen) and the OpenRouter text replaces it whole. With
+ * groqOnly (speculative) there is no OpenRouter leg at all.
+ * Per-leg timeout bounds each leg exactly as translateV4.
+ */
+export async function translateV4Stream(
+  opts: V4TranslateOpts & {
+    onDelta: (text: string) => void;
+    onReset: () => void;
+  },
+): Promise<V4TranslateResult> {
+  const fetchFn = opts.fetchFn ?? fetch;
+  const timeoutMs = opts.legTimeoutMs ?? V4_LEG_TIMEOUT_MS;
+  let sawRateLimit = false;
+  let rateLimitedLeg: V4TranslateVia | undefined;
+  let deltasOut = 0;
+
+  if (opts.groqKey) {
+    const b = await runWithTimeout(
+      (signal) =>
+        groqTranslateLlamaStream({
+          apiKey: opts.groqKey as string,
+          systemPrompt: opts.systemPrompt,
+          userText: opts.userText,
+          fetchFn,
+          signal,
+          onDelta: (text) => {
+            deltasOut += 1;
+            opts.onDelta(text);
+          },
+        }),
+      timeoutMs,
+    );
+    if (b !== null && b.ok && b.text.trim()) {
+      return { ok: true, translated: b.text, via: "groq-b" };
+    }
+    if (b !== null && !b.ok) {
+      sawRateLimit = b.rateLimited;
+      if (b.rateLimited) rateLimitedLeg = "groq-b";
+    }
+    // b === null is a leg timeout (the abort may land mid-stream
+    // after deltas went out — same reset rule below).
+  }
+
+  if (opts.openRouterKey && !opts.groqOnly) {
+    const d = await runWithTimeout(
+      (signal) =>
+        openRouterTranslateText({
+          apiKey: opts.openRouterKey as string,
+          systemPrompt: opts.systemPrompt,
+          userText: opts.userText,
+          fetchFn,
+          signal,
+        }),
+      timeoutMs,
+    );
+    if (d !== null && d.ok && d.text.trim()) {
+      if (deltasOut > 0) opts.onReset();
+      opts.onDelta(d.text);
+      return { ok: true, translated: d.text, via: "openrouter-d" };
+    }
+    if (d !== null && !d.ok) {
+      sawRateLimit = sawRateLimit || d.rateLimited;
+      if (d.rateLimited) rateLimitedLeg = "openrouter-d";
+    }
   }
 
   return {

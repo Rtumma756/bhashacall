@@ -196,8 +196,13 @@ function openHeardTurn(heard) {
 
 // --- 3. Recalibrated expensive-route guard -----------------------
 
-assert.equal(EXPENSIVE_ROUTE_BURST_PER_MIN, 30, "burst is 30/min (2x the fastest measured real-call pace, 15/min)");
-assert.equal(EXPENSIVE_ROUTE_HOURLY, 600, "hourly is 600 (10/min sustained — an hour-long call at the fast pace plus rescue headroom)");
+// Dec 11 latency-first recalibration: speculative partial
+// translation adds <=8 client-capped POSTs/min/direction on top
+// of finals — burst 60/min (fast pace both phones one IP =
+// 46/min + rescue headroom), hourly 2400 (normal hour-long call
+// one IP ~1,860). See lib/rate-limit.ts for the math.
+assert.equal(EXPENSIVE_ROUTE_BURST_PER_MIN, 60, "burst is 60/min (Dec 11 speculative-translation recalibration)");
+assert.equal(EXPENSIVE_ROUTE_HOURLY, 2400, "hourly is 2400 (40/min sustained — hour-long call + speculative + rescue headroom)");
 
 function req(ip, origin) {
   const headers = { "x-forwarded-for": ip };
@@ -205,14 +210,14 @@ function req(ip, origin) {
   return new Request("http://localhost/api/v4/translate", { method: "POST", headers });
 }
 
-// 3a. Burst: 30 allowed, the 31st 429s — per IP, per minute.
+// 3a. Burst: 60 allowed, the 61st 429s — per IP, per minute.
 {
   const key = "guest-stall-burst";
-  for (let i = 0; i < 30; i++) {
-    assert.equal(guardExpensiveRoute(req("1.2.3.4"), key).ok, true, `burst request ${i + 1} of 30 passes`);
+  for (let i = 0; i < 60; i++) {
+    assert.equal(guardExpensiveRoute(req("1.2.3.4"), key).ok, true, `burst request ${i + 1} of 60 passes`);
   }
   const over = guardExpensiveRoute(req("1.2.3.4"), key);
-  assert.equal(over.ok, false, "31st burst request is refused");
+  assert.equal(over.ok, false, "61st burst request is refused");
   assert.equal(over.status, 429);
   // Another IP still has its own budget.
   assert.equal(guardExpensiveRoute(req("5.6.7.8"), key).ok, true, "a different IP is not throttled by the first");
@@ -220,9 +225,9 @@ function req(ip, origin) {
 
 // 3b. Hourly: a 600-cap bucket admits 600 and refuses the
 //     601st. (Through the guard itself the hourly cap cannot be
-//     observed on one key — the 30/min burst trips first — so
+//     observed on one key — the 60/min burst trips first — so
 //     the bucket arithmetic is proven directly, and the guard's
-//     default hourly is proven to BE 600 by the constant assert
+//     default hourly is proven to BE 2400 by the constant assert
 //     above plus the guard's default parameter.)
 {
   const key = "guest-stall-hourly";
@@ -241,9 +246,8 @@ function req(ip, origin) {
   for (let i = 0; i < 30; i++) {
     assert.equal(guardExpensiveRoute(req("2.2.2.2"), key, 30).ok, true);
   }
-  // The 31st hits the hourly override (the burst cap is also
-  // 30, so either bucket may refuse — the answer is 429 either
-  // way).
+  // The 31st hits the hourly override (30) before the Dec 11
+  // burst cap (60) — the answer is 429 either way.
   assert.equal(guardExpensiveRoute(req("2.2.2.2"), key, 30).ok, false);
 }
 
@@ -254,7 +258,7 @@ function req(ip, origin) {
   assert.equal(res.status, 403);
 }
 
-console.log("v5-guest-stall: filler lexicon, terminal failed turn state (mark/retry/stale-drop), and recalibrated guard (burst 30/min, hourly 600) all green.");
+console.log("v5-guest-stall: filler lexicon, terminal failed turn state (mark/retry/stale-drop), and recalibrated guard (burst 60/min, hourly 2400, Dec 11 speculative) all green.");
 
 rmSync(peerDir, { recursive: true, force: true });
 rmSync(turnsDir, { recursive: true, force: true });

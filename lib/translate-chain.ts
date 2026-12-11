@@ -188,15 +188,21 @@ async function tryGroq(
   fetchFn: typeof fetch,
   timeoutMs: number,
 ): Promise<LayerOutcome> {
-  const r = await runWithTimeout(
-    (signal) =>
-      callChatCompletions(
+  // Dec 11 latency-first: reasoning_effort "low" on gpt-oss
+  // (same as lib/v4-trial.ts) — the default medium reasoning
+  // spends wall time thinking before translating a call
+  // sentence. A 400 on the parameter retries once without it,
+  // so a parameter rejection never costs the Groq leg.
+  const r = await runWithTimeout(async (signal) => {
+    for (const withEffort of [true, false]) {
+      const attempt = await callChatCompletions(
         GROQ_TRANSLATE_URL,
         groqKey,
         {
           model: GROQ_TRANSLATE_MODEL,
           temperature: 0.2,
           max_completion_tokens: 512,
+          ...(withEffort ? { reasoning_effort: "low" } : {}),
           messages: [
             { role: "system", content: systemPrompt },
             { role: "user", content: userText },
@@ -204,9 +210,12 @@ async function tryGroq(
         },
         fetchFn,
         signal,
-      ),
-    timeoutMs,
-  );
+      );
+      if (!("thrown" in attempt) && attempt.status === 400 && withEffort) continue;
+      return attempt;
+    }
+    return { thrown: true as const };
+  }, timeoutMs);
   if (r === null) return { ok: false, rateLimited: false };
   if ("thrown" in r) return { ok: false, rateLimited: false };
   if (r.status !== 200) return { ok: false, rateLimited: r.status === 429 };

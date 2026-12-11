@@ -40,6 +40,7 @@ import {
   type TranscriptTurnPatch,
 } from "@/lib/transcript-turns";
 import { latestTurnsByLane } from "@/lib/holo-lane";
+import { buildConversationContext } from "@/lib/v5-latency";
 import { HoloStage } from "@/components/holo/HoloStage";
 import { warmUpVoices, pickVoiceForLang } from "@/lib/voice-warmup";
 import {
@@ -4391,6 +4392,21 @@ export default function Home() {
       transcriptTurnsRef.current = turns;
       setTranscriptTurns(turns);
       if (dropped) return true;
+      // Dec 11 (E): on turn final, push the compact both-sides
+      // context (last ~4 turns, speaker-tagged) to every engine
+      // session — precomputed here, off the critical path, so
+      // the next turn's translate (and speculative partials)
+      // resolve pronouns/names/code-mix against BOTH sides with
+      // zero added roundtrips.
+      if (patch.translatedFinal === true) {
+        const lines = buildConversationContext(turns, myPeerIdRef.current);
+        if (lines.length > 0) {
+          for (const rec of peersRef.current.values()) {
+            rec.v4?.setConversationContext(lines);
+            rec.groq?.setConversationContext(lines);
+          }
+        }
+      }
       // Mirror only the field this patch touched — a heard chunk
       // arriving before any translated chunk must not blank the
       // last translation on the legacy caption. A same-language
@@ -4554,13 +4570,17 @@ export default function Home() {
         if (staleMs !== undefined && now - (t.heardFinalAt ?? t.at) < staleMs) return false;
         return true;
       });
-      // Last two finished turns as context (Dec 3 rule): a
-      // fragment resolves against the conversation, never alone.
-      const context = transcriptTurnsRef.current
-        .filter((t) => t.peerId === peerId && t.final && (t.heard ?? "").trim() && (t.translated ?? "").trim())
-        .slice(-2)
-        .map((t) => `${t.heard.trim().slice(0, 120)} => ${t.translated.trim().slice(0, 120)}`);
-      for (const turn of pending) {
+      // Dec 11 (E): both-sides context (last ~4 turns,
+      // speaker-tagged) — a fragment resolves against the whole
+      // conversation, never alone, and never only one side.
+      const context = buildConversationContext(transcriptTurnsRef.current, myPeerIdRef.current);
+      // Dec 11 (F) catch-up: pending rescues run in PARALLEL —
+      // the old sequential for-loop made turn N's rescue wait
+      // for every earlier stuck turn's fetch. The claim guard is
+      // unchanged: each map callback claims its turn
+      // synchronously before its first await, so the watchdog /
+      // catch-up race still translates a turn at most once.
+      await Promise.all(pending.map(async (turn) => {
         // Dec 10 (guest-stall fix): BOUNDED rescue. A turn gets
         // at most RESCUE_MAX_ATTEMPTS rescue attempts with
         // backoff between them; a 429 parks it for a full burst
@@ -4577,13 +4597,13 @@ export default function Home() {
           updateTranscriptTurn(peerId, from, { failed: true, turnId: turn.id });
           rescueAttemptsRef.current.delete(turn.id);
           rescueClaimedRef.current.delete(turn.id);
-          continue;
+          return;
         }
-        if (attemptState && now < attemptState.nextAt) continue;
+        if (attemptState && now < attemptState.nextAt) return;
         // First-wins claim: the watchdog and the catch-up race
         // each other (and the watchdog re-fires every second) —
         // only the first caller translates a given turn.
-        if (rescueClaimedRef.current.has(turn.id)) continue;
+        if (rescueClaimedRef.current.has(turn.id)) return;
         rescueClaimedRef.current.add(turn.id);
         // This fetch is rescue attempt N for the turn (the
         // engine tail is separate and not counted here).
@@ -4660,7 +4680,7 @@ export default function Home() {
               shortPeerId(peerId),
             );
             recordFailure(res.status);
-            continue;
+            return;
           }
           const data = (await res.json()) as { translated?: unknown; via?: string };
           const translated = typeof data?.translated === "string" ? data.translated.trim() : "";
@@ -4681,7 +4701,7 @@ export default function Home() {
             // attempt (same bound as an HTTP failure), not a
             // free retry next second.
             recordFailure();
-            continue;
+            return;
           }
           // Dec 5: the turn may have closed via Live while the
           // fetch was in flight (its own late final arrived) —
@@ -4707,7 +4727,7 @@ export default function Home() {
             // a later reopen (per-turn retry) starts clean.
             rescueAttemptsRef.current.delete(turn.id);
             rescueClaimedRef.current.delete(turn.id);
-            continue;
+            return;
           }
           const dropped = updateTranscriptTurn(peerId, from, {
             translated,
@@ -4746,7 +4766,7 @@ export default function Home() {
           // an HTTP failure), not a free retry next second.
           recordFailure();
         }
-      }
+      }));
     },
     [showLegNotice, updateTranscriptTurn],
   );
@@ -5887,6 +5907,11 @@ export default function Home() {
         },
       });
       rec.groq = session;
+      // Dec 11 (E): seed both-sides context from turns already
+      // final (a restarted/fallback session keeps the thread).
+      session.setConversationContext(
+        buildConversationContext(transcriptTurnsRef.current, myPeerIdRef.current),
+      );
       rec.translatorKind = "groq";
       engineAttemptsRef.current.push("groq");
       while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
@@ -6152,8 +6177,25 @@ export default function Home() {
             if (outcome === "dropped-translate-failed" || outcome === "dropped-empty-translation") {
               const turn = transcriptTurnsRef.current.find((t) => t.id === turnId);
               if (turn && !turn.final) {
-                updateTranscriptTurn(turn.peerId, turn.fromLang, { failed: true, turnId });
-                sendTurnSync(turn.peerId, { turnId }, { failed: true });
+                // Dec 11 (latency round, V4-5 race): do NOT
+                // terminal-fail the turn the instant the engine
+                // leg fails — a lag-watchdog rescue may already
+                // be in flight for it (or can start now), and
+                // marking failed first makes the rescue result
+                // land on a closed turn and get dropped as
+                // "wasted" (observed under VM load: engine 10 s
+                // timeout beat the in-flight rescue, turn failed
+                // despite the rescue succeeding). Rescue first
+                // (bounded attempts/backoff); the rescue path
+                // marks the turn failed itself when its attempts
+                // exhaust. Only a turn the rescue cannot take
+                // (heard not final) fails here at once.
+                if (turn.heardFinal) {
+                  void catchUpPendingTurns(peerId);
+                } else {
+                  updateTranscriptTurn(turn.peerId, turn.fromLang, { failed: true, turnId });
+                  sendTurnSync(turn.peerId, { turnId }, { failed: true });
+                }
               }
             }
           },
@@ -6175,6 +6217,11 @@ export default function Home() {
       // Speech session ends too if no peer needs it anymore.
       endGroqFor(peerId);
       rec.v4 = session;
+      // Dec 11 (E): seed both-sides context from turns already
+      // final (a restarted/fallback session keeps the thread).
+      session.setConversationContext(
+        buildConversationContext(transcriptTurnsRef.current, myPeerIdRef.current),
+      );
       rec.translatorKind = "v4";
       rec.v4SttLeg = "live";
       // V5 Phase 3 (§7.5 rows 10/11): the "starting" clock runs

@@ -95,6 +95,19 @@ import {
   type V4SttLeg,
 } from "./v4-routing";
 import { tagStableSegment, type LidContextSegment } from "./v5-lid";
+import {
+  shouldSpeculate,
+  recordSpeculativeCall,
+  resetSpeculativeTurn,
+  newSpeculativeGateState,
+  nextClause,
+  unspokenRemainder,
+  createNdjsonEventParser,
+  raceFirstSuccess,
+  shouldCondenseVoiceQueue,
+  joinVoiceTexts,
+  type SpeculativeGateState,
+} from "./v5-latency";
 import type { EngineTurnMeta } from "./transcript-turns";
 import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
 import {
@@ -207,10 +220,22 @@ export interface V4LiveTransport {
 }
 
 export const V4_TRANSCRIBE_MODEL = "gemini-3.5-transcribe-live";
-/** Trailing silence that closes a turn (same VAD as Live/Groq). */
-export const V4_SILENCE_MS = 500;
-/** Minimum audio in a turn — shorter blips are noise, not speech. */
-export const V4_MIN_TURN_MS = 1000;
+/** Trailing silence that closes a turn (same VAD as Live/Groq).
+ * Dec 11 latency-first: 500 -> 350 ms. Sentence-splitting risk:
+ * a mid-sentence thinking pause >350 ms now closes the turn and
+ * the continuation becomes the next turn. Mitigations, in order:
+ * speculative partial translation has usually already shown the
+ * meaning; the both-sides context lets the continuation fragment
+ * translate against the sentence behind it; turns still pair by
+ * id, so a split is two correct lines, never a jumble. 350 ms
+ * stays above typical intra-sentence breath pauses (~200 ms)
+ * while cutting 150 ms off EVERY turn's critical path. The same
+ * value feeds the Live server VAD (silenceDurationMs below). */
+export const V4_SILENCE_MS = 350;
+/** Minimum audio in a turn — shorter blips are noise, not speech.
+ * Dec 11: 1000 -> 600 ms so a short reply ("हाँ, ठीक है") flushes
+ * on its silence instead of waiting out a full second. */
+export const V4_MIN_TURN_MS = 600;
 /** A turn is forced out at 15 s even if the speaker never pauses
  * (a long sentence was cut mid-thought at 10 s — Dec 3). */
 export const V4_MAX_TURN_MS = 15000;
@@ -243,14 +268,22 @@ export const V4_LIVE_STABLE_MS = 10_000;
 export const V4_LIVE_WATCHDOG_MS = 8000;
 /** Grace for a late Live final after the turn flushed (server
  * VAD endpointing lags the client silence flush). */
-export const V4_LATE_FINAL_GRACE_MS = 1500;
+export const V4_LATE_FINAL_GRACE_MS = 700;
 /** Dec 9 (phone-test #2, P1): the grace when NO Live partial
  * streamed for this turn at all — the model produced nothing
  * for it, so a final arriving inside the window is unlikely
  * and the 1.5 s mostly burns before the chunked legs run.
  * With a partial (the model IS transcribing this turn) the
- * full grace stands: the final is imminent. */
-export const V4_LATE_FINAL_GRACE_NO_PARTIAL_MS = 500;
+ * full grace stands: the final is imminent.
+ * Dec 11 latency-first: grace 1500 -> 700 ms with a partial,
+ * 500 -> 250 ms without, poll 100 -> 50 ms. The speculative
+ * translation of the partial is already on screen during the
+ * grace, and a final straggling past 700 ms lands in the next
+ * window's finals (existing behaviour) while the chunked race
+ * (Groq Whisper || live-chunk) covers this turn — waiting
+ * longer mostly burned time when Live was down (the Dec 11
+ * phone test: gemini-transcribe DOWN, guest turn stuck). */
+export const V4_LATE_FINAL_GRACE_NO_PARTIAL_MS = 250;
 /** A translate fetch that hasn't answered in this long is
  * abandoned (the route bounds each leg at 4 s; B→D worst case is
  * 8 s + overhead). The page's 6 s lag watchdog + rescue take the
@@ -273,8 +306,16 @@ export const V4_QUEUE_CAP_GROUP = V5_WATCHDOG.queueCapGroup;
  * up (a single 500 / network blip must not kill the engine). */
 export const V4_MAX_CONSECUTIVE_TURN_FAILURES = 3;
 /** Voice-over pause gate: hold the spoken turn while the peer is
- * talking, up to this long, then play anyway. */
-export const V4_TTS_MAX_HOLD_MS = 8000;
+ * talking, up to this long, then play anyway. Dec 11
+ * latency-first: 8000 -> 1500 ms, silence confirm 300 -> 150 ms
+ * (V4_TTS_SILENCE_CONFIRM_MS). An 8 s hold meant the translation
+ * voice trailed the conversation by a full exchange; 1.5 s still
+ * avoids talking over the peer's next sentence start in the
+ * common case, and clause TTS (first clause spoken as it
+ * streams) needs the gate short or it gains nothing. */
+export const V4_TTS_MAX_HOLD_MS = 1500;
+/** Sustained silence that releases the voice-over hold gate. */
+export const V4_TTS_SILENCE_CONFIRM_MS = 150;
 /** Delayed Groq Whisper confirmatory (hi/en only): how long after
  * a turn completes before the check runs. */
 export const V4_CONFIRM_DELAY_MS = 10_000;
@@ -416,6 +457,36 @@ async function fetchWithTimeout(
     return await Promise.race([fetchFn(url, { ...init, signal: controller.signal }), timeout]);
   } finally {
     clearTimeout(timer!);
+  }
+}
+
+/** fetchWithTimeout + an external abort signal (STT race loser
+ * abort, streaming-translate deadline). Either abort wins. */
+async function fetchWithTimeoutAndSignal(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): Promise<Response | null> {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([fetchFn(url, { ...init, signal: controller.signal }), timeout]);
+  } finally {
+    clearTimeout(timer!);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -633,7 +704,21 @@ export class CallV4Session {
   private voiceOverNextSeq: number | null = null;
   private voiceOverPending = new Map<
     number,
-    { text: string; turnId: string; ttsStarted: number; onPlayed: () => void }
+    {
+      /** Clause parts waiting to speak, in order (Dec 11 clause
+       * TTS: the first clause enqueues while the translation is
+       * still streaming; the remainder appends at final). */
+      parts: string[];
+      /** True once the final remainder (or a skip/failure) has
+       * closed the entry — no more parts will arrive. */
+      complete: boolean;
+      /** True once the first part started speaking (later parts
+       * skip the pause gate — they are the same utterance). */
+      started: boolean;
+      turnId: string;
+      ttsStarted: number;
+      onPlayed: (() => void) | null;
+    }
   >();
   private voiceOverSkipped = new Set<number>();
   private voiceOverDraining = false;
@@ -724,6 +809,28 @@ export class CallV4Session {
   private lastTranscribeLeg: V4SttLeg | null = null;
   private lastTranslateLeg: string | null = null;
   private recentContext: string[] = [];
+  /** Dec 11 (E): both-sides conversation context pushed by the
+   * page on turn final (precomputed, off the critical path).
+   * Preferred over the own-direction recentContext when set. */
+  private conversationContext: string[] | null = null;
+  /** Dec 11 (A/G): the turn id pre-assigned to the accumulation
+   * window currently streaming partials, so interim heard +
+   * speculative translated patches attach BY ID to the same page
+   * turn the final will land on. flushTurn consumes it. */
+  private pendingTurnId: string | null = null;
+  /** Dec 11 (A): speculative partial-translation gate + the one
+   * in-flight speculative call (abort/supersede stale). */
+  private specGate: SpeculativeGateState = newSpeculativeGateState();
+  private specInFlight: { turnId: string; text: string; abort: () => void } | null = null;
+  private latestInterim: { turnId: string; text: string; detectedLang: Lang | null } | null = null;
+  /** Dec 11 (G): interim LID cache — tagStableSegment is pure and
+   * fast, but partials can arrive many times a second; recompute
+   * at most every 300 ms or when the word count moves by >=2. */
+  private interimLid: { atMs: number; words: number; lang: Lang | null } | null = null;
+  /** Turns whose translated FINAL already emitted — a late
+   * speculative result for one of these is dropped, never
+   * written over the final. */
+  private translatedFinalIds = new Set<string>();
   /** Last delivered heard text (raw — compared with
    * sameTurnText(), spelling + digit normalisation) + when —
    * the 10 s dedup (Dec 6): the same sentence from the same
@@ -838,6 +945,17 @@ export class CallV4Session {
     return true;
   }
 
+  /** Dec 11 (E): page-pushed both-sides context (last ~4 turns,
+   * speaker-tagged). Optional setter — engines without it keep
+   * their own recentContext. */
+  setConversationContext(lines: string[]): void {
+    this.conversationContext = lines.length > 0 ? [...lines] : null;
+  }
+
+  private effectiveContext(): string[] {
+    return this.conversationContext ?? this.recentContext;
+  }
+
   setSpeakTranslation(v: boolean): void {
     this.speakTranslation = v;
   }
@@ -923,6 +1041,8 @@ export class CallV4Session {
     // Also release any detached translate task waiting on its
     // voice-over sequence turn.
     this.endResolve?.();
+    this.specInFlight?.abort();
+    this.specInFlight = null;
     this.voiceOverPending.clear();
     this.voiceOverSkipped.clear();
     this.stopCapture();
@@ -1324,12 +1444,119 @@ export class CallV4Session {
   }
 
   /** Interim heard text (partials + finals so far) — shown fast,
-   * non-final, so the feed moves while the turn is still spoken. */
+   * non-final, so the feed moves while the turn is still spoken.
+   * Dec 11 (G): the interim carries the pre-assigned turn id and
+   * the LID-detected language of the text so far — the feed label
+   * reads the language actually being spoken (dominant language
+   * for a code-mixed turn), never the declared language (the
+   * "English: English" / Hindi-under-English label bug).
+   * Dec 11 (A): the same interim feeds speculative partial
+   * translation, so the translation rolls in WHILE speaking. */
   private emitHeardInterim(): void {
     const finals = this.liveFinals.map((f) => f.text).join(" ");
     const text = [finals, this.livePartial].filter(Boolean).join(" ").trim();
     if (!text) return;
-    this.callbacks.onHeardText(normalizeDisplayText(text, this.sourceLang), false);
+    if (this.pendingTurnId === null) this.pendingTurnId = `v4-${this.turnSeq + 1}`;
+    const turnId = this.pendingTurnId;
+    const words = text.split(/\s+/).filter(Boolean).length;
+    const now = Date.now();
+    if (
+      this.interimLid === null ||
+      now - this.interimLid.atMs >= 300 ||
+      Math.abs(words - this.interimLid.words) >= 2
+    ) {
+      const lid = tagStableSegment(text, { priorSegments: this.lidPriorSegments });
+      this.interimLid = {
+        atMs: now,
+        words,
+        lang: lid.dominant === "unknown" ? null : (lid.dominant as Lang),
+      };
+    }
+    const detectedLang = this.interimLid.lang;
+    this.latestInterim = { turnId, text, detectedLang };
+    this.callbacks.onHeardText(normalizeDisplayText(text, this.sourceLang), false, {
+      turnId,
+      detectedLang,
+    });
+    this.maybeSpeculate(text, turnId, detectedLang);
+  }
+
+  /**
+   * Dec 11 (A) — speculative partial translation. When the
+   * partial/final-so-far text is stable-ish (gate in
+   * lib/v5-latency.ts: >=4 words or clause punctuation, >=2 new
+   * words, >=1100 ms gap, <=8/min), translate it NOW and emit it
+   * as a non-final translated patch for the same turn id, so the
+   * listener reads the meaning while the speaker is still
+   * talking. The final turn translation still runs and is
+   * authoritative — it replaces the interim; a speculative call
+   * never closes a turn, never counts toward the failure budget,
+   * and its failures are silent (a 429 sheds speculative for
+   * 60 s so finals keep the upstream budget). Groq-only server
+   * side (speculative: true) — never OpenRouter credit on a
+   * half-spoken sentence. Code-mixed partials ride the same
+   * interpreter prompt as finals.
+   */
+  private maybeSpeculate(text: string, turnId: string, detectedLang: Lang | null): void {
+    if (this.ended || this.failed) return;
+    if (this.translatedFinalIds.has(turnId)) return;
+    if (!shouldSpeculate(text, this.specGate, Date.now())) return;
+    if (this.specInFlight) {
+      if (this.specInFlight.turnId === turnId) return; // max 1 in flight
+      this.specInFlight.abort(); // stale turn — supersede
+      this.specInFlight = null;
+    }
+    recordSpeculativeCall(this.specGate, text, Date.now());
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    const flight = { turnId, text, abort: () => controller.abort() };
+    this.specInFlight = flight;
+    const started = Date.now();
+    void (async () => {
+      try {
+        const res = await this.fetchFn("/api/v4/translate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            text,
+            from: "auto",
+            to: this.targetLang,
+            context: this.effectiveContext(),
+            engine: this.v5Mode ? "v5" : "v4",
+            speculative: true,
+          }),
+        });
+        if (res.status === 429) {
+          // Shed speculative — finals keep the budget.
+          this.specGate.shedUntilMs = Date.now() + 60_000;
+          return;
+        }
+        if (!res.ok) return; // silent
+        const data = (await res.json()) as { translated?: string };
+        const translated = typeof data.translated === "string" ? data.translated.trim() : "";
+        if (!translated) return;
+        if (this.ended || this.failed) return;
+        if (this.translatedFinalIds.has(turnId)) return;
+        this.callbacks.onDiagEvent?.(
+          "quiet-note",
+          `v4 speculative translation ${turnId} in ${Date.now() - started} ms (${text.split(/\s+/).length} words)`,
+        );
+        this.callbacks.onTranslatedText(translated, false, { turnId, detectedLang });
+      } catch {
+        /* speculative failures are silent by design */
+      } finally {
+        clearTimeout(timer);
+        if (this.specInFlight === flight) this.specInFlight = null;
+        // The partial may have grown while this call flew and no
+        // new partial will arrive to re-trigger (speaker paused
+        // mid-sentence) — re-evaluate the latest interim once.
+        const latest = this.latestInterim;
+        if (latest && latest.turnId === turnId && latest.text !== text) {
+          this.maybeSpeculate(latest.text, latest.turnId, latest.detectedLang);
+        }
+      }
+    })();
   }
 
   /** V5 Phase 3 (§7.7): the oldest turn record with no
@@ -1625,7 +1852,14 @@ export class CallV4Session {
     this.liveFinals = [];
     const livePartial = this.livePartial;
     this.livePartial = "";
-    const turnId = `v4-${++this.turnSeq}`;
+    // Dec 11 (A/G): consume the pre-assigned interim turn id so
+    // the final lands on the same page turn the partials and
+    // speculative translation already opened.
+    const turnId = this.pendingTurnId ?? `v4-${this.turnSeq + 1}`;
+    this.turnSeq += 1;
+    this.pendingTurnId = null;
+    this.interimLid = null;
+    resetSpeculativeTurn(this.specGate);
     if (blobs.length === 0 && liveFinals.length === 0) {
       // Nothing to process — but the turn still exists as a
       // record (D2): a truly silent window is a counted
@@ -1705,8 +1939,12 @@ export class CallV4Session {
   }
 
   /** Dec 10 (Item 1): enqueue one translated turn for ordered
-   * speech (see the voice-over queue fields above). `onPlayed`
-   * runs when this turn's utterance ends (or the session ends
+   * speech (see the voice-over queue fields above). Dec 11
+   * clause TTS: this is the COMPLETING enqueue — `text` is the
+   * unspoken remainder after any clauses already voiced from
+   * the stream ("" when everything was already spoken, or the
+   * whole translation when no clause went early). `onPlayed`
+   * runs when the entry's last part ends (or the session ends
    * first) — that is when the turn closes as delivered. */
   private enqueueVoiceOver(
     seq: number,
@@ -1716,16 +1954,63 @@ export class CallV4Session {
   ): void {
     if (this.ended || this.failed) return;
     if (this.voiceOverNextSeq === null) this.voiceOverNextSeq = seq;
-    this.voiceOverPending.set(seq, { text, turnId, ttsStarted: opts.ttsStarted, onPlayed: opts.onPlayed });
+    const existing = this.voiceOverPending.get(seq);
+    if (existing) {
+      if (text.trim()) existing.parts.push(text);
+      existing.complete = true;
+      existing.onPlayed = opts.onPlayed;
+    } else {
+      this.voiceOverPending.set(seq, {
+        parts: text.trim() ? [text] : [],
+        complete: true,
+        started: false,
+        turnId,
+        ttsStarted: opts.ttsStarted,
+        onPlayed: opts.onPlayed,
+      });
+    }
+    void this.drainVoiceOverQueue();
+  }
+
+  /** Dec 11 (D) clause TTS: enqueue the first complete clause of
+   * a still-streaming translation for ordered speech. The entry
+   * stays incomplete until enqueueVoiceOver (final remainder) or
+   * skipVoiceOverSeq (failure / speak off) closes it — the drain
+   * speaks available parts in seq order and waits for the rest,
+   * so clause speech can never jump an earlier turn. */
+  private enqueueVoiceClause(seq: number, clause: string, turnId: string): void {
+    if (this.ended || this.failed || !clause.trim()) return;
+    if (this.voiceOverNextSeq === null) this.voiceOverNextSeq = seq;
+    const existing = this.voiceOverPending.get(seq);
+    if (existing) {
+      if (!existing.complete) existing.parts.push(clause);
+    } else {
+      this.voiceOverPending.set(seq, {
+        parts: [clause],
+        complete: false,
+        started: false,
+        turnId,
+        ttsStarted: Date.now(),
+        onPlayed: null,
+      });
+    }
     void this.drainVoiceOverQueue();
   }
 
   /** Dec 10 (Item 1): a sequence that will never speak (its
    * translate failed, or speaking is off) still advances the
-   * ordered queue, so later turns are never wedged behind it. */
+   * ordered queue, so later turns are never wedged behind it.
+   * Dec 11: if clauses already enqueued for the sequence, the
+   * entry is completed (remaining parts still speak, then the
+   * queue advances) instead of skipped outright. */
   private skipVoiceOverSeq(seq: number): void {
     if (this.voiceOverNextSeq === null) this.voiceOverNextSeq = seq;
-    this.voiceOverSkipped.add(seq);
+    const existing = this.voiceOverPending.get(seq);
+    if (existing) {
+      existing.complete = true;
+    } else if (seq >= this.voiceOverNextSeq) {
+      this.voiceOverSkipped.add(seq);
+    }
     void this.drainVoiceOverQueue();
   }
 
@@ -1743,18 +2028,54 @@ export class CallV4Session {
         }
         const next = this.voiceOverPending.get(this.voiceOverNextSeq);
         if (!next) return; // waiting on an earlier turn's translate
-        this.voiceOverPending.delete(this.voiceOverNextSeq);
-        this.voiceOverNextSeq += 1;
-        await this.voiceOver(next.text, next.turnId);
-        // The utterance ended (or the session ended mid-speech
-        // and voiceOver released via the end race) — close the
-        // turn out. Guarded: end() already terminated open
-        // records, so a late onPlayed is a no-op there.
-        try {
-          next.onPlayed();
-        } catch {
-          /* a turn-close callback must never break the drain */
+        // Dec 11 (F) catch-up: >=3 complete voice-overs queued
+        // contiguously behind the conversation join into ONE
+        // utterance (transcript text stays full) instead of
+        // speaking turn-by-turn ever further behind.
+        if (next.complete && !next.started && next.parts.length > 0) {
+          const contiguous: Array<{ seq: number; entry: typeof next }> = [];
+          for (let seq = this.voiceOverNextSeq; ; seq++) {
+            const entry = this.voiceOverPending.get(seq);
+            if (!entry || !entry.complete || entry.started) break;
+            contiguous.push({ seq, entry });
+          }
+          if (shouldCondenseVoiceQueue(contiguous.length)) {
+            const joined = joinVoiceTexts(contiguous.flatMap((c) => c.entry.parts));
+            for (const c of contiguous) this.voiceOverPending.delete(c.seq);
+            this.voiceOverNextSeq += contiguous.length;
+            this.callbacks.onDiagEvent?.(
+              "quiet-note",
+              `v4 voice catch-up: joined ${contiguous.length} queued voice-overs into one utterance`,
+            );
+            if (joined) await this.voiceOver(joined, next.turnId);
+            for (const c of contiguous) {
+              try {
+                c.entry.onPlayed?.();
+              } catch {
+                /* a turn-close callback must never break the drain */
+              }
+            }
+            continue;
+          }
         }
+        if (next.parts.length === 0) {
+          if (!next.complete) return; // clauses may still arrive
+          this.voiceOverPending.delete(this.voiceOverNextSeq);
+          this.voiceOverNextSeq += 1;
+          try {
+            next.onPlayed?.();
+          } catch {
+            /* a turn-close callback must never break the drain */
+          }
+          continue;
+        }
+        const part = next.parts.shift() as string;
+        const skipGate = next.started;
+        next.started = true;
+        await this.voiceOver(part, next.turnId, skipGate);
+        // Loop: more parts (clauses), completion, or the next
+        // sequence — the entry closes via the parts-empty path
+        // above once complete, which fires onPlayed.
       }
     } finally {
       this.voiceOverDraining = false;
@@ -1762,6 +2083,8 @@ export class CallV4Session {
       // and this flag clearing — re-drain if the next sequence
       // is now available, or nobody ever will.
       if (
+        !this.ended &&
+        !this.failed &&
         this.voiceOverNextSeq !== null &&
         (this.voiceOverPending.has(this.voiceOverNextSeq) ||
           this.voiceOverSkipped.has(this.voiceOverNextSeq))
@@ -1925,6 +2248,12 @@ export class CallV4Session {
     record.outcomeDetail = detail ?? null;
     record.lifecycle = terminalLifecycleForOutcome(outcome);
     this.ledger.record(record.turnId, outcome, detail);
+    // Dec 11: every non-delivered terminal outcome advances the
+    // ordered voice gate for its sequence (a dedup/no-speech/
+    // same-language/silent-window turn used to leave the gate
+    // waiting on a sequence that would never enqueue, wedging
+    // all later speech). Delivered turns advance via onPlayed.
+    if (outcome !== "delivered") this.skipVoiceOverSeq(record.sequenceNumber);
     this.consecutiveTurnFailures = this.ledger.snapshot().consecutiveDrops;
     this.lastTurnTerminalAt = Date.now();
     try {
@@ -1961,6 +2290,7 @@ export class CallV4Session {
     const liveFinals: LiveFinalEntry[] = liveFinalText
       ? [{ text: liveFinalText, at: Date.now() }]
       : [];
+    this.pendingTurnId = null;
     const turnId = `v4-${++this.turnSeq}`;
     const record = createV5TurnRecord({
       turnId,
@@ -2048,7 +2378,7 @@ export class CallV4Session {
         : Math.min(baseGraceMs, V4_LATE_FINAL_GRACE_NO_PARTIAL_MS);
       const deadline = Date.now() + graceMs;
       while (Date.now() < deadline) {
-        await sleep(100);
+        await sleep(50);
         if (this.ended || this.failed) return;
         if (this.liveFinals.length > 0) {
           liveText = this.liveFinals.map((f) => f.text).join(" ").trim();
@@ -2211,6 +2541,7 @@ export class CallV4Session {
     // (the translation target). Filtered, never shown, 0 weight.
     if (
       detectedLang !== null &&
+      !lid.codeSwitch &&
       isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms })
     ) {
       this.callbacks.onDiagEvent?.(
@@ -2265,9 +2596,15 @@ export class CallV4Session {
     // translate leg — the passthrough is not a translation.
     // The turn is delivered heard-only (one line) and counted
     // delivered-original-only.
-    if (detectedLang !== null && detectedLang === this.targetLang) {
+    // Dec 11 code-mix: a code-switched turn whose DOMINANT
+    // language equals the target still translates — the mixed
+    // words carry meaning the listener needs rendered (Roman
+    // Hinglish dominant-en into an English target was passing
+    // through untranslated). Same-language is pure target only.
+    if (detectedLang !== null && detectedLang === this.targetLang && !lid.codeSwitch) {
       const displaySame = normalizeDisplayText(heard.text, this.sourceLang);
       const sameMeta: EngineTurnMeta = { ...meta, sameLanguage: true };
+      this.translatedFinalIds.add(turnId);
       this.callbacks.onHeardText(displaySame, true, sameMeta);
       this.callbacks.onTranslatedText("", true, sameMeta);
       this.processedTurns++;
@@ -2332,10 +2669,33 @@ export class CallV4Session {
     const rec = record ?? this.turnRecords.get(turnId);
     const seq = rec?.sequenceNumber ?? 0;
     const skipSpeech = (): void => {
-      if (this.speakTranslation) this.skipVoiceOverSeq(seq);
+      this.skipVoiceOverSeq(seq);
     };
     const translateStarted = Date.now();
-    const translated = await this.translate(heard.text, rec);
+    // Dec 11 (B+D): streaming final translation. Interim text
+    // emits as it generates (throttled in translate()); the
+    // first complete clause enqueues for speech immediately
+    // (ordered queue — it cannot jump an earlier turn), later
+    // clauses follow, and the final remainder completes the
+    // entry. spokenPrefix tracks exactly what was voiced from
+    // the stream so the remainder never double-speaks.
+    let spokenPrefix = "";
+    let clauseScanFrom = 0;
+    const onInterim = (interim: string): void => {
+      if (this.ended || this.failed) return;
+      if (!this.translatedFinalIds.has(turnId)) {
+        this.callbacks.onTranslatedText(interim, false, meta);
+      }
+      if (!this.speakTranslation) return;
+      for (;;) {
+        const found = nextClause(interim, clauseScanFrom);
+        if (!found) break;
+        clauseScanFrom = found.endIndex;
+        spokenPrefix = interim.slice(0, found.endIndex).trim();
+        this.enqueueVoiceClause(seq, found.clause, turnId);
+      }
+    };
+    const translated = await this.translate(heard.text, rec, onInterim);
     if (rec) rec.stageWaits.translateMs = Date.now() - translateStarted;
     // V5 Phase 3 (D2): `translate() === null` (legs failed) and
     // empty translation `""` (starvation) are BOTH full-weight
@@ -2381,6 +2741,7 @@ export class CallV4Session {
       this.committedCanonicals.add(canonical);
       this.otherSpeechSinceLastCommit = canonical;
     }
+    this.translatedFinalIds.add(turnId);
     this.callbacks.onTranslatedText(translated, true, meta);
     this.callbacks.onTurnState?.(turnId, "speaking");
     if (rec) rec.lifecycle = "speaking";
@@ -2392,7 +2753,11 @@ export class CallV4Session {
       // order and calls back when this turn's utterance ends
       // (or the session ends first) — that is when the turn
       // closes as delivered and the diag counts it played.
-      this.enqueueVoiceOver(seq, translated, turnId, {
+      // Speak only the unspoken remainder — clauses voiced from
+      // the stream are never repeated (unspokenRemainder also
+      // covers a revised/fallback final).
+      const remainder = unspokenRemainder(translated, spokenPrefix);
+      this.enqueueVoiceOver(seq, remainder, turnId, {
         ttsStarted,
         onPlayed: () => {
           if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(translated);
@@ -2403,6 +2768,9 @@ export class CallV4Session {
         },
       });
     } else {
+      // Speak toggled off mid-stream: close any clause entry so
+      // the ordered gate never wedges.
+      this.skipVoiceOverSeq(seq);
       if (rec) rec.stageWaits.ttsMs = Date.now() - ttsStarted;
       this.callbacks.onTurnState?.(turnId, "done");
       if (rec && rec.outcome === null) this.terminateTurn(rec, "delivered");
@@ -2511,9 +2879,12 @@ export class CallV4Session {
     try {
       const form = new FormData();
       form.append("file", audio, "turn.webm");
-      form.append("language", this.sourceLang);
-      if (this.recentContext.length > 0) {
-        form.append("context", JSON.stringify(this.recentContext));
+      // Dec 11 code-mix: "auto", never the declared language —
+      // the speaker may mix languages whatever pair was selected.
+      form.append("language", "auto");
+      const ctx = this.effectiveContext();
+      if (ctx.length > 0) {
+        form.append("context", JSON.stringify(ctx));
       }
       const res = await fetchWithTimeout(
         this.fetchFn,
@@ -2529,133 +2900,183 @@ export class CallV4Session {
     }
   }
 
-  /** Chunked fallback for a turn with no Live final: Live-chunk
-   * (server Transcribe Live, same model) → OpenRouter (behind the
-   * gate) → Groq Whisper (hi/en ONLY — never te/gu).
+  /** Chunked fallback for a turn with no Live final.
+   *
+   * Dec 11 latency-first (C): for hi/en the two fast free legs —
+   * live-chunk (Gemini Transcribe Live per-turn POST) and Groq
+   * Whisper (~0.9 s, fastest healthy leg in the Dec 11 probe) —
+   * run in PARALLEL, first success wins, loser aborted.
+   * OpenRouter runs only if both fail (it is slower and burns
+   * credit; the old serial order live-chunk -> OpenRouter ->
+   * Whisper put the fastest leg last behind two 8 s timeouts —
+   * with gemini-transcribe DOWN that was the guest-stall shape).
+   * te/gu keep the serial live-chunk -> OpenRouter order:
+   * OpenRouter is the te/gu quality authority (WER routing,
+   * §16.7), Whisper cannot do te/gu at all, and racing a weaker
+   * leg against the authority would either waste credit or
+   * silently downgrade te/gu transcripts. confirmOnly (the
+   * hallucination guard's confirmation probe) also stays serial
+   * in the old order, so its same-text semantics are unchanged.
+   *
+   * Code-mix (Dec 11): every leg sends language "auto" — never
+   * the declared language — so mixed words are captured as
+   * spoken whatever pair was selected. (Live client session is
+   * already languageCodes: []; Whisper omits language on auto;
+   * the OpenRouter prompt preserves code-mixed words. Pinning
+   * did not rescue te in §16.2 — 0.433 pinned vs 0.445 auto —
+   * so auto costs no WER.)
    *
    * V5 Phase 3 (S1): the decode is bounded (5 s). A hung decode
-   * falls through to the next STT leg; its late completion is
-   * discarded (generation-guarded — the timed-out promise is
-   * never awaited again). If no later leg produces text, the
-   * turn's terminal outcome is `dropped-decode-timeout`. */
+   * falls through; its late completion is discarded. If no leg
+   * produces text after a decode timeout, the terminal outcome
+   * is `dropped-decode-timeout`. */
   private async transcribeChunked(
     audio: Blob,
     turnRms: number,
     opts?: { confirmOnly?: boolean; decodeState?: { decodeTimedOut: boolean } },
   ): Promise<{ text: string; leg: V4SttLeg } | null> {
-    // Dec 9 (P1): the decode-timeout flag rides an out-param,
-    // never an instance field — see resolveHeard.
     if (opts?.decodeState) opts.decodeState.decodeTimedOut = false;
-    // Dec 9: per-leg HTTP statuses — an all-502 turn arms the
-    // 60 s chunked backoff (see the tail of this function).
-    // Timeouts / network errors are recorded as such, never as
-    // 502s.
+    // Per-leg HTTP statuses — an all-502 turn arms the 60 s
+    // chunked backoff (tail of this function). Timeouts / network
+    // errors are recorded as such, never as 502s. A race loser's
+    // abort records "network", but the winner returns before the
+    // cooldown check, so it can never arm or block the backoff.
     const legStatuses: Array<number | "timeout" | "network" | null> = [];
     const confirmOnly = opts?.confirmOnly === true;
-    // Leg 1: Live-chunk — the same Transcribe Live model, per-turn
-    // POST with the turn's WAV (the proven trial route's code).
-    // (decodeTimeoutMs is declared outside the try: the catch
-    // below reports the actual bound in the diag note.)
     const decodeTimeoutMs = v4TestOverrides().decodeTimeoutMs ?? V4_DECODE_TIMEOUT_MS;
-    try {
-      const wav = await blobToWav16kBounded(audio, this.audioCtx, decodeTimeoutMs);
-      const form = new FormData();
-      form.append("file", wav, "turn.wav");
-      form.append("language", this.sourceLang);
-      const res = await fetchWithTimeout(
-        this.fetchFn,
-        "/api/v4/stt-live",
-        { method: "POST", body: form },
-        V4_TRANSCRIBE_TIMEOUT_MS,
-      );
-      legStatuses.push(res === null ? "timeout" : res.status);
-      if (res !== null && res.ok) {
-        const data = (await res.json()) as { finalText?: string };
-        if (typeof data.finalText === "string" && data.finalText.trim()) {
-          if (!confirmOnly) this.setTranscribeLeg("live-chunk");
-          return { text: data.finalText, leg: "live-chunk" };
-        }
-      }
-    } catch (err) {
-      // S1: a hung decode is a fall-through, not a stall — the
-      // turn proceeds to OpenRouter on the ORIGINAL blob (which
-      // needs no decode). The timeout is recorded on the turn
-      // record's diagnostics and becomes the terminal cause only
-      // if no later leg produces text.
-      if ((err as Error & { code?: string })?.code === "V5_TIMEOUT") {
-        if (opts?.decodeState) opts.decodeState.decodeTimedOut = true;
-        this.callbacks.onDiagEvent?.(
-          "quiet-note",
-          `v4 decode timeout (${decodeTimeoutMs} ms) — falling through to OpenRouter on the original blob`,
-        );
-      }
-      /* any other decode/fetch failure also falls through */
-      legStatuses.push("network");
-    }
-    if (this.ended || this.failed) return null;
-    // Leg 2: OpenRouter — behind the silence gate (it
-    // hallucinates on pure silence; the gate already passed here
-    // — turnRms >= threshold — but re-check, the gate is the rule).
-    if (shouldSendToOpenRouter(turnRms)) {
+
+    const liveChunkLeg = async (
+      signal?: AbortSignal,
+    ): Promise<{ text: string; leg: V4SttLeg } | null> => {
       try {
+        const wav = await blobToWav16kBounded(audio, this.audioCtx, decodeTimeoutMs);
         const form = new FormData();
-        form.append("file", audio, "turn.webm");
-        form.append("language", this.sourceLang);
-        if (this.recentContext.length > 0) {
-          form.append("context", JSON.stringify(this.recentContext));
-        }
-        const res = await fetchWithTimeout(
+        form.append("file", wav, "turn.wav");
+        form.append("language", "auto");
+        const res = await fetchWithTimeoutAndSignal(
           this.fetchFn,
-          "/api/v4/stt-openrouter",
+          "/api/v4/stt-live",
           { method: "POST", body: form },
           V4_TRANSCRIBE_TIMEOUT_MS,
+          signal,
         );
         legStatuses.push(res === null ? "timeout" : res.status);
         if (res !== null && res.ok) {
-          const data = (await res.json()) as { text?: string };
-          if (typeof data.text === "string" && data.text.trim()) {
-            if (!confirmOnly) this.setTranscribeLeg("openrouter");
-            return { text: data.text, leg: "openrouter" };
+          const data = (await res.json()) as { finalText?: string };
+          if (typeof data.finalText === "string" && data.finalText.trim()) {
+            return { text: data.finalText, leg: "live-chunk" };
           }
         }
-      } catch {
-        /* fall through to Whisper */
+      } catch (err) {
+        if ((err as Error & { code?: string })?.code === "V5_TIMEOUT") {
+          if (opts?.decodeState) opts.decodeState.decodeTimedOut = true;
+          this.callbacks.onDiagEvent?.(
+            "quiet-note",
+            `v4 decode timeout (${decodeTimeoutMs} ms) — falling through on the original blob`,
+          );
+        }
         legStatuses.push("network");
       }
-    }
-    if (this.ended || this.failed) return null;
-    // Leg 3: Groq Whisper — hi/en ONLY. It cannot do te/gu at
-    // all (§3.2), so a te/gu turn with no Live/OpenRouter text
-    // fails honestly here instead of transcribing garbage.
-    if (this.sourceLang === "hi" || this.sourceLang === "en") {
+      return null;
+    };
+
+    const openRouterLeg = async (
+      signal?: AbortSignal,
+    ): Promise<{ text: string; leg: V4SttLeg } | null> => {
+      // Behind the silence gate (it hallucinates on pure
+      // silence; the gate already passed here — turnRms >=
+      // threshold — but re-check, the gate is the rule).
+      if (!shouldSendToOpenRouter(turnRms)) return null;
       try {
         const form = new FormData();
         form.append("file", audio, "turn.webm");
         form.append("language", "auto");
-        const res = await fetchWithTimeout(
+        const ctx = this.effectiveContext();
+        if (ctx.length > 0) {
+          form.append("context", JSON.stringify(ctx));
+        }
+        const res = await fetchWithTimeoutAndSignal(
           this.fetchFn,
-          "/api/groq-transcribe",
+          "/api/v4/stt-openrouter",
           { method: "POST", body: form },
           V4_TRANSCRIBE_TIMEOUT_MS,
+          signal,
         );
         legStatuses.push(res === null ? "timeout" : res.status);
         if (res !== null && res.ok) {
           const data = (await res.json()) as { text?: string };
           if (typeof data.text === "string" && data.text.trim()) {
-            if (!confirmOnly) this.setTranscribeLeg("groq-whisper");
+            return { text: data.text, leg: "openrouter" };
+          }
+        }
+      } catch {
+        legStatuses.push("network");
+      }
+      return null;
+    };
+
+    const groqWhisperLeg = async (
+      signal?: AbortSignal,
+    ): Promise<{ text: string; leg: V4SttLeg } | null> => {
+      // hi/en ONLY — Whisper cannot do te/gu (§3.2).
+      if (this.sourceLang !== "hi" && this.sourceLang !== "en") return null;
+      try {
+        const form = new FormData();
+        form.append("file", audio, "turn.webm");
+        form.append("language", "auto");
+        const res = await fetchWithTimeoutAndSignal(
+          this.fetchFn,
+          "/api/groq-transcribe",
+          { method: "POST", body: form },
+          V4_TRANSCRIBE_TIMEOUT_MS,
+          signal,
+        );
+        legStatuses.push(res === null ? "timeout" : res.status);
+        if (res !== null && res.ok) {
+          const data = (await res.json()) as { text?: string };
+          if (typeof data.text === "string" && data.text.trim()) {
             return { text: data.text, leg: "groq-whisper" };
           }
         }
       } catch {
-        /* all legs failed — counted by the caller */
         legStatuses.push("network");
       }
+      return null;
+    };
+
+    const finish = (
+      result: { text: string; leg: V4SttLeg } | null,
+    ): { text: string; leg: V4SttLeg } | null => {
+      if (result && !confirmOnly) this.setTranscribeLeg(result.leg);
+      return result;
+    };
+
+    const hiEn = this.sourceLang === "hi" || this.sourceLang === "en";
+    if (hiEn && !confirmOnly) {
+      // Parallel race: first success wins, loser aborted.
+      const winner = await raceFirstSuccess([
+        { name: "live-chunk", run: (signal) => liveChunkLeg(signal) },
+        { name: "groq-whisper", run: (signal) => groqWhisperLeg(signal) },
+      ]);
+      if (winner) return finish(winner.value);
+      if (this.ended || this.failed) return null;
+      const fallback = await openRouterLeg();
+      if (fallback) return finish(fallback);
+    } else {
+      // te/gu authority order / confirmOnly: serial, as before.
+      const live = await liveChunkLeg();
+      if (live) return finish(live);
+      if (this.ended || this.failed) return null;
+      const openRouter = await openRouterLeg();
+      if (openRouter) return finish(openRouter);
+      if (this.ended || this.failed) return null;
+      const whisper = await groqWhisperLeg();
+      if (whisper) return finish(whisper);
     }
-    // Dec 9: every attempted chunked leg answered 502 — arm the
+    // Every attempted chunked leg answered 502 — arm the
     // cooldown so the next turns do not re-probe a dead upstream
     // (and the failure loop cannot mint on every retry). The
-    // turn itself is still counted by the caller; this only
-    // stops the re-probe. It does NOT fix the upstream 502s.
+    // turn itself is still counted by the caller.
     if (allLegs502(legStatuses)) {
       const cooldownMs = v4TestOverrides().allLegs502CooldownMs ?? V4_ALL_LEGS_502_COOLDOWN_MS;
       this.chunked502CoolUntilMs = Date.now() + cooldownMs;
@@ -2668,10 +3089,32 @@ export class CallV4Session {
     return null;
   }
 
-  private async translate(text: string, record?: V5TurnRecord): Promise<string | null> {
+  /**
+   * Final translation (authoritative). Dec 11 (B): requests the
+   * route's NDJSON stream mode — interim assembled text goes to
+   * onInterim (throttled ~100 ms) as Groq generates, a reset
+   * event (mid-stream failure -> OpenRouter fallback) keeps the
+   * partial on screen until the replacement lands, and the
+   * assembled final is returned exactly as the JSON mode did.
+   * A JSON response (stubbed route / older deployment) is parsed
+   * as before — backward compatible. Failure counting is
+   * unchanged: timeout / 429 / 502 count once toward the budget,
+   * 503 (no key) fails the session at once.
+   */
+  private async translate(
+    text: string,
+    record?: V5TurnRecord,
+    onInterim?: (interim: string) => void,
+  ): Promise<string | null> {
     const timeoutMs = v4TestOverrides().translateTimeoutMs ?? V4_TRANSLATE_TIMEOUT_MS;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     try {
-      const res = await fetchWithTimeout(
+      const res = await fetchWithTimeoutAndSignal(
         this.fetchFn,
         "/api/v4/translate",
         {
@@ -2681,16 +3124,18 @@ export class CallV4Session {
             text,
             from: "auto",
             to: this.targetLang,
-            context: this.recentContext,
+            context: this.effectiveContext(),
             // Shared-route discipline (§1.3): the engine version
             // is carried as a parameter so a V5 change to a shared
             // route cannot silently change V4 behaviour. V4 calls
             // omit it; V5 calls send `engine=v5`. The route treats
             // both identically today.
             engine: this.v5Mode ? "v5" : "v4",
+            stream: true,
           }),
         },
         timeoutMs,
+        controller.signal,
       );
       if (res === null) {
         this.callbacks.onDiagEvent?.("quiet-note", "v4 translate timeout (10 s)");
@@ -2702,34 +3147,75 @@ export class CallV4Session {
           return null;
         }
         // Dec 10 (guest-stall fix, item 7 — DEMOTED): a single
-        // 429 used to kill the whole session at once
-        // (this.fail("rate-limited")), starting a 15 s+ retry
-        // cycle with a fresh token mint — for a throttle the
-        // app's own rescue loop may have caused, on a session
-        // whose STT is still perfectly healthy. A 429 is now a
-        // TURN failure (dropped-translate-failed, weight 1):
-        // the turn shows "Translation unavailable — tap to
-        // retry", the per-turn retry and the page rescue can
-        // re-translate it when the throttle clears, and the
-        // Groq fallback still engages — via the existing 3.0
-        // engine budget (countTurnFailure fails the session
-        // when three consecutive translate failures accrue),
-        // not on the first throttled turn. A 503 (no key) still
-        // fails the session at once: no key means no translate
-        // leg can ever serve, so retrying turns is pointless.
-        if (res.status === 429) {
-          return this.countTurnFailure("translate", record);
+        // 429 is a TURN failure, not a session death (see the
+        // pre-streaming history of this branch): the turn shows
+        // "Translation unavailable — tap to retry", the rescue
+        // can re-translate it, and the engine budget fails the
+        // session only after three consecutive failures.
+        return this.countTurnFailure("translate", record);
+      }
+      const contentType = res.headers?.get?.("content-type") ?? "";
+      if (!contentType.includes("ndjson") || !res.body) {
+        // JSON mode (stub / older route): parse as before.
+        const data = (await res.json()) as { translated?: string; via?: string };
+        if (data.via === "groq-b" || data.via === "openrouter-d") {
+          this.lastTranslateLeg = data.via;
+          this.callbacks.onLegUsed?.("translate", data.via);
+        }
+        return typeof data.translated === "string" ? data.translated : "";
+      }
+      const parser = createNdjsonEventParser();
+      const decoder = new TextDecoder();
+      const reader = res.body.getReader();
+      let assembled = "";
+      let via: string | null = null;
+      let streamError: { error: string; status?: number } | null = null;
+      let lastInterimAt = 0;
+      let resetPending = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (const event of parser.push(decoder.decode(value, { stream: true }))) {
+          if (event.t === "delta") {
+            assembled += event.text;
+            const now = Date.now();
+            if (onInterim && assembled.trim() && (resetPending || now - lastInterimAt >= 100)) {
+              lastInterimAt = now;
+              resetPending = false;
+              onInterim(assembled);
+            }
+          } else if (event.t === "reset") {
+            // Mid-stream failure: the fallback replaces the
+            // partial whole. Keep the partial on screen (no
+            // empty interim emit); assembly restarts.
+            assembled = "";
+            resetPending = true;
+          } else if (event.t === "done") {
+            via = event.via;
+          } else if (event.t === "error") {
+            streamError = { error: event.error, status: event.status };
+          }
+        }
+      }
+      if (streamError) {
+        if (streamError.status === 503) {
+          this.fail("no-key", "v4 translate chain not configured", "translate");
+          return null;
         }
         return this.countTurnFailure("translate", record);
       }
-      const data = (await res.json()) as { translated?: string; via?: string };
-      if (data.via === "groq-b" || data.via === "openrouter-d") {
-        this.lastTranslateLeg = data.via;
-        this.callbacks.onLegUsed?.("translate", data.via);
+      if (via === "groq-b" || via === "openrouter-d") {
+        this.lastTranslateLeg = via;
+        this.callbacks.onLegUsed?.("translate", via);
       }
-      return typeof data.translated === "string" ? data.translated : "";
+      return assembled;
     } catch {
+      if (timedOut) {
+        this.callbacks.onDiagEvent?.("quiet-note", "v4 translate timeout (10 s)");
+      }
       return this.countTurnFailure("translate", record);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -2831,7 +3317,7 @@ export class CallV4Session {
 
   // -- voice-over (device speechSynthesis, exactly as V3) --------
 
-  private async voiceOver(text: string, turnId?: string): Promise<void> {
+  private async voiceOver(text: string, turnId?: string, skipGate = false): Promise<void> {
     // Dec 9 (P1): voice-overs SERIALIZE through the chain — the
     // bounded-wait rescue can deliver a turn while the head
     // turn is still speaking, and two concurrent utterances
@@ -2863,7 +3349,7 @@ export class CallV4Session {
       // mute bracket) would hang until speechSynthesis' up-to-
       // 60 s safety timeout. The finally still runs on either
       // outcome: onVoiceOverPlaying(false) + chain release.
-      await Promise.race([this.voiceOverGated(text, turnId), this.endPromise]);
+      await Promise.race([this.voiceOverGated(text, turnId, skipGate), this.endPromise]);
     } finally {
       this.callbacks.onVoiceOverPlaying?.(false);
       if (!this.ended && !this.failed) this.setState("listening");
@@ -2884,17 +3370,19 @@ export class CallV4Session {
    * utterance's own onStart — the audible proof that audio
    * actually began, counted by the page (turnsPlayed must be
    * > 0). It never fires on gate entry. */
-  private async voiceOverGated(text: string, turnId?: string): Promise<void> {
+  private async voiceOverGated(text: string, turnId?: string, skipGate = false): Promise<void> {
     const overrides = v4TestOverrides();
     const maxHoldMs = overrides.ttsMaxHoldMs ?? V4_TTS_MAX_HOLD_MS;
-    if (!this.uninterruptiblePlayback) {
+    // Dec 11 clause TTS: continuation parts of the same turn skip
+    // the pause gate (the gate already released for part one).
+    if (!this.uninterruptiblePlayback && !skipGate) {
       const started = Date.now();
       while (!this.ended && !this.failed && Date.now() - started < maxHoldMs) {
         if (this.isSilentNow()) {
-          await sleep(300);
+          await sleep(V4_TTS_SILENCE_CONFIRM_MS);
           if (this.isSilentNow()) break;
         } else {
-          await sleep(100);
+          await sleep(50);
         }
       }
       if (this.ended || this.failed) return;
@@ -2937,6 +3425,8 @@ export class CallV4Session {
   private fail(kind: V4FailureKind, detail: string, step?: V4FailedStep): void {
     if (this.failed || this.ended) return;
     this.failed = true;
+    this.specInFlight?.abort();
+    this.specInFlight = null;
     // Dec 9: remember whether this death happened while the
     // chunked legs were cooling down after all-502, so the
     // page can back the retry (and its fresh mint) off.

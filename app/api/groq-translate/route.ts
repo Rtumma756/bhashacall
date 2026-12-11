@@ -8,6 +8,7 @@ import {
   groqUpstreamError,
 } from "@/lib/groq-server";
 import { translateWithFallback } from "@/lib/translate-chain";
+import { buildInterpreterPrompt } from "@/lib/v5-latency";
 
 /**
  * POST /api/groq-translate — JusTalk text translation (Dec 3, 2026).
@@ -126,7 +127,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     ? context
         .filter((c): c is string => typeof c === "string" && !!c.trim())
         .slice(-4)
-        .map((c) => c.trim().slice(0, 200))
+        .map((c) => c.trim().slice(0, 160))
     : [];
   const contextBlock =
     contextLines.length > 0
@@ -138,7 +139,9 @@ export async function POST(req: Request): Promise<NextResponse> {
 
   const fromName = from === "auto" ? "whatever language was spoken (it may mix languages)" : GROQ_LANG_NAME[from];
   const toName = GROQ_LANG_NAME[to];
-  const systemPrompt = `You translate spoken ${fromName} into ${toName} for a live phone call. Preserve the meaning and essence of what the speaker is saying — not word-for-word. Keep the speaker's tone and intent. Translate the whole sentence with its meaning — if the input is a fragment, use the conversation context to resolve what it refers to instead of guessing from the fragment alone. Output ONLY the translation: no explanation, no quotes, no preamble. If the input is not speech (noise, a filler sound), output an empty string.${contextBlock}`;
+  // Dec 11: same compact code-mix interpreter prompt as the V4
+  // route (one shared builder — the routes cannot drift).
+  const systemPrompt = buildInterpreterPrompt(fromName, toName, contextBlock);
 
   let result;
   try {
