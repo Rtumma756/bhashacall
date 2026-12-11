@@ -153,6 +153,25 @@ const ROMANISED: Record<Exclude<LangId, "en" | "unknown">, Set<string>> = {
     "cheppu", "cheppandi", "chepthunnanu", "pampinchu", "pampinchaanu",
     "chustanu", "chudandi", "telusu", "telusa", "anipistondi",
     "talupu", "moosey", "moostara", "pampoddu", "aagu",
+    // Dec 11 fix round (QA D5): Roman Telugu code-mix was not
+    // detected — builder QA case 8, "Traffic chala ekkuva undi,
+    // I will be late by ten minutes", tagged dominant en /
+    // codeSwitch false (chala/ekkuva missing; undi alone was a
+    // 1-word run, absorbed), so into an English target the
+    // same-language guard passed it through UNTRANSLATED.
+    // Common conversational Roman Telugu added in the open,
+    // per this file's rule, with the forcing case named.
+    // Ambiguous-with-English spellings are kept out.
+    "chala", "chaala", "ekkuva", "takkuva", "konchem", "ippudu",
+    "appudu", "eppudu", "enduku", "ekkada", "evaru", "enti",
+    "cheyyi", "cheyandi", "vellandi", "randi", "ivvandi",
+    "teesukondi", "ardham", "ayindi", "ayyindi", "kaavali",
+    "kavali", "vaddu", "sare", "avunu", "kaani", "mari", "kuda",
+    "matrame", "varaku", "nunchi", "daggara", "lopala", "bayata",
+    "kinda", "paina", "mundu", "venaka", "roju", "iroju",
+    "udayam", "sayantram", "ratri", "dabbu", "pani", "intiki",
+    "illu", "bagundi", "baagundi", "lekapothe", "cheppava",
+    "vastava", "velthava", "chustava", "teliyadu", "teliyadhu",
     // NOTE: borrowings deliberately NOT in this set (see hi note).
   ]),
   gu: new Set([
@@ -160,6 +179,19 @@ const ROMANISED: Record<Exclude<LangId, "en" | "unknown">, Set<string>> = {
     "chhu", "chho", "hato", "hata", "thashe", "kem", "shu", "kyaare",
     "hu", "tamne", "tame", "ame", "a", "te", "mara", "tara", "tena",
     "ane", "pan", "theek", "saras", "mokali", "moklido", "moklo",
+    // Dec 11 fix round (QA D5): same gap for Roman Gujarati —
+    // "Traffic bau vadhaare chhe, I will be late…" tagged
+    // dominant en / codeSwitch false (bau/vadhaare missing;
+    // chhe alone absorbed). Common conversational Roman
+    // Gujarati added in the open with the forcing case named.
+    "bau", "vadhaare", "vadhare", "ochhu", "mane", "tane",
+    "aavo", "aavjo", "javu", "aavvu", "karvu", "karjo", "aapjo",
+    "aapo", "lejo", "jojo", "kaho", "kahjo", "samjayu", "khabar",
+    "jarur", "haju", "etle", "kemke", "athva", "tya", "tyaan",
+    "ahiya", "ahiyan", "kyay", "kone", "badhu", "badha", "badhi",
+    "ghare", "ghar", "divas", "savaare", "sanje", "raate",
+    "paisa", "rupiya", "modhu", "vahelu", "modu", "aavse",
+    "jashe", "karish", "aapish", "leesh", "joish",
     // NOTE: borrowings deliberately NOT in this set (see hi note).
   ]),
 };
@@ -582,4 +614,42 @@ export function scoreLid(
     falseSwitches,
     dominantCorrect: predicted.dominant === expectedDominant,
   };
+}
+
+/** Roman te/gu words too ambiguous to count as markers on
+ * their own (English/Hindi collisions: "a", "te", "have",
+ * "pan", shared "theek"/"nahi", short function words). */
+const AMBIGUOUS_MARKERS = new Set([
+  "a", "te", "have", "pan", "theek", "nahi", "mara", "tara",
+  "tena", "naa", "nee", "adi", "idi", "vasta", "aagu", "su",
+  "kai", "kon",
+]);
+
+/**
+ * Dec 11 fix round (D5 safety net): does the text carry at
+ * least TWO unambiguous Roman Telugu/Gujarati marker words
+ * from a language OTHER than `targetLang`? The lexicon above
+ * makes adjacent marker runs code-switches; this net covers
+ * markers scattered through an English-dominant sentence
+ * (each a 1-word run, absorbed) — the same-language guard
+ * must not pass such a turn through untranslated. Two markers
+ * are required so one borrowed/name-like word in pure target
+ * speech never forces a translate leg.
+ */
+export function hasRomanTeGuMarkers(
+  text: string,
+  targetLang: LangId,
+): boolean {
+  let count = 0;
+  for (const raw of text.split(/\s+/)) {
+    const folded = stripPunct(raw).toLowerCase();
+    if (!folded || AMBIGUOUS_MARKERS.has(folded)) continue;
+    const inTe = ROMANISED.te.has(folded);
+    const inGu = ROMANISED.gu.has(folded);
+    if ((inTe && targetLang !== "te") || (inGu && targetLang !== "gu")) {
+      count += 1;
+      if (count >= 2) return true;
+    }
+  }
+  return false;
 }

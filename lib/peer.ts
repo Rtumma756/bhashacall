@@ -812,6 +812,11 @@ export type TurnSyncMessage = {
    * the receiver already has (the heard sync came first); a
    * failed patch for an unknown turn id is dropped. */
   failed?: boolean;
+  /** Dec 11 fix round (D3): the turn's final was dropped by a
+   * guard (filler/dedup/bleed/quiet) after its interim row had
+   * already synced — the receiver removes its copy of the row
+   * instead of leaving a stale LIVE row open forever. */
+  remove?: boolean;
   at: number;
 };
 
@@ -971,6 +976,7 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
     turnRms?: unknown;
     sameLanguage?: unknown;
     failed?: unknown;
+    remove?: unknown;
     at?: unknown;
   };
   return (
@@ -991,6 +997,7 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
     (o.turnRms === undefined || typeof o.turnRms === "number") &&
     (o.sameLanguage === undefined || typeof o.sameLanguage === "boolean") &&
     (o.failed === undefined || typeof o.failed === "boolean") &&
+    (o.remove === undefined || typeof o.remove === "boolean") &&
     typeof o.at === "number"
   );
 }

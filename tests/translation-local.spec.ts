@@ -246,12 +246,19 @@ test("1c. every translation path detects the spoken language and translates whol
   expect(transcribe).not.toContain("if (!GROQ_LANGS.has(language))");
 
   // Groq translate: accepts from:"auto" and conversation
-  // context, and the instruction says to use the context to
-  // resolve fragments instead of guessing from the fragment.
+  // context. Dec 11 latency round: the instruction is the
+  // SHARED interpreter prompt builder (lib/v5-latency.ts) —
+  // context for pronouns/references, code-mix understood
+  // whole — so assert the builder wiring here and the prompt
+  // wording in the builder itself (D8: the old phrase assert
+  // went stale when the prompt was shared).
   const translate = await readRepoFile("app/api/groq-translate/route.ts");
   expect(translate).toContain('"auto"');
   expect(translate).toContain("context");
-  expect(translate).toContain("use the conversation context to resolve what it refers to");
+  expect(translate).toContain("buildInterpreterPrompt(fromName, toName, contextBlock)");
+  const latency = await readRepoFile("lib/v5-latency.ts");
+  expect(latency).toContain("Use context for pronouns/references");
+  expect(latency).toContain("mix languages in one sentence");
 
   // Groq client: sends "auto" (not the declared source lang)
   // and passes the last two turns as context; a turn is only

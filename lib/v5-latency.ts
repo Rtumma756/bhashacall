@@ -21,21 +21,25 @@
 // A. Speculative partial translation gate
 // ----------------------------------------------------------------
 
-/** Minimum gap between speculative translate calls (one engine). */
+/** Minimum gap between speculative translate calls (one engine).
+ * Dec 11 fix round (D7): the gap is enforced ACROSS turns too —
+ * resetSpeculativeTurn no longer zeroes lastAtMs, so a partial
+ * 200 ms after the previous turn's speculative call cannot fire. */
 export const SPEC_MIN_GAP_MS = 1100;
 /** Rolling cap on speculative calls per minute (one engine).
- * Rate math (Dec 11): Groq gpt-oss free tier is 30 req/min for
- * the whole key (both directions share it). Normal pace = a turn
- * every 8 s per direction = 7.5 final translates/min/direction.
- * Capping speculative at 8/min/direction keeps a normal 1:1 call
- * at ~15.5/min/direction (~31/min both directions — at the Groq
- * cap, and the engine's 429 backoff sheds speculative first, so
- * finals keep priority). A fast pace (turn/4 s/direction) is
- * 15 final + 8 speculative = 23/min/direction; speculative sheds
- * on 429 there too. Without the cap, 2–3 speculative per turn at
- * fast pace would be 45–60/min/direction and would 429 the FINAL
- * translation — the opposite of latency-first. */
-export const SPEC_MAX_PER_MIN = 8;
+ * Rate math (Dec 11 fix round, D6 — tightened from 8): Groq
+ * gpt-oss free tier is 30 req/min for the whole key (both
+ * directions share it). Normal pace = a turn every 8 s per
+ * direction = 7.5 final translates/min/direction = 15/min both
+ * directions. Speculative at 4/min/direction adds 8/min, for
+ * 23/min total — under the 30/min cap with 7/min headroom for
+ * bounded rescue attempts and other routes sharing the key.
+ * (At the old 8/min/direction the normal-pace total was
+ * 31/min — already over the cap before any rescue, QA D6.)
+ * Fast pace (turn/4 s/direction) is 30 final/min alone; there
+ * speculative sheds on its own 429 (60 s shed) and the cap
+ * still binds, so finals keep priority. */
+export const SPEC_MAX_PER_MIN = 4;
 /** A partial needs at least this many words (or a clause-ending
  * punctuation mark) before it is worth translating. */
 export const SPEC_MIN_WORDS = 4;
@@ -109,10 +113,46 @@ export function recordSpeculativeCall(
 }
 
 /** Reset the per-turn part of the gate (new turn window). The
- * rolling minute cap and any 429 shed survive across turns. */
+ * rolling minute cap, any 429 shed, AND the last-call time
+ * survive across turns (D7: the minimum gap is a rate limit,
+ * not a per-turn nicety — zeroing lastAtMs let the next turn's
+ * first partial speculate 200 ms after the previous call). */
 export function resetSpeculativeTurn(state: SpeculativeGateState): void {
   state.lastText = "";
-  state.lastAtMs = 0;
+}
+
+/**
+ * Dec 11 fix round (D3): the guards a speculative partial must
+ * pass IN ADDITION to shouldSpeculate — the same guards the
+ * final turn passes in deliverHeardTurn. Before this, a
+ * filler-only partial ("um um um um") cost a translate POST
+ * (guest-stall contract: filler = 0 POSTs) and a pure
+ * target-language partial burned Groq budget translating
+ * English into English. Code-switched partials are exempt from
+ * the same-language block exactly as finals are, and a partial
+ * carrying Roman Telugu/Gujarati markers (D5) is never treated
+ * as pure target language. Returns the block reason, or null
+ * when speculative translation may proceed. Pure: the caller
+ * supplies isFillerOnly (lib/peer.ts) and the marker check
+ * (lib/v5-lid.ts) so this module stays dependency-free.
+ */
+export function speculativeBlockedReason(opts: {
+  fillerOnly: boolean;
+  detectedLang: string | null;
+  targetLang: string;
+  codeSwitch: boolean;
+  romanTeGuMarkers: boolean;
+}): string | null {
+  if (opts.fillerOnly) return "filler-only";
+  if (
+    opts.detectedLang !== null &&
+    opts.detectedLang === opts.targetLang &&
+    !opts.codeSwitch &&
+    !opts.romanTeGuMarkers
+  ) {
+    return "same-language";
+  }
+  return null;
 }
 
 // ----------------------------------------------------------------
@@ -176,10 +216,18 @@ export function nextClause(
  * were already voiced from the interim stream. If the final
  * still starts with what was spoken (the common case — the
  * stream only appended), the remainder is the exact suffix.
- * If the final was revised (fallback reset / model rewrite),
- * speak everything after the final's own first clause instead
- * of re-speaking the whole final — never double-speak the
- * opening clause. Returns "" when nothing remains.
+ * If the final was REVISED (fallback reset / model rewrite —
+ * it no longer starts with the spoken prefix), the WHOLE final
+ * is the remainder: the replacement opening clause must be
+ * voiced (Dec 11 fix round, D4 — the old rule spoke only after
+ * the final's first clause, so the opening meaning was heard
+ * only in the abandoned wording, or not at all if that clause
+ * had not actually played yet). The caller clears any queued
+ * (not yet playing) abandoned clause parts first
+ * (finalRevisesSpokenPrefix), so the only possible repeat is a
+ * clause that already audibly played — correctness of the
+ * opening over a rare repeat, on a rare reset path. Returns ""
+ * when nothing remains.
  */
 export function unspokenRemainder(finalText: string, spokenPrefix: string): string {
   const final = finalText.trim();
@@ -190,9 +238,19 @@ export function unspokenRemainder(finalText: string, spokenPrefix: string): stri
   if (norm(final).startsWith(norm(spoken))) {
     return norm(final).slice(norm(spoken).length).trim();
   }
-  const first = nextClause(final, 0);
-  if (first) return final.slice(first.endIndex).trim();
-  return "";
+  return final;
+}
+
+/** True when the final translation no longer starts with the
+ * prefix already clause-voiced from the stream (reset/rewrite).
+ * The caller uses this to drop queued abandoned clause parts
+ * before enqueueing the whole-final remainder (D4). */
+export function finalRevisesSpokenPrefix(finalText: string, spokenPrefix: string): boolean {
+  const final = finalText.trim();
+  const spoken = spokenPrefix.trim();
+  if (!spoken || !final) return false;
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+  return !norm(final).startsWith(norm(spoken));
 }
 
 // ----------------------------------------------------------------
@@ -247,29 +305,44 @@ export function buildConversationContext(
  * counts; gpt-oss streams reasoning separately and it must
  * never reach the transcript).
  */
-export function createSseDeltaParser(): { push(chunk: string): string[] } {
+export function createSseDeltaParser(): {
+  push(chunk: string): string[];
+  flush(): string[];
+} {
   let buffer = "";
+  const parseLine = (raw: string, deltas: string[]): void => {
+    const line = raw.trim();
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") return;
+    try {
+      const data = JSON.parse(payload) as {
+        choices?: Array<{ delta?: { content?: unknown } }>;
+      };
+      const content = data.choices?.[0]?.delta?.content;
+      if (typeof content === "string" && content) deltas.push(content);
+    } catch {
+      /* a malformed SSE line is skipped, never fatal */
+    }
+  };
   return {
     push(chunk: string): string[] {
       buffer += chunk;
       const deltas: string[] = [];
       let idx: number;
       while ((idx = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, idx).trim();
+        parseLine(buffer.slice(0, idx), deltas);
         buffer = buffer.slice(idx + 1);
-        if (!line.startsWith("data:")) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === "[DONE]") continue;
-        try {
-          const data = JSON.parse(payload) as {
-            choices?: Array<{ delta?: { content?: unknown } }>;
-          };
-          const content = data.choices?.[0]?.delta?.content;
-          if (typeof content === "string" && content) deltas.push(content);
-        } catch {
-          /* a malformed SSE line is skipped, never fatal */
-        }
       }
+      return deltas;
+    },
+    /** Dec 11 fix round (D7): parse a final line that arrived
+     * WITHOUT a trailing newline — the old parser dropped it,
+     * losing the stream's last delta. Call once at stream end. */
+    flush(): string[] {
+      const deltas: string[] = [];
+      if (buffer.trim()) parseLine(buffer, deltas);
+      buffer = "";
       return deltas;
     },
   };
@@ -288,26 +361,40 @@ export type TranslateStreamEvent =
  * leg's text replaces it — the client keeps the partial on
  * screen until the replacement lands.
  */
-export function createNdjsonEventParser(): { push(chunk: string): TranslateStreamEvent[] } {
+export function createNdjsonEventParser(): {
+  push(chunk: string): TranslateStreamEvent[];
+  flush(): TranslateStreamEvent[];
+} {
   let buffer = "";
+  const parseLine = (raw: string, events: TranslateStreamEvent[]): void => {
+    const line = raw.trim();
+    if (!line) return;
+    try {
+      const data = JSON.parse(line) as TranslateStreamEvent;
+      if (data && typeof data === "object" && typeof data.t === "string") {
+        events.push(data);
+      }
+    } catch {
+      /* skip malformed line */
+    }
+  };
   return {
     push(chunk: string): TranslateStreamEvent[] {
       buffer += chunk;
       const events: TranslateStreamEvent[] = [];
       let idx: number;
       while ((idx = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, idx).trim();
+        parseLine(buffer.slice(0, idx), events);
         buffer = buffer.slice(idx + 1);
-        if (!line) continue;
-        try {
-          const data = JSON.parse(line) as TranslateStreamEvent;
-          if (data && typeof data === "object" && typeof data.t === "string") {
-            events.push(data);
-          }
-        } catch {
-          /* skip malformed line */
-        }
       }
+      return events;
+    },
+    /** Dec 11 fix round (D7): parse a final event line without
+     * a trailing newline (see the SSE parser's flush). */
+    flush(): TranslateStreamEvent[] {
+      const events: TranslateStreamEvent[] = [];
+      if (buffer.trim()) parseLine(buffer, events);
+      buffer = "";
       return events;
     },
   };
@@ -440,4 +527,146 @@ export function buildInterpreterPrompt(
   contextBlock = "",
 ): string {
   return `Live interpreter: translate spoken ${fromName} into ${toName}, meaning and tone, never word-for-word. The speaker may mix languages in one sentence (Hindi+English Hinglish in Roman/native script, English+Hindi/Telugu/Gujarati words) whatever pair was selected: understand the whole mixed utterance, render its exact meaning naturally in ${toName}, keep names/numbers, leave no fragment untranslated unless a name. Use context for pronouns/references. Translate ONLY the new input; output ONLY the translation. Non-speech: output empty.${contextBlock}`;
+}
+
+// ----------------------------------------------------------------
+// Dec 11 fix round — voice gate (D1), rescue bound (D2/D6),
+// reasoning_effort 400 discrimination (D7)
+// ----------------------------------------------------------------
+
+/**
+ * Ordered voice-over gate state (D1). The gate is INITIALISED
+ * at session start to the first sequence number the session
+ * will create (turn sequences start at 1), and a skip NEVER
+ * moves it: skipping records the sequence as "will never
+ * speak" and the drain advances past it only when the gate
+ * reaches it. The old lazy init (`if null, gate = seq`) let a
+ * silent seq2 terminate while seq1 was still translating, jump
+ * the gate to 2, drain to 3, and orphan seq1's voice forever —
+ * translation shown, never spoken, turn never delivered.
+ */
+export interface VoiceGateState {
+  nextSeq: number;
+  skipped: Set<number>;
+}
+
+export function newVoiceGateState(firstSeq = 1): VoiceGateState {
+  return { nextSeq: firstSeq, skipped: new Set<number>() };
+}
+
+/** Record that `seq` will never speak. Never jumps the gate
+ * forward past outstanding earlier sequences; a sequence the
+ * gate has already passed needs no record. */
+export function voiceGateSkip(state: VoiceGateState, seq: number): void {
+  if (seq >= state.nextSeq) state.skipped.add(seq);
+}
+
+/** Advance the gate past every contiguous skipped sequence.
+ * Returns how many sequences were advanced past. */
+export function voiceGateAdvanceSkipped(state: VoiceGateState): number {
+  let advanced = 0;
+  while (state.skipped.has(state.nextSeq)) {
+    state.skipped.delete(state.nextSeq);
+    state.nextSeq += 1;
+    advanced += 1;
+  }
+  return advanced;
+}
+
+/** Max simultaneous page-rescue translate POSTs (D6). Parallel
+ * catch-up without a cap meant N pending turns = N simultaneous
+ * POSTs against the same Groq key the finals need. */
+export const RESCUE_MAX_CONCURRENT = 3;
+
+/**
+ * FIFO concurrency limiter: at most `limit` holders at once,
+ * waiters granted in arrival order. `release` hands the slot
+ * directly to the oldest waiter (active count unchanged) so
+ * the bound can never be exceeded by a release/acquire race.
+ */
+export function createConcurrencyLimiter(limit: number): {
+  acquire(): Promise<void>;
+  release(): void;
+  active(): number;
+} {
+  let activeCount = 0;
+  const waiters: Array<() => void> = [];
+  return {
+    acquire(): Promise<void> {
+      if (activeCount < limit) {
+        activeCount += 1;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        waiters.push(() => {
+          // Slot handed over by release(); activeCount already
+          // counts this holder.
+          resolve();
+        });
+      });
+    },
+    release(): void {
+      const next = waiters.shift();
+      if (next) {
+        next();
+      } else if (activeCount > 0) {
+        activeCount -= 1;
+      }
+    },
+    active(): number {
+      return activeCount;
+    },
+  };
+}
+
+/**
+ * Dec 11 fix round (D2): is this transcript turn rescuable by
+ * the page rescue — a heard-FINAL turn with no final
+ * translation yet (and, for the lag watchdog, stale enough)?
+ * Deliberately takes NO declared-language input: the old
+ * `from === to` early-return meant a code-mixed turn with both
+ * sides declared the same language could never be rescued and
+ * sat in "Translating…" indefinitely. A pending heard-final
+ * turn was being translated by definition, whatever pair was
+ * declared; the rescue always runs from:"auto".
+ */
+export function isRescuableHeardFinal(
+  turn: {
+    peerId: string;
+    final: boolean;
+    heard: string;
+    heardFinal?: boolean;
+    heardFinalAt?: number;
+    at: number;
+  },
+  peerId: string,
+  nowMs: number,
+  staleMs?: number,
+): boolean {
+  if (turn.peerId !== peerId || turn.final) return false;
+  if (!turn.heard.trim()) return false;
+  if (!turn.heardFinal) return false;
+  if (staleMs !== undefined && nowMs - (turn.heardFinalAt ?? turn.at) < staleMs) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Dec 11 fix round (D7): retry-without-reasoning_effort only
+ * when the upstream 400 actually names the parameter. Any
+ * other 400 (bad model, oversized input, …) would fail the
+ * retry identically and double that leg's cost for nothing.
+ * `body` is the parsed JSON error body or raw text; an
+ * unparseable/empty body is NOT distinguishable, so no retry.
+ */
+export function isReasoningEffortRejection(status: number, body: unknown): boolean {
+  if (status !== 400) return false;
+  const text =
+    typeof body === "string"
+      ? body
+      : body !== null && body !== undefined
+        ? JSON.stringify(body)
+        : "";
+  return /reasoning_effort/.test(text);
 }

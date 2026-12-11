@@ -96,6 +96,14 @@ export interface TranscriptTurnPatch {
    * dedup / bleed drops never entered the feed, so there is no
    * turn to mark. */
   failed?: boolean;
+  /** Dec 11 fix round (D3): REMOVE this turn row entirely, by
+   * id. A turn whose final was dropped by a guard (filler /
+   * dedup / bleed / quiet / no-speech) may already have an
+   * interim heard + speculative translated row open in the
+   * feed; without removal that LIVE row never closes. Only
+   * ever applies to an existing, non-final turn — a completed
+   * turn is never removed, and an unknown id is dropped. */
+  remove?: boolean;
 }
 
 /** Dec 9: the engine turn id carried through a callback, plus
@@ -213,6 +221,24 @@ export function applyTranscriptTurnPatch(
       return { turns: next, patched: last, dropped: true };
     }
     patch = { ...patch, heard: undefined };
+  }
+  // Dec 11 fix round (D3): a remove patch deletes the interim
+  // row of a guard-dropped turn (see TranscriptTurnPatch.remove).
+  // Existing non-final turn by id only; anything else is dropped.
+  if (patch.remove === true) {
+    const ridx = patch.turnId
+      ? next.findIndex((t) => t.peerId === peerId && t.id === patch.turnId)
+      : -1;
+    if (ridx < 0 || next[ridx].final) {
+      const last = next[next.length - 1];
+      return {
+        turns: next,
+        patched: last ?? { id: "none", peerId, fromLang, heard: "", translated: "", final: false, at: Date.now() },
+        dropped: true,
+      };
+    }
+    const [removed] = next.splice(ridx, 1);
+    return { turns: next, patched: removed };
   }
   // Dec 10 (guest-stall fix): a failed / un-failed patch only
   // ever touches an EXISTING turn, by id. It never creates one

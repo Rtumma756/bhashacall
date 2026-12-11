@@ -75,15 +75,20 @@ check("speculative: throttle gap + new-words rule + same text", () => {
   // Same text never re-fires.
   assert.equal(latency.shouldSpeculate("kal meeting hai subah das", st, 9000), false);
 });
-check("speculative: rolling cap 8/min + 429 shed + turn reset keeps cap", () => {
+check("speculative: rolling cap 4/min (D6) + 429 shed + turn reset keeps cap+gap", () => {
+  // D6 math: normal pace both directions = 15 final/min +
+  // 2 x SPEC_MAX_PER_MIN speculative must stay under Groq's
+  // 30/min key cap with headroom.
+  assert.equal(latency.SPEC_MAX_PER_MIN, 4);
+  assert.ok(15 + 2 * latency.SPEC_MAX_PER_MIN <= 24, "normal pace <=24/min, >=6 headroom");
   const st = latency.newSpeculativeGateState();
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 4; i++) {
     latency.recordSpeculativeCall(st, `word one two three ${i} extra words here`, i * 2000);
   }
   assert.equal(
     latency.shouldSpeculate("completely new sentence with enough words", st, 20000),
     false,
-    "9th speculative call inside a minute is capped",
+    "5th speculative call inside a minute is capped",
   );
   assert.equal(
     latency.shouldSpeculate("completely new sentence with more than enough words in it now", st, 70000),
@@ -95,6 +100,13 @@ check("speculative: rolling cap 8/min + 429 shed + turn reset keeps cap", () => 
   latency.resetSpeculativeTurn(st);
   assert.equal(st.lastText, "");
   assert.ok(st.callTimesMs.length > 0, "rolling cap survives turn reset");
+  // D7: the min gap survives turn reset too — a next-turn
+  // partial 200 ms after the last speculative call cannot fire.
+  const st2 = latency.newSpeculativeGateState();
+  latency.recordSpeculativeCall(st2, "kal meeting hai subah das", 1000);
+  latency.resetSpeculativeTurn(st2);
+  assert.equal(latency.shouldSpeculate("dusri baat hai abhi suno", st2, 1200), false);
+  assert.equal(latency.shouldSpeculate("dusri baat hai abhi suno", st2, 2300), true);
 });
 
 // --- D. Clause splitter --------------------------------------------
@@ -118,18 +130,27 @@ check("clause: scan-from offset finds the next clause only", () => {
   const second = latency.nextClause(text, first.endIndex);
   assert.equal(second.clause, "Second part follows here.");
 });
-check("remainder: suffix after spoken prefix; revised final never double-speaks", () => {
+check("remainder: suffix after spoken prefix; revised final voices opening (D4)", () => {
   assert.equal(
     latency.unspokenRemainder("I will come tomorrow morning.", "I will come"),
     "tomorrow morning.",
   );
   assert.equal(latency.unspokenRemainder("Full final text.", ""), "Full final text.");
   assert.equal(latency.unspokenRemainder("Same text.", "Same text."), "");
-  // Fallback revised the opening: speak only after its first clause.
+  // D4 (QA probe sentence): fallback revised the opening —
+  // the WHOLE replacement is voiced, opening clause included
+  // (the old rule returned only "Then we talk." and the
+  // opening meaning was never spoken in the final wording).
   assert.equal(
     latency.unspokenRemainder("Tomorrow I will come. Then we talk.", "I will come tomorrow."),
-    "Then we talk.",
+    "Tomorrow I will come. Then we talk.",
   );
+  assert.equal(
+    latency.finalRevisesSpokenPrefix("Tomorrow I will come. Then we talk.", "I will come tomorrow."),
+    true,
+  );
+  assert.equal(latency.finalRevisesSpokenPrefix("I will come tomorrow. Then we talk.", "I will come tomorrow."), false);
+  assert.equal(latency.finalRevisesSpokenPrefix("Anything.", ""), false);
 });
 
 // --- E. Context builder --------------------------------------------
@@ -171,6 +192,16 @@ check("ndjson parser + assembly: reset replaces partial whole", () => {
   const err = latency.assembleStreamEvents([{ t: "error", error: "rate_limited", status: 429 }]);
   assert.equal(err.error, "rate_limited");
   assert.equal(err.status, 429);
+});
+
+check("parsers: final line without trailing newline is parsed on flush (D7)", () => {
+  const p = latency.createNdjsonEventParser();
+  assert.deepEqual(p.push('{"t":"delta","text":"tail"}'), []);
+  assert.deepEqual(p.flush(), [{ t: "delta", text: "tail" }]);
+  assert.deepEqual(p.flush(), [], "second flush is empty");
+  const sse = latency.createSseDeltaParser();
+  assert.deepEqual(sse.push('data: {"choices":[{"delta":{"content":"tail"}}]}'), []);
+  assert.deepEqual(sse.flush(), ["tail"]);
 });
 
 // --- C. STT race ----------------------------------------------------
@@ -291,7 +322,11 @@ await checkAsync("groq stream: 400 on reasoning_effort retries without it", asyn
     userText: "u",
     fetchFn: async (_url, init) => {
       bodies.push(JSON.parse(init.body));
-      if (bodies.length === 1) return new Response("{}", { status: 400 });
+      if (bodies.length === 1)
+        return Response.json(
+          { error: { message: "reasoning_effort is not supported", param: "reasoning_effort" } },
+          { status: 400 },
+        );
       return sseResponse(["ok"]);
     },
     onDelta: () => {},
@@ -399,7 +434,11 @@ await checkAsync("translate-chain groq leg: reasoning_effort low, 400 retry sans
     openRouterKey: null,
     fetchFn: async (_url, init) => {
       bodies.push(JSON.parse(init.body));
-      if (bodies.length === 1) return new Response("{}", { status: 400 });
+      if (bodies.length === 1)
+        return Response.json(
+          { error: { message: "reasoning_effort is not supported", param: "reasoning_effort" } },
+          { status: 400 },
+        );
       return Response.json({ choices: [{ message: { content: "done" } }] });
     },
   });
@@ -407,6 +446,180 @@ await checkAsync("translate-chain groq leg: reasoning_effort low, 400 retry sans
   assert.equal(r.via, "groq");
   assert.equal(bodies[0].reasoning_effort, "low");
   assert.equal("reasoning_effort" in bodies[1], false);
+});
+
+
+// --- Dec 11 fix round (QA D1-D7) ------------------------------------
+check("D1 voice gate: silent seq2 cannot orphan translating seq1", () => {
+  // QA repro: seq1 flushes and is still translating; silent
+  // seq2 terminates first and skips. The gate (initialised at
+  // seq 1) must stay on seq1; seq1's voice then plays and the
+  // turn delivers; only then does the gate pass seq2.
+  const gate = latency.newVoiceGateState(1);
+  const pending = new Map(); // seq -> parts (mirrors call-v4 drain)
+  const played = [];
+  latency.voiceGateSkip(gate, 2); // seq2 silent, terminates first
+  assert.equal(gate.nextSeq, 1, "skip never jumps the gate past seq1");
+  assert.equal(latency.voiceGateAdvanceSkipped(gate), 0, "drain waits on seq1");
+  pending.set(1, ["seq1 translation"]); // seq1 clause/final enqueues late
+  // Drain: speak gate seq, advance, then pass skipped seq2.
+  played.push(...pending.get(gate.nextSeq));
+  pending.delete(gate.nextSeq);
+  gate.nextSeq += 1; // onPlayed -> delivered
+  assert.equal(latency.voiceGateAdvanceSkipped(gate), 1, "gate passes skipped seq2 after seq1");
+  assert.equal(gate.nextSeq, 3);
+  assert.deepEqual(played, ["seq1 translation"], "seq1 voice played, not orphaned");
+  // Source: gate initialised at construction, no lazy jump.
+  const v4 = readFileSync(join(ROOT, "lib/call-v4.ts"), "utf8");
+  assert.ok(v4.includes("newVoiceGateState(1)"));
+  assert.ok(!v4.includes("voiceOverNextSeq"), "lazy gate init deleted");
+});
+
+check("D2 rescue eligibility: declared-language match never blocks rescue", () => {
+  const turn = {
+    peerId: "peer", final: false, heard: "Kal meeting hai, please time par aa jana",
+    heardFinal: true, heardFinalAt: 1000, at: 900,
+  };
+  // (a) both sides declared English / code-mix: rescuable —
+  // eligibility takes no declared-language input at all.
+  assert.equal(latency.isRescuableHeardFinal(turn, "peer", 2000), true);
+  assert.equal(latency.isRescuableHeardFinal(turn, "peer", 2000, 6000), false, "lag watchdog waits for staleness");
+  assert.equal(latency.isRescuableHeardFinal(turn, "peer", 8000, 6000), true, "stale heard-final rescues");
+  assert.equal(latency.isRescuableHeardFinal({ ...turn, heardFinal: false }, "peer", 8000), false);
+  assert.equal(latency.isRescuableHeardFinal({ ...turn, final: true }, "peer", 8000), false);
+  const page = readFileSync(join(ROOT, "app/page.tsx"), "utf8");
+  assert.ok(!page.includes("if (!from || from === to) return;"), "D2a early-return deleted");
+  assert.ok(page.includes('body: JSON.stringify({ text: turn.heard, from: "auto", to, context })'),
+    "rescue runs from auto");
+  // (b) watchdog sweep is engine-independent: no live/v4 gate
+  // on the rescue call, parked rescue re-fires after fail-over.
+  assert.ok(!page.includes("continue;\n      }\n      void rescuePendingTurns(rec.id"),
+    "watchdog does not skip engineless peers");
+  assert.ok(page.includes("rescue regardless of which engine is up"));
+});
+
+check("D3 speculative guards: filler/same-language blocked, code-mix exempt", () => {
+  const base = { fillerOnly: false, detectedLang: "hi", targetLang: "en", codeSwitch: false, romanTeGuMarkers: false };
+  assert.equal(latency.speculativeBlockedReason(base), null);
+  // Filler partial: gate alone would fire ("um um um um" is 4
+  // words) — the guard blocks it, so 0 POSTs.
+  const st = latency.newSpeculativeGateState();
+  assert.equal(latency.shouldSpeculate("um um um um", st, 10000), true, "pure gate alone would fire");
+  assert.equal(latency.speculativeBlockedReason({ ...base, fillerOnly: true }), "filler-only");
+  assert.equal(
+    latency.speculativeBlockedReason({ ...base, detectedLang: "en" }),
+    "same-language",
+  );
+  assert.equal(
+    latency.speculativeBlockedReason({ ...base, detectedLang: "en", codeSwitch: true }),
+    null,
+    "code-switched partial exempt, as finals",
+  );
+  assert.equal(
+    latency.speculativeBlockedReason({ ...base, detectedLang: "en", romanTeGuMarkers: true }),
+    null,
+    "Roman te/gu markers exempt (D5)",
+  );
+  const v4 = readFileSync(join(ROOT, "lib/call-v4.ts"), "utf8");
+  const maybe = v4.slice(v4.indexOf("private maybeSpeculate"), v4.indexOf("private maybeSpeculate") + 4000);
+  assert.ok(maybe.includes("isFillerOnly(text)"), "maybeSpeculate checks filler");
+  assert.ok(maybe.includes("speculativeBlockedReason"), "maybeSpeculate applies guards");
+  assert.ok(maybe.includes("isBleedSegment"), "maybeSpeculate checks bleed");
+  // Dropped final removes the interim row (page outcome handler).
+  const page = readFileSync(join(ROOT, "app/page.tsx"), "utf8");
+  assert.ok(page.includes("{ remove: true, turnId }"), "dropped final removes interim row");
+});
+
+check("D5 Roman Telugu/Gujarati code-mix detected (QA case 8 + Gujarati)", () => {
+  const empty = { priorSegments: [] };
+  const te = lid.tagStableSegment(
+    "Traffic chala ekkuva undi, I will be late by ten minutes.", empty);
+  assert.equal(te.codeSwitch, true, "Roman Telugu mix is a code switch");
+  assert.equal(lid.hasRomanTeGuMarkers(
+    "Traffic chala ekkuva undi, I will be late by ten minutes.", "en"), true);
+  const gu = lid.tagStableSegment(
+    "Traffic bau vadhaare chhe, I will be late by ten minutes.", empty);
+  assert.equal(gu.codeSwitch, true, "Roman Gujarati mix is a code switch");
+  assert.equal(lid.hasRomanTeGuMarkers(
+    "Traffic bau vadhaare chhe, I will be late by ten minutes.", "en"), true);
+  // Scattered markers (absorbed 1-word runs) still trip the net.
+  assert.equal(lid.hasRomanTeGuMarkers(
+    "Traffic ekkuva hai and the situation undi bad", "en"), true);
+  // Pure English / pure target speech does not.
+  assert.equal(lid.hasRomanTeGuMarkers(
+    "The main road is closed and traffic is very heavy today", "en"), false);
+  assert.equal(lid.tagStableSegment(
+    "The main road is closed and traffic is very heavy today", empty).dominant, "en");
+  // Markers in the TARGET language are not a foreign mix.
+  assert.equal(lid.hasRomanTeGuMarkers("Traffic chala ekkuva undi", "te"), false);
+});
+
+await checkAsync("D6 rescue concurrency cap: at most 3 in flight, FIFO", async () => {
+  assert.equal(latency.RESCUE_MAX_CONCURRENT, 3);
+  const limiter = latency.createConcurrencyLimiter(latency.RESCUE_MAX_CONCURRENT);
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const order = [];
+  await Promise.all(
+    Array.from({ length: 8 }, (_, i) => (async () => {
+      await limiter.acquire();
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      order.push(i);
+      await new Promise((r) => setTimeout(r, 10));
+      inFlight -= 1;
+      limiter.release();
+    })()),
+  );
+  assert.equal(maxInFlight, 3, "never more than 3 rescue POSTs at once");
+  assert.deepEqual(order, [0, 1, 2, 3, 4, 5, 6, 7], "waiters granted FIFO");
+  assert.equal(limiter.active(), 0);
+});
+
+check("D7 reasoning_effort rejection discrimination", () => {
+  assert.equal(latency.isReasoningEffortRejection(400,
+    { error: { message: "bad param", param: "reasoning_effort" } }), true);
+  assert.equal(latency.isReasoningEffortRejection(400,
+    { error: { message: "model not found" } }), false);
+  assert.equal(latency.isReasoningEffortRejection(400, "{}"), false);
+  assert.equal(latency.isReasoningEffortRejection(400, null), false);
+  assert.equal(latency.isReasoningEffortRejection(429,
+    "reasoning_effort"), false);
+});
+
+await checkAsync("D7 groq stream: generic 400 does NOT retry (1 POST)", async () => {
+  let calls = 0;
+  const r = await trial.groqTranslateLlamaStream({
+    apiKey: "k",
+    systemPrompt: "s",
+    userText: "u",
+    fetchFn: async () => {
+      calls += 1;
+      return Response.json({ error: { message: "model not found" } }, { status: 400 });
+    },
+    onDelta: () => {},
+  });
+  assert.equal(r.ok, false);
+  assert.equal(calls, 1, "no double-cost retry on a generic 400");
+});
+
+await checkAsync("D7 groq stream: trailing delta without newline delivered", async () => {
+  const got = [];
+  const r = await trial.groqTranslateLlamaStream({
+    apiKey: "k",
+    systemPrompt: "s",
+    userText: "u",
+    fetchFn: async () =>
+      new Response(
+        'data: {"choices":[{"delta":{"content":"first "}}]}\n' +
+          'data: {"choices":[{"delta":{"content":"tail"}}]}',
+        { status: 200 },
+      ),
+    onDelta: (d) => got.push(d),
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.text, "first tail");
+  assert.deepEqual(got, ["first ", "tail"]);
 });
 
 console.log(`\nv5-latency: ${passed} checks passed`);

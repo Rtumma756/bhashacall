@@ -40,7 +40,12 @@ import {
   type TranscriptTurnPatch,
 } from "@/lib/transcript-turns";
 import { latestTurnsByLane } from "@/lib/holo-lane";
-import { buildConversationContext } from "@/lib/v5-latency";
+import {
+  buildConversationContext,
+  createConcurrencyLimiter,
+  isRescuableHeardFinal,
+  RESCUE_MAX_CONCURRENT,
+} from "@/lib/v5-latency";
 import { HoloStage } from "@/components/holo/HoloStage";
 import { warmUpVoices, pickVoiceForLang } from "@/lib/voice-warmup";
 import {
@@ -2101,6 +2106,11 @@ export default function Home() {
   // instead of spinning forever. A per-turn retry or the Retry
   // button clears the entry, re-arming the turn.
   const rescueAttemptsRef = useRef(new Map<string, { attempts: number; nextAt: number }>());
+  // Dec 11 fix round (D6): rescue POSTs are concurrency-capped
+  // across ALL peers/invocations — parallel catch-up without a
+  // cap meant N pending turns = N simultaneous POSTs against
+  // the same Groq key the live finals need.
+  const rescueLimiterRef = useRef(createConcurrencyLimiter(RESCUE_MAX_CONCURRENT));
   // Dec 9 (P2, turn sync): last interim sync sent per engine
   // turn id (ms epoch) — interim heard/translated sync at most
   // once per 500 ms per turn, so the receiver's interim row
@@ -4436,14 +4446,18 @@ export default function Home() {
     (
       speakerPeerId: string,
       meta: EngineTurnMeta | undefined,
-      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed">,
+      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove">,
     ): void => {
       const turnId = meta?.turnId;
       if (!turnId) return;
       if (peersRef.current.size !== 1) return;
       // Dec 10: a failed turn is terminal, like a final — it
       // always syncs (never throttled as an interim).
-      const isFinal = patch.heardFinal === true || patch.translatedFinal === true || patch.failed === true;
+      const isFinal =
+        patch.heardFinal === true ||
+        patch.translatedFinal === true ||
+        patch.failed === true ||
+        patch.remove === true;
       if (!isFinal) {
         const last = turnSyncThrottleRef.current.get(turnId) ?? 0;
         if (Date.now() - last < 500) return;
@@ -4460,6 +4474,7 @@ export default function Home() {
           ? { translated: patch.translated, translatedFinal: patch.translatedFinal === true }
           : {}),
         ...(patch.failed !== undefined ? { failed: patch.failed } : {}),
+        ...(patch.remove !== undefined ? { remove: patch.remove } : {}),
         ...(meta?.detectedLang !== undefined ? { detectedLang: meta.detectedLang } : {}),
         ...(meta?.turnRms !== undefined ? { turnRms: meta.turnRms } : {}),
         ...(meta?.sameLanguage !== undefined ? { sameLanguage: meta.sameLanguage } : {}),
@@ -4517,6 +4532,7 @@ export default function Home() {
         // receiver never got (heard sync lost) is dropped in
         // applyTranscriptTurnPatch — never a phantom turn.
         failed: msg.failed,
+        remove: msg.remove,
       });
     },
     [updateTranscriptTurn],
@@ -4546,12 +4562,21 @@ export default function Home() {
     async (peerId: string, opts?: { onlyStaleMs?: number; reason?: DiagEngineEventKind }): Promise<void> => {
       const from = peersRef.current.get(peerId)?.lang ?? null;
       const to = myLangRef.current;
-      if (!from || from === to) return;
+      // Dec 11 fix round (D2a): NO declared-language early
+      // return. The old `from === to` bail meant a code-mixed
+      // turn with both sides declared the same language (peer
+      // speaks Hinglish, both declared English) could never be
+      // rescued after an engine failure — indefinite
+      // "Translating…", no failed UI, no retry. A pending
+      // heard-final turn was being translated by definition,
+      // whatever pair was declared; the rescue POST already
+      // runs from:"auto". A missing peer record (peer left)
+      // likewise still rescues — the label falls back to the
+      // turn's own detected/declared language below.
       const now = Date.now();
       const staleMs = opts?.onlyStaleMs;
       const pending = transcriptTurnsRef.current.filter((t) => {
-        if (t.peerId !== peerId || t.final) return false;
-        if (!(t.heard ?? "").trim()) return false;
+        if (!isRescuableHeardFinal(t, peerId, now, staleMs)) return false;
         // Dec 5: a turn whose TRANSLATED side already carries
         // interim text is still rescuable — only a FINAL
         // translation closes a turn. Before this, any non-empty
@@ -4566,8 +4591,6 @@ export default function Home() {
         // resolves). Staleness is measured from the heard-final,
         // not from turn creation, so a long sentence is never
         // rescued while it is still being spoken.
-        if (!t.heardFinal) return false;
-        if (staleMs !== undefined && now - (t.heardFinalAt ?? t.at) < staleMs) return false;
         return true;
       });
       // Dec 11 (E): both-sides context (last ~4 turns,
@@ -4581,6 +4604,7 @@ export default function Home() {
       // synchronously before its first await, so the watchdog /
       // catch-up race still translates a turn at most once.
       await Promise.all(pending.map(async (turn) => {
+        const labelLang = from ?? turn.detectedLang ?? turn.fromLang ?? to;
         // Dec 10 (guest-stall fix): BOUNDED rescue. A turn gets
         // at most RESCUE_MAX_ATTEMPTS rescue attempts with
         // backoff between them; a 429 parks it for a full burst
@@ -4594,7 +4618,8 @@ export default function Home() {
         // a parked/backed-off turn is skipped until its nextAt.
         const attemptState = rescueAttemptsRef.current.get(turn.id);
         if (attemptState && attemptState.attempts >= RESCUE_MAX_ATTEMPTS) {
-          updateTranscriptTurn(peerId, from, { failed: true, turnId: turn.id });
+          updateTranscriptTurn(peerId, labelLang, { failed: true, turnId: turn.id });
+          sendTurnSync(peerId, { turnId: turn.id }, { failed: true });
           rescueAttemptsRef.current.delete(turn.id);
           rescueClaimedRef.current.delete(turn.id);
           return;
@@ -4618,7 +4643,8 @@ export default function Home() {
           if (attempts >= RESCUE_MAX_ATTEMPTS) {
             rescueAttemptsRef.current.delete(turn.id);
             rescueClaimedRef.current.delete(turn.id);
-            updateTranscriptTurn(peerId, from, { failed: true, turnId: turn.id });
+            updateTranscriptTurn(peerId, labelLang, { failed: true, turnId: turn.id });
+            sendTurnSync(peerId, { turnId: turn.id }, { failed: true });
             diagRef.current?.noteEngineEvent(
               opts?.reason ?? "catch-up",
               `rescue exhausted ${attempts} attempts — turn ${turn.id} marked failed`,
@@ -4641,6 +4667,10 @@ export default function Home() {
             }
           }
         };
+        // D6: at most RESCUE_MAX_CONCURRENT rescue POSTs in
+        // flight across every peer/invocation; the claim above
+        // is held while waiting, so duplicates still no-op.
+        await rescueLimiterRef.current.acquire();
         try {
           // Dec 5: the fetch is time-boxed to 8 s (the Vercel
           // function cap is 10 s) so a hung route releases the
@@ -4729,7 +4759,7 @@ export default function Home() {
             rescueClaimedRef.current.delete(turn.id);
             return;
           }
-          const dropped = updateTranscriptTurn(peerId, from, {
+          const dropped = updateTranscriptTurn(peerId, labelLang, {
             translated,
             translatedFinal: true,
             // Dec 9: write BY TURN ID — the re-check above proved
@@ -4765,10 +4795,12 @@ export default function Home() {
           // Dec 10: a throw is a failed attempt (same bound as
           // an HTTP failure), not a free retry next second.
           recordFailure();
+        } finally {
+          rescueLimiterRef.current.release();
         }
       }));
     },
-    [showLegNotice, updateTranscriptTurn],
+    [sendTurnSync, showLegNotice, updateTranscriptTurn],
   );
 
   // Missed-turn catch-up (Dec 3): when a Live session ends — a
@@ -4803,9 +4835,19 @@ export default function Home() {
   // Text-only too (translation on, speakTranslation off), and a
   // stalled text-mode turn is the same dropped turn as in
   // Translated mode, so the watchdog now runs there as well.
-  // Call-only stays excluded: it starts no translator session
-  // at all (maybeStartTranslatorFor / startV4For both return
-  // early in "call"), so there is nothing to rescue there.
+  // Call-only starts no translator session at all
+  // (maybeStartTranslatorFor / startV4For both return early in
+  // "call") — but Dec 11 fix round (D2b): the rescue sweep
+  // itself is ENGINE- and MODE-INDEPENDENT. A heard-final turn
+  // left pending by a mode switch / fail-over / 429 park must
+  // reach translation, failed UI, or retry in bounded time
+  // whatever engine (or none) is currently up; the old
+  // `rec.live || rec.v4` gate meant a parked rescue never
+  // re-fired after fail-over to Groq (rec.v4 = null) and the
+  // turn spun in "Translating…" indefinitely. The sweep only
+  // POSTs when a stale heard-final turn actually exists, so
+  // running it in call mode costs nothing when there is
+  // nothing pending.
   useEffect(() => {
     if (screen !== "calling" || callState !== "connected") {
       // Reset the once-per-call skip log when not in a call.
@@ -4813,19 +4855,16 @@ export default function Home() {
       return;
     }
     // V5 Phase 3 (§7.7): in Call only there is no translator —
-    // the skip is LOGGED, not silent, once per call.
-    if (voiceModeRef.current === "call") {
-      if (!watchdogCallModeLoggedRef.current) {
-        watchdogCallModeLoggedRef.current = true;
-        diagRef.current?.noteEngineEvent(
-          "lag-rescue",
-          "watchdog: skipped — call mode, no translator",
-          "—",
-        );
-      }
-      return;
+    // logged once per call. D2b: the rescue sweep below still
+    // runs (pending heard-finals only; no pending = no POST).
+    if (voiceModeRef.current === "call" && !watchdogCallModeLoggedRef.current) {
+      watchdogCallModeLoggedRef.current = true;
+      diagRef.current?.noteEngineEvent(
+        "lag-rescue",
+        "watchdog: call mode, no translator — rescue sweep for pending turns only",
+        "—",
+      );
     }
-    if (voiceModeRef.current !== "translated" && voiceModeRef.current !== "moderated" && voiceModeRef.current !== "text") return;
     for (const rec of peersRef.current.values()) {
       if (!rec.live && !rec.v4) {
         // §7.7: a session that is GONE while one of its turn
@@ -4846,9 +4885,22 @@ export default function Home() {
             shortPeerId(rec.id),
           );
         }
-        continue;
       }
+      // D2b: rescue regardless of which engine is up (live /
+      // v4 / groq / none) — a parked/backed-off rescue re-fires
+      // here when its park expires, bounded by attempts.
       void rescuePendingTurns(rec.id, { onlyStaleMs: LAG_RESCUE_MS, reason: "lag-rescue" });
+    }
+    // D2b: pending turns whose peer record is already gone
+    // (peer left mid-rescue) are swept too.
+    {
+      const swept = new Set<string>();
+      for (const t of transcriptTurnsRef.current) {
+        if (peersRef.current.has(t.peerId) || swept.has(t.peerId)) continue;
+        if (!isRescuableHeardFinal(t, t.peerId, Date.now(), LAG_RESCUE_MS)) continue;
+        swept.add(t.peerId);
+        void rescuePendingTurns(t.peerId, { onlyStaleMs: LAG_RESCUE_MS, reason: "lag-rescue" });
+      }
     }
     // V5 Phase 3 (§7.7): the watchdog watches TURN RECORDS too,
     // not only heard-finals — a record with no terminal outcome
@@ -6196,6 +6248,20 @@ export default function Home() {
                   updateTranscriptTurn(turn.peerId, turn.fromLang, { failed: true, turnId });
                   sendTurnSync(turn.peerId, { turnId }, { failed: true });
                 }
+              }
+            } else if (outcome.startsWith("dropped-")) {
+              // Dec 11 fix round (D3): a guard-dropped final
+              // (filler / dedup / bleed / quiet / no-speech /
+              // stale / shed) whose interim heard + speculative
+              // translated row is already open must not leave
+              // that LIVE row open forever — remove it (and sync
+              // the removal to the speaker's phone). Only a
+              // non-final, not-heard-final row is removed: a
+              // heard-final turn is rescue's, never removal's.
+              const turn = transcriptTurnsRef.current.find((t) => t.id === turnId);
+              if (turn && !turn.final && !turn.heardFinal) {
+                updateTranscriptTurn(turn.peerId, turn.fromLang, { remove: true, turnId });
+                sendTurnSync(turn.peerId, { turnId }, { remove: true });
               }
             }
           },

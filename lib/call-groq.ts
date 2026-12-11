@@ -44,7 +44,7 @@
 import { LANG_BCP47, hasSpeechText, isFillerOnly, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
-import { tagStableSegment, type LidContextSegment } from "./v5-lid";
+import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from "./v5-lid";
 import { isBleedSegment } from "./v4-routing";
 import type { EngineTurnMeta } from "./transcript-turns";
 
@@ -556,7 +556,7 @@ export class CallGroqSession {
     const meta: EngineTurnMeta = { turnId, detectedLang, turnRms, sameLanguage: false };
     // Dec 9 bleed guard: the other peer's voice at bleed-level
     // RMS, detected in the other peer's language — filtered.
-    if (detectedLang !== null && !lid.codeSwitch && isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms })) {
+    if (detectedLang !== null && !lid.codeSwitch && !hasRomanTeGuMarkers(heard, this.targetLang) && isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms })) {
       this.callbacks.onDiagEvent?.(
         "quiet-note",
         `groq bleed dropped — "${heard.slice(0, 60)}" detected ${detectedLang} at rms ${turnRms.toFixed(3)}`,
@@ -570,7 +570,8 @@ export class CallGroqSession {
     // words carry meaning the listener needs rendered (Roman
     // Hinglish dominant-en into an English target was passing
     // through untranslated). Same-language is pure target only.
-    if (detectedLang !== null && detectedLang === this.targetLang && !lid.codeSwitch) {
+    // Dec 11 fix round (D5): Roman te/gu markers exempt too.
+    if (detectedLang !== null && detectedLang === this.targetLang && !lid.codeSwitch && !hasRomanTeGuMarkers(heard, this.targetLang)) {
       this.callbacks.onHeardText(heard, true, { ...meta, sameLanguage: true });
       this.callbacks.onTranslatedText("", true, { ...meta, sameLanguage: true });
       this.processedTurns++;

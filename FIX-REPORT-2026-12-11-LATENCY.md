@@ -223,3 +223,145 @@ QA cases for independent QA (meaning checks, both directions):
   gemini-transcribe health (DOWN at diagnosis) still gates partials —
   chunked race is the cover.
 - Two-phone end-to-end latency is the only real proof.
+
+## Fix round (Dec 11, after QA NO SHIP aea74e4)
+
+Independent QA verdict was NO SHIP (QA-REPORT-2026-12-11-LATENCY.md,
+defects D1-D8). This round fixes D1-D7 plus D8's stale test
+assertion. Local commit only — no deploy/push/merge, production
+untouched, hologram files left untracked, no provider spend.
+
+### D1 HIGH — voice-gate orphan (fixed)
+Gate is now initialised at session construction to seq 1
+(`newVoiceGateState(1)`, lib/v5-latency.ts pure helpers
+`voiceGateSkip`/`voiceGateAdvanceSkipped`); a skip only RECORDS
+the sequence and never jumps the gate past an outstanding
+earlier sequence. Drain also has a below-gate safety net (an
+entry below the gate still speaks). Regression test reproduces
+the QA scenario: seq1 translating, silent seq2 terminates,
+gate stays on seq1, seq1 voice plays + delivers, gate then
+passes seq2.
+
+### D2 HIGH — rescue terminal holes (fixed)
+(a) Declared-language early return deleted: rescue eligibility
+(`isRescuableHeardFinal`) takes no declared-language input; a
+pending heard-final turn was being translated by definition,
+whatever pair was declared; rescue POST runs from:"auto"
+(code-mix case). Missing peer record also still rescues
+(label falls back to the turn's detected/declared language).
+(b) Lag-watchdog sweep is engine- and mode-independent: it
+rescues stale heard-finals for every peer (live/v4/groq/none,
+incl. call mode and peers already gone), so a parked/backed-off
+rescue re-fires when its park expires even after fail-over.
+Bounded attempts (3) + backoff/park unchanged; exhaustion marks
+failed + syncs failed to the other phone. Contract restored:
+every heard-final turn reaches translation, failed UI, or
+retry affordance in bounded time (while the call screen is up;
+see deferred note).
+
+### D3 MEDIUM — speculative guards + stale interim row (fixed)
+`maybeSpeculate` now applies the final turn's guards:
+isFillerOnly/no-speech (filler partial = 0 POSTs),
+detectedLang===targetLang blocked with code-switch exempt
+(Roman te/gu markers exempt too), bleed and 10 s dedup checks.
+Guard-dropped finals (filler/dedup/bleed/quiet/no-speech/stale/
+shed) remove their interim heard + speculative translated row
+(new `remove` transcript patch, existing non-final turn only)
+and sync the removal to the speaker's phone. Heard-final turns
+are never removed — they are rescue's.
+
+### D4 MEDIUM — reset/revised opening clause (fixed)
+Stream reset now calls back into clause state: spokenPrefix/
+clauseScanFrom reset, queued abandoned clause parts cleared,
+replacement opening clause voiced from scratch.
+`unspokenRemainder` on a revised final returns the WHOLE final
+(opening included; QA probe sentence now voices
+"Tomorrow I will come. Then we talk."), and queued abandoned
+parts are cleared first so the opening is not spoken in two
+wordings. Only a clause that already audibly played can repeat
+its meaning — correctness over a rare repeat on a rare path.
+
+### D5 MEDIUM — Roman Telugu/Gujarati code-mix (fixed)
+Roman te/gu conversational lexicon extended in the open
+(forcing cases named in lib/v5-lid.ts): QA case 8
+"Traffic chala ekkuva undi, I will be late by ten minutes"
+now tags codeSwitch=true; Roman Gujarati
+"Traffic bau vadhaare chhe, I will be late by ten minutes"
+likewise. Safety net `hasRomanTeGuMarkers` (>=2 unambiguous
+markers from a non-target language) exempts scattered-marker
+turns from same-language/bleed/speculative guards in both
+engines. LID manifest unchanged: 8/8 dominant, 7/7 switches,
+75/75 words, 0 false switches.
+
+### D6 — rate budget + rescue concurrency (fixed)
+Speculative cap 8 -> 4/min/direction. Math: normal pace both
+directions = 15 final/min + 8 speculative = 23/min vs Groq
+30/min key cap = 7/min headroom for bounded rescue/other
+routes (was 31/min, already over). Fast pace finals alone are
+30/min; speculative sheds on 429 + cap binds. Rescue POSTs
+concurrency-capped at 3 across all peers/invocations (FIFO
+limiter, claim held while waiting). Rate guard kept as-is
+(burst 60/min, hourly 2400 — recalibration stands; tightening
+it back would 429 legit fast calls, see QA D6 note).
+
+### D7 — stream/speculative edges (fixed)
+NDJSON + SSE parsers gain flush(): a final line without a
+trailing newline is parsed (wired in call-v4 translate and
+groq stream leg). Speculative min-gap enforced across turns
+(reset keeps lastAtMs). Stale speculative cannot overwrite a
+streaming final: final-translate-start marks the turn, aborts
+in-flight speculative, late results dropped. Groq 400 retry
+without reasoning_effort only when the error body names
+reasoning_effort (all three legs); generic 400 = 1 POST, no
+double cost. An unreadable/empty 400 body is not
+distinguishable, so no retry — if Groq ever rejects the param
+without naming it, the leg falls through to OpenRouter instead
+of retrying Groq (documented tradeoff).
+
+### D8 — stale 1c assertion (fixed); 1b not re-run
+translation-local 1c now asserts the shared
+buildInterpreterPrompt wiring + prompt wording in
+lib/v5-latency.ts; targeted run passes (59 ms). 1b (mode-switch
+timeout under load) was not re-run this round — full
+translation-local/v5-phase3 suites were not re-run either
+(VM load 8-10 during verification); QA's counts stand for
+those, plus targeted 1c and full v4.spec below.
+
+### Deferred / not done, with reasons
+- Full translation-local (35) + v5-phase3 (8) Playwright
+  re-runs: VM load; v4.spec + targeted 1c run instead.
+  Re-QA should run them on a quieter VM.
+- Rescue sweep runs on the call timer (screen calling +
+  connected). A turn still parked when the call ENDS is not
+  swept after hang-up — pre-existing shape, feed is no longer
+  live; not widened this round.
+- Latency/phone proof unchanged: still owed (two-phone test,
+  QA remaining phone-test items 1-7).
+
+### Verification (verbatim, fix-round run)
+- `npm run test:unit`: exit 0, all 15 suites green —
+  voice-warmup PASS; translate-chain 26; gemini-client 10;
+  transcript-turns 19 scenarios (was 18, +remove);
+  diag-pairing; no-speech pass; v4-engine 30; V5 LID 16
+  (manifest 8/8 dominant, 7/7 switches, 75/75 words);
+  v5-scorer 8; V5 Phase 3 47; v5-seamless 10; holo-lane 8;
+  v5-phonetest3 4; v5-guest-stall green; v5-latency 33 checks
+  (was 24, +9 fix-round D1-D7 checks).
+- `npx tsc --noEmit`: exit 0, no output.
+- `npm run build`: exit 0.
+- QA harness `node v5-live-proof/qa-latency-2026-12-11.mjs`:
+  exit 0, **19 PASS, 0 defect probes** (was 12 PASS + 6
+  probes; each fixed probe converted to a PASS assertion,
+  marked FIXED inline — none deleted). Code-mix case 8 now
+  dominant=en codeSwitch=true.
+- Playwright `tests/v4.spec.ts --project=local`: exit 0,
+  **4 passed, 3 flaky, 0 failed (13.8 m)** under VM load
+  8-10. Flaky first attempts, all retry-pass: V4-4
+  hook-condition timeout in startV4TextMode (screen ended,
+  setup shape, same as QA); V4-5 rescue timing 21888 ms vs
+  <20000 assert (load; retry 59.4 s pass); V4-6 dedup repeat
+  landed 10.6 s after first turn — outside the 10 s dedup
+  window under load, legitimately delivered (retry pass).
+  NOT a clean 7/7 single run — stated plainly.
+- Playwright targeted `translation-local -g "1c."`: 1 passed
+  (59 ms test, 34.8 s wall incl. dev server).

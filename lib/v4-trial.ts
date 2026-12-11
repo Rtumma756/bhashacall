@@ -16,7 +16,7 @@
  * read from process.env inside the routes only.
  */
 
-import { createSseDeltaParser } from "./v5-latency";
+import { createSseDeltaParser, isReasoningEffortRejection } from "./v5-latency";
 
 export const GEMINI_API_BASE =
   "https://generativelanguage.googleapis.com/v1beta/models";
@@ -211,7 +211,9 @@ export async function groqTranslateLlama(opts: {
     } catch {
       /* non-JSON upstream body is a failure */
     }
-    if (res.status === 400 && withEffort) continue; // retry sans param
+    // D7: retry sans param ONLY when the 400 names it — any
+    // other 400 would fail identically and double the leg cost.
+    if (withEffort && isReasoningEffortRejection(res.status, data)) continue;
     if (res.status !== 200) {
       return {
         ok: false,
@@ -272,12 +274,15 @@ export async function groqTranslateLlamaStream(opts: {
       return { ok: false, rateLimited: false, deltas: 0 };
     }
     if (res.status === 400 && withEffort) {
+      // D7: distinguishable param rejection only (see above).
+      let errBody = "";
       try {
-        await res.body?.cancel();
+        errBody = await res.text();
       } catch {
-        /* ignore */
+        /* unreadable body = not distinguishable = no retry */
       }
-      continue;
+      if (isReasoningEffortRejection(res.status, errBody)) continue;
+      return { ok: false, rateLimited: false, status: res.status, deltas: 0 };
     }
     if (res.status !== 200 || !res.body) {
       return { ok: false, rateLimited: res.status === 429, status: res.status, deltas: 0 };
@@ -296,6 +301,17 @@ export async function groqTranslateLlamaStream(opts: {
           deltas += 1;
           opts.onDelta(delta);
         }
+      }
+      // D7: final SSE line without trailing newline.
+      for (const delta of parser.push(decoder.decode())) {
+        assembled += delta;
+        deltas += 1;
+        opts.onDelta(delta);
+      }
+      for (const delta of parser.flush()) {
+        assembled += delta;
+        deltas += 1;
+        opts.onDelta(delta);
       }
     } catch {
       // Mid-stream abort/failure: report what went out so the

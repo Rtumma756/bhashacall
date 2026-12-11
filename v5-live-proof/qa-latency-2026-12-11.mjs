@@ -1,5 +1,9 @@
 /**
  * Independent QA harness — JusTalk latency-first build (Dec 11, 2026).
+ * Fix-round update (Dec 11, builder): defect probes whose defect
+ * was fixed (D1-D7) are now PASS assertions with the fixed
+ * expectation — each conversion is marked FIXED inline. No probe
+ * was deleted; a regression re-opens it as a failure.
  * Stubbed legs only; NO provider calls, no keys. Compiles the pure /
  * stubbable modules and executes targeted checks beyond the builder's
  * unit suite, plus defect probes (labelled PROBE: they document a
@@ -30,7 +34,7 @@ async function okA(name, fn) { await fn(); pass++; console.log(`PASS ${name}`); 
 function probe(name, detail) { probes.push(name); console.log(`PROBE ${name} :: ${detail}`); }
 
 // 1. Speculative gate: throttle/cap/stale-shape at pure level.
-ok("spec gate >=4 words, gap, new-words, cap 8/min, shed", () => {
+ok("spec gate >=4 words, gap, new-words, cap 4/min (D6), shed", () => {
   const st = L.newSpeculativeGateState();
   assert.equal(L.shouldSpeculate("one two three", st, 10000), false);
   assert.equal(L.shouldSpeculate("one two three four", st, 10000), true);
@@ -39,14 +43,19 @@ ok("spec gate >=4 words, gap, new-words, cap 8/min, shed", () => {
   assert.equal(L.shouldSpeculate("one two three four five", st, 12000), false); // 1 new
   assert.equal(L.shouldSpeculate("one two three four five six", st, 12000), true);
 });
-probe("spec gate gap resets across turns",
-  (() => { const st = L.newSpeculativeGateState();
-    L.recordSpeculativeCall(st, "kal meeting hai subah das", 1000);
-    L.resetSpeculativeTurn(st); // flushTurn does this
-    return `next-turn partial 200ms later speculates=${L.shouldSpeculate("dusri baat hai abhi suno", st, 1200)} (1100ms gap not enforced across turns; 8/min cap still applies)`; })());
-probe("spec gate has no filler/same-language guard",
-  `shouldSpeculate("um um um um")=${L.shouldSpeculate("um um um um", L.newSpeculativeGateState(), 0)}; ` +
-  `maybeSpeculate checks neither isFillerOnly nor detectedLang===targetLang (source grep: ${!/isFillerOnly/.test(callV4.slice(callV4.indexOf("private maybeSpeculate"), callV4.indexOf("private maybeSpeculate") + 3000))})`);
+ok("FIXED D7 spec gate gap enforced across turns", () => {
+  const st = L.newSpeculativeGateState();
+  L.recordSpeculativeCall(st, "kal meeting hai subah das", 1000);
+  L.resetSpeculativeTurn(st); // flushTurn does this
+  assert.equal(L.shouldSpeculate("dusri baat hai abhi suno", st, 1200), false);
+});
+ok("FIXED D3 speculative filler/same-language guards wired", () => {
+  assert.equal(L.speculativeBlockedReason({ fillerOnly: true, detectedLang: "en", targetLang: "en", codeSwitch: false, romanTeGuMarkers: false }), "filler-only");
+  assert.equal(L.speculativeBlockedReason({ fillerOnly: false, detectedLang: "en", targetLang: "en", codeSwitch: false, romanTeGuMarkers: false }), "same-language");
+  assert.equal(L.speculativeBlockedReason({ fillerOnly: false, detectedLang: "en", targetLang: "en", codeSwitch: true, romanTeGuMarkers: false }), null);
+  const maybe = callV4.slice(callV4.indexOf("private maybeSpeculate"), callV4.indexOf("private maybeSpeculate") + 4000);
+  assert.ok(maybe.includes("isFillerOnly(text)"));
+});
 
 // 2. Streaming assembly: delta/reset/error + JSON-mode chain + groqOnly.
 ok("ndjson delta/reset/done/error assembly", () => {
@@ -56,12 +65,14 @@ ok("ndjson delta/reset/done/error assembly", () => {
   const e = L.assembleStreamEvents([{ t: "delta", text: "x" }, { t: "error", error: "rate_limited", status: 429 }]);
   assert.equal(e.error, "rate_limited"); assert.equal(e.status, 429);
 });
-probe("ndjson/sse final line without trailing newline is dropped",
-  (() => { const p = L.createNdjsonEventParser();
-    const ev = p.push('{"t":"delta","text":"tail"}'); // no \n
-    const s = L.createSseDeltaParser();
-    const d = s.push('data: {"choices":[{"delta":{"content":"tail"}}]}');
-    return `ndjson events=${ev.length}, sse deltas=${d.length} (route/Groq normally newline-terminate)`; })());
+ok("FIXED D7 ndjson/sse final line without trailing newline parsed on flush", () => {
+  const p = L.createNdjsonEventParser();
+  assert.deepEqual(p.push('{"t":"delta","text":"tail"}'), []);
+  assert.deepEqual(p.flush(), [{ t: "delta", text: "tail" }]);
+  const sse = L.createSseDeltaParser();
+  assert.deepEqual(sse.push('data: {"choices":[{"delta":{"content":"tail"}}]}'), []);
+  assert.deepEqual(sse.flush(), ["tail"]);
+});
 await okA("stream chain: mid-stream fail -> reset+fallback; groqOnly never OpenRouter; JSON mode intact", async () => {
   const events = [];
   const r = await v4t.translateV4Stream({ systemPrompt: "s", userText: "u", groqKey: "g", openRouterKey: "o",
@@ -149,6 +160,10 @@ ok("interim label: native hi/te/gu mixes dominant correct; no English:English sh
   assert.equal(lid.tagStableSegment(cases[6][1], { priorSegments: [] }).dominant, "gu");
   assert.ok(callV4.includes("detectedLang") && callV4.includes("emitHeardInterim"));
 });
+ok("FIXED D5 Roman Telugu case 8 + Roman Gujarati detected code-switch", () => {
+  assert.equal(lid.tagStableSegment(cases[7][1], { priorSegments: [] }).codeSwitch, true);
+  assert.equal(lid.tagStableSegment("Traffic bau vadhaare chhe, I will be late by ten minutes.", { priorSegments: [] }).codeSwitch, true);
+});
 
 // 6. Clause TTS pure logic + revised-final opening loss probe.
 ok("clause order scan + remainder suffix, no double-speak same-prefix", () => {
@@ -157,23 +172,36 @@ ok("clause order scan + remainder suffix, no double-speak same-prefix", () => {
   assert.equal(a.clause, "First clause is ready."); assert.equal(b.clause, "Second clause follows now.");
   assert.equal(L.unspokenRemainder(text, "First clause is ready."), "Second clause follows now. Third bit");
 });
-probe("revised/fallback final opening clause is never voiced",
-  `unspokenRemainder("Tomorrow I will come. Then we talk.", "I will come tomorrow.")="${L.unspokenRemainder("Tomorrow I will come. Then we talk.", "I will come tomorrow.")}" — opening meaning spoken only in the abandoned wording`);
-probe("voice-gate skip can poison an uninitialised gate (simulation of skipVoiceOverSeq/drain)",
-  (() => { // exact state transitions from lib/call-v4.ts:2006-2029
-    let nextSeq = null; const skipped = new Set(); const pending = new Map();
-    const skip = (seq) => { if (nextSeq === null) nextSeq = seq; if (seq >= nextSeq) skipped.add(seq); };
-    const drain = () => { while (skipped.has(nextSeq)) { skipped.delete(nextSeq); nextSeq++; } };
-    skip(2); drain(); // silent seq2 terminates while seq1 translate in flight
-    pending.set(1, ["translated seq1"]); // seq1 clause/final enqueues after
-    drain();
-    return `nextSeq=${nextSeq}, seq1 pending=${pending.has(1)} -> seq1 voice orphaned, onPlayed never fires`; })());
-probe("rescue-first has no terminal path when declared languages match",
-  `page rescuePendingTurns early-returns on from===to (${page.includes("if (!from || from === to) return;")}); ` +
-  `engine-failure handler defers to catchUpPendingTurns when heardFinal (${page.includes("void catchUpPendingTurns(peerId)")}) ` +
-  `-> code-mix turn with both sides declared same language can sit in Translating after engine failure`);
-ok("catch-up parallel + bounded constants (source)", () => {
+ok("FIXED D4 revised/fallback final opening clause voiced whole", () => {
+  assert.equal(
+    L.unspokenRemainder("Tomorrow I will come. Then we talk.", "I will come tomorrow."),
+    "Tomorrow I will come. Then we talk.");
+  assert.ok(callV4.includes("onStreamReset"), "stream reset resets clause state");
+});
+ok("FIXED D1 voice-gate skip cannot poison gate / orphan seq1", () => {
+  const gate = L.newVoiceGateState(1);
+  const pending = new Map();
+  L.voiceGateSkip(gate, 2); // silent seq2 terminates while seq1 translates
+  assert.equal(gate.nextSeq, 1);
+  assert.equal(L.voiceGateAdvanceSkipped(gate), 0);
+  pending.set(1, ["translated seq1"]);
+  assert.deepEqual(pending.get(gate.nextSeq), ["translated seq1"], "seq1 still reachable by drain");
+  gate.nextSeq += 1; // seq1 played -> delivered
+  assert.equal(L.voiceGateAdvanceSkipped(gate), 1);
+  assert.equal(gate.nextSeq, 3);
+  assert.ok(callV4.includes("newVoiceGateState(1)"));
+});
+ok("FIXED D2 rescue terminal path when declared languages match + after fail-over", () => {
+  assert.ok(!page.includes("if (!from || from === to) return;"));
+  assert.ok(page.includes("isRescuableHeardFinal"));
+  assert.ok(page.includes("rescue regardless of which engine is up"));
+  const turn = { peerId: "p", final: false, heard: "Kal meeting hai", heardFinal: true, heardFinalAt: 0, at: 0 };
+  assert.equal(L.isRescuableHeardFinal(turn, "p", 10000, 6000), true);
+});
+ok("catch-up parallel + bounded constants + concurrency cap (source)", () => {
   assert.ok(page.includes("await Promise.all(pending.map(async (turn) => {"));
+  assert.equal(L.RESCUE_MAX_CONCURRENT, 3);
+  assert.ok(page.includes("rescueLimiterRef.current.acquire()"));
   assert.ok(page.includes("const RESCUE_MAX_ATTEMPTS = 3;"));
   assert.ok(page.includes("const RESCUE_429_PARK_MS = 60000;"));
 });
@@ -184,9 +212,10 @@ ok("overlap: translate detached from pump; page pairing by turn id (source)", ()
 
 // 7. Rate math + micro-latency.
 ok("rate math arithmetic", () => {
-  const normalPerDir = 7.5 + L.SPEC_MAX_PER_MIN; // 15.5
-  assert.equal(normalPerDir, 15.5);
-  console.log(`  normal both directions=${normalPerDir * 2}/min vs Groq 30/min cap; fast=${(15 + 8) * 2}/min; guard burst 60/min hourly 2400`);
+  const normalPerDir = 7.5 + L.SPEC_MAX_PER_MIN; // 11.5 (D6 cap 4)
+  assert.equal(normalPerDir, 11.5);
+  assert.ok(normalPerDir * 2 < 30, "normal pace both directions under Groq 30/min");
+  console.log(`  normal both directions=${normalPerDir * 2}/min vs Groq 30/min cap (7/min headroom); fast finals alone=${15 * 2}/min, speculative sheds; guard burst 60/min hourly 2400`);
 });
 {
   const t0 = performance.now();

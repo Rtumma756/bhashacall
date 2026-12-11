@@ -70,6 +70,7 @@
  */
 
 import { geminiTranslateText } from "./gemini-client";
+import { isReasoningEffortRejection } from "./v5-latency";
 
 export const GROQ_TRANSLATE_URL = "https://api.groq.com/openai/v1/chat/completions";
 export const GROQ_TRANSLATE_MODEL = "openai/gpt-oss-120b";
@@ -211,7 +212,14 @@ async function tryGroq(
         fetchFn,
         signal,
       );
-      if (!("thrown" in attempt) && attempt.status === 400 && withEffort) continue;
+      // D7: retry sans param only when the 400 names it.
+      if (
+        !("thrown" in attempt) &&
+        withEffort &&
+        isReasoningEffortRejection(attempt.status, attempt.data)
+      ) {
+        continue;
+      }
       return attempt;
     }
     return { thrown: true as const };

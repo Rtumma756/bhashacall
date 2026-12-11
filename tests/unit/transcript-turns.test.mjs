@@ -387,6 +387,35 @@ assert.equal(turns[0].heard, "");
   assert.equal(turns[1].heard, "Two more");
 }
 
-console.log("transcript-turns: 18 scenarios pass");
+// 19. Dec 11 fix round (D3): a guard-dropped final removes its
+// interim heard + speculative translated row — no stale LIVE
+// row open forever. Completed turns are never removed; an
+// unknown id creates nothing.
+{
+  turns = [];
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Um um um um", heardFinal: false, turnId: "v4-60" }, makeId);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Um um", translatedFinal: false, turnId: "v4-60" }, makeId);
+  turns = r.turns;
+  assert.equal(turns.length, 1);
+  assert.equal(turnFeedState(turns[0]), "complete", "interim row is open/live before the drop");
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { remove: true, turnId: "v4-60" }, makeId);
+  turns = r.turns;
+  assert.equal(turns.length, 0, "dropped final leaves no open row");
+  // Unknown id: dropped, no phantom.
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { remove: true, turnId: "v4-999" }, makeId);
+  assert.equal(r.dropped, true);
+  assert.equal(r.turns.length, 0);
+  // Completed turn: never removed.
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { heard: "Namaste", heardFinal: true, turnId: "v4-61" }, makeId);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { translated: "Hello", translatedFinal: true, turnId: "v4-61" }, makeId);
+  turns = r.turns;
+  r = applyTranscriptTurnPatch(turns, peer, "hi", { remove: true, turnId: "v4-61" }, makeId);
+  assert.equal(r.dropped, true, "completed turn survives a remove patch");
+  assert.equal(r.turns.length, 1);
+}
+
+console.log("transcript-turns: 19 scenarios pass");
 
 rmSync(outDir, { recursive: true, force: true });

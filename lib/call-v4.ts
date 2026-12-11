@@ -94,14 +94,20 @@ import {
   shouldSendToOpenRouter,
   type V4SttLeg,
 } from "./v4-routing";
-import { tagStableSegment, type LidContextSegment } from "./v5-lid";
+import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from "./v5-lid";
 import {
   shouldSpeculate,
+  speculativeBlockedReason,
   recordSpeculativeCall,
   resetSpeculativeTurn,
   newSpeculativeGateState,
   nextClause,
   unspokenRemainder,
+  finalRevisesSpokenPrefix,
+  newVoiceGateState,
+  voiceGateSkip,
+  voiceGateAdvanceSkipped,
+  type VoiceGateState,
   createNdjsonEventParser,
   raceFirstSuccess,
   shouldCondenseVoiceQueue,
@@ -699,9 +705,14 @@ export class CallV4Session {
    * — every sequence is eventually enqueued or skipped, so the
    * drain can never wedge on a missing turn. The drain only
    * speaks the lowest outstanding sequence; a later turn waits
-   * for its predecessors. Lazily initialised to the first
-   * sequence seen (sequenceNumbers start at 1, not 0). */
-  private voiceOverNextSeq: number | null = null;
+   * for its predecessors. Dec 11 fix round (D1): the gate is
+   * INITIALISED here, at session construction, to sequence 1
+   * (turnSeq starts at 0, first record is seq 1) — the old
+   * lazy init let a silent seq2 terminating while seq1 still
+   * translated jump the gate past seq1 and orphan its voice
+   * forever. A skip now only RECORDS the sequence; the drain
+   * advances past it when the gate reaches it. */
+  private voiceGate: VoiceGateState = newVoiceGateState(1);
   private voiceOverPending = new Map<
     number,
     {
@@ -720,7 +731,6 @@ export class CallV4Session {
       onPlayed: (() => void) | null;
     }
   >();
-  private voiceOverSkipped = new Set<number>();
   private voiceOverDraining = false;
   /** Dec 10 (phone-test-3, Item 1): turns whose heard text the
    * engine has already delivered (by pump or by rescue) — the
@@ -822,15 +832,21 @@ export class CallV4Session {
    * in-flight speculative call (abort/supersede stale). */
   private specGate: SpeculativeGateState = newSpeculativeGateState();
   private specInFlight: { turnId: string; text: string; abort: () => void } | null = null;
-  private latestInterim: { turnId: string; text: string; detectedLang: Lang | null } | null = null;
+  private latestInterim: { turnId: string; text: string; detectedLang: Lang | null; codeSwitch: boolean } | null = null;
   /** Dec 11 (G): interim LID cache — tagStableSegment is pure and
    * fast, but partials can arrive many times a second; recompute
    * at most every 300 ms or when the word count moves by >=2. */
-  private interimLid: { atMs: number; words: number; lang: Lang | null } | null = null;
+  private interimLid: { atMs: number; words: number; lang: Lang | null; codeSwitch: boolean } | null = null;
   /** Turns whose translated FINAL already emitted — a late
    * speculative result for one of these is dropped, never
    * written over the final. */
   private translatedFinalIds = new Set<string>();
+  /** Dec 11 fix round (D7): turns whose FINAL translation has
+   * STARTED (streaming interim may already be on screen). A
+   * stale speculative result for one of these is dropped —
+   * before this it could overwrite the streaming final's
+   * interim with an older partial's translation. */
+  private finalTranslateStartedIds = new Set<string>();
   /** Last delivered heard text (raw — compared with
    * sameTurnText(), spelling + digit normalisation) + when —
    * the 10 s dedup (Dec 6): the same sentence from the same
@@ -1044,7 +1060,7 @@ export class CallV4Session {
     this.specInFlight?.abort();
     this.specInFlight = null;
     this.voiceOverPending.clear();
-    this.voiceOverSkipped.clear();
+    this.voiceGate.skipped.clear();
     this.stopCapture();
     this.stopStallWatchdog();
     if (this.liveReconnectTimer) {
@@ -1470,22 +1486,24 @@ export class CallV4Session {
         atMs: now,
         words,
         lang: lid.dominant === "unknown" ? null : (lid.dominant as Lang),
+        codeSwitch: lid.codeSwitch,
       };
     }
     const detectedLang = this.interimLid.lang;
-    this.latestInterim = { turnId, text, detectedLang };
+    const codeSwitch = this.interimLid.codeSwitch;
+    this.latestInterim = { turnId, text, detectedLang, codeSwitch };
     this.callbacks.onHeardText(normalizeDisplayText(text, this.sourceLang), false, {
       turnId,
       detectedLang,
     });
-    this.maybeSpeculate(text, turnId, detectedLang);
+    this.maybeSpeculate(text, turnId, detectedLang, codeSwitch);
   }
 
   /**
    * Dec 11 (A) — speculative partial translation. When the
    * partial/final-so-far text is stable-ish (gate in
    * lib/v5-latency.ts: >=4 words or clause punctuation, >=2 new
-   * words, >=1100 ms gap, <=8/min), translate it NOW and emit it
+   * words, >=1100 ms gap, <=4/min), translate it NOW and emit it
    * as a non-final translated patch for the same turn id, so the
    * listener reads the meaning while the speaker is still
    * talking. The final turn translation still runs and is
@@ -1497,9 +1515,52 @@ export class CallV4Session {
    * half-spoken sentence. Code-mixed partials ride the same
    * interpreter prompt as finals.
    */
-  private maybeSpeculate(text: string, turnId: string, detectedLang: Lang | null): void {
+  private maybeSpeculate(
+    text: string,
+    turnId: string,
+    detectedLang: Lang | null,
+    codeSwitch: boolean,
+  ): void {
     if (this.ended || this.failed) return;
     if (this.translatedFinalIds.has(turnId)) return;
+    // D7: the final translation owns this turn now — no new
+    // speculative call may start (or land) over its interim.
+    if (this.finalTranslateStartedIds.has(turnId)) return;
+    // D3: the final turn's guards apply to partials too —
+    // filler-only = 0 POSTs, pure target language never burns
+    // budget, code-mix (incl. Roman te/gu markers, D5) exempt.
+    if (
+      speculativeBlockedReason({
+        fillerOnly: !hasSpeechText(text) || isFillerOnly(text),
+        detectedLang,
+        targetLang: this.targetLang,
+        codeSwitch,
+        romanTeGuMarkers: hasRomanTeGuMarkers(text, this.targetLang),
+      }) !== null
+    ) {
+      return;
+    }
+    // D3: bleed / dedup guards, as finals — a bleed-level
+    // partial in the target language and a repeat of the last
+    // delivered turn are not worth a speculative POST either.
+    if (
+      detectedLang !== null &&
+      !codeSwitch &&
+      isBleedSegment({
+        detectedLang,
+        otherLang: this.targetLang,
+        turnRms: audioRms(this.turnRmsSamples),
+      })
+    ) {
+      return;
+    }
+    if (
+      this.lastDeliveredHeard &&
+      sameTurnText(text, this.lastDeliveredHeard.raw, this.sourceLang) &&
+      Date.now() - this.lastDeliveredHeard.at < V4_DEDUP_MS
+    ) {
+      return;
+    }
     if (!shouldSpeculate(text, this.specGate, Date.now())) return;
     if (this.specInFlight) {
       if (this.specInFlight.turnId === turnId) return; // max 1 in flight
@@ -1538,6 +1599,9 @@ export class CallV4Session {
         if (!translated) return;
         if (this.ended || this.failed) return;
         if (this.translatedFinalIds.has(turnId)) return;
+        // D7: stale speculative never overwrites the streaming
+        // final's interim.
+        if (this.finalTranslateStartedIds.has(turnId)) return;
         this.callbacks.onDiagEvent?.(
           "quiet-note",
           `v4 speculative translation ${turnId} in ${Date.now() - started} ms (${text.split(/\s+/).length} words)`,
@@ -1553,7 +1617,7 @@ export class CallV4Session {
         // mid-sentence) — re-evaluate the latest interim once.
         const latest = this.latestInterim;
         if (latest && latest.turnId === turnId && latest.text !== text) {
-          this.maybeSpeculate(latest.text, latest.turnId, latest.detectedLang);
+          this.maybeSpeculate(latest.text, latest.turnId, latest.detectedLang, latest.codeSwitch);
         }
       }
     })();
@@ -1953,7 +2017,6 @@ export class CallV4Session {
     opts: { ttsStarted: number; onPlayed: () => void },
   ): void {
     if (this.ended || this.failed) return;
-    if (this.voiceOverNextSeq === null) this.voiceOverNextSeq = seq;
     const existing = this.voiceOverPending.get(seq);
     if (existing) {
       if (text.trim()) existing.parts.push(text);
@@ -1980,7 +2043,6 @@ export class CallV4Session {
    * so clause speech can never jump an earlier turn. */
   private enqueueVoiceClause(seq: number, clause: string, turnId: string): void {
     if (this.ended || this.failed || !clause.trim()) return;
-    if (this.voiceOverNextSeq === null) this.voiceOverNextSeq = seq;
     const existing = this.voiceOverPending.get(seq);
     if (existing) {
       if (!existing.complete) existing.parts.push(clause);
@@ -2004,29 +2066,45 @@ export class CallV4Session {
    * entry is completed (remaining parts still speak, then the
    * queue advances) instead of skipped outright. */
   private skipVoiceOverSeq(seq: number): void {
-    if (this.voiceOverNextSeq === null) this.voiceOverNextSeq = seq;
     const existing = this.voiceOverPending.get(seq);
     if (existing) {
       existing.complete = true;
-    } else if (seq >= this.voiceOverNextSeq) {
-      this.voiceOverSkipped.add(seq);
+    } else {
+      // D1: record only — NEVER jump the gate forward past an
+      // outstanding earlier sequence still translating.
+      voiceGateSkip(this.voiceGate, seq);
     }
     void this.drainVoiceOverQueue();
   }
 
+  /** Dec 11 fix round (D4): drop clause parts for `seq` that
+   * have not started playing yet (stream reset / revised final
+   * abandoned that wording). A part already playing cannot be
+   * un-played; queued parts behind it are abandoned text and
+   * must not speak ahead of the replacement opening. */
+  private clearQueuedVoiceClauses(seq: number): void {
+    const existing = this.voiceOverPending.get(seq);
+    if (existing) existing.parts = [];
+  }
+
   private async drainVoiceOverQueue(): Promise<void> {
     if (this.voiceOverDraining) return;
-    if (this.voiceOverNextSeq === null) return;
     this.voiceOverDraining = true;
     try {
       for (;;) {
         if (this.ended || this.failed) return;
-        if (this.voiceOverSkipped.has(this.voiceOverNextSeq)) {
-          this.voiceOverSkipped.delete(this.voiceOverNextSeq);
-          this.voiceOverNextSeq += 1;
-          continue;
+        if (voiceGateAdvanceSkipped(this.voiceGate) > 0) continue;
+        // D1 safety net: an entry BELOW the gate (should not
+        // happen now the gate starts at seq 1 and never jumps)
+        // still speaks — voice is never orphaned behind the gate.
+        let gateSeq = this.voiceGate.nextSeq;
+        if (!this.voiceOverPending.has(gateSeq)) {
+          const below = [...this.voiceOverPending.keys()]
+            .filter((seq) => seq < gateSeq)
+            .sort((a, b) => a - b)[0];
+          if (below !== undefined) gateSeq = below;
         }
-        const next = this.voiceOverPending.get(this.voiceOverNextSeq);
+        const next = this.voiceOverPending.get(gateSeq);
         if (!next) return; // waiting on an earlier turn's translate
         // Dec 11 (F) catch-up: >=3 complete voice-overs queued
         // contiguously behind the conversation join into ONE
@@ -2034,7 +2112,7 @@ export class CallV4Session {
         // speaking turn-by-turn ever further behind.
         if (next.complete && !next.started && next.parts.length > 0) {
           const contiguous: Array<{ seq: number; entry: typeof next }> = [];
-          for (let seq = this.voiceOverNextSeq; ; seq++) {
+          for (let seq = gateSeq; ; seq++) {
             const entry = this.voiceOverPending.get(seq);
             if (!entry || !entry.complete || entry.started) break;
             contiguous.push({ seq, entry });
@@ -2042,7 +2120,7 @@ export class CallV4Session {
           if (shouldCondenseVoiceQueue(contiguous.length)) {
             const joined = joinVoiceTexts(contiguous.flatMap((c) => c.entry.parts));
             for (const c of contiguous) this.voiceOverPending.delete(c.seq);
-            this.voiceOverNextSeq += contiguous.length;
+            if (gateSeq === this.voiceGate.nextSeq) this.voiceGate.nextSeq += contiguous.length;
             this.callbacks.onDiagEvent?.(
               "quiet-note",
               `v4 voice catch-up: joined ${contiguous.length} queued voice-overs into one utterance`,
@@ -2060,8 +2138,8 @@ export class CallV4Session {
         }
         if (next.parts.length === 0) {
           if (!next.complete) return; // clauses may still arrive
-          this.voiceOverPending.delete(this.voiceOverNextSeq);
-          this.voiceOverNextSeq += 1;
+          this.voiceOverPending.delete(gateSeq);
+          if (gateSeq === this.voiceGate.nextSeq) this.voiceGate.nextSeq += 1;
           try {
             next.onPlayed?.();
           } catch {
@@ -2085,9 +2163,9 @@ export class CallV4Session {
       if (
         !this.ended &&
         !this.failed &&
-        this.voiceOverNextSeq !== null &&
-        (this.voiceOverPending.has(this.voiceOverNextSeq) ||
-          this.voiceOverSkipped.has(this.voiceOverNextSeq))
+        (this.voiceOverPending.has(this.voiceGate.nextSeq) ||
+          this.voiceGate.skipped.has(this.voiceGate.nextSeq) ||
+          [...this.voiceOverPending.keys()].some((seq) => seq < this.voiceGate.nextSeq))
       ) {
         void this.drainVoiceOverQueue();
       }
@@ -2542,6 +2620,8 @@ export class CallV4Session {
     if (
       detectedLang !== null &&
       !lid.codeSwitch &&
+      // D5: Roman te/gu markers mean real mixed speech, not bleed.
+      !hasRomanTeGuMarkers(heard.text, this.targetLang) &&
       isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms })
     ) {
       this.callbacks.onDiagEvent?.(
@@ -2601,7 +2681,11 @@ export class CallV4Session {
     // words carry meaning the listener needs rendered (Roman
     // Hinglish dominant-en into an English target was passing
     // through untranslated). Same-language is pure target only.
-    if (detectedLang !== null && detectedLang === this.targetLang && !lid.codeSwitch) {
+    // Dec 11 fix round (D5): Roman Telugu/Gujarati markers
+    // scattered through an English-dominant turn also exempt it
+    // — scattered 1-word marker runs are absorbed by LID, so
+    // codeSwitch alone missed them (QA case 8 shape).
+    if (detectedLang !== null && detectedLang === this.targetLang && !lid.codeSwitch && !hasRomanTeGuMarkers(heard.text, this.targetLang)) {
       const displaySame = normalizeDisplayText(heard.text, this.sourceLang);
       const sameMeta: EngineTurnMeta = { ...meta, sameLanguage: true };
       this.translatedFinalIds.add(turnId);
@@ -2672,6 +2756,14 @@ export class CallV4Session {
       this.skipVoiceOverSeq(seq);
     };
     const translateStarted = Date.now();
+    // D7: the final owns the turn from here — abort any
+    // speculative call still in flight for it and drop its
+    // result if it lands anyway (finalTranslateStartedIds).
+    this.finalTranslateStartedIds.add(turnId);
+    if (this.specInFlight?.turnId === turnId) {
+      this.specInFlight.abort();
+      this.specInFlight = null;
+    }
     // Dec 11 (B+D): streaming final translation. Interim text
     // emits as it generates (throttled in translate()); the
     // first complete clause enqueues for speech immediately
@@ -2695,7 +2787,17 @@ export class CallV4Session {
         this.enqueueVoiceClause(seq, found.clause, turnId);
       }
     };
-    const translated = await this.translate(heard.text, rec, onInterim);
+    // Dec 11 fix round (D4): stream reset (mid-stream failure
+    // -> fallback replaces the partial whole) resets clause
+    // state — the replacement's opening clause is voiced from
+    // scratch, and queued abandoned clause parts are dropped
+    // so they cannot speak ahead of it.
+    const onStreamReset = (): void => {
+      spokenPrefix = "";
+      clauseScanFrom = 0;
+      this.clearQueuedVoiceClauses(seq);
+    };
+    const translated = await this.translate(heard.text, rec, onInterim, onStreamReset);
     if (rec) rec.stageWaits.translateMs = Date.now() - translateStarted;
     // V5 Phase 3 (D2): `translate() === null` (legs failed) and
     // empty translation `""` (starvation) are BOTH full-weight
@@ -2754,8 +2856,13 @@ export class CallV4Session {
       // (or the session ends first) — that is when the turn
       // closes as delivered and the diag counts it played.
       // Speak only the unspoken remainder — clauses voiced from
-      // the stream are never repeated (unspokenRemainder also
-      // covers a revised/fallback final).
+      // the stream are never repeated. A REVISED final (D4)
+      // voices its whole text incl. the opening clause; queued
+      // abandoned clause parts are cleared first so the opening
+      // is not spoken twice in two wordings.
+      if (finalRevisesSpokenPrefix(translated, spokenPrefix)) {
+        this.clearQueuedVoiceClauses(seq);
+      }
       const remainder = unspokenRemainder(translated, spokenPrefix);
       this.enqueueVoiceOver(seq, remainder, turnId, {
         ttsStarted,
@@ -3105,6 +3212,7 @@ export class CallV4Session {
     text: string,
     record?: V5TurnRecord,
     onInterim?: (interim: string) => void,
+    onStreamReset?: () => void,
   ): Promise<string | null> {
     const timeoutMs = v4TestOverrides().translateTimeoutMs ?? V4_TRANSLATE_TIMEOUT_MS;
     const controller = new AbortController();
@@ -3172,33 +3280,45 @@ export class CallV4Session {
       let streamError: { error: string; status?: number } | null = null;
       let lastInterimAt = 0;
       let resetPending = false;
+      const handleEvent = (event: ReturnType<typeof parser.push>[number]): void => {
+        if (event.t === "delta") {
+          assembled += event.text;
+          const now = Date.now();
+          if (onInterim && assembled.trim() && (resetPending || now - lastInterimAt >= 100)) {
+            lastInterimAt = now;
+            resetPending = false;
+            onInterim(assembled);
+          }
+        } else if (event.t === "reset") {
+          // Mid-stream failure: the fallback replaces the
+          // partial whole. Keep the partial on screen (no
+          // empty interim emit); assembly restarts. D4: the
+          // caller resets clause state so the replacement
+          // opening clause is voiced.
+          assembled = "";
+          resetPending = true;
+          onStreamReset?.();
+        } else if (event.t === "done") {
+          via = event.via;
+        } else if (event.t === "error") {
+          streamError = { error: event.error, status: event.status };
+        }
+      };
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         for (const event of parser.push(decoder.decode(value, { stream: true }))) {
-          if (event.t === "delta") {
-            assembled += event.text;
-            const now = Date.now();
-            if (onInterim && assembled.trim() && (resetPending || now - lastInterimAt >= 100)) {
-              lastInterimAt = now;
-              resetPending = false;
-              onInterim(assembled);
-            }
-          } else if (event.t === "reset") {
-            // Mid-stream failure: the fallback replaces the
-            // partial whole. Keep the partial on screen (no
-            // empty interim emit); assembly restarts.
-            assembled = "";
-            resetPending = true;
-          } else if (event.t === "done") {
-            via = event.via;
-          } else if (event.t === "error") {
-            streamError = { error: event.error, status: event.status };
-          }
+          handleEvent(event);
         }
       }
-      if (streamError) {
-        if (streamError.status === 503) {
+      // D7: a final event line without a trailing newline is
+      // parsed, not dropped.
+      for (const event of parser.push(decoder.decode())) handleEvent(event);
+      for (const event of parser.flush()) handleEvent(event);
+      // (cast: TS cannot see handleEvent's closure assignment)
+      const finalStreamError = streamError as { error: string; status?: number } | null;
+      if (finalStreamError) {
+        if (finalStreamError.status === 503) {
           this.fail("no-key", "v4 translate chain not configured", "translate");
           return null;
         }
