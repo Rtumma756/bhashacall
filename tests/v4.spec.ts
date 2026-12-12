@@ -32,8 +32,10 @@ import { createRoom, dismissEarphone, hook, joinRoom, waitForHook } from "./help
  * silence gate + confirmatory legs) → translate → the page
  * callbacks → the feed — only the audio bytes are synthetic.
  *
- * What this proves: the page dispatches to V4 first in every
- * mode, a full turn flows heard → translated through the UI,
+ * What this proves: the page dispatches Gemini-4-first in Hear
+ * mode and speculative/V4-first in Read mode (Dec 12 H3; the
+ * Gemini 4 token route is stubbed unavailable here, so V4
+ * serves), a full turn flows heard → translated through the UI,
  * the pill names the live STT leg, te disagreements resolve to
  * OpenRouter, the silence gate never sends silent turns to
  * OpenRouter, and the chunked fallback posts a valid 16 kHz
@@ -429,14 +431,18 @@ test("V4-4. chunked fallback: no Live final → /api/v4/stt-live serves a valid 
   );
 });
 
-/** Switch the host to Translated mode and wait for the V4 engine
- * to be the first attempt and its Live leg to be up. */
+/** Switch the host to Translated (Hear) mode and wait for the
+ * Gemini 4 attempt and the V4 fallback's Live leg to be up.
+ * Dec 12 H3: Hear is Gemini-4-first (Read/text is the
+ * speculative-first mode — see startV4TextMode); this spec stubs
+ * the Gemini 4 token route unavailable, so the speculative V4
+ * fallback is what actually serves. */
 async function startV4TranslatedMode(host: Page): Promise<void> {
   // Dec 10 (reference layout): Hear translation lives in Settings — open the sheet first.
   await host.getByTestId("settings-btn").click();
   await host.getByTestId("voice-mode-translated").click();
   await dismissEarphone(host);
-  await waitForHook(host, (h) => h.engineAttempts[0] === "v4" && !h.engineAttempts.includes("gemini4"), 15_000); // H3: Read = speculative-first
+  await waitForHook(host, (h) => h.engineAttempts[0] === "gemini4" && h.engineAttempts.includes("v4"), 15_000); // H3: Hear = Gemini-4-first, V4 fallback serves
   await waitForHook(host, (h) => h.peers[0]?.v4SttLeg === "live", 15_000);
 }
 
@@ -456,6 +462,16 @@ test("V4-5. lag watchdog rescues a stalled V4 turn in-call — driven by the wat
   // the FIRST POST forever (the V4 engine's translate call
   // stalls) and answers every later POST at once (the rescue).
   // GETs are the startup configured-check, not translations.
+  // Dec 12 H3: Hear mode attempts Gemini 4 first — stub its
+  // token route unavailable (as stubTokenAndTranslate does) so
+  // the V4 fallback serves deterministically, no real mint/quota.
+  await host.route("**/api/gemini4-live-token", async (route) => {
+    await route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "not_configured" }),
+    });
+  });
   await host.route("**/api/v4-live-token", async (route) => {
     await route.fulfill({
       status: 200,
