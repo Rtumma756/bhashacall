@@ -241,3 +241,99 @@ language kept running).
   GET 200 without the new copy; latest production deployment is
   still `main` commit `c43e0b7`
   (`dpl_93KDgmVGwgvUEWo46REGBXvvjchU`). No alias moved, no charges.
+
+---
+
+## Fix round — Dec 11 late (QA D1–D9, commit `78fcd59`)
+
+Independent QA (`QA-REPORT-2026-12-11-CONFERENCE.md`, CONDITIONAL)
+found D1–D9. All addressed in code commit `78fcd59` on
+`justalk-v5` (+ `justalk-v5-pt3-deploy` fast-forwarded to same).
+
+- **D1 HIGH host-control spoof:** host-control honoured only when
+  the *connection* peer id is the host, claimed `from` agrees, and
+  `canHostControl` allows the action (`verifyHostControlSender`,
+  wired into the page; floor-take/clarify/ws-text also bound to
+  connection sender).
+- **D4 fan-out spoof:** fan-out copy accepted only from the
+  designated translator for speaker+target (roster language
+  authoritative, speaker/source checks) via `verifyFanoutSender`;
+  1:1 turn-sync sender mismatch also refused.
+- **D2 leave detection (data down):** guest presence heartbeat to
+  host every 5 s (data, else media-metadata), host prune after
+  20 s silence (backgrounded 3-min grace exempt; wrongly-pruned
+  live guest re-admits on next presence), peer-unavailable
+  evidence (3×, no proof-of-life → prune), media/data close arms
+  leaving grace, redial budget now exhausts on hanging conns,
+  media-bye to all roster members with empty-stream fallback and
+  900 ms flush. Backgrounded/leaving also get media fallback.
+- **D3 designated failure:** 1 s takeover tick — if speaker spoke
+  and no designated fan-out landed within 6 s of speech end (or
+  15 s continuous speech), next same-target listener self-
+  designates, starts its engine, tags fan-out `takeover:true`;
+  receivers accept takeover copies only while designated is
+  silent; designated delivery stands takeover down. Honest
+  limit: the sentence that exposed the failure may be missed;
+  subsequent turns are saved. A transition turn can rarely
+  duplicate if the designated recovers mid-takeover.
+- **D5 diag counts:** claim/received counted per turn, not per
+  patch (claimant-scoped claims; keyed `noteReceived`).
+- **D6 latency honesty:** stage labels (`heard→translated
+  interim/final`, `voice queue wait`, `fan-out hop (clock-skew
+  affected)`), fan-out hop now recorded once per turn,
+  partial/final once per turn, interpolated percentiles,
+  implausible samples counted as `dropped`, diag strip shows
+  speaker names not raw peer ids.
+- **D7 voice:** drain holds (polls) instead of dropping when
+  text/call mode or speaker off; dedup key speaker+turn;
+  transcript sync ids speaker-scoped.
+- **D8 ducking:** same-language original ducks under ALL TTS
+  sources (Live + every voice-over source), re-synced on
+  start/stop/clear.
+- **D9 identity:** names strip `(Host)`/`(You)` suffixes, bidi
+  overrides and zero-width chars; tile no longer reads
+  `(Host) (You)`; avatar colour is a stable roster slot
+  (`colorIndex`) that survives leaves/rejoins; unknown speaker
+  language elects no designated translator; roster reducer
+  strips a second `isHost` and preserves host flag/colour on
+  same-device rejoin (reducer still not fully page-wired — page
+  mirrors colour/host rules; noted honestly).
+
+### Tests (this fix round, fresh runs)
+
+- `npm run test:unit` full chain: PASS (conference suite now
+  19 checks incl. D1/D3/D4/D5/D7/D9 pure tests + wiring asserts).
+- `npx tsc --noEmit`: clean. `npm run build`: PASS.
+- Conference Playwright (`--project=local`): test 1 PASS (1.3 m);
+  test 2 first attempt timed out at mute click (8.0 m, during
+  mid-run edits), retry PASS (2.7 m); clean re-run of test 2
+  with `--retries=0`: PASS (2.3 m) — incl. new D1 guest-spoof
+  end-for-all refused, D4 spoofed fan-out not rendered, D5
+  received-count stable across patches, D9 colour stability
+  across leave, and leave/rejoin dropping host to 3 and back
+  to 4. Spec 2/2 green.
+- Session spot regression (QA's subset): tests 3 mode-sync,
+  4 host-sees-talking, 5 default Call-only — 3/3 PASS (51.9 s).
+
+### Preview / production
+
+- Fresh Preview: https://bhashacall-1szhmtsry-rtumma756.vercel.app
+  (deployment `dpl_CnGfuLCqo7wrT59YC2dGExSF6cNH`, READY, target
+  null = Preview, branch `justalk-v5-pt3-deploy`, commit
+  `78fcd59`; twin `justalk-v5` Preview
+  https://bhashacall-c4ne2htft-rtumma756.vercel.app also READY).
+  Preview GET 200; `/api/v4/config` 200 groq/gemini/openrouter
+  true, deepgram false (env attached).
+- Production untouched: latest production deployment still
+  `main` `c43e0b7` (`dpl_93KDgmVGwgvUEWo46REGBXvvjchU`),
+  https://bhashacall-one.vercel.app GET 200. No alias moved,
+  no charges, free tiers only.
+
+### Still owed (gate unchanged)
+
+Independent re-QA of this fix round, then 3–4 phone test on the
+Preview above (real audio/speech, QR scan, iOS background,
+Wi-Fi switch, designated-translator kill → takeover, leave with
+data down, diag counts sane, colour stability, guest named
+"Ana (Host)" shows as Ana). No production merge without that
+plus explicit approval.
