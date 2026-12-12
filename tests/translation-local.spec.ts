@@ -185,7 +185,7 @@ test("1a. lagged translation pairs with ITS OWN turn, not the next one", async (
   expect(state.translatedCaption).toBe("Translation of sentence two");
 });
 
-test("1b. V4 starts first in every translation mode (Dec 8 — V4 is the engine on this branch)", async ({ browser }) => {
+test("1b. Gemini 4 starts first, speculative V4 fallback serves (Dec 12)", async ({ browser }) => {
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   const host = await ctxA.newPage();
@@ -204,7 +204,7 @@ test("1b. V4 starts first in every translation mode (Dec 8 — V4 is the engine 
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.engineAttempts.length >= 1, 15_000);
-  expect((await hook(host)).engineAttempts[0]).toBe("v4");
+  expect((await hook(host)).engineAttempts[0]).toBe("gemini4");
   expect((await hook(host)).voiceMode).toBe("text");
 
   // Switch to Translated only — a V4 attempt must start (the

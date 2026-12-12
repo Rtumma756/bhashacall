@@ -133,6 +133,16 @@ async function stubTokenAndTranslate(
   via: "groq-b" | "openrouter-d" = "groq-b",
 ): Promise<{ bodies: Array<Record<string, unknown>> }> {
   const bodies: Array<Record<string, unknown>> = [];
+  // Dec 12: Gemini 4 is primary — stub its token route as
+  // unavailable so the speculative V4 fallback serves (the
+  // behaviour this spec proves), deterministically, no quota.
+  await page.route("**/api/gemini4-live-token", async (route) => {
+    await route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "not_configured" }),
+    });
+  });
   await page.route("**/api/v4-live-token", async (route) => {
     await route.fulfill({
       status: 200,
@@ -182,7 +192,7 @@ async function twoPageV4Call(
 async function startV4TextMode(host: Page): Promise<void> {
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
-  await waitForHook(host, (h) => h.engineAttempts[0] === "v4", 15_000);
+  await waitForHook(host, (h) => h.engineAttempts[0] === "gemini4" && h.engineAttempts.includes("v4"), 15_000);
   await waitForHook(host, (h) => h.peers[0]?.v4SttLeg === "live", 15_000);
 }
 
@@ -218,9 +228,9 @@ test("V4-1. full turn end-to-end: Live final → V4 translate → feed, pill nam
   expect(turn?.final).toBe(true);
   // The finalised turn shows in the feed (Text only mode).
   expect(state.feedTurns.some((t) => t.heard === "Good morning, how are you?")).toBe(true);
-  // V4 was the first engine attempt in this mode (not Groq,
-  // not Live-as-text).
-  expect(state.engineAttempts[0]).toBe("v4");
+  // Dec 12: Gemini 4 attempted first, V4 fallback served.
+  expect(state.engineAttempts[0]).toBe("gemini4");
+  expect(state.engineAttempts).toContain("v4");
 });
 
 test("V4-2. te disagreement: OpenRouter wins over the Live final", async ({ browser }) => {
@@ -425,7 +435,7 @@ async function startV4TranslatedMode(host: Page): Promise<void> {
   await host.getByTestId("settings-btn").click();
   await host.getByTestId("voice-mode-translated").click();
   await dismissEarphone(host);
-  await waitForHook(host, (h) => h.engineAttempts[0] === "v4", 15_000);
+  await waitForHook(host, (h) => h.engineAttempts[0] === "gemini4" && h.engineAttempts.includes("v4"), 15_000);
   await waitForHook(host, (h) => h.peers[0]?.v4SttLeg === "live", 15_000);
 }
 

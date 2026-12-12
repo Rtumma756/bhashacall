@@ -39,8 +39,19 @@ import {
   type LiveServerMessage,
   type Session,
 } from "@google/genai";
-import { textMatchesSupportedScripts } from "./peer";
+import { textMatchesSupportedScripts, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
+import {
+  buildGemini4Config,
+  classifyGemini4Error,
+  GEMINI4_MODEL,
+  GEMINI4_SYSTEM_INSTRUCTION,
+} from "./gemini4-live-translate";
+import {
+  engineTurnId,
+  newEngineSessionEpoch,
+  type EngineTurnMeta,
+} from "./transcript-turns";
 
 export const LIVE_MODEL = "gemini-3.8-live";
 /** Remote audio in: 16 kHz 16-bit PCM mono. Model out: 24 kHz PCM mono. */
@@ -205,14 +216,28 @@ export type CallLiveFailureKind =
   | "rate-limited"
   | "unavailable"
   | "unsupported"
-  | "session-unavailable";
+  | "session-unavailable"
+  // Dec 12 (Gemini 4): the model is not available on this
+  // key/tier (setup refused NOT_FOUND/PERMISSION). Permanent for
+  // the call — the page keeps the speculative fallback primary
+  // and labels it; retrying inside the call cannot fix a tier.
+  | "model-unavailable";
 
 export interface CallLiveCallbacks {
   onState: (state: CallLiveState) => void;
   /** What the peer said, in the peer's language (interim, then final). */
-  onHeardText: (text: string, isFinal: boolean) => void;
+  onHeardText: (text: string, isFinal: boolean, meta?: EngineTurnMeta) => void;
   /** The translation, in my language (interim, then final). */
-  onTranslatedText: (text: string, isFinal: boolean) => void;
+  onTranslatedText: (text: string, isFinal: boolean, meta?: EngineTurnMeta) => void;
+  /** Dec 12 (Gemini 4): server usageMetadata (quota accounting —
+   * totals as reported, never estimated) + GoAway/resumption
+   * signals for instrumentation. */
+  onUsage?: (usage: { totalTokens: number | null }) => void;
+  onGoAway?: () => void;
+  onResumed?: () => void;
+  /** First translated-audio chunk of a turn is about to play
+   * (streaming playback) — latency instrumentation hook. */
+  onFirstAudio?: (meta?: EngineTurnMeta) => void;
   onFailure: (kind: CallLiveFailureKind) => void;
   /** A turn's voice-over just started playing (its text). The page
    * counts these across session restarts — a per-session counter
@@ -523,6 +548,19 @@ export interface CallLiveOptions {
    * per-call log (lib/call-diag.ts). Never throws into the engine.
    */
   onDiagEvent?: (kind: DiagEngineEventKind, detail?: string) => void;
+  /** Dec 12 (Gemini 4 Live Translate): run this session as the
+   * speech-to-speech translate model instead of the dialogue
+   * model. When set, config = buildGemini4Config (translationConfig
+   * target = this language, echo off), model = gemini-4-live-translate,
+   * and audio streams to playback as chunks arrive (see
+   * streamPlayback). Capture / queue / barge-in / resumption /
+   * GoAway mechanics are shared with the dialogue session. */
+  translationTargetLang?: Lang;
+  /** Stream translated audio to playback chunk-by-chunk instead
+   * of holding the whole turn for turnComplete + a pause. The
+   * input gate still holds remote frames while playback sounds
+   * (echo guard) and flushes them after — no dropped turns. */
+  streamPlayback?: boolean;
 }
 
 export class CallLiveSession {
@@ -731,6 +769,26 @@ export class CallLiveSession {
   /** Connect watchdog: token fetch + Live connect must reach
    * "listening" before this fires, or the session fails loudly. */
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Dec 12: engine turn ids (g4-epoch-seq) so heard/translated
+   * patches pair BY ID and conference fan-out can dedup — the
+   * legacy Live writer was id-less FIFO. Seq advances when a
+   * turn closes (finishTurn). */
+  private readonly turnEpoch = newEngineSessionEpoch();
+  private turnSeq = 1;
+  private patchSeqCounter = 0;
+  private streamedTurnPlayed = false;
+  private turnMeta(): EngineTurnMeta {
+    return {
+      turnId: engineTurnId("g4", this.turnEpoch, this.turnSeq),
+      patchSeq: ++this.patchSeqCounter,
+    };
+  }
+  private get isGemini4(): boolean {
+    return Boolean(this.opts.translationTargetLang);
+  }
+  private get model(): string {
+    return this.isGemini4 ? GEMINI4_MODEL : LIVE_MODEL;
+  }
 
   constructor(opts: CallLiveOptions) {
     this.opts = opts;
@@ -1323,6 +1381,11 @@ export class CallLiveSession {
       await this.connectSession(tokenResult.token, null);
     } catch (e) {
       if (this.ended) return;
+      if (this.isGemini4 && classifyGemini4Error(e) === "model-unavailable") {
+        this.diagEvent("live-failed", `model-unavailable: ${String(e instanceof Error ? e.message : e).slice(0, 300)}`);
+        this.fail("model-unavailable");
+        return;
+      }
       this.fail(isRateLimitError(e) ? "rate-limited" : "unavailable");
       return;
     }
@@ -1356,7 +1419,15 @@ export class CallLiveSession {
 
   private async connectLive(token: string, resumptionHandle: string | null): Promise<void> {
     this.armConnectTimeout();
-    const config: Record<string, unknown> = {
+    const config: Record<string, unknown> = this.isGemini4
+      ? buildGemini4Config({
+          targetLang: this.opts.translationTargetLang!,
+          sourceLanguageCodes: this.opts.sourceLanguageCodes,
+          targetLanguageCode: this.opts.targetLanguageCode,
+          resumptionHandle,
+          systemInstruction: GEMINI4_SYSTEM_INSTRUCTION,
+        })
+      : {
       // AUDIO is the only response modality gemini-3.8-live
       // supports (see RESPONSE_MODALITY): the model always
       // generates speech, and the translation text arrives as
@@ -1402,7 +1473,7 @@ export class CallLiveSession {
           silenceDurationMs: TURN_SILENCE_MS,
         },
       },
-    };
+        };
     const callbacks = {
       onopen: () => {
         // Socket open, setup still pending — the session is NOT
@@ -1421,6 +1492,11 @@ export class CallLiveSession {
       onmessage: (msg: LiveServerMessage) => this.handleMessage(msg),
       onerror: (e: unknown) => {
         if (this.ended) return;
+        if (this.isGemini4 && classifyGemini4Error(e) === "model-unavailable") {
+          this.diagEvent("live-failed", `model-unavailable: ${String(e instanceof Error ? e.message : e).slice(0, 300)}`);
+          this.fail("model-unavailable");
+          return;
+        }
         if (isRateLimitError(e)) {
           this.fail("rate-limited");
           return;
@@ -1447,14 +1523,14 @@ export class CallLiveSession {
     const hook = getTestHook();
     let session: LiveSessionLike;
     if (hook?.connect) {
-      session = await hook.connect({ model: LIVE_MODEL, config, callbacks });
+      session = await hook.connect({ model: this.model, config, callbacks });
     } else {
       const ai = new GoogleGenAI({
         apiKey: token,
         httpOptions: { apiVersion: "v1beta" },
       });
       session = (await ai.live.connect({
-        model: LIVE_MODEL,
+        model: this.model,
         config: config as never,
         callbacks: callbacks as never,
       })) as unknown as LiveSessionLike;
@@ -1616,7 +1692,18 @@ export class CallLiveSession {
     if (msg.sessionResumptionUpdate?.newHandle) {
       this.resumptionHandle = msg.sessionResumptionUpdate.newHandle;
     }
+    if (msg.usageMetadata) {
+      try {
+        this.opts.callbacks.onUsage?.({
+          totalTokens:
+            typeof msg.usageMetadata.totalTokenCount === "number"
+              ? msg.usageMetadata.totalTokenCount
+              : null,
+        });
+      } catch { /* instrumentation only */ }
+    }
     if (msg.goAway) {
+      try { this.opts.callbacks.onGoAway?.(); } catch { /* instrumentation only */ }
       // Server will end the call soon — resume proactively instead,
       // but not mid-reply: hold it until the turn completes.
       if (this.state === "speaking" || this.playSources.size > 0) {
@@ -1642,7 +1729,7 @@ export class CallLiveSession {
       if (textMatchesSupportedScripts(text)) {
         this.heardTranscript = (this.heardTranscript + " " + text).trim();
         if (content.inputTranscription.finished) this.heardTextFinal = true;
-        this.opts.callbacks.onHeardText(this.heardTranscript, !!content.inputTranscription.finished);
+        this.opts.callbacks.onHeardText(this.heardTranscript, !!content.inputTranscription.finished, this.turnMeta());
       }
     }
     if (content?.outputTranscription?.text) {
@@ -1664,7 +1751,7 @@ export class CallLiveSession {
       // goes "speaking" for it — nothing is spoken, so the raw
       // voice must never duck.
       if (this.speakTranslation) this.setState("speaking");
-      this.opts.callbacks.onTranslatedText(this.translatedTranscript, !!content.outputTranscription.finished);
+      this.opts.callbacks.onTranslatedText(this.translatedTranscript, !!content.outputTranscription.finished, this.turnMeta());
     }
     const parts = content?.modelTurn?.parts ?? [];
     for (const part of parts) {
@@ -1680,7 +1767,7 @@ export class CallLiveSession {
         // (final = true).
         if (!this.speakTranslation) {
           this.translatedTranscript += textPart;
-          this.opts.callbacks.onTranslatedText(this.translatedTranscript, false);
+          this.opts.callbacks.onTranslatedText(this.translatedTranscript, false, this.turnMeta());
         }
         continue;
       }
@@ -1690,6 +1777,24 @@ export class CallLiveSession {
         // the translation, and nothing is spoken.
         if (!this.speakTranslation) continue;
         this.setState("speaking");
+        // Dec 12 (Gemini 4 streaming): play each chunk as it
+        // arrives (scheduled gaplessly at volume 1 — direct to
+        // destination, loudness-matched with the TTS paths) so
+        // first-audio latency is the model's, not turnComplete's.
+        // Text still rolls in beside it (subtitles both sides);
+        // the input gate holds remote frames while this sounds
+        // and flushes them after, so continuous speech is held,
+        // never dropped. Barge-in: server `interrupted` /
+        // loud remote speech stops playback as before.
+        if (this.opts.streamPlayback) {
+          if (!this.streamedTurnPlayed) {
+            this.streamedTurnPlayed = true;
+            this.playedTurnCount++;
+            try { this.opts.callbacks.onFirstAudio?.(this.turnMeta()); } catch { /* instrumentation */ }
+          }
+          this.playAudio(inline.data);
+          continue;
+        }
         // Display first, then speak: hold this turn's audio until
         // its text is final and on screen (turnComplete) instead of
         // playing it the instant it arrives. The spoken turn is the
@@ -1741,7 +1846,7 @@ export class CallLiveSession {
       // double-close either.
       if (this.translatedTranscript.trim() && !this.turnTextFinal) {
         this.turnTextFinal = true;
-        this.opts.callbacks.onTranslatedText(this.translatedTranscript, true);
+        this.opts.callbacks.onTranslatedText(this.translatedTranscript, true, this.turnMeta());
       }
       // Heard side, same rule (Dec 3): the turn's heard text
       // arrived as input transcription with no finished flag —
@@ -1756,7 +1861,7 @@ export class CallLiveSession {
       // is never double-closed.
       if (this.heardTranscript.trim() && !this.heardTextFinal) {
         this.heardTextFinal = true;
-        this.opts.callbacks.onHeardText(this.heardTranscript, true);
+        this.opts.callbacks.onHeardText(this.heardTranscript, true, this.turnMeta());
       }
       // turnComplete is the completion signal: the model finished
       // this turn, so its full text is on screen and its buffered
@@ -1767,8 +1872,13 @@ export class CallLiveSession {
   }
 
   private finishTurn() {
+    // Streamed turn: count it played once, with its final text
+    // (at first chunk the text may not have arrived yet).
+    if (this.streamedTurnPlayed) this.notePlayedText(this.translatedTranscript);
     this.heardTranscript = "";
     this.translatedTranscript = "";
+    this.turnSeq++;
+    this.streamedTurnPlayed = false;
     // The next turn starts un-finalised: its text must be marked
     // final before any of its audio is voiced.
     this.turnTextFinal = false;
@@ -2125,6 +2235,10 @@ export class CallLiveSession {
         await this.connectSession(tokenResult.token, this.resumptionHandle);
       } catch (e) {
         if (this.ended) return;
+        if (this.isGemini4 && classifyGemini4Error(e) === "model-unavailable") {
+          this.fail("model-unavailable");
+          return;
+        }
         lastRateLimited = isRateLimitError(e);
         if (attempt + 1 < attempts) continue;
         this.fail(isRateLimitError(e) ? "rate-limited" : "unavailable");
@@ -2134,7 +2248,10 @@ export class CallLiveSession {
       // without this a reconnected session ran out its server cap
       // with no resumption left (Dec 1 missed-speech fix, drop
       // point 6). Held input flushes on the connect's onopen.
-      if (reason === "resumption") this.diagEvent("resumption-ok", `attempt ${attempt + 1}/${attempts}`);
+      if (reason === "resumption") {
+        this.diagEvent("resumption-ok", `attempt ${attempt + 1}/${attempts}`);
+        try { this.opts.callbacks.onResumed?.(); } catch { /* instrumentation */ }
+      }
       this.startTimers();
       return;
     }

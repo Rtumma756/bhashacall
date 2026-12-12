@@ -25,6 +25,19 @@ import {
 } from "@/lib/v5-mode-policy";
 import { readEngineFlag, type V5EngineFlag } from "@/lib/v5-feature-flag";
 import {
+  FALLBACK_ENGINE_LABEL,
+  fallbackDecision,
+  GEMINI4_DISCLOSURE,
+  GEMINI4_ENGINE_LABEL,
+  Gemini4Instrumentation,
+  GEMINI4_STAGE_LABELS,
+  GEMINI4_TOKEN_ROUTE,
+  readPrimaryEngine,
+  shouldUseGemini4,
+  type Gemini4FailureKind,
+  type PrimaryEngine,
+} from "@/lib/gemini4-live-translate";
+import {
   CallWebSpeechSession,
   speakWithSpeechSynthesis,
   type WebSpeechFailureKind,
@@ -139,7 +152,7 @@ import type { Peer } from "peerjs";
 
 type Screen = "home" | "waiting" | "calling" | "ended";
 type CallState = "idle" | "connecting" | "connected";
-type LiveFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported" | "session-unavailable";
+type LiveFailureKind = "no-key" | "rate-limited" | "unavailable" | "unsupported" | "session-unavailable" | "model-unavailable";
 
 /** Speaking indicator (Dec 1): a peer-signaled "speaking"
  * expires this long after the last refresh without one — a lost
@@ -471,7 +484,7 @@ function liveRetryDelayMs(attempt: number, peerId?: string): number {
   return base + (peerId ? liveRetryJitterMs(peerId) : 0);
 }
 
-async function fetchLiveToken(): Promise<{ token?: string; error?: string }> {
+async function fetchLiveToken(route = "/api/live-token"): Promise<{ token?: string; error?: string }> {
   // Test-only: force a token error (e.g. "not_configured") so the
   // suite can drive the no-key banner without unsetting the key.
   if (typeof window !== "undefined") {
@@ -484,7 +497,7 @@ async function fetchLiveToken(): Promise<{ token?: string; error?: string }> {
     // AUDIO only (Dec 2 round 3, enforced server-side Dec 3):
     // the model refuses TEXT setups, so no modality is sent —
     // the route mints AUDIO whatever the caller asks.
-    const res = await fetch("/api/live-token", {
+    const res = await fetch(route, {
       method: "POST",
     });
     const data: unknown = await res.json().catch(() => ({}));
@@ -799,6 +812,16 @@ export default function Home() {
    * `justalk-engine=v5` preference selects V5. Flippable per
    * call without a redeploy. */
   const [engineFlag] = useState<V5EngineFlag>(() => readEngineFlag());
+  /** Dec 12: Gemini 4 Live Translate is the PRIMARY engine;
+   * `?engine=v4|v5|speculative` pins the speculative pipeline.
+   * `engineUi` is what the label honestly shows right now:
+   * gemini4 serving, or the backup engine serving (fallback). */
+  const [primaryEngine] = useState<PrimaryEngine>(() => readPrimaryEngine());
+  const [engineUi, setEngineUi] = useState<"gemini4" | "fallback" | "speculative">(
+    () => (readPrimaryEngine() === "gemini4" ? "gemini4" : "speculative"),
+  );
+  const gemini4InstrRef = useRef(new Gemini4Instrumentation());
+  const gemini4TurnStartedAtRef = useRef(new Map<string, number>());
   /** V5 Phase 3 (D1): mode/policy lives on the RECIPIENT, never
    * on a session. One entry per peer: the applicator updates it
    * on every mode switch and reads the effective value back
@@ -1175,7 +1198,11 @@ export default function Home() {
      * (Gemini), "groq" (fallback), "webspeech" (the speaker-side
      * Web Speech fallback, whose text arrives over the data/media
      * path), or null (no translation). */
-    translatorKind: "v4" | "live" | "groq" | "webspeech" | null;
+    translatorKind: "v4" | "live" | "groq" | "webspeech" | "gemini4" | null;
+    /** Dec 12: Gemini 4 retry budget/timer (separate from the
+     * V4/Live retry so the two chains never clear each other). */
+    gemini4Retries: number;
+    gemini4RetryTimer: ReturnType<typeof setTimeout> | null;
   };
   /** What the roster card renders: one row per participant. */
   type ParticipantView = {
@@ -2851,6 +2878,8 @@ export default function Home() {
       // start order — the suite reads it to prove Text only
       // starts Groq first and the spoken modes start Live first.
       engineAttempts: [...engineAttemptsRef.current],
+      primaryEngine,
+      gemini4: gemini4InstrRef.current.snapshot(),
       webSpeechActive: webSpeechActiveRef.current,
       // The floor in Moderated mode: "open" (nobody speaking),
       // "mine" (my turn), "theirs" (their turn — please wait).
@@ -6110,6 +6139,10 @@ export default function Home() {
       clearTimeout(rec.liveRetryTimer);
       rec.liveRetryTimer = null;
     }
+    if (rec?.gemini4RetryTimer) {
+      clearTimeout(rec.gemini4RetryTimer);
+      rec.gemini4RetryTimer = null;
+    }
     if (rec?.live) {
       rec.live.end("user");
       rec.live = null;
@@ -6142,6 +6175,10 @@ export default function Home() {
     // earlier switch must not restart a translator after this.
     clearModeStartTimers();
     for (const rec of peersRef.current.values()) {
+      if (rec.gemini4RetryTimer) {
+        clearTimeout(rec.gemini4RetryTimer);
+        rec.gemini4RetryTimer = null;
+      }
       if (rec.live) {
         rec.live.end("user");
         rec.live = null;
@@ -6995,7 +7032,7 @@ export default function Home() {
   // path reads it exactly as before. This is the SPOKEN-mode
   // engine; Text only goes through Groq (see
   // maybeStartTranslatorFor below).
-  const startLiveFor = useCallback((peerId: string) => {
+  const startLiveFor = useCallback((peerId: string, variant: "live" | "gemini4" = "live") => {
     // Call only: a plain voice call — no Live session at all, no
     // text, no translation. Every call site funnels through the
     // dispatcher below, so the mode check belongs there, not here.
@@ -7027,11 +7064,16 @@ export default function Home() {
         // (Round 3): the engine always asks for AUDIO, and the
         // route mints AUDIO whatever is asked — the modality
         // argument is ignored.
-        const r = await fetchLiveToken();
+        const r = await fetchLiveToken(variant === "gemini4" ? GEMINI4_TOKEN_ROUTE : "/api/live-token");
         if (r.token) return { token: r.token };
         return { error: mapTokenError(r.error) };
       },
       systemInstruction: buildInstruction(from, to, voiceModeRef.current === "text"),
+      // Dec 12: Gemini 4 Live Translate variant — same session
+      // mechanics, translate model + streaming playback.
+      ...(variant === "gemini4"
+        ? { translationTargetLang: to, streamPlayback: true }
+        : {}),
       seedHeldState,
       // Mixed speech (Dec 1, 2026): the peer's words arrive in
       // several languages at once, so the session gets the full
@@ -7128,7 +7170,11 @@ export default function Home() {
             // Dec 5: a Live session that is LISTENING is a live
             // engine again — set the per-peer state through the
             // single setter (D3).
-            setPeerTranslationState(peerId, "live", null, "live");
+            setPeerTranslationState(peerId, "live", null, variant);
+            if (variant === "gemini4") {
+              rec.gemini4Retries = 0;
+              setEngineUi("gemini4");
+            }
             if (!rec.liveStartedLogged) {
               rec.liveStartedLogged = true;
               diagRef.current?.noteSessionStart(shortPeerId(peerId), from, to);
@@ -7167,7 +7213,7 @@ export default function Home() {
           if (isPrimary) prevLiveStateRef.current = s;
           aggregateLiveStateRef.current();
         },
-        onHeardText: (text, isFinal) => {
+        onHeardText: (text, isFinal, meta) => {
           const fromLang = rec.lang;
           // Second net behind the engine's chunk guard: never show
           // text as the peer's words when it reads as no language
@@ -7204,9 +7250,29 @@ export default function Home() {
           // its own entry instead of overwriting this one, so a
           // translation is never wiped mid-sentence. The latest
           // turn is mirrored into the legacy caption states.
-          updateTranscriptTurn(peerId, fromLang, { heard: text, heardFinal: isFinal === true });
+          updateTranscriptTurn(peerId, fromLang, {
+            heard: text,
+            heardFinal: isFinal === true,
+            turnId: meta?.turnId,
+            patchSeq: meta?.patchSeq,
+          });
+          // Dec 12: fan-out / turn-sync exactly like V4 — the
+          // designated listener's turn reaches same-target
+          // listeners and the speaker's phone (dedup by turn id).
+          if (variant === "gemini4") {
+            sendTurnSync(peerId, meta, { heard: text, heardFinal: isFinal === true });
+            if (meta?.turnId && text.trim()) {
+              if (!gemini4TurnStartedAtRef.current.has(meta.turnId))
+                gemini4TurnStartedAtRef.current.set(meta.turnId, Date.now());
+              if (isFinal === true) {
+                const started = gemini4TurnStartedAtRef.current.get(meta.turnId);
+                if (started)
+                  gemini4InstrRef.current.record(`${from}->${to}`, "heard-final", Date.now() - started);
+              }
+            }
+          }
         },
-        onTranslatedText: (text, isFinal) => {
+        onTranslatedText: (text, isFinal, meta) => {
           // Dec 2 round 3: "Translation spoke" flips ONLY on a
           // FINAL translated turn, in every mode. Interim text
           // (a fragment, or the model's "<no speech detected>"
@@ -7229,7 +7295,39 @@ export default function Home() {
           // the start of the voice-over delay measurement.
           if (isFinal === true && text.trim()) diagTranslatedFinalAtRef.current = Date.now();
           diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
-          updateTranscriptTurn(peerId, from, { translated: text, translatedFinal: isFinal === true });
+          updateTranscriptTurn(peerId, from, {
+            translated: text,
+            translatedFinal: isFinal === true,
+            turnId: meta?.turnId,
+            patchSeq: meta?.patchSeq,
+          });
+          if (variant === "gemini4") {
+            sendTurnSync(peerId, meta, { translated: text, translatedFinal: isFinal === true });
+            if (meta?.turnId && isFinal === true && text.trim()) {
+              const started = gemini4TurnStartedAtRef.current.get(meta.turnId);
+              if (started)
+                gemini4InstrRef.current.record(`${from}->${to}`, "translated-final", Date.now() - started);
+              gemini4TurnStartedAtRef.current.delete(meta.turnId);
+            }
+          }
+        },
+        onUsage: (usage) => {
+          if (variant === "gemini4") gemini4InstrRef.current.recordUsage(usage.totalTokens);
+        },
+        onGoAway: () => {
+          if (variant === "gemini4") {
+            gemini4InstrRef.current.goAways++;
+            diagRef.current?.noteEngineEvent("quiet-note", "gemini4 goAway — resuming session", shortPeerId(peerId));
+          }
+        },
+        onResumed: () => {
+          if (variant === "gemini4") gemini4InstrRef.current.resumptions++;
+        },
+        onFirstAudio: (meta) => {
+          if (variant !== "gemini4" || !meta?.turnId) return;
+          const started = gemini4TurnStartedAtRef.current.get(meta.turnId);
+          if (started)
+            gemini4InstrRef.current.record(`${from}->${to}`, "first-audio", Date.now() - started);
         },
         onFailure: (kind) => {
           // The ended session must be cleared from the record —
@@ -7244,6 +7342,46 @@ export default function Home() {
           // 7-turn burst in the Dec 3 test call). The retry /
           // fallback below then only has to handle FUTURE turns.
           void catchUpPendingTurns(peerId);
+          if (variant === "gemini4") {
+            // Dec 12: seamless fallback — the speculative
+            // pipeline (V4: transcribe + translate + TTS, then
+            // Groq, then Web Speech) starts NOW, open heard
+            // turns were just rescued above, and the label
+            // honestly switches to the backup engine. A bounded
+            // Gemini 4 retry later pre-empts the fallback; a
+            // tier refusal (model-unavailable / no-key) never
+            // retries inside the call.
+            gemini4InstrRef.current.sessionsFailed++;
+            if (kind === "rate-limited") gemini4InstrRef.current.rateLimited++;
+            if (rec.translatorKind === "gemini4") rec.translatorKind = null;
+            setPeerTranslationState(peerId, "failed-over", kind, "gemini4", "transcribe");
+            setEngineUi("fallback");
+            diagRef.current?.noteEngineEvent(
+              "quiet-note",
+              `gemini4 failed (${kind}) — speculative fallback serving`,
+              shortPeerId(peerId),
+            );
+            const decision = fallbackDecision(kind as Gemini4FailureKind, rec.gemini4Retries);
+            if (decision.retryGemini4 && !tearingDownRef.current) {
+              rec.gemini4Retries++;
+              if (rec.gemini4RetryTimer) clearTimeout(rec.gemini4RetryTimer);
+              rec.gemini4RetryTimer = setTimeout(() => {
+                rec.gemini4RetryTimer = null;
+                if (tearingDownRef.current || screenRef.current !== "calling") return;
+                if (voiceModeRef.current === "call") return;
+                // Pre-empt the fallback only at this bounded
+                // retry moment — never two engines at once.
+                if (rec.v4) { rec.v4.end("user"); rec.v4 = null; rec.v4SttLeg = null; }
+                endGroqFor(peerId);
+                startLiveFor(peerId, "gemini4");
+              }, decision.retryDelayMs);
+            }
+            if (!tearingDownRef.current && screenRef.current === "calling") {
+              startV4For(peerId);
+            }
+            aggregateLiveStateRef.current();
+            return;
+          }
           // The failure card is primary-scoped (as in 1:1): a
           // non-primary session failing just ends that pipeline —
           // the other peers' translations keep going. D3: the
@@ -7349,8 +7487,14 @@ export default function Home() {
     // The Web Speech session ends too if no peer needs it
     // anymore (this peer's kind just moved back to "live").
     endGroqFor(peerId);
-    rec.translatorKind = "live";
-    engineAttemptsRef.current.push("live");
+    if (variant === "gemini4") {
+      // Primary (re)starting pre-empts the speculative fallback.
+      if (rec.v4) { rec.v4.end("user"); rec.v4 = null; rec.v4SttLeg = null; }
+      gemini4InstrRef.current.sessionsStarted++;
+      setEngineUi("gemini4");
+    }
+    rec.translatorKind = variant;
+    engineAttemptsRef.current.push(variant);
     while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
     updateWebSpeechSession();
     rec.live = session;
@@ -7360,12 +7504,35 @@ export default function Home() {
     }
     // D3: a fresh session resets this peer's state to `unknown`
     // through the single setter — `live` arrives on listening.
-    setPeerTranslationState(peerId, "unknown", null, "live");
+    setPeerTranslationState(peerId, "unknown", null, variant);
     aggregateLiveStateRef.current();
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, [catchUpPendingTurns, endGroqFor, localSpeechActive, setPeerTranslationState, startGroqFor, updateTranscriptTurn, updateWebSpeechSession]);
+  }, [catchUpPendingTurns, endGroqFor, localSpeechActive, setPeerTranslationState, startGroqFor, startV4For, sendTurnSync, updateTranscriptTurn, updateWebSpeechSession]);
+
+  // Dec 12: primary dispatch — Gemini 4 Live Translate first
+  // (one session per speaker→my-language; conference routing
+  // above already dedups to one designated listener per target
+  // language, same-language listeners hear the original).
+  // Same-language 1:1 and explicit ?engine=v4|v5|speculative run
+  // the speculative pipeline primary. Gemini 4 failure falls
+  // back to that same pipeline (see onFailure above).
+  const startPrimaryFor = useCallback(
+    (peerId: string) => {
+      const rec = peersRef.current.get(peerId);
+      if (!rec) return;
+      const from = peerLangOverrideRef.current ?? rec.lang;
+      if (shouldUseGemini4({ primary: primaryEngine, sourceLang: from, targetLang: myLangRef.current })) {
+        if (rec.live && rec.translatorKind === "gemini4") return;
+        startLiveFor(peerId, "gemini4");
+        return;
+      }
+      if (primaryEngine === "speculative") setEngineUi("speculative");
+      startV4For(peerId);
+    },
+    [primaryEngine, startLiveFor, startV4For],
+  );
 
   // Engine dispatch (Dec 3 translation fix, re-pointed Dec 8 for
   // V4) — WHICH engine translates a peer depends on the mode, because
@@ -7408,7 +7575,7 @@ export default function Home() {
       // even though routing says receive-fanout, until the
       // designated delivers again (applyTurnSync stands me down).
       if (routing.action === "receive-fanout" && takeoverSpeakersRef.current.has(peerId)) {
-        startV4For(peerId);
+        startPrimaryFor(peerId);
         return;
       }
       if (routing.action === "receive-fanout" || routing.action === "original") {
@@ -7419,9 +7586,9 @@ export default function Home() {
         }
         return;
       }
-      startV4For(peerId);
+      startPrimaryFor(peerId);
     },
-    [startV4For, confParticipants, catchUpPendingTurns, endLiveFor],
+    [startPrimaryFor, confParticipants, catchUpPendingTurns, endLiveFor],
   );
 
   // Conference re-evaluation (Dec 11): roster / language / profile
@@ -7545,6 +7712,11 @@ export default function Home() {
       // session gets its own 3 attempts instead of inheriting
       // the exhausted one from the failed session.
       if (rec) rec.liveRetries = 0;
+      if (rec?.gemini4RetryTimer) {
+        clearTimeout(rec.gemini4RetryTimer);
+        rec.gemini4RetryTimer = null;
+      }
+      if (rec) rec.gemini4Retries = 0;
       if (rec?.live) {
         rec.live.end("user");
         rec.live = null;
@@ -7675,6 +7847,8 @@ export default function Home() {
         redialAttempts: 0,
         liveRetries: 0,
         liveRetryTimer: null,
+        gemini4Retries: 0,
+        gemini4RetryTimer: null,
         liveStartedLogged: false,
         v4: null,
         v4SttLeg: null,
@@ -13519,6 +13693,7 @@ export default function Home() {
             </div>
           )}
           <p className="text-muted small">{FREE_NOTE}</p>
+          <p className="text-muted small" data-testid="gemini4-disclosure">{GEMINI4_DISCLOSURE}</p>
         </div>
       )}
 
@@ -13748,6 +13923,9 @@ export default function Home() {
                   <p className="small mb-0" style={{ color: "rgba(255,255,255,0.85)" }}>
                     {FREE_NOTE}
                   </p>
+                  <p className="small mb-0 mt-2" style={{ color: "rgba(255,255,255,0.85)" }} data-testid="gemini4-disclosure">
+                    {GEMINI4_DISCLOSURE}
+                  </p>
                 </div>
               )}
             </div>
@@ -13770,6 +13948,9 @@ export default function Home() {
             </div>
           )}
 
+          <p className="text-muted small" data-testid="gemini4-disclosure-home">
+            {GEMINI4_DISCLOSURE}
+          </p>
           <p className="text-muted small">
             No account. No recording, no stored calls. Calls are peer-to-peer, with a relay
             server to help on strict networks — a few very strict office networks may still
@@ -13970,6 +14151,15 @@ export default function Home() {
           >
             <span className={`badge ${livePill.cls}`}>{livePill.label}</span>
           </div>
+          {voiceMode !== "call" && (
+            <div className="text-muted small" data-testid="engine-label">
+              {engineUi === "gemini4"
+                ? GEMINI4_ENGINE_LABEL
+                : engineUi === "fallback"
+                  ? `${FALLBACK_ENGINE_LABEL} — Gemini 4 unavailable`
+                  : FALLBACK_ENGINE_LABEL}
+            </div>
+          )}
           {infoOpen && (
             <div className="ref-info-card" data-testid="call-info-card">
               <div>
@@ -13988,6 +14178,9 @@ export default function Home() {
               </div>
               <div className="text-muted small">
                 {participants.length} {participants.length === 1 ? "person" : "people"} in this call
+              </div>
+              <div className="text-muted small" data-testid="gemini4-disclosure-call">
+                {GEMINI4_DISCLOSURE}
               </div>
             </div>
           )}
@@ -14041,6 +14234,28 @@ export default function Home() {
                   </span>
                 </>
               )}
+              <br />
+              <span data-testid="call-diag-gemini4">
+                Gemini 4: {gemini4InstrRef.current.sessionsStarted} session(s),{" "}
+                {gemini4InstrRef.current.sessionsFailed} failed,{" "}
+                {gemini4InstrRef.current.rateLimited} rate-limited,{" "}
+                {gemini4InstrRef.current.goAways} GoAway,{" "}
+                {gemini4InstrRef.current.resumptions} resumed
+                {gemini4InstrRef.current.totalTokensReported !== null
+                  ? ` · tokens reported ${gemini4InstrRef.current.totalTokensReported}`
+                  : " · tokens not reported by server"}
+                {gemini4InstrRef.current.observedTokensPerMinute() !== null
+                  ? ` · observed ~${gemini4InstrRef.current.observedTokensPerMinute()} tokens/min`
+                  : ""}
+                {Object.entries(gemini4InstrRef.current.summary()).map(([k, v]) => {
+                  const stage = k.split(":").pop() as keyof typeof GEMINI4_STAGE_LABELS;
+                  return (
+                    <span key={k}>
+                      {" · "}{k.split(":")[0]} {GEMINI4_STAGE_LABELS[stage] ?? stage} p50 {v.p50}ms p95 {v.p95}ms (n={v.count})
+                    </span>
+                  );
+                })}
+              </span>
             </div>
           )}
 

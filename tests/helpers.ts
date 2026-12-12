@@ -117,6 +117,8 @@ export type Hook = {
   // Dec 3 translation fix: engine attempts in start order, and
   // the injectTurn test seam (FIFO pairing probe).
   engineAttempts: string[];
+  primaryEngine: string;
+  gemini4: { sessionsStarted: number; sessionsFailed: number; rateLimited: number; goAways: number; resumptions: number; totalTokensReported: number | null; observedTokensPerMinute: number | null; latency: Record<string, { p50: number; p95: number; count: number; dropped: number }> };
   injectTurn: (peerId: string, patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean }) => void;
   // Dec 4 lag rescue: run the shared rescue for one peer (the
   // watchdog and session-end catch-up use the same path).

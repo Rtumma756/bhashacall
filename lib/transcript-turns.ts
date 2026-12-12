@@ -174,16 +174,16 @@ export function newEngineSessionEpoch(nowMs: number = Date.now()): string {
     engineEpochCounter.toString(36).padStart(3, "0")
   );
 }
-export function engineTurnId(kind: "v4" | "groq", epoch: string, seq: number): string {
+export function engineTurnId(kind: "v4" | "groq" | "g4", epoch: string, seq: number): string {
   return `${kind}-${epoch}-${seq}`;
 }
 /** Ordering key for an engine/sync turn id: [epoch, seq], or
  * null for id-less rows. Legacy bare `v4-N` ids sort as epoch ""
  * (before any epoch-namespaced session). */
 export function engineTurnOrderKey(id: string): [string, number] | null {
-  const m = /(?:^|-)(?:v4|groq)-([a-z0-9]+)-(\d+)$/.exec(id);
+  const m = /(?:^|-)(?:v4|groq|g4)-([a-z0-9]+)-(\d+)$/.exec(id);
   if (m) return [m[1], Number(m[2])];
-  const legacy = /(?:^|-)(?:v4|groq)-(\d+)$/.exec(id);
+  const legacy = /(?:^|-)(?:v4|groq|g4)-(\d+)$/.exec(id);
   if (legacy) return ["", Number(legacy[1])];
   return null;
 }
