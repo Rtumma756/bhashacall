@@ -2094,6 +2094,14 @@ export default function Home() {
   // the truthful quiet signal. Audio-based quiet fired forever in
   // Read-translation mode, where translation never speaks.
   const lastTranslationFinalAtRef = useRef(0);
+  // Dec 11 hold fix round 2 (D7): last interim heard growth — a
+  // long sentence still forming is not translation-quiet.
+  const lastHeardInterimAtRef = useRef(0);
+  // Dec 11 hold fix round 2 (D5/D8): tombstones for terminal
+  // guard drops (duplicate/quiet/bleed/no-speech removals). A
+  // late interim/speculative patch for a tombstoned id must
+  // never resurrect the row the guard suppressed.
+  const guardDroppedTurnIdsRef = useRef(new Set<string>());
   const rawFallbackRef = useRef(false);
   // Delivered translation finals, shared by every engine (Dec 4):
   // normalised translated text -> the heard text it was delivered
@@ -3774,32 +3782,35 @@ export default function Home() {
       // Refresh the participants card (speaking dots + peer count)
       // once a second — the tick is the only 1 s clock in a call.
       syncParticipants();
-      // Dec 11 hold round: truthful quiet — remote speech is
-      // arriving but no translation FINAL has landed for the
-      // threshold (isTranslationQuiet). The old signal ("no
-      // translation audio 10s") fired permanently in
-      // Read-translation mode, where translation never speaks,
-      // and contradicted the real-time banner. Applies to every
-      // translation mode; the single derived banner renders it.
-      // Clears the moment a final lands (updateTranscriptTurn).
-      if (
-        !liveFailedRef.current &&
-        remoteStreamRef.current &&
-        !rawFallbackRef.current &&
-        voiceModeRef.current !== "call" &&
-        everHeardSoundRef.current
-      ) {
+      // Dec 11 hold round + fix round 2 (D7): truthful quiet —
+      // remote speech arriving but no translation FINAL for the
+      // threshold (isTranslationQuiet), and a long sentence still
+      // forming (interim growth) is not quiet. Recomputed EVERY
+      // tick in both directions: the old code only ever SET the
+      // latch, so if the peer simply stopped speaking the
+      // "translation is quiet right now" banner stayed forever.
+      // Now it clears the moment the signal stops being true
+      // (peer silent, final landed, sentence still forming,
+      // failure banner taking over, mode back to call).
+      {
         const silenceMs =
           (window as unknown as { __BHASHACALL_TEST__?: { silenceMs?: number } })
             .__BHASHACALL_TEST__?.silenceMs;
-        const quiet = isTranslationQuiet({
-          nowMs: Date.now(),
-          lastTranslationFinalMs: lastTranslationFinalAtRef.current,
-          lastRemoteSoundMs: lastSoundAtRef.current,
-          connectedMs: connectedAtRef.current,
-          quietMs: silenceMs,
-        });
-        if (quiet) {
+        const quiet =
+          !liveFailedRef.current &&
+          !chainDeadRef.current &&
+          !!remoteStreamRef.current &&
+          voiceModeRef.current !== "call" &&
+          everHeardSoundRef.current &&
+          isTranslationQuiet({
+            nowMs: Date.now(),
+            lastTranslationFinalMs: lastTranslationFinalAtRef.current,
+            lastRemoteSoundMs: lastSoundAtRef.current,
+            connectedMs: connectedAtRef.current,
+            quietMs: silenceMs,
+            lastHeardInterimMs: lastHeardInterimAtRef.current,
+          });
+        if (quiet && !rawFallbackRef.current) {
           setRawFallback(true);
           const since =
             Date.now() - Math.max(lastTranslationFinalAtRef.current, connectedAtRef.current);
@@ -3808,6 +3819,8 @@ export default function Home() {
             `${Math.round(since / 1000)}s of remote speech without a translation final`,
             shortPeerId(primaryPeerIdRef.current ?? ""),
           );
+        } else if (!quiet && rawFallbackRef.current) {
+          setRawFallback(false);
         }
       }
       // (Dec 9 V5 fix round: the listening-empty check lived
@@ -4404,6 +4417,21 @@ export default function Home() {
   // or shown twice.
   const updateTranscriptTurn = useCallback(
     (peerId: string, fromLang: Lang | null, patch: TranscriptTurnPatch): boolean => {
+      // D5/D8 tombstone: a terminal guard drop stays dropped —
+      // late patches for its id never recreate the row. (The
+      // remove/guardDropped patch itself is what tombstones it,
+      // so those pass through.)
+      if (
+        patch.turnId &&
+        patch.remove !== true &&
+        patch.guardDropped !== true &&
+        guardDroppedTurnIdsRef.current.has(patch.turnId)
+      ) {
+        return true;
+      }
+      if (patch.heard !== undefined && patch.heard.trim() && patch.heardFinal !== true) {
+        lastHeardInterimAtRef.current = Date.now();
+      }
       const { turns, patched, dropped } = applyTranscriptTurnPatch(
         transcriptTurnsRef.current,
         peerId,
@@ -4463,7 +4491,7 @@ export default function Home() {
     (
       speakerPeerId: string,
       meta: EngineTurnMeta | undefined,
-      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce">,
+      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce" | "patchSeq" | "guardDropped">,
     ): void => {
       const turnId = meta?.turnId;
       if (!turnId) return;
@@ -4474,7 +4502,8 @@ export default function Home() {
         patch.heardFinal === true ||
         patch.translatedFinal === true ||
         patch.failed === true ||
-        patch.remove === true;
+        patch.remove === true ||
+        patch.guardDropped === true;
       if (!isFinal) {
         const last = turnSyncThrottleRef.current.get(turnId) ?? 0;
         if (Date.now() - last < 500) return;
@@ -4493,6 +4522,10 @@ export default function Home() {
         ...(patch.failed !== undefined ? { failed: patch.failed } : {}),
         ...(patch.remove !== undefined ? { remove: patch.remove } : {}),
         ...(patch.removeForce !== undefined ? { removeForce: patch.removeForce } : {}),
+        ...((patch.patchSeq ?? meta?.patchSeq) !== undefined
+          ? { patchSeq: patch.patchSeq ?? meta?.patchSeq }
+          : {}),
+        ...(patch.guardDropped !== undefined ? { guardDropped: patch.guardDropped } : {}),
         ...(meta?.detectedLang !== undefined ? { detectedLang: meta.detectedLang } : {}),
         ...(meta?.turnRms !== undefined ? { turnRms: meta.turnRms } : {}),
         ...(meta?.sameLanguage !== undefined ? { sameLanguage: meta.sameLanguage } : {}),
@@ -4536,11 +4569,19 @@ export default function Home() {
         msg.speaker === myPeerIdRef.current
           ? myLangRef.current
           : (peersRef.current.get(msg.speaker)?.lang ?? null);
+      // D5/D8: a synced terminal removal tombstones the local
+      // sync id so a late throttled interim sync cannot
+      // resurrect the guard-dropped row on this phone either.
+      if (msg.removeForce === true || msg.guardDropped === true) {
+        guardDroppedTurnIdsRef.current.add(`sync-${msg.turnId}`);
+      }
       updateTranscriptTurn(localPeerId, fromLang, {
         heard: msg.heard,
         heardFinal: msg.heardFinal,
         translated: msg.translated,
         translatedFinal: msg.translatedFinal,
+        patchSeq: msg.patchSeq,
+        guardDropped: msg.guardDropped,
         turnId: `sync-${msg.turnId}`,
         detectedLang: msg.detectedLang,
         turnRms: msg.turnRms,
@@ -4579,6 +4620,13 @@ export default function Home() {
   // is released so a later rescue can retry it.
   const rescuePendingTurns = useCallback(
     async (peerId: string, opts?: { onlyStaleMs?: number; reason?: DiagEngineEventKind }): Promise<void> => {
+      // Dec 11 hold fix round 2 (D3): NEVER rescue my own synced
+      // turns. Their peerId is my own id (not in peersRef), so
+      // the gone-peer sweep used to pick them up and translate
+      // them into my OWN language, then sync that wrong result
+      // back. The listener's phone owns the rescue for my speech
+      // and syncs the final here (success sync below).
+      if (peerId === myPeerIdRef.current) return;
       const from = peersRef.current.get(peerId)?.lang ?? null;
       const to = myLangRef.current;
       // Dec 11 fix round (D2a): NO declared-language early
@@ -4776,6 +4824,19 @@ export default function Home() {
             // a later reopen (per-turn retry) starts clean.
             rescueAttemptsRef.current.delete(turn.id);
             rescueClaimedRef.current.delete(turn.id);
+            // D3: re-sync the terminal state — the speaker's
+            // copy may still be stuck "Translating…" if the
+            // original final sync was lost. Idempotent by id.
+            if (liveTurn && liveTurn.translated.trim()) {
+              sendTurnSync(peerId, { turnId: turn.id }, {
+                heard: liveTurn.heard,
+                heardFinal: true,
+                translated: liveTurn.translated,
+                translatedFinal: true,
+              });
+            } else if (liveTurn && liveTurn.failed) {
+              sendTurnSync(peerId, { turnId: turn.id }, { failed: true });
+            }
             return;
           }
           const dropped = updateTranscriptTurn(peerId, labelLang, {
@@ -4789,6 +4850,19 @@ export default function Home() {
             turnId: turn.id,
           });
           if (!dropped) {
+            // Dec 11 hold fix round 2 (D3): rescue SUCCESS syncs
+            // to the speaker's phone, like failure always did —
+            // without this the speaker's copy stayed
+            // "Translating…" forever (or got wrong-direction
+            // rescued by the gone-peer sweep). Heard rides along
+            // so the speaker copy is complete even if the heard
+            // sync was throttled/lost.
+            sendTurnSync(peerId, { turnId: turn.id }, {
+              heard: turn.heard,
+              heardFinal: true,
+              translated,
+              translatedFinal: true,
+            });
             diagRef.current?.noteTranslated(translated, true, shortPeerId(peerId), turn.id);
             diagRef.current?.noteEngineEvent(
               opts?.reason ?? "catch-up",
@@ -4915,6 +4989,9 @@ export default function Home() {
     {
       const swept = new Set<string>();
       for (const t of transcriptTurnsRef.current) {
+        // D3: my own synced turns are never swept (wrong
+        // direction) — the listener rescues and syncs back.
+        if (t.peerId === myPeerIdRef.current) continue;
         if (peersRef.current.has(t.peerId) || swept.has(t.peerId)) continue;
         if (!isRescuableHeardFinal(t, t.peerId, Date.now(), LAG_RESCUE_MS)) continue;
         swept.add(t.peerId);
@@ -5503,24 +5580,29 @@ export default function Home() {
                           aria-label="Still translating"
                         />
                       </div>
-                    ) : failed ? (
+                    ) : null}
+                    {failed && (
                       <div
                         className="ref-bubble ref-bubble-translated ref-bubble-failed"
                         data-testid="feed-turn-failed"
                         data-turn-id={t.id}
                       >
-                        Translation unavailable — tap to retry
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-outline-secondary ms-2 py-0 px-1"
-                          data-testid="retry-turn-btn"
-                          data-turn-id={t.id}
-                          onClick={() => retryTurn(t.id)}
-                        >
-                          Try again
-                        </button>
+                        {lines[1]
+                          ? "Translation may be incomplete — tap to retry"
+                          : "Translation unavailable — tap to retry"}
+                        {t.peerId !== myPeerIdRef.current && !t.id.startsWith("sync-") && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-outline-secondary ms-2 py-0 px-1"
+                            data-testid="retry-turn-btn"
+                            data-turn-id={t.id}
+                            onClick={() => retryTurn(t.id)}
+                          >
+                            Try again
+                          </button>
+                        )}
                       </div>
-                    ) : null}
+                    )}
                   </div>
                   <button
                     type="button"
@@ -5905,6 +5987,7 @@ export default function Home() {
             updateTranscriptTurn(peerId, from, {
               heard: text,
               heardFinal: isFinal === true,
+              patchSeq: meta?.patchSeq,
               turnId: meta?.turnId,
               detectedLang: meta?.detectedLang,
               turnRms: meta?.turnRms,
@@ -5930,6 +6013,7 @@ export default function Home() {
             updateTranscriptTurn(peerId, from, {
               translated: text,
               translatedFinal: isFinal === true,
+              patchSeq: meta?.patchSeq,
               turnId: meta?.turnId,
               detectedLang: meta?.detectedLang,
               turnRms: meta?.turnRms,
@@ -6066,6 +6150,7 @@ export default function Home() {
             updateTranscriptTurn(peerId, from, {
               heard: text,
               heardFinal: isFinal === true,
+              patchSeq: meta?.patchSeq,
               turnId: meta?.turnId,
               detectedLang: meta?.detectedLang,
               turnRms: meta?.turnRms,
@@ -6091,6 +6176,7 @@ export default function Home() {
             updateTranscriptTurn(peerId, from, {
               translated: text,
               translatedFinal: isFinal === true,
+              patchSeq: meta?.patchSeq,
               turnId: meta?.turnId,
               detectedLang: meta?.detectedLang,
               turnRms: meta?.turnRms,
@@ -6285,22 +6371,32 @@ export default function Home() {
                 }
               }
             } else if (outcome.startsWith("dropped-")) {
-              // Dec 11 hold round (supersedes D3 removal): a
-              // dropped turn the user already saw must HOLD, not
-              // vanish — that deletion was "translation doesn't
-              // hold / misses some". Only true no-speech/bleed
-              // rows remove. Shown speculative promotes to final;
-              // heard-only speech is heard-finalised and rescued
-              // (bounded; exhaustion marks failed+retry). Synced
-              // so the speaker's phone holds the same turn.
+              // Dec 11 hold round + fix round 2 (D5/D8): per-class
+              // policy for a dropped turn with a row in the feed.
+              // - duplicate/quiet (guard-drop): TERMINAL — the row
+              //   is removed and tombstoned, never rescued or
+              //   promoted (that resurrects what dedup / the
+              //   hallucination guard suppressed, plus rescue
+              //   POSTs against the free-tier budget).
+              // - bleed/no-speech: a shown translation HOLDS
+              //   (promote-final — a false positive must not
+              //   delete a read turn); no shown translation
+              //   removes cleanly, heard-final or not (never
+              //   stuck "Translating…" forever).
+              // - everything else (queue-shed, STT failure,
+              //   stale/session-end, decode timeout): shown
+              //   speculative promotes; heard-only is
+              //   heard-finalised and rescued (bounded;
+              //   exhaustion marks failed+retry).
+              // Every branch syncs so the speaker's phone holds
+              // the same terminal state.
               const turn = transcriptTurnsRef.current.find((t) => t.id === turnId);
               if (turn && !turn.final) {
                 const action = holdActionForDroppedTurn(turn, outcome);
-                if (action === "remove") {
-                  if (!turn.heardFinal) {
-                    updateTranscriptTurn(turn.peerId, turn.fromLang, { remove: true, removeForce: true, turnId });
-                    sendTurnSync(turn.peerId, { turnId }, { remove: true, removeForce: true });
-                  }
+                if (action === "guard-drop" || action === "remove") {
+                  guardDroppedTurnIdsRef.current.add(turnId);
+                  updateTranscriptTurn(turn.peerId, turn.fromLang, { remove: true, removeForce: true, turnId });
+                  sendTurnSync(turn.peerId, { turnId }, { remove: true, removeForce: true });
                 } else if (action === "promote-final") {
                   updateTranscriptTurn(turn.peerId, turn.fromLang, {
                     heard: turn.heard,
@@ -6323,6 +6419,16 @@ export default function Home() {
                   });
                   sendTurnSync(turn.peerId, { turnId }, { heard: turn.heard, heardFinal: true });
                   void catchUpPendingTurns(peerId);
+                }
+              } else if (!turn) {
+                // No row (yet): tombstone guard drops so a late
+                // interim cannot create the suppressed row.
+                const action = holdActionForDroppedTurn(
+                  { heard: "", translated: "", final: false },
+                  outcome,
+                );
+                if (action === "guard-drop" || action === "remove") {
+                  guardDroppedTurnIdsRef.current.add(turnId);
                 }
               }
             }
@@ -6828,6 +6934,11 @@ export default function Home() {
     (turnId: string): void => {
       const turn = transcriptTurnsRef.current.find((t) => t.id === turnId);
       if (!turn || !turn.failed) return;
+      // D3: my own synced turn is retried on the listener's
+      // phone (it owns the rescue direction); retrying here
+      // would translate into my own language. The button is
+      // hidden for own turns — this is the belt to that brace.
+      if (turn.peerId === myPeerIdRef.current || turn.id.startsWith("sync-")) return;
       updateTranscriptTurn(turn.peerId, turn.fromLang, { failed: false, turnId });
       rescueAttemptsRef.current.delete(turnId);
       rescueClaimedRef.current.delete(turnId);
@@ -13314,14 +13425,13 @@ export default function Home() {
             </div>
           )}
 
-          {/* P0-3: translation is retrying on its backoff — the
-            call continues, and the retry count is visible. */}
-          {liveRetryCount > 0 && liveFailed && voiceMode !== "call" && (
-            <div className="alert alert-info" role="status" data-testid="live-retrying-note">
-              Translation paused — retrying ({liveRetryCount}/3)
-            </div>
-          )}
-
+          {/* Dec 11 hold fix round 2 (D7): exactly ONE failure
+            message. The old stack showed the retrying note +
+            chain-dead card + live-error card + status banner
+            all saying translation stopped. Now: chain-dead
+            (priority) OR live-error (with retry count folded
+            in), and the status banner below hides in failure
+            state — the alert IS the banner, with the Retry. */}
           {/* Dec 5: every input engine is dead — say so in plain
             words, with the cause and a Retry. Before this the
             modes went silently dead (Dec 5 call: Groq 502 x3,
@@ -13361,7 +13471,7 @@ export default function Home() {
             </div>
           )}
 
-          {liveFailed && voiceMode !== "call" && (
+          {liveFailed && !chainDead && voiceMode !== "call" && (
             <div className="alert alert-warning" role="alert" data-testid="live-error">
               {liveFailed === "no-key"
                 ? voiceMode === "translated" || voiceMode === "moderated"
@@ -13369,7 +13479,8 @@ export default function Home() {
                   : "Translation is not set up on this site yet — the call itself still works, but you will hear the other person untranslated."
                 : liveFailed === "rate-limited"
                   ? "The free translation tier is busy right now. The call continues — tap Retry to restart translation."
-                  : "Translation dropped. The call continues — tap Retry to restart translation."}{" "}
+                  : "Translation dropped. The call continues — tap Retry to restart translation."}
+              {liveRetryCount > 0 ? ` Retrying (${liveRetryCount}/3).` : ""}{" "}
               <button
                 type="button"
                 data-testid="retry-translation"
@@ -13391,7 +13502,7 @@ export default function Home() {
             voice / Text only — they may have stepped away or
             their app went to the background. The call is still
             connected; the note clears when their sound returns. */}
-          {remoteQuiet && (voiceMode === "call" || voiceMode === "text") && (
+          {remoteQuiet && !rawFallback && !liveFailed && !chainDead && (voiceMode === "call" || voiceMode === "text") && (
             <div
               className="alert alert-info d-flex justify-content-between align-items-center"
               role="status"
@@ -13536,10 +13647,12 @@ export default function Home() {
             controls (Mute / End / Speaker), then the flow bar.
             The old sticky bar's mode grid is gone: the pills at
             the top replaced it. Mute / End keep their testids. */}
-          <div className="ref-status-banner" role="status" data-testid="mode-status-banner" data-banner-kind={statusBanner.kind} {...(statusBanner.kind === "quiet" ? { "data-quiet": "true" } : {})}>
-            <span className="ref-status-check" aria-hidden="true">✓</span>
-            <span>{modeBannerText}</span>
-          </div>
+          {statusBanner.kind !== "failed" && (
+            <div className="ref-status-banner" role="status" data-testid="mode-status-banner" data-banner-kind={statusBanner.kind} {...(statusBanner.kind === "quiet" ? { "data-quiet": "true" } : {})}>
+              <span className="ref-status-check" aria-hidden="true">✓</span>
+              <span>{modeBannerText}</span>
+            </div>
+          )}
 
           <div className="ref-call-controls">
             <button

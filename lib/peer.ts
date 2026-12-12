@@ -817,8 +817,15 @@ export type TurnSyncMessage = {
    * already synced — the receiver removes its copy of the row
    * instead of leaving a stale LIVE row open forever. */
   remove?: boolean;
-  /** Dec 11 hold round: force-remove (no-speech/bleed only). */
+  /** Dec 11 hold round: force-remove (no-speech/bleed only).
+   * Fix round 2: also the terminal guard-drop removal
+   * (duplicate/quiet) — the receiver tombstones the id. */
   removeForce?: boolean;
+  /** Dec 11 hold fix round 2 (D6): patch freshness sequence, so
+   * the speaker's copy applies the same stale-interim guard. */
+  patchSeq?: number;
+  /** Dec 11 hold fix round 2 (D5/D8): terminal guard drop mark. */
+  guardDropped?: boolean;
   at: number;
 };
 
@@ -980,6 +987,8 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
     failed?: unknown;
     remove?: unknown;
     removeForce?: unknown;
+    patchSeq?: unknown;
+    guardDropped?: unknown;
     at?: unknown;
   };
   return (
@@ -1002,6 +1011,8 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
     (o.failed === undefined || typeof o.failed === "boolean") &&
     (o.remove === undefined || typeof o.remove === "boolean") &&
     (o.removeForce === undefined || typeof o.removeForce === "boolean") &&
+    (o.patchSeq === undefined || typeof o.patchSeq === "number") &&
+    (o.guardDropped === undefined || typeof o.guardDropped === "boolean") &&
     typeof o.at === "number"
   );
 }

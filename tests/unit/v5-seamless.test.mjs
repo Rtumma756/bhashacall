@@ -126,14 +126,14 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   for (let i = 0; i < 100 && translated.length === 0; i++) await sleep(20);
   assert.equal(heard.length, 1, "one heard-final delivered");
   assert.equal(heard[0].isFinal, true);
-  assert.equal(heard[0].meta.turnId, "v4-1", "heard carries the engine turn id");
+  assert.match(heard[0].meta.turnId, /^v4-[a-z0-9]+-1$/, "heard carries the epoch-namespaced engine turn id (D1)");
   assert.equal(heard[0].meta.detectedLang, "hi", "LID tags the Hindi turn as Hindi");
   assert.equal(translated.length, 1, "one translated-final delivered");
   assert.equal(translated[0].text, "Hello, how are you?");
-  assert.equal(translated[0].meta.turnId, "v4-1", "translation carries the SAME turn id — the page attaches by id, never FIFO");
+  assert.equal(translated[0].meta.turnId, heard[0].meta.turnId, "translation carries the SAME turn id — the page attaches by id, never FIFO");
   assert.equal(translated[0].meta.turnId, heard[0].meta.turnId);
   assert.equal(translateCalls, 1, "the translate leg ran once");
-  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "delivered" }]);
+  assert.deepEqual(outcomes, [{ turnId: heard[0].meta.turnId, outcome: "delivered" }]);
   assert.equal(session.debug().processedTurns, 1);
 }
 
@@ -170,7 +170,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   assert.equal(translated.length, 1, "the heard-only close still emits a (blank) translated-final so the page closes the turn");
   assert.equal(translated[0].text, "");
   assert.equal(translated[0].meta.sameLanguage, true);
-  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "delivered-original-only" }]);
+  assert.deepEqual(outcomes, [{ turnId: outcomes[0].turnId, outcome: "delivered-original-only" }]);
 }
 
 // 5. V4 hallucination guard, digital-silence exemption (V4-3 /
@@ -214,7 +214,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   // target en, so the translate leg runs.
   assert.equal(heard[0].meta.detectedLang, "te");
   assert.equal(translated[0].text, "Hello, how are you?");
-  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "delivered" }]);
+  assert.deepEqual(outcomes, [{ turnId: heard[0].meta.turnId, outcome: "delivered" }]);
 }
 
 // 6. V4 hallucination guard, near-silence WITH energy: a Live
@@ -251,7 +251,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   assert.equal(heard.length, 0, "unconfirmed quiet final is never surfaced");
   assert.equal(translated.length, 0);
   assert.equal(translateCalls, 0, "a dropped hallucination never reaches translate");
-  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "dropped-quiet-speech" }]);
+  assert.deepEqual(outcomes, [{ turnId: outcomes[0].turnId, outcome: "dropped-quiet-speech" }]);
 }
 
 // 7. DEFECT 1 (QA-REPORT-V5-SEAMLESS.md §4, C1): the verbatim
@@ -292,7 +292,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   assert.equal(translateCalls, 1, "the translate leg ran for the romanised-Hindi turn");
   assert.equal(translated.length, 1);
   assert.equal(translated[0].text, "Okay. I am going on it.");
-  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "delivered" }]);
+  assert.deepEqual(outcomes, [{ turnId: heard[0].meta.turnId, outcome: "delivered" }]);
 }
 
 // 8. DEFECT 1, second QA probe: "and usme niche scroll karo."
@@ -327,7 +327,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   assert.equal(heard.length, 1);
   assert.equal(heard[0].meta.detectedLang, "hi", "LID tags the second romanised-Hindi probe as Hindi");
   assert.equal(translateCalls, 1, "the translate leg ran for the second probe turn");
-  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "delivered" }]);
+  assert.deepEqual(outcomes, [{ turnId: heard[0].meta.turnId, outcome: "delivered" }]);
 }
 
 // 9. DEFECT 1, bleed-guard negative (C1): the same romanised
@@ -364,7 +364,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
   assert.equal(heard.length, 0, "unconfirmed quiet final is never surfaced");
   assert.equal(translateCalls, 0);
-  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "dropped-quiet-speech" }]);
+  assert.deepEqual(outcomes, [{ turnId: outcomes[0].turnId, outcome: "dropped-quiet-speech" }]);
   assert.notEqual(outcomes[0].outcome, "dropped-bleed", "quiet romanised Hindi is never dropped as bleed");
 }
 
@@ -421,7 +421,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
   assert.equal(sttCalls, 2, "turn 1 probed both attempted chunked legs");
   assert.equal(session.debug().chunked502CoolingDown, true, "all-502 confirmation armed the cooldown");
-  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "dropped-quiet-speech" }]);
+  assert.deepEqual(outcomes, [{ turnId: outcomes[0].turnId, outcome: "dropped-quiet-speech" }]);
   // Turn 2: same quiet shape inside the window — must drop
   // WITHOUT probing, so the STT count does not move.
   session.injectTestTurn(sinePcm(0.013), "Okay. Main us par ja raha hun.");
@@ -429,8 +429,8 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   assert.equal(sttCalls, 2, "turn 2 probed nothing while cooling down");
   assert.equal(session.debug().chunked502CoolingDown, true, "the drop did not re-arm or clear the window");
   assert.deepEqual(outcomes, [
-    { turnId: "v4-1", outcome: "dropped-quiet-speech" },
-    { turnId: "v4-2", outcome: "dropped-quiet-speech" },
+    { turnId: outcomes[0].turnId, outcome: "dropped-quiet-speech" },
+    { turnId: outcomes[1].turnId, outcome: "dropped-quiet-speech" },
   ]);
   assert.equal(heard.length, 0, "neither unconfirmed quiet final surfaced");
   assert.equal(translateCalls, 0, "no dropped turn reached translate");

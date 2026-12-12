@@ -101,19 +101,19 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   session.injectTestTurn(sinePcm(), "मैं ठीक हूँ, धन्यवाद");
   for (let i = 0; i < 250 && translated.length < 2; i++) await sleep(20);
   assert.equal(heard.length, 2, "both heard-finals delivered");
-  assert.equal(heard[0].meta.turnId, "v4-1");
-  assert.equal(heard[1].meta.turnId, "v4-2");
+  assert.match(heard[0].meta.turnId, /^v4-[a-z0-9]+-1$/);
+  assert.match(heard[1].meta.turnId, /^v4-[a-z0-9]+-2$/);
   assert.equal(translated.length, 2, "both translations delivered");
   assert.deepEqual(
     translated.map((t) => t.meta.turnId).sort(),
-    ["v4-1", "v4-2"],
+    [heard[0].meta.turnId, heard[1].meta.turnId].sort(),
     "each translation carries its own turn id",
   );
   const heard2At = heard[1].at - t0;
   // Turn 1's translation is the slow one (1.5 s) — turn 2's heard
   // must land before IT, not merely before turn 2's own instant
   // translation (which may land in the same millisecond).
-  const turn1TranslatedAt = translated.find((t) => t.meta.turnId === "v4-1").at - t0;
+  const turn1TranslatedAt = translated.find((t) => t.meta.turnId === heard[0].meta.turnId).at - t0;
   assert.ok(
     heard2At < turn1TranslatedAt,
     `turn 2 heard at ${heard2At} ms must land before turn 1's translation at ${turn1TranslatedAt} ms (serial pump held it behind translate)`,
@@ -122,8 +122,8 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   assert.deepEqual(
     outcomes.sort((a, b) => a.turnId.localeCompare(b.turnId)),
     [
-      { turnId: "v4-1", outcome: "delivered" },
-      { turnId: "v4-2", outcome: "delivered" },
+      { turnId: outcomes[0].turnId, outcome: "delivered" },
+      { turnId: outcomes[1].turnId, outcome: "delivered" },
     ],
   );
   session.end("test done");
@@ -178,7 +178,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   session.rescueStalledQueuedTurns();
   for (let i = 0; i < 200 && translated.length === 0; i++) await sleep(20);
   assert.equal(heard.length, 1, "the rescued head turn delivered its heard text");
-  assert.equal(heard[0].meta.turnId, "v4-1");
+  assert.match(heard[0].meta.turnId, /^v4-[a-z0-9]+-1$/);
   const heardAt = heard[0].at - t0;
   assert.ok(heardAt > 6000, `rescue honours the 6 s threshold (heard at ${heardAt} ms)`);
   assert.ok(heardAt < 7800, `rescue beats the pump's 8 s leg timeout (heard at ${heardAt} ms)`);
@@ -187,7 +187,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   // heard must NOT terminate the already-delivered turn.
   for (let i = 0; i < 200 && outcomes.length === 0; i++) await sleep(20);
   await sleep(2500);
-  assert.deepEqual(outcomes, [{ turnId: "v4-1", outcome: "delivered" }], "exactly one outcome — no double delivery");
+  assert.deepEqual(outcomes, [{ turnId: outcomes[0].turnId, outcome: "delivered" }], "exactly one outcome — no double delivery");
   assert.equal(heard.length, 1, "no duplicate heard from the pump");
   session.end("test done");
 }

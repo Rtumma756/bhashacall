@@ -113,9 +113,11 @@ import {
   shouldCondenseVoiceQueue,
   joinVoiceTexts,
   voiceQueueNeedsRecovery,
+  estimateUtteranceMs,
+  VOICE_QUEUE_STALL_MS,
   type SpeculativeGateState,
 } from "./v5-latency";
-import type { EngineTurnMeta } from "./transcript-turns";
+import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
 import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
 import {
   V5OutcomeLedger,
@@ -714,11 +716,31 @@ export class CallV4Session {
    * forever. A skip now only RECORDS the sequence; the drain
    * advances past it when the gate reaches it. */
   private voiceGate: VoiceGateState = newVoiceGateState(1);
-  /** Dec 11 hold round: last voice-queue progress (enqueue, part
-   * spoken, entry closed) — the stall watchdog's clock. Host
-   * voice stopped minutes into a call while text kept landing:
-   * a wedged utterance/gate must recover, never silently queue. */
+  /** Dec 11 hold round + fix round 2 (D2): last voice-queue
+   * PROGRESS — utterance completion only (part spoken, entry
+   * closed). Enqueues are arrivals and must NEVER reset this
+   * clock: a wedged drain with finals arriving every <15 s (a
+   * normal fast exchange) masked the watchdog indefinitely.
+   * Host voice stopped minutes into a call while text kept
+   * landing: a wedged utterance/gate must recover, never
+   * silently queue. */
   private lastVoiceProgressAt = Date.now();
+  /** Dec 11 hold fix round 2 (D2): the utterance in flight right
+   * now and its expected duration — a legitimate long utterance
+   * (incl. a condensed joined one) is exempt from recovery
+   * until expected + stall has passed. */
+  private voiceInFlight: { startedAt: number; expectedMs: number; token: number } | null = null;
+  private voiceInFlightToken = 0;
+  /** Recovery cooldown: one recovery action per stall window —
+   * never re-cancel the synth every tick (that could kill a
+   * user-triggered Repeat/hello sharing the synth). */
+  private lastVoiceRecoveryAt = 0;
+  /** Resolves the in-flight voiceOver race on watchdog recovery
+   * (iOS cancel often never fires onend, so cancelling alone
+   * would leave the single drain awaited until the safety
+   * timeout). The drain itself is NEVER force-unlocked — a
+   * second concurrent drain double-speaks. */
+  private voiceRecoveryResolve: (() => void) | null = null;
   private voiceOverPending = new Map<
     number,
     {
@@ -816,6 +838,23 @@ export class CallV4Session {
   /** Latest Live partial (interim) for the current turn. */
   private livePartial = "";
   private turnSeq = 0;
+  /** Dec 11 hold fix round 2 (D1): per-session-instance epoch
+   * namespacing every turn id this session mints
+   * (`v4-<epoch>-N`). A Retry/failover restart is a new session
+   * with a new epoch, so its seq-1 turn can never collide with
+   * the previous session's finals still in the transcript. */
+  private readonly turnEpoch = newEngineSessionEpoch();
+  private turnIdForSeq(seq: number): string {
+    return engineTurnId("v4", this.turnEpoch, seq);
+  }
+  /** Dec 11 hold fix round 2 (D6): monotonic patch freshness
+   * sequence. Speculative patches capture it at request start;
+   * streaming/heard patches at emission — so a slow speculative
+   * result is provably older than fresher streaming text. */
+  private patchSeqCounter = 0;
+  private nextPatchSeq(): number {
+    return ++this.patchSeqCounter;
+  }
   private processedTurns = 0;
   /** Consecutive dropped turns (integer count — the weighted
    * budget lives in the ledger; see debug().ledger). Kept so
@@ -1478,7 +1517,7 @@ export class CallV4Session {
     const finals = this.liveFinals.map((f) => f.text).join(" ");
     const text = [finals, this.livePartial].filter(Boolean).join(" ").trim();
     if (!text) return;
-    if (this.pendingTurnId === null) this.pendingTurnId = `v4-${this.turnSeq + 1}`;
+    if (this.pendingTurnId === null) this.pendingTurnId = this.turnIdForSeq(this.turnSeq + 1);
     const turnId = this.pendingTurnId;
     const words = text.split(/\s+/).filter(Boolean).length;
     const now = Date.now();
@@ -1501,6 +1540,7 @@ export class CallV4Session {
     this.callbacks.onHeardText(normalizeDisplayText(text, this.sourceLang), false, {
       turnId,
       detectedLang,
+      patchSeq: this.nextPatchSeq(),
     });
     this.maybeSpeculate(text, turnId, detectedLang, codeSwitch);
   }
@@ -1574,6 +1614,9 @@ export class CallV4Session {
       this.specInFlight = null;
     }
     recordSpeculativeCall(this.specGate, text, Date.now());
+    // D6: freshness captured NOW, at request start — streaming
+    // text emitted while this flies is newer and must win.
+    const patchSeq = this.nextPatchSeq();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
     const flight = { turnId, text, abort: () => controller.abort() };
@@ -1612,7 +1655,7 @@ export class CallV4Session {
           "quiet-note",
           `v4 speculative translation ${turnId} in ${Date.now() - started} ms (${text.split(/\s+/).length} words)`,
         );
-        this.callbacks.onTranslatedText(translated, false, { turnId, detectedLang });
+        this.callbacks.onTranslatedText(translated, false, { turnId, detectedLang, patchSeq });
       } catch {
         /* speculative failures are silent by design */
       } finally {
@@ -1646,33 +1689,95 @@ export class CallV4Session {
     this.stopStallWatchdog();
     this.stallTimer = setInterval(() => {
       if (this.ended || this.failed) return;
-      // Dec 11 hold round: voice-queue watchdog, independent of
-      // Live up/down. Queued speech with no drain progress past
-      // the stall threshold = wedged utterance (onend never
-      // fired), paused synth (iOS interruption), or a gate
-      // waiting on a sequence that will never enqueue. Recover
-      // seamlessly: cancel+resume synth, jump the gate to the
-      // oldest pending entry, re-drain. Call never drops.
-      if (
-        voiceQueueNeedsRecovery({
-          pendingCount: this.voiceOverPending.size,
-          lastProgressMs: this.lastVoiceProgressAt,
-          nowMs: Date.now(),
-        })
-      ) {
-        const oldest = Math.min(...this.voiceOverPending.keys());
-        this.callbacks.onDiagEvent?.(
-          "stall-detected",
-          `v4 voice queue stalled ${Math.round((Date.now() - this.lastVoiceProgressAt) / 1000)}s with ${this.voiceOverPending.size} pending — recovering (gate -> seq ${oldest})`,
-        );
-        try {
-          window.speechSynthesis?.cancel();
-          window.speechSynthesis?.resume();
-        } catch { /* synth unavailable */ }
-        if (oldest > this.voiceGate.nextSeq) this.voiceGate.nextSeq = oldest;
-        this.voiceOverDraining = false;
-        this.lastVoiceProgressAt = Date.now();
-        void this.drainVoiceOverQueue();
+      // Dec 11 hold round + fix round 2 (D2): voice-queue
+      // watchdog, independent of Live up/down. Progress is
+      // utterance COMPLETION only (enqueues never reset the
+      // clock — a fast exchange masked the old watchdog
+      // forever); a legitimate long utterance is exempt until
+      // its expected duration + stall window passes, so
+      // recovery never cuts real speech. Recovery keeps the
+      // SINGLE drain: it cancels a wedged utterance and
+      // releases its await, or repairs a dead gate — it never
+      // force-unlocks voiceOverDraining (concurrent drains
+      // double-speak) and never cancels the synth for a mere
+      // gate wedge (a user Repeat/hello shares the synth).
+      // One recovery action per stall window (cooldown).
+      {
+        const nowMs = Date.now();
+        const inFlight = this.voiceInFlight;
+        if (
+          nowMs - this.lastVoiceRecoveryAt > VOICE_QUEUE_STALL_MS &&
+          voiceQueueNeedsRecovery({
+            pendingCount: this.voiceOverPending.size + (inFlight ? 1 : 0),
+            lastProgressMs: this.lastVoiceProgressAt,
+            nowMs,
+            inFlightStartedMs: inFlight?.startedAt ?? null,
+            inFlightExpectedMs: inFlight?.expectedMs ?? null,
+          })
+        ) {
+          if (inFlight) {
+            // Wedged utterance: onend never fired / synth
+            // paused. Cancel+resume and release the drain's
+            // await; the drain then continues in order.
+            this.lastVoiceRecoveryAt = nowMs;
+            this.callbacks.onDiagEvent?.(
+              "stall-detected",
+              `v4 voice utterance wedged ${Math.round((nowMs - inFlight.startedAt) / 1000)}s (expected ${Math.round(inFlight.expectedMs / 1000)}s) with ${this.voiceOverPending.size} pending — recovering`,
+            );
+            try {
+              window.speechSynthesis?.cancel();
+              window.speechSynthesis?.resume();
+            } catch { /* synth unavailable */ }
+            this.voiceInFlight = null;
+            this.voiceRecoveryResolve?.();
+            void this.drainVoiceOverQueue();
+          } else {
+            // Gate wedge: nothing speaking, queue not moving.
+            const gateSeq = this.voiceGate.nextSeq;
+            const gateEntry = this.voiceOverPending.get(gateSeq);
+            if (gateEntry && !gateEntry.complete && gateEntry.parts.length === 0) {
+              // Incomplete clause entry whose remainder never
+              // arrived: close it so the queue advances. A late
+              // remainder re-enqueues below the gate and still
+              // speaks (drain safety net). No synth cancel.
+              this.lastVoiceRecoveryAt = nowMs;
+              this.callbacks.onDiagEvent?.(
+                "stall-detected",
+                `v4 voice gate wedged on incomplete clause seq ${gateSeq} — closing entry, queue advances`,
+              );
+              gateEntry.complete = true;
+              void this.drainVoiceOverQueue();
+            } else if (!gateEntry && this.voiceOverPending.size > 0) {
+              // Gate sequence missing. Jump ONLY if that turn is
+              // terminal (or unknown) — a merely-slow earlier
+              // turn still translating must not be overtaken by
+              // later speech (order inversion).
+              let gateRecord: V5TurnRecord | null = null;
+              for (const record of this.turnRecords.values()) {
+                if (record.sequenceNumber === gateSeq) { gateRecord = record; break; }
+              }
+              if (gateRecord === null || gateRecord.outcome !== null) {
+                const oldest = Math.min(...this.voiceOverPending.keys());
+                this.lastVoiceRecoveryAt = nowMs;
+                this.callbacks.onDiagEvent?.(
+                  "stall-detected",
+                  `v4 voice gate wedged at terminal seq ${gateSeq} with ${this.voiceOverPending.size} pending — recovering (gate -> seq ${oldest})`,
+                );
+                if (oldest > this.voiceGate.nextSeq) this.voiceGate.nextSeq = oldest;
+                void this.drainVoiceOverQueue();
+              }
+            } else if (gateEntry && gateEntry.parts.length > 0 && !this.voiceOverDraining) {
+              // Speech queued at the gate but no drain running
+              // (drain exited on a race): simply re-drain.
+              this.lastVoiceRecoveryAt = nowMs;
+              this.callbacks.onDiagEvent?.(
+                "stall-detected",
+                `v4 voice queue idle with ${this.voiceOverPending.size} pending at gate seq ${gateSeq} — re-draining`,
+              );
+              void this.drainVoiceOverQueue();
+            }
+          }
+        }
       }
       // AudioContext suspension (iOS interruption/background):
       // capture + analysers die silently. Resume on the tick.
@@ -1958,7 +2063,7 @@ export class CallV4Session {
     // Dec 11 (A/G): consume the pre-assigned interim turn id so
     // the final lands on the same page turn the partials and
     // speculative translation already opened.
-    const turnId = this.pendingTurnId ?? `v4-${this.turnSeq + 1}`;
+    const turnId = this.pendingTurnId ?? this.turnIdForSeq(this.turnSeq + 1);
     this.turnSeq += 1;
     this.pendingTurnId = null;
     this.interimLid = null;
@@ -2071,7 +2176,8 @@ export class CallV4Session {
         onPlayed: opts.onPlayed,
       });
     }
-    this.lastVoiceProgressAt = Date.now();
+    // D2: enqueue is an arrival, NOT progress — it must not
+    // reset the watchdog clock (see lastVoiceProgressAt).
     void this.drainVoiceOverQueue();
   }
 
@@ -2166,6 +2272,7 @@ export class CallV4Session {
               `v4 voice catch-up: joined ${contiguous.length} queued voice-overs into one utterance`,
             );
             if (joined) await this.voiceOver(joined, next.turnId);
+            this.lastVoiceProgressAt = Date.now();
             for (const c of contiguous) {
               try {
                 c.entry.onPlayed?.();
@@ -2179,6 +2286,7 @@ export class CallV4Session {
         if (next.parts.length === 0) {
           if (!next.complete) return; // clauses may still arrive
           this.voiceOverPending.delete(gateSeq);
+          this.lastVoiceProgressAt = Date.now();
           if (gateSeq === this.voiceGate.nextSeq) this.voiceGate.nextSeq += 1;
           try {
             next.onPlayed?.();
@@ -2410,7 +2518,7 @@ export class CallV4Session {
       ? [{ text: liveFinalText, at: Date.now() }]
       : [];
     this.pendingTurnId = null;
-    const turnId = `v4-${++this.turnSeq}`;
+    const turnId = this.turnIdForSeq(++this.turnSeq);
     const record = createV5TurnRecord({
       turnId,
       sequenceNumber: this.turnSeq,
@@ -2728,10 +2836,10 @@ export class CallV4Session {
     // codeSwitch alone missed them (QA case 8 shape).
     if (detectedLang !== null && detectedLang === this.targetLang && !lid.codeSwitch && !hasRomanTeGuMarkers(heard.text, this.targetLang)) {
       const displaySame = normalizeDisplayText(heard.text, this.sourceLang);
-      const sameMeta: EngineTurnMeta = { ...meta, sameLanguage: true };
+      const sameMeta: EngineTurnMeta = { ...meta, sameLanguage: true, patchSeq: this.nextPatchSeq() };
       this.translatedFinalIds.add(turnId);
       this.callbacks.onHeardText(displaySame, true, sameMeta);
-      this.callbacks.onTranslatedText("", true, sameMeta);
+      this.callbacks.onTranslatedText("", true, { ...sameMeta, patchSeq: this.nextPatchSeq() });
       this.processedTurns++;
       this.lastDeliveredHeard = { raw: heard.text, at: Date.now() };
       if (this.v5Mode) {
@@ -2756,7 +2864,7 @@ export class CallV4Session {
     // display only — the translation leg receives the raw heard
     // text, so a digit on screen is never a meaning loss.
     const displayText = normalizeDisplayText(heard.text, this.sourceLang);
-    this.callbacks.onHeardText(displayText, true, meta);
+    this.callbacks.onHeardText(displayText, true, { ...meta, patchSeq: this.nextPatchSeq() });
     this.callbacks.onTurnState?.(turnId, "translating");
     if (rec) rec.lifecycle = "translating";
     // Dec 10 (Item 1): translation LEAVES the serial pump.
@@ -2817,7 +2925,7 @@ export class CallV4Session {
     const onInterim = (interim: string): void => {
       if (this.ended || this.failed) return;
       if (!this.translatedFinalIds.has(turnId)) {
-        this.callbacks.onTranslatedText(interim, false, meta);
+        this.callbacks.onTranslatedText(interim, false, { ...meta, patchSeq: this.nextPatchSeq() });
       }
       if (!this.speakTranslation) return;
       for (;;) {
@@ -2885,7 +2993,7 @@ export class CallV4Session {
       this.otherSpeechSinceLastCommit = canonical;
     }
     this.translatedFinalIds.add(turnId);
-    this.callbacks.onTranslatedText(translated, true, meta);
+    this.callbacks.onTranslatedText(translated, true, { ...meta, patchSeq: this.nextPatchSeq() });
     this.callbacks.onTurnState?.(turnId, "speaking");
     if (rec) rec.lifecycle = "speaking";
     this.recentContext.push(`${heard.text.trim().slice(0, 120)} => ${translated.trim().slice(0, 120)}`);
@@ -3419,7 +3527,7 @@ export class CallV4Session {
     if (record) {
       this.terminateTurn(record, outcome, `v4 ${step} failed`);
     } else {
-      this.ledger.record(`v4-${this.turnSeq}`, outcome, `v4 ${step} failed`);
+      this.ledger.record(this.turnIdForSeq(this.turnSeq), outcome, `v4 ${step} failed`);
       this.consecutiveTurnFailures = this.ledger.snapshot().consecutiveDrops;
     }
     this.callbacks.onDiagEvent?.(
@@ -3494,6 +3602,21 @@ export class CallV4Session {
       release = resolve;
     });
     await predecessor.catch(() => {});
+    // D2: track the in-flight utterance + expected duration so
+    // the watchdog exempts legitimate long speech and only
+    // recovers a truly wedged utterance. The recovery promise
+    // lets the watchdog release THIS await (single drain kept).
+    const flightToken = ++this.voiceInFlightToken;
+    this.voiceInFlight = {
+      startedAt: Date.now(),
+      expectedMs: estimateUtteranceMs(text),
+      token: flightToken,
+    };
+    let recoveryResolve!: () => void;
+    const recoveryPromise = new Promise<void>((resolve) => {
+      recoveryResolve = resolve;
+    });
+    this.voiceRecoveryResolve = recoveryResolve;
     // Dec 4: the page mutes the mic while a voice-over plays —
     // the signal brackets the actual audio. The speechSynthesis
     // path stays non-blocking (the next turn's text must not wait
@@ -3510,8 +3633,10 @@ export class CallV4Session {
       // mute bracket) would hang until speechSynthesis' up-to-
       // 60 s safety timeout. The finally still runs on either
       // outcome: onVoiceOverPlaying(false) + chain release.
-      await Promise.race([this.voiceOverGated(text, turnId, skipGate), this.endPromise]);
+      await Promise.race([this.voiceOverGated(text, turnId, skipGate), this.endPromise, recoveryPromise]);
     } finally {
+      if (this.voiceInFlight?.token === flightToken) this.voiceInFlight = null;
+      if (this.voiceRecoveryResolve === recoveryResolve) this.voiceRecoveryResolve = null;
       this.callbacks.onVoiceOverPlaying?.(false);
       if (!this.ended && !this.failed) this.setState("listening");
       release();

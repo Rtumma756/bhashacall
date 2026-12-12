@@ -46,7 +46,7 @@ import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
 import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from "./v5-lid";
 import { isBleedSegment } from "./v4-routing";
-import type { EngineTurnMeta } from "./transcript-turns";
+import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
 
 export type GroqState = "connecting" | "listening" | "failed" | "ended";
 
@@ -243,9 +243,15 @@ export class CallGroqSession {
   /** Dec 11 (E): both-sides context pushed by the page; preferred
    * over own-direction recentContext when set. */
   private conversationContext: string[] | null = null;
-  /** Dec 9: engine turn ids (`groq-N`) carried through the
-   * callbacks so the page attaches by id, never FIFO. */
+  /** Dec 9: engine turn ids carried through the callbacks so
+   * the page attaches by id, never FIFO. Dec 11 hold fix round
+   * 2 (D1): ids are `groq-<epoch>-N`, namespaced per session
+   * instance — a failover restart's seq-1 turn must never
+   * collide with the previous session's finals in the
+   * persisting transcript. */
   private turnSeq = 0;
+  private readonly turnEpoch = newEngineSessionEpoch();
+  private patchSeqCounter = 0;
   /** Dec 9: rolling LID context (last 10 committed segments). */
   private lidPriorSegments: LidContextSegment[] = [];
 
@@ -492,7 +498,7 @@ export class CallGroqSession {
     const audio = new Blob(blobs, { type: this.recorderMime || "audio/webm" });
     // Dec 9: every turn carries its engine id + RMS so the page
     // attaches by id and the bleed guard can judge the energy.
-    const turnId = `groq-${++this.turnSeq}`;
+    const turnId = engineTurnId("groq", this.turnEpoch, ++this.turnSeq);
     const turnRms = this.currentRms();
     // A turn that is only a few hundred ms of audio is noise —
     // the min-turn gate already filtered it at flush time, but a
@@ -553,7 +559,7 @@ export class CallGroqSession {
     this.lidPriorSegments.push({ dominant: lid.dominant, codeSwitch: lid.codeSwitch, langs, wordsByLang });
     while (this.lidPriorSegments.length > 10) this.lidPriorSegments.shift();
     const detectedLang: Lang | null = lid.dominant === "unknown" ? null : (lid.dominant as Lang);
-    const meta: EngineTurnMeta = { turnId, detectedLang, turnRms, sameLanguage: false };
+    const meta: EngineTurnMeta = { turnId, detectedLang, turnRms, sameLanguage: false, patchSeq: ++this.patchSeqCounter };
     // Dec 9 bleed guard: the other peer's voice at bleed-level
     // RMS, detected in the other peer's language — filtered.
     if (detectedLang !== null && !lid.codeSwitch && !hasRomanTeGuMarkers(heard, this.targetLang) && isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms })) {

@@ -632,18 +632,30 @@ export function createConcurrencyLimiter(limit: number): {
  */
 export function isRescuableHeardFinal(
   turn: {
+    id?: string;
     peerId: string;
     final: boolean;
     heard: string;
     heardFinal?: boolean;
     heardFinalAt?: number;
     at: number;
+    guardDropped?: boolean;
   },
   peerId: string,
   nowMs: number,
   staleMs?: number,
 ): boolean {
   if (turn.peerId !== peerId || turn.final) return false;
+  // Dec 11 hold fix round 2 (D5): a terminal guard drop stays
+  // dropped — rescue must never resurrect it (or burn a POST).
+  if (turn.guardDropped) return false;
+  // Dec 11 hold fix round 2 (D3): a synced copy (`sync-…`, the
+  // speaker's own turn mirrored from the listener's phone) is
+  // never rescued here — this phone would translate it into the
+  // SPEAKER's own language (wrong direction) and sync the wrong
+  // result back. The listener's phone owns the rescue and syncs
+  // the final here.
+  if (turn.id !== undefined && turn.id.startsWith("sync-")) return false;
   if (!turn.heard.trim()) return false;
   if (!turn.heardFinal) return false;
   if (staleMs !== undefined && nowMs - (turn.heardFinalAt ?? turn.at) < staleMs) {
@@ -700,10 +712,22 @@ export function isTranslationQuiet(opts: {
   lastRemoteSoundMs: number;
   connectedMs: number;
   quietMs?: number;
+  /** Dec 11 hold fix round 2 (D7): last interim heard growth.
+   * A long sentence still being spoken (interims still landing)
+   * is not a stall, however long since the last final — the old
+   * signal false-alarmed mid-sentence. */
+  lastHeardInterimMs?: number;
 }): boolean {
   const quietMs = opts.quietMs ?? TRANSLATION_QUIET_MS;
   if (opts.lastRemoteSoundMs <= 0) return false;
   if (opts.nowMs - opts.lastRemoteSoundMs > quietMs) return false; // peer silent, not stalled
+  if (
+    opts.lastHeardInterimMs !== undefined &&
+    opts.lastHeardInterimMs > opts.lastTranslationFinalMs &&
+    opts.nowMs - opts.lastHeardInterimMs < Math.min(quietMs, 6_000)
+  ) {
+    return false; // sentence still forming — not quiet
+  }
   const since = opts.nowMs - Math.max(opts.lastTranslationFinalMs, opts.connectedMs);
   return since > quietMs;
 }
@@ -721,8 +745,20 @@ export function deriveStatusBanner(opts: {
     return { text: "You're hearing their original voice — no translation in this mode.", kind: "ok" };
   }
   if (opts.chainDead || opts.liveFailed) {
+    // Dec 11 hold fix round 2 (D7): say only what is true.
+    // chainDead fails the raw voice OPEN in every mode (Dec 6),
+    // and text mode hears the raw voice anyway — "hearing them
+    // directly" is true there. liveFailed without chainDead in
+    // translated/moderated leaves the raw voice MUTED by design,
+    // so the old text lied in exactly those modes.
+    if (opts.chainDead || opts.mode === "text") {
+      return {
+        text: "Translation stopped right now — you're hearing them directly. Tap Retry translation above.",
+        kind: "failed",
+      };
+    }
     return {
-      text: "Translation stopped right now — you're hearing them directly. Tap Retry translation above.",
+      text: "Translation stopped right now — in this mode their voice is muted until it restarts. Tap Retry translation above, or switch to Original voice.",
       kind: "failed",
     };
   }
@@ -754,15 +790,48 @@ export function deriveStatusBanner(opts: {
  * threshold — an utterance whose onend never fired (iOS cancel /
  * interruption), a paused synth, or a gate waiting on a sequence
  * that will never enqueue. Recovery (engine): cancel+resume the
- * synth, advance the gate to the oldest pending entry, re-drain.
- * The call itself is never dropped. */
+ * synth ONLY when an utterance is wedged past its expected
+ * duration, advance a dead gate, re-drain through the single
+ * drain guard. The call itself is never dropped.
+ *
+ * Dec 11 hold fix round 2 (D2): progress means utterance
+ * COMPLETION only — enqueues must never reset the clock (a
+ * wedged queue with finals arriving every <15 s, the normal
+ * fast-exchange path, masked the watchdog indefinitely). A
+ * legitimate long utterance is exempt until its expected
+ * duration (chars-based) plus the stall threshold has passed,
+ * so recovery never cuts real speech mid-sentence — including a
+ * condensed multi-turn joined utterance, whose expected
+ * duration scales with its full text. */
 export const VOICE_QUEUE_STALL_MS = 15_000;
+/** Expected spoken duration for an utterance: ~10 chars/s is a
+ * conservative floor for rate-1 synthesis across hi/te/gu/en,
+ * plus a fixed start/pause allowance. Deliberately generous —
+ * the watchdog must prefer late recovery over cancelling speech. */
+export function estimateUtteranceMs(text: string): number {
+  return Math.max(1_500, Math.ceil(text.trim().length / 10) * 1000 + 2_000);
+}
 export function voiceQueueNeedsRecovery(opts: {
   pendingCount: number;
+  /** Last utterance COMPLETION (part spoken / entry closed).
+   * Enqueues are arrivals, never progress. */
   lastProgressMs: number;
   nowMs: number;
   stallMs?: number;
+  /** In-flight utterance, if any: when it started speaking (or
+   * entered the voice-over) and its expected duration. */
+  inFlightStartedMs?: number | null;
+  inFlightExpectedMs?: number | null;
 }): boolean {
   if (opts.pendingCount <= 0) return false;
-  return opts.nowMs - opts.lastProgressMs > (opts.stallMs ?? VOICE_QUEUE_STALL_MS);
+  const stallMs = opts.stallMs ?? VOICE_QUEUE_STALL_MS;
+  if (opts.inFlightStartedMs != null) {
+    const expected = opts.inFlightExpectedMs ?? stallMs;
+    // Legitimate speech in flight: recover only when it has run
+    // past its expected duration AND a full stall window beyond
+    // that (wedged onend), never merely because the queue behind
+    // it has waited.
+    return opts.nowMs - opts.inFlightStartedMs > expected + stallMs;
+  }
+  return opts.nowMs - opts.lastProgressMs > stallMs;
 }

@@ -68,6 +68,19 @@ export interface TranscriptTurn {
    * a late translation for an already-failed turn is dropped,
    * never written over the failure. */
   failed?: boolean;
+  /** Dec 11 hold fix round 2 (D6): freshness sequence of the
+   * last interim heard / translated patch applied. An interim
+   * patch whose patchSeq is not newer than the shown text's is
+   * stale (a speculative result based on an older partial
+   * landing after fresher streaming text) and never replaces
+   * it, however long it is. Finals are authoritative. */
+  heardSeq?: number;
+  translatedSeq?: number;
+  /** Dec 11 hold fix round 2 (D5): a terminal guard drop
+   * (duplicate / quiet-speech hallucination) — never rescuable,
+   * never promoted. Rows are normally removed; the flag is the
+   * store-level net if a copy survives. */
+  guardDropped?: boolean;
 }
 
 export interface TranscriptTurnPatch {
@@ -108,6 +121,14 @@ export interface TranscriptTurnPatch {
    * ONLY for true no-speech/bleed rows (never the speaker's
    * turn). A plain remove holds/promotes instead of deleting. */
   removeForce?: boolean;
+  /** Dec 11 hold fix round 2 (D6): monotonic freshness sequence
+   * assigned by the engine when the patch's source snapshot was
+   * taken (speculative: at request start, so a slow speculative
+   * result is provably older than streaming text emitted while
+   * it flew). */
+  patchSeq?: number;
+  /** Dec 11 hold fix round 2 (D5): mark a terminal guard drop. */
+  guardDropped?: boolean;
 }
 
 /** Dec 9: the engine turn id carried through a callback, plus
@@ -116,6 +137,8 @@ export interface TranscriptTurnPatch {
  * forwards it into the patch. */
 export interface EngineTurnMeta {
   turnId: string;
+  /** Freshness sequence for this patch (see TranscriptTurnPatch). */
+  patchSeq?: number;
   detectedLang?: Lang | null;
   turnRms?: number;
   sameLanguage?: boolean;
@@ -130,9 +153,48 @@ export interface EngineTurnMeta {
  * translate leg FAILED has state "failed" and line 2 null — the
  * feed shows the heard line with "Translation unavailable —
  * tap to retry" instead of the spinner, forever. */
+/**
+ * Dec 11 hold fix round 2 (D1): engine turn ids are namespaced
+ * per engine SESSION instance. turnSeq restarts at 0 on every
+ * Retry / failover / retarget restart while the transcript
+ * persists, so bare `v4-N` ids collided with existing final
+ * turns and every new turn was silently dropped as a patch to a
+ * closed turn — the feed froze on old translations exactly when
+ * the failure banner told the user to tap Retry. The epoch is
+ * time-ordered (fixed-width base36 ms + per-process counter) so
+ * ordering across restarts is still chronological: a restarted
+ * session's turns sort after the previous session's, and a late
+ * turn from the old session still inserts before them.
+ */
+let engineEpochCounter = 0;
+export function newEngineSessionEpoch(nowMs: number = Date.now()): string {
+  engineEpochCounter = (engineEpochCounter + 1) % 46656; // 36^3
+  return (
+    nowMs.toString(36).padStart(9, "0") +
+    engineEpochCounter.toString(36).padStart(3, "0")
+  );
+}
+export function engineTurnId(kind: "v4" | "groq", epoch: string, seq: number): string {
+  return `${kind}-${epoch}-${seq}`;
+}
+/** Ordering key for an engine/sync turn id: [epoch, seq], or
+ * null for id-less rows. Legacy bare `v4-N` ids sort as epoch ""
+ * (before any epoch-namespaced session). */
+export function engineTurnOrderKey(id: string): [string, number] | null {
+  const m = /(?:^|-)(?:v4|groq)-([a-z0-9]+)-(\d+)$/.exec(id);
+  if (m) return [m[1], Number(m[2])];
+  const legacy = /(?:^|-)(?:v4|groq)-(\d+)$/.exec(id);
+  if (legacy) return ["", Number(legacy[1])];
+  return null;
+}
+
 export type TurnFeedState = "complete" | "translating" | "heard-only" | "hidden" | "failed";
 
 export function turnFeedState(t: TranscriptTurn): TurnFeedState {
+  // A terminal guard drop with no shown translation is hidden
+  // (clean terminal state, never "Translating…" forever — D8);
+  // with a shown translation it holds as complete (D8).
+  if (t.guardDropped) return t.translated.trim() ? "complete" : "hidden";
   if (t.failed) return "failed";
   if (t.sameLanguage) return "heard-only";
   if (t.final && t.translated.trim()) return "complete";
@@ -162,13 +224,26 @@ export function stripLangLabelPrefix(text: string): string {
  * a row whose speculative translation was already shown promotes
  * to final (the user read it — it must hold); a heard-only row
  * becomes failed+retry. Never silent loss. */
-export type HoldAction = "remove" | "promote-final" | "hold-failed";
+export type HoldAction = "remove" | "promote-final" | "hold-failed" | "guard-drop";
 export function holdActionForDroppedTurn(
   turn: Pick<TranscriptTurn, "heard" | "translated" | "final">,
   outcome: string,
 ): HoldAction {
+  // Dec 11 hold fix round 2 (D5): duplicate / quiet-speech are
+  // TERMINAL guard drops — the dedup / hallucination guard
+  // already judged this row; rescuing or promoting it resurrects
+  // exactly what the guard suppressed (a duplicate final card, a
+  // hallucinated sentence) and burns rescue POSTs. Stay dropped.
+  if (outcome === "dropped-duplicate" || outcome === "dropped-quiet-speech") {
+    return "guard-drop";
+  }
+  // Dec 11 hold fix round 2 (D8): bleed / no-speech with a shown
+  // translation HOLDS (promote) — a false-positive classification
+  // must not delete a turn the user already read. Without a shown
+  // translation the row removes, heard-final or not, so it never
+  // sticks open "Translating…" (the old heardFinal skip).
   if (outcome === "dropped-no-speech-detected" || outcome === "dropped-bleed") {
-    return "remove";
+    return turn.translated.trim() ? "promote-final" : "remove";
   }
   if (turn.translated.trim()) return "promote-final";
   if (turn.heard.trim()) return "hold-failed";
@@ -210,12 +285,16 @@ export function twoLineFeedLines(t: TranscriptTurn, heardLangName: string): stri
   // a leaked label in the text itself is stripped.
   void heardLangName;
   const line1 = stripLangLabelPrefix(t.heard);
-  if (state === "heard-only") return [line1];
-  if (state === "translating") return [line1];
-  // Dec 10: a failed turn shows its heard line only — the
-  // render adds the "Translation unavailable" block itself.
-  if (state === "failed") return [line1];
-  return [line1, stripLangLabelPrefix(t.translated)];
+  const line2 = stripLangLabelPrefix(t.translated);
+  if (state === "heard-only") return line1 ? [line1] : [];
+  if (state === "translating") return line1 ? [line1] : [];
+  // Dec 11 hold fix round 2 (D4): a FAILED turn keeps showing a
+  // speculative translation the user already read, under the
+  // retry block the render adds — terminal failure must not
+  // hide shown text (the original vanishing complaint). With no
+  // speculative it is the heard line only, as before.
+  if (state === "failed") return line2 ? [line1, line2] : [line1];
+  return [line1, line2];
 }
 
 /** Normalise text for duplicate comparison: case, spacing and
@@ -283,6 +362,29 @@ export function applyTranscriptTurnPatch(
   // Dec 11 fix round (D3): a remove patch deletes the interim
   // row of a guard-dropped turn (see TranscriptTurnPatch.remove).
   // Existing non-final turn by id only; anything else is dropped.
+  // Dec 11 hold fix round 2 (D5/D8): a guardDropped patch marks
+  // an existing turn terminally guard-dropped and closes it —
+  // hidden with no shown translation, complete-holding with one,
+  // never rescuable. Unknown id: dropped, never a phantom turn.
+  if (patch.guardDropped === true) {
+    const gidx = patch.turnId
+      ? next.findIndex((t) => t.peerId === peerId && t.id === patch.turnId)
+      : -1;
+    if (gidx < 0) {
+      const last = next[next.length - 1];
+      return {
+        turns: next,
+        patched: last ?? { id: "none", peerId, fromLang, heard: "", translated: "", final: false, at: Date.now() },
+        dropped: true,
+      };
+    }
+    const grow = next[gidx];
+    if (grow.final && !grow.failed) return { turns: next, patched: grow, dropped: true };
+    grow.guardDropped = true;
+    grow.final = true;
+    grow.heardFinal = true;
+    return { turns: next, patched: grow };
+  }
   if (patch.remove === true) {
     const ridx = patch.turnId
       ? next.findIndex((t) => t.peerId === peerId && t.id === patch.turnId)
@@ -345,6 +447,7 @@ export function applyTranscriptTurnPatch(
       };
     }
     const ftarget = next[fidx];
+    if (ftarget.guardDropped) return { turns: next, patched: ftarget, dropped: true };
     if (patch.failed === true) {
       if (ftarget.final) return { turns: next, patched: ftarget, dropped: true };
       ftarget.failed = true;
@@ -378,28 +481,50 @@ export function applyTranscriptTurnPatch(
       final: false,
       at: Date.now(),
     };
-    // Dec 11 hold round: insert in engine-sequence order. A
-    // late-arriving earlier turn (sync throttle, rescue, late
-    // final creating its row) must land BEFORE later turns of
-    // the same peer, not append after them — append-only made
-    // the feed show turns out of order and the "latest" card
-    // was not the latest spoken. Ids are v4-N / groq-N /
-    // sync-v4-N; id-less rows keep append order.
-    const seqOf = (id: string): number | null => {
-      const m = /(?:^|-)(?:v4|groq)-(\d+)$/.exec(id);
-      return m ? Number(m[1]) : null;
-    };
-    const seq = seqOf(t.id);
+    // Dec 11 hold round + fix round 2 (D1): insert in engine
+    // order — (session epoch, sequence). A late-arriving earlier
+    // turn (sync throttle, rescue, late final creating its row,
+    // or a pre-restart session's straggler) must land BEFORE
+    // later turns of the same peer, not append after them; a
+    // restarted session's epoch sorts after the old session's, so
+    // its seq-1 turn appends after the old finals instead of
+    // colliding with / inserting before them. Id-less rows keep
+    // append order.
+    const key = engineTurnOrderKey(t.id);
     let insertAt = next.length;
-    if (seq !== null) {
+    if (key !== null) {
       for (let i = 0; i < next.length; i++) {
         if (next[i].peerId !== peerId) continue;
-        const other = seqOf(next[i].id);
-        if (other !== null && other > seq) { insertAt = i; break; }
+        const other = engineTurnOrderKey(next[i].id);
+        if (other !== null && (other[0] > key[0] || (other[0] === key[0] && other[1] > key[1]))) {
+          insertAt = i;
+          break;
+        }
       }
     }
     next.splice(insertAt, 0, t);
     return t;
+  };
+  // Dec 11 hold fix round 2 (D9 adoption ordering): an id-less
+  // open row adopted by an engine id must move to that id's
+  // ordered position among the peer's turns, not stay wherever
+  // FIFO opened it (adopted v4-…-1 after existing …-2).
+  const repositionAdopted = (row: TranscriptTurn): void => {
+    const key = engineTurnOrderKey(row.id);
+    if (key === null) return;
+    const from = next.indexOf(row);
+    if (from < 0) return;
+    next.splice(from, 1);
+    let insertAt = next.length;
+    for (let i = 0; i < next.length; i++) {
+      if (next[i].peerId !== peerId) continue;
+      const other = engineTurnOrderKey(next[i].id);
+      if (other !== null && (other[0] > key[0] || (other[0] === key[0] && other[1] > key[1]))) {
+        insertAt = i;
+        break;
+      }
+    }
+    next.splice(insertAt, 0, row);
   };
   // Dec 9: attach BY ENGINE TURN ID when the patch carries one.
   // The id is unique per engine turn, so an out-of-order or late
@@ -447,6 +572,7 @@ export function applyTranscriptTurnPatch(
       if (idx >= 0) {
         target = next[idx];
         target.id = patch.turnId;
+        repositionAdopted(target);
       } else {
         target = newTurn(patch.turnId);
       }
@@ -466,14 +592,28 @@ export function applyTranscriptTurnPatch(
     // Dec 11 hold round: an interim heard revision never shrinks
     // text already on screen (partial revisions flickered the
     // bubble); the heard-final is authoritative and replaces.
+    // Fix round 2 (D6): a stale interim (patchSeq not newer than
+    // the shown text's) never replaces it, however long it is —
+    // length alone let a longer stale revision overwrite fresher
+    // text ("shows old translations").
+    const heardStale =
+      patch.heardFinal !== true &&
+      patch.patchSeq !== undefined &&
+      target.heardSeq !== undefined &&
+      patch.patchSeq <= target.heardSeq &&
+      patch.heard !== target.heard;
     if (
-      patch.heardFinal === true ||
-      !target.heard.trim() ||
-      patch.heard.trim().length >= target.heard.trim().length ||
-      // Legacy caption-clear: an id-less empty heard still clears.
-      (patch.heard === "" && !patch.turnId)
+      !heardStale &&
+      (patch.heardFinal === true ||
+        !target.heard.trim() ||
+        patch.heard.trim().length >= target.heard.trim().length ||
+        // Legacy caption-clear: an id-less empty heard still clears.
+        (patch.heard === "" && !patch.turnId))
     ) {
       target.heard = patch.heard;
+      if (patch.patchSeq !== undefined) {
+        target.heardSeq = Math.max(target.heardSeq ?? 0, patch.patchSeq);
+      }
     }
     if (patch.heardFinal === true) {
       target.heardFinal = true;
@@ -578,12 +718,28 @@ export function applyTranscriptTurnPatch(
     // both made the translation vanish/flicker instead of
     // holding (Dec 11 phone test). The final is authoritative
     // and always replaces, even when shorter.
+    // Fix round 2 (D6): freshness beats length — an interim
+    // whose patchSeq is not newer than the shown translation's
+    // (a speculative result based on an older partial) is stale
+    // and never replaces fresher streaming text, even when it
+    // is longer (QA probe P1: longer stale "…नहीं" overwrote
+    // the fresh sentence).
+    const translatedStale =
+      patch.translatedFinal !== true &&
+      patch.patchSeq !== undefined &&
+      target.translatedSeq !== undefined &&
+      patch.patchSeq <= target.translatedSeq &&
+      patch.translated !== target.translated;
     if (
-      (patch.translatedFinal === true && patch.translated.trim()) ||
-      !target.translated.trim() ||
-      patch.translated.trim().length >= target.translated.trim().length
+      !translatedStale &&
+      ((patch.translatedFinal === true && patch.translated.trim()) ||
+        !target.translated.trim() ||
+        patch.translated.trim().length >= target.translated.trim().length)
     ) {
       target.translated = patch.translated;
+      if (patch.patchSeq !== undefined) {
+        target.translatedSeq = Math.max(target.translatedSeq ?? 0, patch.patchSeq);
+      }
     }
     // An empty final (same-language / starved leg) never erases a
     // speculative translation already on screen — it holds.
