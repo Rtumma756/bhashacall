@@ -125,14 +125,16 @@ export const GROQ_MAX_CONSECUTIVE_TURN_FAILURES = 3;
  * abandoned and the turn falls through (Dec 6 UAT: transcribe
  * had NO timeout — a hung Whisper/Gemini fetch blocked the turn
  * chain behind it. Measured live latencies for a 1 s turn are
- * ~0.9 s (Groq) / ~1.9 s (Gemini), so 8 s is generous headroom
- * that still bounds a hang). */
-export const GROQ_TRANSCRIBE_TIMEOUT_MS = 8000;
+ * ~0.9 s (Groq) / ~1.9 s (Gemini). Dec 12 STT fix: 8 s -> 5 s
+ * (re-measured warm on the Preview Dec 12: Groq 1.0-1.3 s,
+ * Gemini 1.2-2.2 s) — a hung leg now falls through 3 s sooner
+ * on this serial chain, still >2x the slowest healthy leg. */
+export const GROQ_TRANSCRIBE_TIMEOUT_MS = 5000;
 /** Pause after a Groq transcribe failure before trying Gemini
  * (Dec 6 UAT: turns flushed ~1/s during the outage and every
  * retry hit Gemini at once — 5 RPM — so Gemini 429'd and all
  * legs died together). The pause spaces the Gemini calls out. */
-export const GEMINI_TRANSCRIBE_BACKOFF_MS = 750;
+export const GEMINI_TRANSCRIBE_BACKOFF_MS = 250;
 /** After Gemini answers 429, the leg is skipped for this long
  * (Dec 6 UAT: retrying a throttled leg only re-429s and burns
  * the thin free quota). The turn still fails over to Web Speech
@@ -220,6 +222,11 @@ export class CallGroqSession {
   private turnStartedAt = 0;
   /** ms of trailing silence in the current turn. */
   private silentMs = 0;
+  /** Peak RMS seen in the current turn window (Dec 12: the
+   * flush-time currentRms() reads the trailing SILENCE that
+   * closed the turn, so the bleed guard judged every turn as
+   * near-silent; the peak is the turn's real energy). */
+  private turnRmsPeak = 0;
   /** Turns are processed strictly in order, one at a time. */
   private processChain: Promise<void> = Promise.resolve();
   private processedTurns = 0;
@@ -442,7 +449,9 @@ export class CallGroqSession {
     const maxTurnMs = overrides.maxTurnMs ?? GROQ_MAX_TURN_MS;
     this.tickTimer = setInterval(() => {
       if (this.ended || this.failed) return;
-      const silent = this.isSilentNow();
+      const rmsNow = this.currentRms();
+      if (rmsNow > this.turnRmsPeak) this.turnRmsPeak = rmsNow;
+      const silent = rmsNow < GROQ_SILENCE_RMS;
       this.silentMs = silent ? this.silentMs + 100 : 0;
       const turnAgeMs = Date.now() - this.turnStartedAt;
       if (turnAgeMs < minTurnMs) return;
@@ -499,7 +508,8 @@ export class CallGroqSession {
     // Dec 9: every turn carries its engine id + RMS so the page
     // attaches by id and the bleed guard can judge the energy.
     const turnId = engineTurnId("groq", this.turnEpoch, ++this.turnSeq);
-    const turnRms = this.currentRms();
+    const turnRms = this.turnRmsPeak;
+    this.turnRmsPeak = 0;
     // A turn that is only a few hundred ms of audio is noise —
     // the min-turn gate already filtered it at flush time, but a
     // max-turn flush of a silent stretch still reaches here; the

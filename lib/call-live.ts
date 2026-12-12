@@ -49,6 +49,11 @@ import {
   streamVoiceGateOpen,
 } from "./gemini4-live-translate";
 import {
+  captureWorkletSource,
+  mergeInterimTranscript,
+  Pcm16kResampler,
+} from "./stt-capture";
+import {
   engineTurnId,
   newEngineSessionEpoch,
   type EngineTurnMeta,
@@ -72,14 +77,17 @@ export const LIVE_MAX_SESSION_MS = 9 * 60 * 1000;
  * quality fix — was 800 ms since the Dec 1 missed-speech fix):
  * every turn's final text waits out this silence after the
  * speaker stops, so it is pure latency on every turn, for every
- * caller — host and guests alike. 500 ms still waits out a
+ * caller — host and guests alike. Dec 12 STT fix: 500 -> 350 ms,
+ * matching Gemini 4 / V4 / Groq (rolling interim text now shows
+ * while speaking; this wait only gates the final commit).
+ * 350 ms still waits out a
  * mid-sentence breather (typically 200–400 ms) while cutting
- * 300 ms off every turn's finalisation; END_SENSITIVITY_LOW
+ * 450 ms off every turn's finalisation; END_SENSITIVITY_LOW
  * below is the real breather protection (it needs a strong
  * silence signal, not just a pause). Pinned: see README
  * "Translation quality guardrails" — do not raise without
  * re-measuring turn latency (CallDiag translationLatenciesMs). */
-export const TURN_SILENCE_MS = 500;
+export const TURN_SILENCE_MS = 350;
 /** After the last model buffer drains, hold the input gate this long
  * so the speaker echo dies before frames flow again. */
 export const MIC_GATE_TAIL_MS = 250;
@@ -341,47 +349,11 @@ function getTestHook(): TestHook | null {
   return hook && typeof hook === "object" ? hook : null;
 }
 
-/** AudioWorklet processor: resample the remote stream to 16 kHz Int16 PCM. */
-const CAPTURE_WORKLET = `
-class BhashaCaptureProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.step = sampleRate / 16000;
-    this.pos = 0;
-    this.carry = new Float32Array(0);
-  }
-  process(inputs) {
-    const input = inputs[0] && inputs[0][0];
-    if (!input || input.length === 0) return true;
-    const merged = new Float32Array(this.carry.length + input.length);
-    merged.set(this.carry, 0);
-    merged.set(input, this.carry.length);
-    this.carry = merged;
-    const out = [];
-    while (this.pos + 1 < this.carry.length) {
-      const i = Math.floor(this.pos);
-      const frac = this.pos - i;
-      out.push(this.carry[i] + (this.carry[i + 1] - this.carry[i]) * frac);
-      this.pos += this.step;
-    }
-    const consumed = Math.floor(this.pos);
-    if (consumed > 0) {
-      this.carry = this.carry.slice(consumed);
-      this.pos -= consumed;
-    }
-    if (out.length > 0) {
-      const pcm = new Int16Array(out.length);
-      for (let n = 0; n < out.length; n++) {
-        const s = Math.max(-1, Math.min(1, out[n]));
-        pcm[n] = s < 0 ? s * 0x8000 : s * 0x7fff;
-      }
-      this.port.postMessage(pcm.buffer, [pcm.buffer]);
-    }
-    return true;
-  }
-}
-registerProcessor('bhasha-capture', BhashaCaptureProcessor);
-`;
+/** AudioWorklet capture: windowed-sinc decimation to 16 kHz
+ * PCM, coalesced into 20 ms frames (lib/stt-capture.ts — Dec 12
+ * STT fix: anti-aliased resampling, 50 messages/s instead of
+ * ~375 render-quantum slivers). */
+const CAPTURE_WORKLET = captureWorkletSource("bhasha-capture");
 
 function pcmToBase64(pcm: Int16Array): string {
   const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
@@ -674,6 +646,19 @@ export class CallLiveSession {
   private maxSessionTimer: ReturnType<typeof setTimeout> | null = null;
   private heardTranscript = "";
   private translatedTranscript = "";
+  /** Dec 12 STT fix: rolling interim transcripts
+   * (interimInputTranscription / interimOutputTranscription).
+   * The engine read ONLY the final-segment fields, so no text
+   * appeared until the server VAD committed a segment —
+   * "transcribing is slow" on the Dec 12 phone test, even
+   * though the server streams partials the whole time (V4 and
+   * the chunk route already read them). Interim text is
+   * cumulative for the current segment; displayed merged after
+   * the finals (mergeInterimTranscript), cleared when its
+   * segment finalises. Display-only: finals, turn closing and
+   * the text-final voice rule are unchanged. */
+  private heardInterim = "";
+  private translatedInterim = "";
   /** Input gate: while the model is speaking, the remote frames are
    * NOT sent — the speaker's own voice would otherwise reach the
    * peer's mic (or mine, via echo) and the server VAD would read it
@@ -1816,6 +1801,24 @@ export class CallLiveSession {
     // / audio / turnComplete); the old early return discarded
     // that content, leaving turnSeq/transcripts un-reset so the
     // next turn merged into the previous turn id/row.
+    // Dec 12 STT fix — rolling partials FIRST: the server streams
+    // interimInputTranscription ("low latency transcription
+    // updated while the user is speaking", SDK type) the whole
+    // time; reading only inputTranscription meant the caption
+    // waited for the VAD to commit a segment. Interim is
+    // display-only (never final, never counted, never voiced
+    // from) and merges after the finals so far.
+    if (content?.interimInputTranscription?.text) {
+      const interim = content.interimInputTranscription.text;
+      if (this.isGemini4 || textMatchesSupportedScripts(interim)) {
+        this.heardInterim = interim;
+        this.opts.callbacks.onHeardText(
+          mergeInterimTranscript(this.heardTranscript, this.heardInterim),
+          false,
+          this.turnMeta(),
+        );
+      }
+    }
     if (content?.inputTranscription?.text) {
       const text = content.inputTranscription.text;
       // Mixed speech (Dec 1, 2026): the peer's sentence can hold
@@ -1827,15 +1830,40 @@ export class CallLiveSession {
       // Spanish from English — both Latin — so a "debería"-class
       // word can pass this guard now; the multi-language ASR pin
       // plus the rewritten instruction carry that protection.)
-      if (textMatchesSupportedScripts(text)) {
-        this.heardTranscript = (this.heardTranscript + " " + text).trim();
+      // Dec 12 hero: on Gemini 4 the peer may speak any of the
+      // 73 catalogue languages — the core-four script guard
+      // would drop every heard caption in Arabic/Cyrillic/CJK/
+      // etc. inside the engine, before the page's own non-core
+      // bypass ever sees it. The guard stays for the legacy
+      // dialogue session (core four only).
+      if (this.isGemini4 || textMatchesSupportedScripts(text)) {
+        // A final segment may repeat the interim whole (cumulative
+        // final) or be just the new segment — merge, don't double.
+        this.heardTranscript = mergeInterimTranscript(this.heardTranscript, text);
+        this.heardInterim = "";
         if (content.inputTranscription.finished) this.heardTextFinal = true;
         this.opts.callbacks.onHeardText(this.heardTranscript, !!content.inputTranscription.finished, this.turnMeta());
       }
     }
+    // Rolling translated partials, if the server sends them
+    // (not in the SDK type today — read defensively, display
+    // only, same merge rule as the heard side).
+    const interimOut = (
+      content as { interimOutputTranscription?: { text?: string } } | undefined
+    )?.interimOutputTranscription?.text;
+    if (interimOut) {
+      this.translatedInterim = interimOut;
+      this.opts.callbacks.onTranslatedText(
+        mergeInterimTranscript(this.translatedTranscript, this.translatedInterim),
+        false,
+        this.turnMeta(),
+      );
+      this.maybeReleaseStreamedVoice();
+    }
     if (content?.outputTranscription?.text) {
       const text = content.outputTranscription.text;
-      this.translatedTranscript = (this.translatedTranscript + " " + text).trim();
+      this.translatedTranscript = mergeInterimTranscript(this.translatedTranscript, text);
+      this.translatedInterim = "";
       // Complete turns only (the bursts fix): this turn's text is
       // final when the server marks its last chunk finished. The
       // 8 s safety flush (no turnComplete yet) is gated on this —
@@ -1958,8 +1986,18 @@ export class CallLiveSession {
       // show the empty-heard copy. The flag, when it arrives,
       // precedes turnComplete, so spoken sessions never
       // double-close either.
-      if (this.translatedTranscript.trim() && !this.turnTextFinal) {
+      // Dec 12: an interim-only turn (partials streamed, no final
+      // segment) closes on its merged interim text — the words
+      // were on screen; dropping them at turnComplete would
+      // blank a turn the user already read.
+      const translatedDisplay = mergeInterimTranscript(
+        this.translatedTranscript,
+        this.translatedInterim,
+      );
+      if (translatedDisplay.trim() && !this.turnTextFinal) {
         this.turnTextFinal = true;
+        this.translatedTranscript = translatedDisplay;
+        this.translatedInterim = "";
         this.opts.callbacks.onTranslatedText(this.translatedTranscript, true, this.turnMeta());
       }
       // Heard side, same rule (Dec 3): the turn's heard text
@@ -1973,8 +2011,11 @@ export class CallLiveSession {
       // per-turn latency unmeasured). Guarded by
       // heardTextFinal so a turn already closed on its flag
       // is never double-closed.
-      if (this.heardTranscript.trim() && !this.heardTextFinal) {
+      const heardDisplay = mergeInterimTranscript(this.heardTranscript, this.heardInterim);
+      if (heardDisplay.trim() && !this.heardTextFinal) {
         this.heardTextFinal = true;
+        this.heardTranscript = heardDisplay;
+        this.heardInterim = "";
         this.opts.callbacks.onHeardText(this.heardTranscript, true, this.turnMeta());
       }
       // turnComplete is the completion signal: the model finished
@@ -2016,7 +2057,12 @@ export class CallLiveSession {
       otherVoice = false;
     }
     const open = streamVoiceGateOpen({
-      translatedTextDisplayed: this.translatedTranscript.trim().length > 0,
+      // Display-first: interim translated text IS displayed text
+      // (it may still revise, but the user is reading it) — the
+      // voice may follow it; never voiced blind.
+      translatedTextDisplayed:
+        this.translatedTranscript.trim().length > 0 ||
+        this.translatedInterim.trim().length > 0,
       remotePaused: this.isRemotePaused(),
       localSpeaking: this.isLocalSpeaking(),
       otherVoiceOverPlaying: otherVoice,
@@ -2069,6 +2115,8 @@ export class CallLiveSession {
     if (this.streamedTurnPlayed) this.notePlayedText(this.translatedTranscript);
     this.heardTranscript = "";
     this.translatedTranscript = "";
+    this.heardInterim = "";
+    this.translatedInterim = "";
     this.turnSeq++;
     this.streamedTurnPlayed = false;
     // H2: the next turn's voice must pass the gate afresh.
@@ -2618,7 +2666,12 @@ export class CallLiveSession {
       }
       const worklet = new AudioWorkletNode(ctx, "bhasha-capture");
       worklet.port.onmessage = (e: MessageEvent) => {
-        if (this.ended || !this.session) return;
+        // Dec 12 STT fix: do NOT drop frames while no session is
+        // live (connecting / reconnecting) — sendRemoteAudio
+        // buffers them and flushes in order on setupComplete.
+        // The old `!this.session` return silently ate the first
+        // words of every (re)connect.
+        if (this.ended) return;
         const pcm = new Int16Array(e.data as ArrayBuffer);
         this.sendRemoteAudio(pcm);
       };
@@ -2626,35 +2679,11 @@ export class CallLiveSession {
     } catch {
       // AudioWorklet unavailable (older Safari) — ScriptProcessor fallback.
       const proc = ctx.createScriptProcessor(4096, 1, 1);
-      const ratio = ctx.sampleRate / LIVE_INPUT_RATE;
-      let carry = new Float32Array(0);
-      let pos = 0;
+      const resampler = new Pcm16kResampler(ctx.sampleRate);
       proc.onaudioprocess = (e) => {
-        if (this.ended || !this.session) return;
-        const input = e.inputBuffer.getChannelData(0);
-        const merged = new Float32Array(carry.length + input.length);
-        merged.set(carry, 0);
-        merged.set(input, carry.length);
-        carry = merged;
-        const out: number[] = [];
-        while (pos + 1 < carry.length) {
-          const i = Math.floor(pos);
-          const frac = pos - i;
-          out.push(carry[i] + (carry[i + 1] - carry[i]) * frac);
-          pos += ratio;
-        }
-        const consumed = Math.floor(pos);
-        if (consumed > 0) {
-          carry = carry.slice(consumed);
-          pos -= consumed;
-        }
-        if (!out.length) return;
-        const pcm = new Int16Array(out.length);
-        for (let n = 0; n < out.length; n++) {
-          const s = Math.max(-1, Math.min(1, out[n]));
-          pcm[n] = s < 0 ? s * 0x8000 : s * 0x7fff;
-        }
-        this.sendRemoteAudio(pcm);
+        if (this.ended) return; // buffer while connecting (above)
+        const pcm = resampler.push(e.inputBuffer.getChannelData(0));
+        if (pcm.length) this.sendRemoteAudio(pcm);
       };
       node = proc;
     }

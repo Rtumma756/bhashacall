@@ -119,6 +119,7 @@ import {
 } from "./v5-latency";
 import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
 import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
+import { captureWorkletSource, Pcm16kResampler, resampleFloatToPcm16k } from "./stt-capture";
 import {
   V5OutcomeLedger,
   V5TurnQueue,
@@ -277,7 +278,7 @@ export const V4_LIVE_STABLE_MS = 10_000;
 export const V4_LIVE_WATCHDOG_MS = 8000;
 /** Grace for a late Live final after the turn flushed (server
  * VAD endpointing lags the client silence flush). */
-export const V4_LATE_FINAL_GRACE_MS = 700;
+export const V4_LATE_FINAL_GRACE_MS = 400;
 /** Dec 9 (phone-test #2, P1): the grace when NO Live partial
  * streamed for this turn at all — the model produced nothing
  * for it, so a final arriving inside the window is unlikely
@@ -292,15 +293,31 @@ export const V4_LATE_FINAL_GRACE_MS = 700;
  * (Groq Whisper || live-chunk) covers this turn — waiting
  * longer mostly burned time when Live was down (the Dec 11
  * phone test: gemini-transcribe DOWN, guest turn stuck). */
-export const V4_LATE_FINAL_GRACE_NO_PARTIAL_MS = 250;
+export const V4_LATE_FINAL_GRACE_NO_PARTIAL_MS = 150;
 /** A translate fetch that hasn't answered in this long is
  * abandoned (the route bounds each leg at 4 s; B→D worst case is
  * 8 s + overhead). The page's 6 s lag watchdog + rescue take the
  * turn from there. */
 export const V4_TRANSLATE_TIMEOUT_MS = 10_000;
 /** A transcribe leg that hasn't answered in this long is
- * abandoned and the turn falls through. */
-export const V4_TRANSCRIBE_TIMEOUT_MS = 8000;
+ * abandoned and the turn falls through. Dec 12 STT fix:
+ * 8000 -> 6000 ms (measured warm legs: Groq ~1.0-1.3 s,
+ * OpenRouter ~2.2-3.8 s, Gemini ~1.2-2.2 s on the Preview;
+ * 6 s keeps >1.5x headroom over the slowest healthy leg
+ * while bounding a hung leg's serial cost). */
+export const V4_TRANSCRIBE_TIMEOUT_MS = 6000;
+/** Dec 12 STT fix: how long a te/gu turn may wait for the
+ * OpenRouter confirmatory correction before the Live final
+ * stands and the turn delivers. The confirmatory leg used to
+ * gate EVERY te/gu final for its full roundtrip (median
+ * 4.2 s te in the Dec 8 bench; 3.6-3.8 s measured Dec 12 on
+ * long turns; up to the 8 s leg timeout) — partials and the
+ * speculative translation were on screen, but the final text
+ * and voice waited. Now a correction that lands inside the
+ * budget still wins (quality authority preserved when fast);
+ * past it, display-first wins and the late correction is
+ * discarded rather than re-opening a delivered turn. */
+export const V4_CONFIRM_BUDGET_MS = 2000;
 /** V5 Phase 3 (S1, §7.3): every decode/transcode await is
  * bounded — design value 5 s. A hung decode falls through to
  * the next STT leg with cause `dropped-decode-timeout`; the
@@ -339,49 +356,9 @@ export const V4_DEDUP_MS = 10_000;
 
 const V4_MIME_TYPES = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", ""];
 
-/** AudioWorklet processor: resample the remote stream to 16 kHz
- * Int16 PCM for the Live session (same shape as lib/call-live.ts's
- * capture worklet — the transcribe model takes 16 kHz PCM). */
-const V4_CAPTURE_WORKLET = `
-class V4CaptureProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.step = sampleRate / 16000;
-    this.pos = 0;
-    this.carry = new Float32Array(0);
-  }
-  process(inputs) {
-    const input = inputs[0] && inputs[0][0];
-    if (!input || input.length === 0) return true;
-    const merged = new Float32Array(this.carry.length + input.length);
-    merged.set(this.carry, 0);
-    merged.set(input, this.carry.length);
-    this.carry = merged;
-    const out = [];
-    while (this.pos + 1 < this.carry.length) {
-      const i = Math.floor(this.pos);
-      const frac = this.pos - i;
-      out.push(this.carry[i] + (this.carry[i + 1] - this.carry[i]) * frac);
-      this.pos += this.step;
-    }
-    const consumed = Math.floor(this.pos);
-    if (consumed > 0) {
-      this.carry = this.carry.slice(consumed);
-      this.pos -= consumed;
-    }
-    if (out.length > 0) {
-      const pcm = new Int16Array(out.length);
-      for (let n = 0; n < out.length; n++) {
-        const s = Math.max(-1, Math.min(1, out[n]));
-        pcm[n] = s < 0 ? s * 0x8000 : s * 0x7fff;
-      }
-      this.port.postMessage(pcm.buffer, [pcm.buffer]);
-    }
-    return true;
-  }
-}
-registerProcessor('v4-capture', V4CaptureProcessor);
-`;
+/** AudioWorklet capture: shared anti-aliased decimation +
+ * 20 ms frames (lib/stt-capture.ts, Dec 12 STT fix). */
+const V4_CAPTURE_WORKLET = captureWorkletSource("v4-capture");
 
 function v4TestOverrides(): {
   watchdogMs?: number;
@@ -550,23 +527,14 @@ export function encodeWav16kMono(pcm: Float32Array): Blob {
 
 export async function blobToWav16k(blob: Blob, audioCtx: AudioContext): Promise<Blob> {
   const buf = await audioCtx.decodeAudioData(await blob.arrayBuffer());
-  const src = buf.getChannelData(0);
-  const ratio = buf.sampleRate / 16000;
-  const outLen = Math.max(1, Math.floor(src.length / ratio));
-  const pcm = new Int16Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const a = src[idx] ?? 0;
-    const b = src[Math.min(idx + 1, src.length - 1)] ?? 0;
-    const s = Math.max(-1, Math.min(1, a + (b - a) * frac));
-    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-  }
+  // Dec 12 STT fix: windowed-sinc decimation (anti-aliased),
+  // not point-sampled linear interpolation — same shared DSP
+  // as the streaming capture (lib/stt-capture.ts).
+  const pcm = resampleFloatToPcm16k(buf.getChannelData(0), buf.sampleRate);
   const header = new ArrayBuffer(44);
   const view = new DataView(header);
-  const writeStr = (off: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  const writeStr = (off: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
   };
   writeStr(0, "RIFF");
   view.setUint32(4, 36 + pcm.byteLength, true);
@@ -1934,22 +1902,11 @@ export class CallV4Session {
       // resample, main thread; adequate for a fallback leg).
       try {
         const node = this.audioCtx.createScriptProcessor(4096, 1, 1);
+        const resampler = new Pcm16kResampler(this.audioCtx.sampleRate);
         node.onaudioprocess = (e: AudioProcessingEvent) => {
           if (this.ended || this.failed) return;
-          const input = e.inputBuffer.getChannelData(0);
-          const step = e.inputBuffer.sampleRate / 16000;
-          const out: number[] = [];
-          for (let pos = 0; pos + 1 < input.length; pos += step) {
-            const i = Math.floor(pos);
-            const frac = pos - i;
-            out.push(input[i] + (input[i + 1] - input[i]) * frac);
-          }
-          const pcm = new Int16Array(out.length);
-          for (let n = 0; n < out.length; n++) {
-            const s = Math.max(-1, Math.min(1, out[n]));
-            pcm[n] = s < 0 ? s * 0x8000 : s * 0x7fff;
-          }
-          this.sendPcm(pcm);
+          const pcm = resampler.push(e.inputBuffer.getChannelData(0));
+          if (pcm.length) this.sendPcm(pcm);
         };
         source.connect(node);
         node.connect(this.audioCtx.destination);
@@ -3096,9 +3053,22 @@ export class CallV4Session {
     record?: V5TurnRecord,
   ): Promise<{ text: string; leg: V4SttLeg } | null> {
     if (liveText) {
-      // te/gu: OpenRouter confirms/corrects (behind the gate).
+      // te/gu: OpenRouter confirms/corrects (behind the gate) —
+      // but only inside V4_CONFIRM_BUDGET_MS (Dec 12 STT fix):
+      // the correction used to gate every te/gu final for its
+      // full roundtrip. Past the budget the Live final stands
+      // and delivers now; the late correction is discarded.
       if (route.confirmatory === "openrouter") {
-        const confirmed = await this.confirmWithOpenRouter(audio, turnRms);
+        const confirmed = await Promise.race([
+          this.confirmWithOpenRouter(audio, turnRms),
+          sleep(V4_CONFIRM_BUDGET_MS).then(() => {
+            this.callbacks.onDiagEvent?.(
+              "quiet-note",
+              `v4 confirm budget ${V4_CONFIRM_BUDGET_MS}ms spent — Live final stands`,
+            );
+            return null;
+          }),
+        ]);
         const resolved = resolveTurnText({
           liveText,
           openRouterText: confirmed,
@@ -3188,13 +3158,16 @@ export class CallV4Session {
    * credit; the old serial order live-chunk -> OpenRouter ->
    * Whisper put the fastest leg last behind two 8 s timeouts —
    * with gemini-transcribe DOWN that was the guest-stall shape).
-   * te/gu keep the serial live-chunk -> OpenRouter order:
-   * OpenRouter is the te/gu quality authority (WER routing,
-   * §16.7), Whisper cannot do te/gu at all, and racing a weaker
+   * te/gu run serial OpenRouter -> live-chunk (Dec 12 STT fix,
+   * inverted from live-chunk first): OpenRouter is the te/gu
+   * quality authority (WER routing, §16.7) and measured ~4x
+   * faster than the realtime-replay live-chunk leg on long
+   * turns; Whisper cannot do te/gu at all, and racing a weaker
    * leg against the authority would either waste credit or
    * silently downgrade te/gu transcripts. confirmOnly (the
-   * hallucination guard's confirmation probe) also stays serial
-   * in the old order, so its same-text semantics are unchanged.
+   * hallucination guard's confirmation probe) stays serial in
+   * the old live-chunk-first order, so its same-text semantics
+   * are unchanged.
    *
    * Code-mix (Dec 11): every leg sends language "auto" — never
    * the declared language — so mixed words are captured as
@@ -3341,12 +3314,30 @@ export class CallV4Session {
       const fallback = await openRouterLeg();
       if (fallback) return finish(fallback);
     } else {
-      // te/gu authority order / confirmOnly: serial, as before.
-      const live = await liveChunkLeg();
-      if (live) return finish(live);
-      if (this.ended || this.failed) return null;
-      const openRouter = await openRouterLeg();
-      if (openRouter) return finish(openRouter);
+      // Dec 12 STT fix — te/gu chunked order inverted:
+      // OpenRouter (the quality authority AND the faster leg)
+      // FIRST, live-chunk as fallback. The old serial order put
+      // live-chunk first, and that leg replays the turn audio
+      // into a fresh Live session — measured Dec 12 on the
+      // Preview: an 8.3 s te turn took 15.4 s end-to-end
+      // (realtime-paced replay) vs 3.8 s for OpenRouter on the
+      // same audio, and any turn longer than the leg timeout
+      // could never succeed there at all. confirmOnly (the
+      // hallucination guard's same-text probe) keeps the old
+      // order so its semantics are unchanged.
+      if (!confirmOnly) {
+        const openRouterFirst = await openRouterLeg();
+        if (openRouterFirst) return finish(openRouterFirst);
+        if (this.ended || this.failed) return null;
+        const liveFallback = await liveChunkLeg();
+        if (liveFallback) return finish(liveFallback);
+      } else {
+        const live = await liveChunkLeg();
+        if (live) return finish(live);
+        if (this.ended || this.failed) return null;
+        const openRouter = await openRouterLeg();
+        if (openRouter) return finish(openRouter);
+      }
       if (this.ended || this.failed) return null;
       const whisper = await groqWhisperLeg();
       if (whisper) return finish(whisper);

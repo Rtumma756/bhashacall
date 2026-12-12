@@ -24,8 +24,11 @@
 /** Minimum gap between speculative translate calls (one engine).
  * Dec 11 fix round (D7): the gap is enforced ACROSS turns too —
  * resetSpeculativeTurn no longer zeroes lastAtMs, so a partial
- * 200 ms after the previous turn's speculative call cannot fire. */
-export const SPEC_MIN_GAP_MS = 1100;
+ * 200 ms after the previous turn's speculative call cannot fire.
+ * Dec 12 STT fix: 1100 -> 700 ms so the rolling translation
+ * keeps pace with the rolling partials (the per-minute cap
+ * below is the real rate guard; the gap only de-dupes bursts). */
+export const SPEC_MIN_GAP_MS = 700;
 /** Rolling cap on speculative calls per minute (one engine).
  * Rate math (Dec 11 fix round, D6 — tightened from 8): Groq
  * gpt-oss free tier is 30 req/min for the whole key (both
@@ -34,15 +37,18 @@ export const SPEC_MIN_GAP_MS = 1100;
  * directions. Speculative at 4/min/direction adds 8/min, for
  * 23/min total — under the 30/min cap with 7/min headroom for
  * bounded rescue attempts and other routes sharing the key.
+ * Dec 12 STT fix: 4 -> 6/min/direction (normal-pace total
+ * 15 + 12 = 27/min, still under the 30/min cap) so a long
+ * sentence's rolling translation does not stall mid-turn.
  * (At the old 8/min/direction the normal-pace total was
  * 31/min — already over the cap before any rescue, QA D6.)
  * Fast pace (turn/4 s/direction) is 30 final/min alone; there
  * speculative sheds on its own 429 (60 s shed) and the cap
  * still binds, so finals keep priority. */
-export const SPEC_MAX_PER_MIN = 4;
+export const SPEC_MAX_PER_MIN = 6;
 /** A partial needs at least this many words (or a clause-ending
  * punctuation mark) before it is worth translating. */
-export const SPEC_MIN_WORDS = 4;
+export const SPEC_MIN_WORDS = 3;
 /** …and at least this many NEW words since the last speculative
  * call (a clause boundary also re-arms it), so we never pay a
  * request to re-translate nearly the same text. */

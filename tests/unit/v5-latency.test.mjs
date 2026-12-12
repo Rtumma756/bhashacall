@@ -54,9 +54,10 @@ async function checkAsync(name, fn) {
 }
 
 // --- A. Speculative gate -------------------------------------------
-check("speculative: needs >=4 words or clause punctuation", () => {
+check("speculative: needs >=3 words or clause punctuation (Dec 12 STT fix)", () => {
   const st = latency.newSpeculativeGateState();
-  assert.equal(latency.shouldSpeculate("kal meeting hai", st, 1000), false);
+  assert.equal(latency.shouldSpeculate("kal meeting", st, 1000), false);
+  assert.equal(latency.shouldSpeculate("kal meeting hai", st, 1000), true);
   assert.equal(latency.shouldSpeculate("kal meeting hai subah", st, 1000), true);
   assert.equal(latency.shouldSpeculate("theek hai.", st, 1000), true);
   assert.equal(latency.shouldSpeculate("", st, 1000), false);
@@ -75,20 +76,20 @@ check("speculative: throttle gap + new-words rule + same text", () => {
   // Same text never re-fires.
   assert.equal(latency.shouldSpeculate("kal meeting hai subah das", st, 9000), false);
 });
-check("speculative: rolling cap 4/min (D6) + 429 shed + turn reset keeps cap+gap", () => {
+check("speculative: rolling cap 6/min (D6, Dec 12) + 429 shed + turn reset keeps cap+gap", () => {
   // D6 math: normal pace both directions = 15 final/min +
   // 2 x SPEC_MAX_PER_MIN speculative must stay under Groq's
   // 30/min key cap with headroom.
-  assert.equal(latency.SPEC_MAX_PER_MIN, 4);
-  assert.ok(15 + 2 * latency.SPEC_MAX_PER_MIN <= 24, "normal pace <=24/min, >=6 headroom");
+  assert.equal(latency.SPEC_MAX_PER_MIN, 6);
+  assert.ok(15 + 2 * latency.SPEC_MAX_PER_MIN <= 27, "normal pace <=27/min, under the 30/min cap");
   const st = latency.newSpeculativeGateState();
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     latency.recordSpeculativeCall(st, `word one two three ${i} extra words here`, i * 2000);
   }
   assert.equal(
     latency.shouldSpeculate("completely new sentence with enough words", st, 20000),
     false,
-    "5th speculative call inside a minute is capped",
+    "7th speculative call inside a minute is capped",
   );
   assert.equal(
     latency.shouldSpeculate("completely new sentence with more than enough words in it now", st, 70000),

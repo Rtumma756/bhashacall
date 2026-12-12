@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { geminiTranscribeAudio } from "@/lib/gemini-client";
+import { normalizeAudioMime } from "@/lib/stt-capture";
 
 /**
  * POST /api/gemini-transcribe — Gemini Flash STT (Dec 6, 2026).
@@ -88,7 +89,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     result = await geminiTranscribeAudio({
       apiKey,
       audioBase64,
-      mimeType: file.type || "audio/webm",
+      mimeType: normalizeAudioMime(file.type),
       signal: controller.signal,
     });
   } finally {

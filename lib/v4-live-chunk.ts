@@ -27,6 +27,20 @@ import { GoogleGenAI } from "@google/genai";
 
 export const V4_TRANSCRIBE_MODEL = "gemini-3.5-transcribe-live";
 
+/** Dec 12 STT fix: pacing for the chunked replay. The leg used
+ * to replay the turn at real-time pace (100 ms sleep per 100 ms
+ * frame) AFTER the speaker had already finished — an 8.3 s
+ * turn measured 15.4 s end-to-end on the Preview, and any turn
+ * near the client's 6 s leg timeout could never land. Frames
+ * now go at 4x real time (25 ms per 100 ms frame): the server
+ * VAD reads silence from the audio content, and audioStreamEnd
+ * still signals the true end. The leg is a fallback behind
+ * OpenRouter (te/gu) / in a race with Groq (hi/en), so if a
+ * future upstream rejects fast pacing the turn still lands on
+ * the other leg — QA must re-measure this leg on Preview. */
+export const V4_LIVE_CHUNK_FRAME_MS = 100;
+export const V4_LIVE_CHUNK_PACE_MS = 25;
+
 const LANG_CODE: Record<string, string> = {
   hi: "hi-IN",
   te: "te-IN",
@@ -65,7 +79,8 @@ function sleep(ms: number): Promise<void> {
 
 /**
  * Open one Transcribe Live session, stream 16-bit PCM mono
- * samples at real-time pace in 100 ms frames, and return the full
+ * samples at 4x real-time pace in 100 ms frames (see
+ * V4_LIVE_CHUNK_PACE_MS), and return the full
  * event log + final text. `language` is one of hi/te/gu/en/auto.
  * The caller validates the audio (16 kHz mono PCM) before this —
  * the route 400s anything else instead of guessing.
@@ -233,7 +248,7 @@ export async function runTranscribeLiveChunk(opts: {
       session.sendRealtimeInput({
         audio: { data: frame, mimeType: `audio/pcm;rate=${sampleRate}` },
       });
-      await sleep(100);
+      await sleep(V4_LIVE_CHUNK_PACE_MS);
     }
     // FIX (Dec 8): signal end of stream, exactly as the official
     // quickstart does. Without it the turn never finalises for
@@ -247,10 +262,16 @@ export async function runTranscribeLiveChunk(opts: {
     });
   }
   lastAudioAt = elapsed();
+  // Dec 12: the old break compared Date.now() (epoch) against
+  // lastAudioAt (elapsed ms) — always true, so the wait exited
+  // on the first poll after any final. Same clock now: exit
+  // once a final has landed and 400 ms of quiet followed the
+  // audio end (finals measured ~70 ms after audio end), hard
+  // cap 6 s.
   const waitUntil = Date.now() + 6000;
   while (Date.now() < waitUntil && !turnComplete) {
-    await sleep(100);
-    if (finalText && Date.now() - lastAudioAt > 2500 && audioEndToFinalMs !== null) break;
+    await sleep(50);
+    if (finalText && audioEndToFinalMs !== null && elapsed() - lastAudioAt > 400) break;
   }
   try {
     session.close();

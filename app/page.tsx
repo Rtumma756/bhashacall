@@ -98,6 +98,7 @@ import {
   type LatencyStage,
 } from "@/lib/conference";
 import { warmUpVoices, pickVoiceForLang } from "@/lib/voice-warmup";
+import { STT_MIC_CONSTRAINTS } from "@/lib/stt-capture";
 import {
   LANGS,
   LANG_NAME,
@@ -4905,11 +4906,12 @@ export default function Home() {
         patch.guardDropped === true;
       if (!isFinal) {
         const last = turnSyncThrottleRef.current.get(turnId) ?? 0;
-        // Conference fan-out interims throttle at 150 ms (not the
-        // 1:1 500 ms): fan-out listeners' speculative bubble must
-        // keep pace with the designated listener's own screen —
-        // quality parity host/guests.
-        const throttleMs = isConference ? 150 : 500;
+        // Interim sync throttle 150 ms in every topology (Dec 12
+        // STT fix: 1:1 was 500 ms and DROPPED interims inside
+        // the window, so the speaker's own phone — the screen
+        // the user watches while talking — lagged the rolling
+        // transcript by up to half a second a patch).
+        const throttleMs = 150;
         if (Date.now() - last < throttleMs) return;
         turnSyncThrottleRef.current.set(turnId, Date.now());
       }
@@ -12004,7 +12006,7 @@ export default function Home() {
     let stream: MediaStream | null = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true },
+        audio: STT_MIC_CONSTRAINTS,
       });
     } catch {
       try {
@@ -12065,7 +12067,7 @@ export default function Home() {
           next = await navigator.mediaDevices.getUserMedia(
             relaxed
               ? { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } }
-              : { audio: { echoCancellation: true, noiseSuppression: true } },
+              : { audio: STT_MIC_CONSTRAINTS },
           );
         } catch {
           if (!relaxed) {

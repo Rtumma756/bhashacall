@@ -601,7 +601,7 @@ check("S3: re-probe failure does NOT reset the budget; success clears exhausted"
 // -- Watchdog thresholds (§7.7) -----------------------------------
 
 check("watchdog thresholds match the §7.7 table", () => {
-  assert.equal(V5_WATCHDOG.turnNoTerminalMs, 6000);
+  assert.equal(V5_WATCHDOG.turnNoTerminalMs, 3500); // Dec 12 STT fix: rescue before leg timeout
   assert.equal(V5_WATCHDOG.liveStallMs, 8000);
   assert.equal(V5_WATCHDOG.legTimeoutMs, 4000);
   assert.equal(V5_WATCHDOG.decodeTimeoutMs, 5000);

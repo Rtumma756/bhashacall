@@ -333,8 +333,12 @@ export interface Gemini4ServerEvent {
   setupComplete: boolean;
   heardText: string | null;
   heardFinished: boolean;
+  /** Rolling partial heard text (interimInputTranscription) —
+   * display while speaking; never a final. Dec 12 STT fix. */
+  heardInterimText: string | null;
   translatedText: string | null;
   translatedFinished: boolean;
+  translatedInterimText: string | null;
   audioChunks: string[];
   turnComplete: boolean;
   interrupted: boolean;
@@ -356,8 +360,10 @@ export function parseGemini4Message(msg: unknown): Gemini4ServerEvent {
     setupComplete: false,
     heardText: null,
     heardFinished: false,
+    heardInterimText: null,
     translatedText: null,
     translatedFinished: false,
+    translatedInterimText: null,
     audioChunks: [],
     turnComplete: false,
     interrupted: false,
@@ -386,6 +392,14 @@ export function parseGemini4Message(msg: unknown): Gemini4ServerEvent {
     if (input && typeof input.text === "string" && input.text) {
       ev.heardText = input.text;
       ev.heardFinished = input.finished === true;
+    }
+    const interimIn = sc.interimInputTranscription as { text?: unknown } | undefined;
+    if (interimIn && typeof interimIn.text === "string" && interimIn.text) {
+      ev.heardInterimText = interimIn.text;
+    }
+    const interimOut = sc.interimOutputTranscription as { text?: unknown } | undefined;
+    if (interimOut && typeof interimOut.text === "string" && interimOut.text) {
+      ev.translatedInterimText = interimOut.text;
     }
     const output = sc.outputTranscription as { text?: unknown; finished?: unknown } | undefined;
     if (output && typeof output.text === "string" && output.text) {

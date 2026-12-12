@@ -130,7 +130,8 @@ const sinePcm = (amp = 0.1, n = 16000) => {
 }
 
 // B. Head-turn rescue — the dequeued head turn stuck in chunked
-// STT is rescued after the 6 s threshold and delivered once.
+// STT is rescued after the 3.5 s threshold (Dec 12 STT fix:
+// rescue must fire before the 6 s leg timeout) and delivered once.
 {
   const heard = [];
   const translated = [];
@@ -172,18 +173,18 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   // Rescue before the threshold must be a no-op (the 6 s guard).
   session.rescueStalledQueuedTurns();
   await sleep(200);
-  assert.equal(heard.length, 0, "rescue before 6 s does nothing");
+  assert.equal(heard.length, 0, "rescue before 3.5 s does nothing");
   // Past the threshold the same call rescues the head turn.
-  await sleep(6300);
+  await sleep(3300);
   session.rescueStalledQueuedTurns();
   for (let i = 0; i < 200 && translated.length === 0; i++) await sleep(20);
   assert.equal(heard.length, 1, "the rescued head turn delivered its heard text");
   assert.match(heard[0].meta.turnId, /^v4-[a-z0-9]+-1$/);
   const heardAt = heard[0].at - t0;
-  assert.ok(heardAt > 6000, `rescue honours the 6 s threshold (heard at ${heardAt} ms)`);
-  assert.ok(heardAt < 7800, `rescue beats the pump's 8 s leg timeout (heard at ${heardAt} ms)`);
+  assert.ok(heardAt > 3500, `rescue honours the 3.5 s threshold (heard at ${heardAt} ms)`);
+  assert.ok(heardAt < 5800, `rescue beats the pump's 6 s leg timeout (heard at ${heardAt} ms)`);
   assert.equal(translated.length, 1, "the rescued turn translated");
-  // Let the pump's hung leg time out (8 s) and finish: its null
+  // Let the pump's hung leg time out (6 s) and finish: its null
   // heard must NOT terminate the already-delivered turn.
   for (let i = 0; i < 200 && outcomes.length === 0; i++) await sleep(20);
   await sleep(2500);

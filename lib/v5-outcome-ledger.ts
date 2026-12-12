@@ -683,8 +683,13 @@ export function recordLiveReprobeSuccess(prev: V5LiveExhaustion): V5LiveExhausti
 // -- Watchdog thresholds (§7.7) ---------------------------------
 
 export const V5_WATCHDOG = {
-  /** Turn with no terminal event. */
-  turnNoTerminalMs: 6000,
+  /** Turn with no terminal event. Dec 12 STT fix: 6000 -> 3500
+   * so the head-turn rescue fires BEFORE the 6 s chunked-leg
+   * timeout terminates the turn (at 6000 = timeout, the pump
+   * counted the turn failed before the rescue could deliver —
+   * v5-phonetest3 caught it). A healthy turn terminates in
+   * ~1-3 s; 3.5 s is already a stall. */
+  turnNoTerminalMs: 3500,
   /** Live socket with no final while audio present. */
   liveStallMs: 8000,
   /** Leg with no response. */

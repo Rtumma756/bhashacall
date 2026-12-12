@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { openRouterTranscribeAudio } from "@/lib/openrouter-client";
 import { guardExpensiveRoute } from "@/lib/rate-limit";
+import { normalizeAudioMime } from "@/lib/stt-capture";
 
 /**
  * POST /api/v4/stt-openrouter — JusTalk V4 STT leg (Dec 8, 2026):
@@ -89,7 +90,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   const result = await openRouterTranscribeAudio({
     apiKey,
     audioBase64,
-    mimeType: file.type || "audio/webm",
+    mimeType: normalizeAudioMime(file.type),
     context,
   });
   const ms = Date.now() - started;
