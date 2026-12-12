@@ -30,6 +30,7 @@ import {
   GEMINI4_DISCLOSURE,
   GEMINI4_ENGINE_LABEL,
   Gemini4Instrumentation,
+  gemini4RetryAction,
   GEMINI4_STAGE_LABELS,
   GEMINI4_TOKEN_ROUTE,
   readPrimaryEngine,
@@ -822,6 +823,35 @@ export default function Home() {
   );
   const gemini4InstrRef = useRef(new Gemini4Instrumentation());
   const gemini4TurnStartedAtRef = useRef(new Map<string, number>());
+  /** M5: latest unclaimed speech onset per peer (capture RMS).
+   * The next Gemini 4 turn for that peer claims it as its
+   * latency-clock start; without an onset (continuous speech)
+   * the clock falls back to first heard interim. */
+  const gemini4OnsetRef = useRef(new Map<string, number>());
+  /** M2: retry timers re-enter through the routing dispatcher,
+   * which is defined after startLiveFor — via this ref. */
+  const maybeStartTranslatorForRef = useRef<(peerId: string) => void>(() => {});
+  const claimGemini4TurnStart = useCallback(
+    (peerId: string, turnId: string): number => {
+      const existing = gemini4TurnStartedAtRef.current.get(turnId);
+      if (existing) return existing;
+      const now = Date.now();
+      const onset = gemini4OnsetRef.current.get(peerId);
+      const started =
+        onset && now - onset >= 0 && now - onset < 20_000 ? onset : now;
+      if (onset) gemini4OnsetRef.current.delete(peerId);
+      gemini4TurnStartedAtRef.current.set(turnId, started);
+      // Prune stale entries (failed/stalled turns) so the map
+      // never grows for the call's life.
+      if (gemini4TurnStartedAtRef.current.size > 50) {
+        for (const [id, at] of gemini4TurnStartedAtRef.current) {
+          if (now - at > 60_000) gemini4TurnStartedAtRef.current.delete(id);
+        }
+      }
+      return started;
+    },
+    [],
+  );
   /** V5 Phase 3 (D1): mode/policy lives on the RECIPIENT, never
    * on a session. One entry per peer: the applicator updates it
    * on every mode switch and reads the effective value back
@@ -7005,6 +7035,23 @@ export default function Home() {
       updateWebSpeechSession();
       rec.liveState = "connecting";
       aggregateLiveStateRef.current();
+      // M7: held input rescued from a failed Gemini 4 session
+      // seeds this fallback BEFORE it starts, so words spoken
+      // during the dead session's playback are translated.
+      const rescuedHeld = pendingHeldStateRef.current.get(peerId);
+      if (rescuedHeld && rescuedHeld.input.length > 0) {
+        // Consume only the input; any queued voice-overs stay
+        // pending for a Live session seed (their text is shown).
+        if (rescuedHeld.queue.length > 0)
+          pendingHeldStateRef.current.set(peerId, { queue: rescuedHeld.queue, input: [] });
+        else pendingHeldStateRef.current.delete(peerId);
+        session.seedHeldInput(rescuedHeld.input);
+        diagRef.current?.noteEngineEvent(
+          "quiet-note",
+          `held input seeded into speculative fallback (${rescuedHeld.input.length} pieces)`,
+          shortPeerId(peerId),
+        );
+      }
       void session.start();
     },
     [
@@ -7074,6 +7121,12 @@ export default function Home() {
       ...(variant === "gemini4"
         ? { translationTargetLang: to, streamPlayback: true }
         : {}),
+      // H2: streamed voice must not start over another
+      // voice-over sounding on this phone (conference fan-out
+      // TTS, repeat, fallback engines). This engine's own
+      // aggregate source ("live") is excluded.
+      isOtherVoiceOverPlaying: () =>
+        [...voiceOverSourcesRef.current].some((src) => src !== "live"),
       seedHeldState,
       // Mixed speech (Dec 1, 2026): the peer's words arrive in
       // several languages at once, so the session gets the full
@@ -7173,6 +7226,14 @@ export default function Home() {
             setPeerTranslationState(peerId, "live", null, variant);
             if (variant === "gemini4") {
               rec.gemini4Retries = 0;
+              // M5: "started" counts ESTABLISHED sessions
+              // (setupComplete → listening, incl. resumptions);
+              // attempts are counted at dispatch, separately.
+              // (prev is "ended"/"connecting" on establishment —
+              // the session's initial "connecting" setState is a
+              // no-op, so prev never reads "connecting" first;
+              // speaking→listening drains must not count.)
+              if (prev !== "speaking") gemini4InstrRef.current.sessionsStarted++;
               setEngineUi("gemini4");
             }
             if (!rec.liveStartedLogged) {
@@ -7262,12 +7323,9 @@ export default function Home() {
           if (variant === "gemini4") {
             sendTurnSync(peerId, meta, { heard: text, heardFinal: isFinal === true });
             if (meta?.turnId && text.trim()) {
-              if (!gemini4TurnStartedAtRef.current.has(meta.turnId))
-                gemini4TurnStartedAtRef.current.set(meta.turnId, Date.now());
+              const started = claimGemini4TurnStart(peerId, meta.turnId);
               if (isFinal === true) {
-                const started = gemini4TurnStartedAtRef.current.get(meta.turnId);
-                if (started)
-                  gemini4InstrRef.current.record(`${from}->${to}`, "heard-final", Date.now() - started);
+                gemini4InstrRef.current.record(`${from}->${to}`, "heard-final", Date.now() - started);
               }
             }
           }
@@ -7304,15 +7362,43 @@ export default function Home() {
           if (variant === "gemini4") {
             sendTurnSync(peerId, meta, { translated: text, translatedFinal: isFinal === true });
             if (meta?.turnId && isFinal === true && text.trim()) {
-              const started = gemini4TurnStartedAtRef.current.get(meta.turnId);
-              if (started)
-                gemini4InstrRef.current.record(`${from}->${to}`, "translated-final", Date.now() - started);
+              const started = claimGemini4TurnStart(peerId, meta.turnId);
+              gemini4InstrRef.current.record(`${from}->${to}`, "translated-final", Date.now() - started);
               gemini4TurnStartedAtRef.current.delete(meta.turnId);
             }
           }
         },
         onUsage: (usage) => {
-          if (variant === "gemini4") gemini4InstrRef.current.recordUsage(usage.totalTokens);
+          if (variant === "gemini4")
+            gemini4InstrRef.current.recordUsage(
+              usage.totalTokens,
+              Date.now(),
+              `${peerId}:${usage.sessionKey ?? "session"}`,
+            );
+        },
+        onSpeechOnset: (atMs) => {
+          if (variant === "gemini4") gemini4OnsetRef.current.set(peerId, atMs);
+        },
+        onHeldInputLost: (lostMs) => {
+          if (variant !== "gemini4") return;
+          gemini4InstrRef.current.heldInputLostMs += lostMs;
+          diagRef.current?.noteEngineEvent(
+            "buffer-drop",
+            `gemini4 held input lost at cap (${lostMs}ms, ${gemini4InstrRef.current.heldInputLostMs}ms this call)`,
+            shortPeerId(peerId),
+          );
+        },
+        onHeldInputRescue: (input) => {
+          if (variant !== "gemini4" || input.length === 0) return;
+          const rescuedMs = Math.round(
+            (input.reduce((n, c) => n + c.length, 0) / 16000) * 1000,
+          );
+          gemini4InstrRef.current.heldInputRescuedMs += rescuedMs;
+          const existing = pendingHeldStateRef.current.get(peerId);
+          pendingHeldStateRef.current.set(peerId, {
+            queue: existing?.queue ?? [],
+            input: [...(existing?.input ?? []), ...input],
+          });
         },
         onGoAway: () => {
           if (variant === "gemini4") {
@@ -7323,11 +7409,17 @@ export default function Home() {
         onResumed: () => {
           if (variant === "gemini4") gemini4InstrRef.current.resumptions++;
         },
-        onFirstAudio: (meta) => {
+        onFirstAudio: (meta, firstAudioAt) => {
           if (variant !== "gemini4" || !meta?.turnId) return;
-          const started = gemini4TurnStartedAtRef.current.get(meta.turnId);
-          if (started)
-            gemini4InstrRef.current.record(`${from}->${to}`, "first-audio", Date.now() - started);
+          // M5: clock from speech onset (claimed here if audio
+          // beat the heard interim — fastest turns are sampled,
+          // not missing); stamp includes playback lead + gate.
+          const started = claimGemini4TurnStart(peerId, meta.turnId);
+          gemini4InstrRef.current.record(
+            `${from}->${to}`,
+            "first-audio",
+            (firstAudioAt ?? Date.now()) - started,
+          );
         },
         onFailure: (kind) => {
           // The ended session must be cleared from the record —
@@ -7367,13 +7459,31 @@ export default function Home() {
               if (rec.gemini4RetryTimer) clearTimeout(rec.gemini4RetryTimer);
               rec.gemini4RetryTimer = setTimeout(() => {
                 rec.gemini4RetryTimer = null;
-                if (tearingDownRef.current || screenRef.current !== "calling") return;
-                if (voiceModeRef.current === "call") return;
-                // Pre-empt the fallback only at this bounded
-                // retry moment — never two engines at once.
-                if (rec.v4) { rec.v4.end("user"); rec.v4 = null; rec.v4SttLeg = null; }
-                endGroqFor(peerId);
-                startLiveFor(peerId, "gemini4");
+                // M2 recheck: the world may have changed in
+                // 15/30/60 s (peer left, mode switched, another
+                // path already recovered Gemini 4). Never start
+                // directly — rescue open heard turns, then
+                // re-enter through the routing dispatcher, which
+                // re-derives conference designation (no duplicate
+                // session / double fan-out), same-language (no
+                // echo-off session) and Read mode (speculative
+                // keeps serving, H3).
+                const action = () =>
+                  gemini4RetryAction({
+                    peerPresent: peersRef.current.get(peerId) === rec,
+                    tearingDown: tearingDownRef.current,
+                    inCall: screenRef.current === "calling",
+                    mode: voiceModeRef.current,
+                    alreadyGemini4:
+                      rec.translatorKind === "gemini4" && rec.live !== null,
+                  });
+                if (action() !== "redispatch") return;
+                void (async () => {
+                  await catchUpPendingTurns(peerId);
+                  // Recheck again after the rescue await.
+                  if (action() !== "redispatch") return;
+                  maybeStartTranslatorForRef.current(peerId);
+                })();
               }, decision.retryDelayMs);
             }
             if (!tearingDownRef.current && screenRef.current === "calling") {
@@ -7490,8 +7600,9 @@ export default function Home() {
     if (variant === "gemini4") {
       // Primary (re)starting pre-empts the speculative fallback.
       if (rec.v4) { rec.v4.end("user"); rec.v4 = null; rec.v4SttLeg = null; }
-      gemini4InstrRef.current.sessionsStarted++;
-      setEngineUi("gemini4");
+      // M5: dispatch is an ATTEMPT; the label flips to Gemini 4
+      // only when the session is established (listening).
+      gemini4InstrRef.current.sessionsAttempted++;
     }
     rec.translatorKind = variant;
     engineAttemptsRef.current.push(variant);
@@ -7509,7 +7620,7 @@ export default function Home() {
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, [catchUpPendingTurns, endGroqFor, localSpeechActive, setPeerTranslationState, startGroqFor, startV4For, sendTurnSync, updateTranscriptTurn, updateWebSpeechSession]);
+  }, [catchUpPendingTurns, claimGemini4TurnStart, endGroqFor, localSpeechActive, setPeerTranslationState, startGroqFor, startV4For, sendTurnSync, updateTranscriptTurn, updateWebSpeechSession]);
 
   // Dec 12: primary dispatch — Gemini 4 Live Translate first
   // (one session per speaker→my-language; conference routing
@@ -7523,12 +7634,23 @@ export default function Home() {
       const rec = peersRef.current.get(peerId);
       if (!rec) return;
       const from = peerLangOverrideRef.current ?? rec.lang;
-      if (shouldUseGemini4({ primary: primaryEngine, sourceLang: from, targetLang: myLangRef.current })) {
+      // H3: Gemini 4 only in voice modes — Read/text restores
+      // speculative-first (no AUDIO session, no token burn).
+      if (
+        shouldUseGemini4({
+          primary: primaryEngine,
+          sourceLang: from,
+          targetLang: myLangRef.current,
+          mode: voiceModeRef.current,
+        })
+      ) {
         if (rec.live && rec.translatorKind === "gemini4") return;
         startLiveFor(peerId, "gemini4");
         return;
       }
-      if (primaryEngine === "speculative") setEngineUi("speculative");
+      // Speculative is serving (pinned, Read mode, or
+      // same-language): the label says so, never Gemini 4.
+      setEngineUi("speculative");
       startV4For(peerId);
     },
     [primaryEngine, startLiveFor, startV4For],
@@ -7590,6 +7712,8 @@ export default function Home() {
     },
     [startPrimaryFor, confParticipants, catchUpPendingTurns, endLiveFor],
   );
+
+  maybeStartTranslatorForRef.current = maybeStartTranslatorFor;
 
   // Conference re-evaluation (Dec 11): roster / language / profile
   // changes can re-elect designated translators. Re-run the routing
@@ -12701,7 +12825,18 @@ export default function Home() {
             // the 1b suite failure: switching back to Text only
             // from Translated started no Groq attempt). Any live
             // engine restarts.
-            if (!rec?.live && !rec?.groq && rec?.translatorKind !== "webspeech") return;
+            // H3: with Gemini 4 primary the ENGINE changes
+            // across the Read↔voice boundary (speculative in
+            // Read, Gemini 4 in voice modes), so a V4-only peer
+            // restarts too. Pinned speculative keeps the old
+            // in-place speak flip (same engine both sides).
+            if (
+              !rec?.live &&
+              !rec?.groq &&
+              rec?.translatorKind !== "webspeech" &&
+              !(primaryEngine === "gemini4" && rec?.v4)
+            )
+              return;
             const held = rec.live?.takeHeldState();
             if (held && (held.queue.length > 0 || held.input.length > 0)) {
               pendingHeldStateRef.current.set(id, held);
@@ -12882,7 +13017,7 @@ export default function Home() {
       if (roleRef.current === "host") rosterVersionRef.current += 1;
       broadcastRoster();
     },
-    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns, updateWebSpeechSession, broadcastRoster, clearVoiceOverSources, clearModeStartTimers],
+    [syncRemoteAudioDuck, endLive, maybeStartTranslator, maybeStartTranslatorFor, setFloorState, sendFloor, syncModeratedGates, sendMode, markModeSynced, catchUpPendingTurns, updateWebSpeechSession, broadcastRoster, clearVoiceOverSources, clearModeStartTimers, primaryEngine],
   );
 
   // Dec 10 (phone-test-3, reference layout): restart every live
@@ -14236,14 +14371,21 @@ export default function Home() {
               )}
               <br />
               <span data-testid="call-diag-gemini4">
-                Gemini 4: {gemini4InstrRef.current.sessionsStarted} session(s),{" "}
+                Gemini 4: {gemini4InstrRef.current.sessionsStarted} session(s) established /{" "}
+                {gemini4InstrRef.current.sessionsAttempted} attempted,{" "}
                 {gemini4InstrRef.current.sessionsFailed} failed,{" "}
                 {gemini4InstrRef.current.rateLimited} rate-limited,{" "}
                 {gemini4InstrRef.current.goAways} GoAway,{" "}
                 {gemini4InstrRef.current.resumptions} resumed
                 {gemini4InstrRef.current.totalTokensReported !== null
-                  ? ` · tokens reported ${gemini4InstrRef.current.totalTokensReported}`
+                  ? ` · tokens reported ${gemini4InstrRef.current.totalTokensReported} (all sessions, cumulative)`
                   : " · tokens not reported by server"}
+                {gemini4InstrRef.current.heldInputLostMs > 0
+                  ? ` · held input lost ${gemini4InstrRef.current.heldInputLostMs}ms at cap`
+                  : ""}
+                {gemini4InstrRef.current.heldInputRescuedMs > 0
+                  ? ` · held input rescued ${gemini4InstrRef.current.heldInputRescuedMs}ms into fallback`
+                  : ""}
                 {gemini4InstrRef.current.observedTokensPerMinute() !== null
                   ? ` · observed ~${gemini4InstrRef.current.observedTokensPerMinute()} tokens/min`
                   : ""}

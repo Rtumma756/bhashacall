@@ -111,15 +111,89 @@ export function readPrimaryEngine(): PrimaryEngine {
  * echoTargetLanguage:false would produce no audio and no
  * translation — the speculative pipeline's heard-only path (and,
  * in conference, hearing the original) is the correct behaviour.
+ *
+ * Read/text mode never starts one either (H3, QA Dec 12;
+ * QUALITY-BAR Translation-11): text-only runs the speculative
+ * text pipeline first — an AUDIO-modality Live Translate session
+ * would burn audio tokens for voice nobody hears, and its
+ * subtitle-final latency is unproven against the text pipeline.
+ * Gemini 4 is a VOICE-mode engine (Hear / Take turns) only.
  */
 export function shouldUseGemini4(opts: {
   primary: PrimaryEngine;
   sourceLang: Lang | null;
   targetLang: Lang;
+  /** Call mode: "call" (original) / "text" (Read) never use it. */
+  mode?: string | null;
 }): boolean {
   if (opts.primary !== "gemini4") return false;
+  if (opts.mode === "text" || opts.mode === "call") return false;
   if (!opts.sourceLang) return false;
   return opts.sourceLang !== opts.targetLang;
+}
+
+/* ------------------------------------------------------------------ */
+/* Streaming-voice gate (H2) + retry recheck (M2) — pure decisions     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * May streamed translated voice START playing now? Standing rules
+ * (QUALITY-BAR display-first + voice-over-never-over-my-voice):
+ * the translated text must already be DISPLAYED (at least the
+ * earliest translated chunk is on screen — text is the source of
+ * truth, voice follows it), and the pause gate must be open
+ * (remote quiet + I am not speaking + no other voice-over
+ * sounding). The max-wait escapes mirror the legacy queued
+ * voice-over caps exactly: the polite cap still needs my side
+ * quiet in 1:1; the absolute ceiling plays anyway so a turn is
+ * never held forever. Display-first has NO escape while
+ * streaming — a turn whose text never arrives is handed to the
+ * legacy turnComplete queue path, never voiced blind mid-stream.
+ */
+export function streamVoiceGateOpen(opts: {
+  translatedTextDisplayed: boolean;
+  remotePaused: boolean;
+  localSpeaking: boolean;
+  otherVoiceOverPlaying?: boolean;
+  waitedMs: number;
+  maxWaitMs: number | null;
+  maxWaitAbsoluteMs: number | null;
+  maxWaitNeedsLocalQuiet: boolean;
+}): boolean {
+  if (!opts.translatedTextDisplayed) return false;
+  if (opts.remotePaused && !opts.localSpeaking && !opts.otherVoiceOverPlaying)
+    return true;
+  const waitedLong =
+    opts.maxWaitMs !== null &&
+    opts.waitedMs >= opts.maxWaitMs &&
+    (!opts.maxWaitNeedsLocalQuiet || !opts.localSpeaking);
+  const waitedAbsolute =
+    opts.maxWaitAbsoluteMs !== null && opts.waitedMs >= opts.maxWaitAbsoluteMs;
+  return waitedLong || waitedAbsolute;
+}
+
+/**
+ * Bounded-retry pre-emption recheck (M2): 15/30/60 s after a
+ * failure the world may have changed. "redispatch" means: rescue
+ * open heard turns first, then re-enter through the SAME routing
+ * dispatcher as every other start (maybeStartTranslatorFor →
+ * startPrimaryFor), which re-derives conference designation,
+ * same-language and Read-mode routing — so a retry can never
+ * create a duplicate session, double fan-out, or an echo-off
+ * same-language session. Anything else is "skip": the fallback
+ * (or fan-out/original routing) keeps serving untouched.
+ */
+export function gemini4RetryAction(opts: {
+  peerPresent: boolean;
+  tearingDown: boolean;
+  inCall: boolean;
+  mode: string;
+  alreadyGemini4: boolean;
+}): "redispatch" | "skip" {
+  if (!opts.peerPresent || opts.tearingDown || !opts.inCall) return "skip";
+  if (opts.mode === "call") return "skip";
+  if (opts.alreadyGemini4) return "skip";
+  return "redispatch";
 }
 
 /** LiveConnectConfig for one (speaker → target language) session.
@@ -334,10 +408,20 @@ export function parseGemini4Message(msg: unknown): Gemini4ServerEvent {
 export type Gemini4Stage = "first-audio" | "heard-final" | "translated-final";
 
 export const GEMINI4_STAGE_LABELS: Record<Gemini4Stage, string> = {
-  "first-audio": "speech→first translated audio (this phone)",
-  "heard-final": "speech→heard final (this phone)",
-  "translated-final": "speech→translated final (this phone)",
+  // Clock starts at speech onset on this phone where the capture
+  // RMS signal can see it (else first heard interim — see page
+  // wiring); first-audio includes the playback lead and any
+  // display-first/pause-gate wait, because the user hears it then.
+  "first-audio": "speech onset→first translated audio heard (this phone, incl. gate + playback lead)",
+  "heard-final": "speech onset→heard final (this phone)",
+  "translated-final": "speech onset→translated final (this phone)",
 };
+
+/** Minimum observation span before tokens/min is reported: a
+ * 1 s delta extrapolated ×60 wildly overstates burn (QA M5 probe:
+ * +8,000 tokens over 1 s read as 480,000/min). Below this span the
+ * honest answer is "not enough reported yet" (null). */
+export const GEMINI4_TPM_MIN_SPAN_MS = 15_000;
 
 function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
@@ -350,23 +434,47 @@ function percentile(sorted: number[], p: number): number {
 
 /**
  * Per (source→target) pair latency samples + quota accounting for
- * one call. Samples are wall-clock on this phone from first heard
- * interim of a turn to each stage — labelled as such, never as
- * end-to-end mouth-to-ear. Implausible samples (>60 s, negative)
- * are counted as dropped, not silently averaged in.
+ * one call. Samples are wall-clock on this phone from speech
+ * onset (capture RMS, where visible) to each stage — labelled as
+ * such, never as end-to-end mouth-to-ear. Implausible samples
+ * (>60 s, negative) are counted as dropped, not silently
+ * averaged in.
+ *
+ * Usage is PER SESSION (M5): each Live session reports its own
+ * cumulative total, and a conference phone can run up to 3 — the
+ * call total is the SUM of each session's latest cumulative, and
+ * tokens/min is summed per-session deltas over a sane span,
+ * never a delta across mixed totals.
  */
 export class Gemini4Instrumentation {
   private samples = new Map<string, number[]>();
   private dropped = new Map<string, number>();
+  /** Sessions that reached listening (setupComplete) — established,
+   * including resumptions. Attempts are counted separately so
+   * started/failed never overlap (M5d). */
   sessionsStarted = 0;
+  sessionsAttempted = 0;
   sessionsFailed = 0;
   rateLimited = 0;
   goAways = 0;
   resumptions = 0;
-  /** Cumulative usageMetadata totals as reported by the server
-   * (null until the server reports any — never estimated). */
-  totalTokensReported: number | null = null;
-  private usageEvents: Array<{ at: number; total: number }> = [];
+  /** Held remote input lost at the buffer cap (ms) and rescued
+   * into the fallback on failure (ms) — M7: never silent. */
+  heldInputLostMs = 0;
+  heldInputRescuedMs = 0;
+  private usageBySession = new Map<
+    string,
+    { latest: number; events: Array<{ at: number; total: number }> }
+  >();
+
+  /** Sum of every session's latest cumulative total (null until
+   * the server reports any — never estimated). */
+  get totalTokensReported(): number | null {
+    if (this.usageBySession.size === 0) return null;
+    let sum = 0;
+    for (const s of this.usageBySession.values()) sum += s.latest;
+    return sum;
+  }
 
   record(pair: string, stage: Gemini4Stage, ms: number): void {
     const key = `${pair}:${stage}`;
@@ -380,23 +488,52 @@ export class Gemini4Instrumentation {
     this.samples.set(key, list);
   }
 
-  recordUsage(totalTokens: number | null, atMs: number = Date.now()): void {
-    if (totalTokens === null) return;
-    this.totalTokensReported = totalTokens;
-    this.usageEvents.push({ at: atMs, total: totalTokens });
-    if (this.usageEvents.length > 500) this.usageEvents.shift();
+  recordUsage(
+    totalTokens: number | null,
+    atMs: number = Date.now(),
+    sessionKey: string = "default",
+  ): void {
+    if (totalTokens === null || !Number.isFinite(totalTokens)) return;
+    let s = this.usageBySession.get(sessionKey);
+    if (!s) {
+      s = { latest: totalTokens, events: [] };
+      this.usageBySession.set(sessionKey, s);
+    }
+    // A cumulative total going DOWN is a new counting epoch
+    // (resumption reset): re-baseline this session instead of
+    // producing a negative/mixed delta. The pre-reset latest is
+    // folded into a retired bucket so the call total stays
+    // cumulative and never drops.
+    if (totalTokens < s.latest) {
+      const retiredKey = `${sessionKey}#retired-${atMs}`;
+      this.usageBySession.set(retiredKey, { latest: s.latest, events: [] });
+      s = { latest: totalTokens, events: [] };
+      this.usageBySession.set(sessionKey, s);
+    }
+    s.latest = totalTokens;
+    s.events.push({ at: atMs, total: totalTokens });
+    if (s.events.length > 500) s.events.shift();
   }
 
-  /** Observed tokens/min over the trailing 60 s, from server
-   * usageMetadata deltas only. Null when the server has not
-   * reported enough to compute it — never fabricated. */
+  /** Observed tokens/min: per-session deltas inside the trailing
+   * 60 s, summed, over the longest per-session span. Null until
+   * some session has reported across at least
+   * GEMINI4_TPM_MIN_SPAN_MS — short-span extrapolation is how a
+   * 1 s burst read as 480,000/min (QA M5). Never fabricated. */
   observedTokensPerMinute(nowMs: number = Date.now()): number | null {
-    const evs = this.usageEvents.filter((e) => nowMs - e.at <= 60_000);
-    if (evs.length < 2) return null;
-    const delta = evs[evs.length - 1].total - evs[0].total;
-    const spanMs = evs[evs.length - 1].at - evs[0].at;
-    if (spanMs <= 0 || delta < 0) return null;
-    return Math.round((delta / spanMs) * 60_000);
+    let deltaSum = 0;
+    let spanMax = 0;
+    for (const s of this.usageBySession.values()) {
+      const evs = s.events.filter((e) => nowMs - e.at <= 60_000 && e.at <= nowMs);
+      if (evs.length < 2) continue;
+      const delta = evs[evs.length - 1].total - evs[0].total;
+      const span = evs[evs.length - 1].at - evs[0].at;
+      if (delta < 0 || span <= 0) continue;
+      deltaSum += delta;
+      spanMax = Math.max(spanMax, span);
+    }
+    if (spanMax < GEMINI4_TPM_MIN_SPAN_MS) return null;
+    return Math.round((deltaSum / spanMax) * 60_000);
   }
 
   summary(): Record<
@@ -419,10 +556,14 @@ export class Gemini4Instrumentation {
   snapshot(nowMs: number = Date.now()): Record<string, unknown> {
     return {
       sessionsStarted: this.sessionsStarted,
+      sessionsAttempted: this.sessionsAttempted,
       sessionsFailed: this.sessionsFailed,
       rateLimited: this.rateLimited,
       goAways: this.goAways,
       resumptions: this.resumptions,
+      heldInputLostMs: this.heldInputLostMs,
+      heldInputRescuedMs: this.heldInputRescuedMs,
+      usageSessions: this.usageBySession.size,
       totalTokensReported: this.totalTokensReported,
       observedTokensPerMinute: this.observedTokensPerMinute(nowMs),
       latency: this.summary(),

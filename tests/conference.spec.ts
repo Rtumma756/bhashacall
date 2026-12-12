@@ -126,6 +126,11 @@ test("conference: fan-out receive, mute, language change, host mute, leave/rejoi
   // Text mode so the fan-out translation renders in the feed.
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
+  // H3 in conference: Read mode is speculative-first — no
+  // Gemini 4 attempt on the host, label never claims it.
+  await waitForHook(host, (h) => h.voiceMode === "text", 15_000);
+  expect((await hook(host)).engineAttempts).not.toContain("gemini4");
+  await expect(host.getByTestId("engine-label")).not.toContainText("Gemini 4 Live Translate (beta)");
   await waitForHook(ana, (h) => h.voiceMode === "text", 15_000).catch(() => undefined);
   if ((await hook(ana)).voiceMode !== "text") {
     await ana.getByTestId("voice-mode-text").click();

@@ -410,6 +410,42 @@ export function deriveTranslationDisplay(input: V5DerivationInput): V5DerivedDis
   const livePeer = first("live") ?? first("degraded");
   const leg = (p: { servingLeg: V5SttLegLabel | null } | undefined) =>
     p?.servingLeg ?? "Transcribe Live";
+  // H1 (QA Dec 12): the pill/diagnostics name the engine ACTUALLY
+  // serving this peer (QUALITY-BAR Translation-28) — never a
+  // hardcoded "V4" while Gemini 4 (or Live/Groq/Web Speech)
+  // serves. Only the V4 engine carries an STT-leg suffix; the
+  // others are named plainly. Unknown/null keeps the V4 wording
+  // (the speculative pipeline is the historical default).
+  const engineName = (
+    p: { engine: string | null; servingLeg: V5SttLegLabel | null } | undefined,
+  ): string => {
+    switch (p?.engine) {
+      case "gemini4":
+        return "Gemini 4 Live Translate";
+      case "live":
+        return "Gemini Live";
+      case "groq":
+        return "Groq";
+      case "webspeech":
+        return "Web Speech";
+      default:
+        return `V4 · ${leg(p)}`;
+    }
+  };
+  const failedName = (p: { engine: string | null } | undefined): string => {
+    switch (p?.engine) {
+      case "gemini4":
+        return "Gemini 4 Live Translate";
+      case "live":
+        return "Gemini Live";
+      case "groq":
+        return "Groq";
+      case "webspeech":
+        return "Web Speech";
+      default:
+        return "V4";
+    }
+  };
 
   // Row 1 — mode is `call` (Original voice).
   if (input.mode === "call") {
@@ -446,7 +482,7 @@ export function deriveTranslationDisplay(input: V5DerivationInput): V5DerivedDis
       row: 4,
       pill: "Translation via fallback",
       pillTone: "warn",
-      diagnostics: `Translation via fallback (${p.engine ?? "fallback"}) • V4 failed (${p.cause ?? "unknown"})`,
+      diagnostics: `Translation via fallback • ${failedName(p)} failed (${p.cause ?? "unknown"})`,
     };
   }
   // Row 5 — any peer degraded (a leg dead, serving leg working).
@@ -454,9 +490,9 @@ export function deriveTranslationDisplay(input: V5DerivationInput): V5DerivedDis
     const p = first("degraded")!;
     return {
       row: 5,
-      pill: `Listening via V4 · ${leg(p)}`,
+      pill: `Listening via ${engineName(p)}`,
       pillTone: "warn",
-      diagnostics: `Translation degraded — ${p.deadLeg ?? p.cause ?? "leg"} dead (${p.cause ?? "unknown"}) • serving: ${leg(p)}`,
+      diagnostics: `Translation degraded — ${p.deadLeg ?? p.cause ?? "leg"} dead (${p.cause ?? "unknown"}) • serving: ${engineName(p)}`,
     };
   }
   // Row 6 — any peer live and a turn is being translated > 1 s.
@@ -466,7 +502,7 @@ export function deriveTranslationDisplay(input: V5DerivationInput): V5DerivedDis
       row: 6,
       pill: `Translating (${input.translatingSecs}s)`,
       pillTone: "ok",
-      diagnostics: `Translation live via V4 · ${leg(p)} • turn ${input.translatingTurnId ?? "?"} translating ${input.translatingSecs}s`,
+      diagnostics: `Translation live via ${engineName(p)} • turn ${input.translatingTurnId ?? "?"} translating ${input.translatingSecs}s`,
     };
   }
   // Row 7 — any peer live and a voice-over is playing.
@@ -476,7 +512,7 @@ export function deriveTranslationDisplay(input: V5DerivationInput): V5DerivedDis
       row: 7,
       pill: "Speaking",
       pillTone: "ok",
-      diagnostics: `Translation live via V4 · ${leg(p)} • speaking turn ${input.speakingTurnId ?? "?"}`,
+      diagnostics: `Translation live via ${engineName(p)} • speaking turn ${input.speakingTurnId ?? "?"}`,
     };
   }
   // Row 8 — any peer live, queue depth > 0.
@@ -486,7 +522,7 @@ export function deriveTranslationDisplay(input: V5DerivationInput): V5DerivedDis
       row: 8,
       pill: "Translation queued…",
       pillTone: "warn",
-      diagnostics: `Translation live via V4 · ${leg(p)} • queue depth ${input.queueDepth}`,
+      diagnostics: `Translation live via ${engineName(p)} • queue depth ${input.queueDepth}`,
     };
   }
   // Row 9 — any peer live, otherwise.
@@ -494,9 +530,9 @@ export function deriveTranslationDisplay(input: V5DerivationInput): V5DerivedDis
     const p = livePeer!;
     return {
       row: 9,
-      pill: `Listening via V4 · ${leg(p)}`,
+      pill: `Listening via ${engineName(p)}`,
       pillTone: "ok",
-      diagnostics: `Translation live via V4 · ${leg(p)}`,
+      diagnostics: `Translation live via ${engineName(p)}`,
     };
   }
   // Row 10 — session starting (no peer flag yet, < 10 s since start).

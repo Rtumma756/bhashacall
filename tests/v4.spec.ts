@@ -192,7 +192,7 @@ async function twoPageV4Call(
 async function startV4TextMode(host: Page): Promise<void> {
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
-  await waitForHook(host, (h) => h.engineAttempts[0] === "gemini4" && h.engineAttempts.includes("v4"), 15_000);
+  await waitForHook(host, (h) => h.engineAttempts[0] === "v4" && !h.engineAttempts.includes("gemini4"), 15_000); // H3: Read = speculative-first
   await waitForHook(host, (h) => h.peers[0]?.v4SttLeg === "live", 15_000);
 }
 
@@ -228,9 +228,10 @@ test("V4-1. full turn end-to-end: Live final → V4 translate → feed, pill nam
   expect(turn?.final).toBe(true);
   // The finalised turn shows in the feed (Text only mode).
   expect(state.feedTurns.some((t) => t.heard === "Good morning, how are you?")).toBe(true);
-  // Dec 12: Gemini 4 attempted first, V4 fallback served.
-  expect(state.engineAttempts[0]).toBe("gemini4");
-  expect(state.engineAttempts).toContain("v4");
+  // Dec 12 H3: Read/text mode is speculative-first — V4 serves
+  // directly, Gemini 4 is never attempted (no token burn).
+  expect(state.engineAttempts[0]).toBe("v4");
+  expect(state.engineAttempts).not.toContain("gemini4");
 });
 
 test("V4-2. te disagreement: OpenRouter wins over the Live final", async ({ browser }) => {
@@ -435,7 +436,7 @@ async function startV4TranslatedMode(host: Page): Promise<void> {
   await host.getByTestId("settings-btn").click();
   await host.getByTestId("voice-mode-translated").click();
   await dismissEarphone(host);
-  await waitForHook(host, (h) => h.engineAttempts[0] === "gemini4" && h.engineAttempts.includes("v4"), 15_000);
+  await waitForHook(host, (h) => h.engineAttempts[0] === "v4" && !h.engineAttempts.includes("gemini4"), 15_000); // H3: Read = speculative-first
   await waitForHook(host, (h) => h.peers[0]?.v4SttLeg === "live", 15_000);
 }
 

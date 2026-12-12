@@ -48,6 +48,12 @@ check("same-language never starts Live Translate (echo off would parrot nothing)
   assert.equal(G.shouldUseGemini4({ primary: "gemini4", sourceLang: "hi", targetLang: "en" }), true);
   assert.equal(G.shouldUseGemini4({ primary: "gemini4", sourceLang: null, targetLang: "en" }), false);
   assert.equal(G.shouldUseGemini4({ primary: "speculative", sourceLang: "hi", targetLang: "en" }), false);
+  // H3: Read/text (and Original voice) never start Gemini 4 —
+  // speculative-first, no AUDIO session/token burn. Voice modes do.
+  assert.equal(G.shouldUseGemini4({ primary: "gemini4", sourceLang: "hi", targetLang: "en", mode: "text" }), false);
+  assert.equal(G.shouldUseGemini4({ primary: "gemini4", sourceLang: "hi", targetLang: "en", mode: "call" }), false);
+  assert.equal(G.shouldUseGemini4({ primary: "gemini4", sourceLang: "hi", targetLang: "en", mode: "translated" }), true);
+  assert.equal(G.shouldUseGemini4({ primary: "gemini4", sourceLang: "hi", targetLang: "en", mode: "moderated" }), true);
 });
 
 check("config: translationConfig target + echo off, AUDIO, transcriptions, resumption", () => {
@@ -149,6 +155,39 @@ check("turn ids: g4 epoch ids order chronologically, finals immutable via patch"
   assert.ok(T.engineTurnOrderKey(id2)[1] > T.engineTurnOrderKey(id1)[1]);
 });
 
+check("H2 stream gate: display-first + pause/local/other-voice, legacy escapes", () => {
+  const base = {
+    translatedTextDisplayed: true, remotePaused: true, localSpeaking: false,
+    otherVoiceOverPlaying: false, waitedMs: 0,
+    maxWaitMs: 5000, maxWaitAbsoluteMs: 10000, maxWaitNeedsLocalQuiet: true,
+  };
+  assert.equal(G.streamVoiceGateOpen(base), true);
+  // No translated text displayed yet: never, even past absolute wait.
+  assert.equal(G.streamVoiceGateOpen({ ...base, translatedTextDisplayed: false, waitedMs: 99999 }), false);
+  // Remote still speaking / I am speaking / fan-out TTS sounding: held.
+  assert.equal(G.streamVoiceGateOpen({ ...base, remotePaused: false }), false);
+  assert.equal(G.streamVoiceGateOpen({ ...base, localSpeaking: true }), false);
+  assert.equal(G.streamVoiceGateOpen({ ...base, otherVoiceOverPlaying: true }), false);
+  // Polite cap: plays after 5s only if my side quiet (1:1).
+  assert.equal(G.streamVoiceGateOpen({ ...base, remotePaused: false, waitedMs: 5000 }), true);
+  assert.equal(G.streamVoiceGateOpen({ ...base, remotePaused: false, localSpeaking: true, waitedMs: 5000 }), false);
+  // Group polite cap does not need local quiet.
+  assert.equal(G.streamVoiceGateOpen({ ...base, remotePaused: false, localSpeaking: true, waitedMs: 5000, maxWaitNeedsLocalQuiet: false }), true);
+  // Absolute ceiling plays anyway (never held forever).
+  assert.equal(G.streamVoiceGateOpen({ ...base, remotePaused: false, localSpeaking: true, waitedMs: 10000 }), true);
+});
+
+check("M2 retry recheck: redispatch only when peer/call/mode still valid", () => {
+  const base = { peerPresent: true, tearingDown: false, inCall: true, mode: "translated", alreadyGemini4: false };
+  assert.equal(G.gemini4RetryAction(base), "redispatch");
+  assert.equal(G.gemini4RetryAction({ ...base, mode: "text" }), "redispatch"); // dispatcher keeps speculative in Read
+  assert.equal(G.gemini4RetryAction({ ...base, peerPresent: false }), "skip");
+  assert.equal(G.gemini4RetryAction({ ...base, tearingDown: true }), "skip");
+  assert.equal(G.gemini4RetryAction({ ...base, inCall: false }), "skip");
+  assert.equal(G.gemini4RetryAction({ ...base, mode: "call" }), "skip");
+  assert.equal(G.gemini4RetryAction({ ...base, alreadyGemini4: true }), "skip");
+});
+
 check("latency/quota instrumentation: measured only, implausible dropped, tpm from deltas", () => {
   const instr = new G.Gemini4Instrumentation();
   instr.record("hi->en", "first-audio", 900);
@@ -164,6 +203,30 @@ check("latency/quota instrumentation: measured only, implausible dropped, tpm fr
   instr.recordUsage(3000, 70000); // +2000 tokens / 30s = 4000/min observed
   assert.equal(instr.observedTokensPerMinute(70000), 4000);
   assert.equal(instr.snapshot(70000).totalTokensReported, 3000);
+});
+
+check("M5 quota: per-session cumulative sum, sane tpm, reset epoch", () => {
+  const instr = new G.Gemini4Instrumentation();
+  // QA probe: +8,000 over 1s must NOT read 480,000/min.
+  instr.recordUsage(0, 0, "a");
+  instr.recordUsage(8000, 1000, "a");
+  assert.equal(instr.observedTokensPerMinute(1000), null);
+  // Conference: two sessions, totals SUM (never last-writer-wins).
+  const conf = new G.Gemini4Instrumentation();
+  conf.recordUsage(5000, 20000, "a");
+  conf.recordUsage(3000, 20000, "b");
+  assert.equal(conf.totalTokensReported, 8000);
+  conf.recordUsage(9000, 50000, "a"); // a: +4000/30s in window
+  conf.recordUsage(6000, 50000, "b"); // b: +3000/30s
+  assert.equal(conf.totalTokensReported, 15000);
+  assert.equal(conf.observedTokensPerMinute(50000), 14000); // 7000/30s
+  // Cumulative reset (resumption epoch): total never drops.
+  conf.recordUsage(100, 60000, "a");
+  assert.equal(conf.totalTokensReported, 15100);
+  const snap = conf.snapshot(60000);
+  assert.equal(snap.sessionsAttempted, 0);
+  assert.equal(snap.heldInputLostMs, 0);
+  assert.ok(snap.usageSessions >= 3);
 });
 
 check("disclosure + labels: free-tier data use stated, fallback labelled", () => {
@@ -195,6 +258,27 @@ check("page wiring: primary dispatch, fallback to V4, retry pre-empts, fan-out s
   assert.ok(page.includes("sendTurnSync(peerId, meta"), "fan-out sync from gemini4 callbacks");
   assert.ok(page.includes("GEMINI4_TOKEN_ROUTE"), "token route used");
   assert.ok(page.includes('translatorKind = variant'), "translator kind tracks engine");
+});
+
+check("fix-round wiring: H2 gate, M1 goAway-after-content, M2 redispatch, M7 rescue", () => {
+  // H2: streamed chunks buffer until gate release, never play on arrival.
+  assert.ok(live.includes("maybeReleaseStreamedVoice"), "gate release exists");
+  assert.ok(live.includes("streamVoiceGateOpen"), "pure gate used");
+  assert.ok(!live.includes("if (!this.streamedTurnPlayed) {\n            this.streamedTurnPlayed = true;\n            this.playedTurnCount++;\n            try { this.opts.callbacks.onFirstAudio"), "no arrival-time first-audio");
+  // M1: goAway handled after turnComplete processing.
+  assert.ok(live.indexOf("this.flushPendingAudio(true)") < live.indexOf("if (msg.goAway) {"), "content before goAway");
+  // M2: retry rescues then redispatches through routing, no direct start.
+  assert.ok(page.includes("gemini4RetryAction"), "retry recheck used");
+  assert.ok(page.includes("maybeStartTranslatorForRef.current(peerId)"), "retry redispatches via routing");
+  // H3: dispatch passes mode; Read label speculative.
+  assert.ok(page.includes("mode: voiceModeRef.current"), "mode passed to selection");
+  // M5: onset claim + per-session usage + attempted/established.
+  assert.ok(page.includes("claimGemini4TurnStart"), "onset clock claim");
+  assert.ok(page.includes("sessionsAttempted++"), "attempts counted separately");
+  assert.ok(live.includes("onSpeechOnset"), "onset callback");
+  // M7: held input lost surfaced + rescued into fallback seed.
+  assert.ok(live.includes("onHeldInputLost") && live.includes("onHeldInputRescue"), "held callbacks");
+  assert.ok(page.includes("seedHeldInput"), "fallback seeded with rescued input");
 });
 
 check("session wiring: translate config, streaming playback, goAway/usage hooks", () => {

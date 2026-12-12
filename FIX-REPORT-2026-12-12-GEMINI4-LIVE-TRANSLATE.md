@@ -169,3 +169,19 @@ one phone).
 
 Gate unchanged: independent QA + live-browser UAT + phone test
 before any production merge, with explicit approval.
+
+## QA CONDITIONAL fix round (Dec 12, later)
+
+Independent QA (`QA-REPORT-2026-12-12-GEMINI4-LIVE-TRANSLATE.md`,
+CONDITIONAL) conditions H1/H2/H3 + M1/M2/M5/M7 are fixed; full
+detail in `FIX-ROUND-2026-12-12-GEMINI4-QA-CONDITIONAL.md`.
+Headlines: pill/diagnostics name the serving engine; streamed
+voice waits for displayed translated text + the pause gate;
+Read mode is speculative-first again (no Gemini 4 session/token
+burn, Gemini 4 voice modes only); GoAway processes co-bundled
+content before resumption; retry rechecks routing/same-language/
+peer + catch-up and redispatches (no duplicate session);
+latency from speech onset incl. playback lead, cumulative
+per-session tokens, sane tokens/min; held input rescued into
+the fallback / surfaced, never silent. Fresh Preview supersedes
+the one above for the phone test (see fix-round note).

@@ -185,7 +185,7 @@ test("1a. lagged translation pairs with ITS OWN turn, not the next one", async (
   expect(state.translatedCaption).toBe("Translation of sentence two");
 });
 
-test("1b. Gemini 4 starts first, speculative V4 fallback serves (Dec 12)", async ({ browser }) => {
+test("1b. Read speculative-first; Hear Gemini 4 first, V4 fallback serves (Dec 12 H3)", async ({ browser }) => {
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   const host = await ctxA.newPage();
@@ -197,18 +197,19 @@ test("1b. Gemini 4 starts first, speculative V4 fallback serves (Dec 12)", async
   // Call only: no engine starts.
   expect((await hook(host)).engineAttempts).toHaveLength(0);
 
-  // Switch to Text only — the FIRST attempt must be V4, not
-  // Groq and not Live-as-text (the Dec 3 lag was Live-as-text
-  // at p50 13 s per turn; Groq-first was the Dec 3 fix — V4
-  // supersedes both on this branch, Dec 8).
+  // Switch to Text only (Read) — H3 (QA Dec 12): speculative
+  // V4 first, Gemini 4 never attempted in Read mode (no AUDIO
+  // session/token burn; QUALITY-BAR Translation-11).
   await host.getByTestId("voice-mode-text").click();
   await dismissEarphone(host);
   await waitForHook(host, (h) => h.engineAttempts.length >= 1, 15_000);
-  expect((await hook(host)).engineAttempts[0]).toBe("gemini4");
+  expect((await hook(host)).engineAttempts[0]).toBe("v4");
+  expect((await hook(host)).engineAttempts).not.toContain("gemini4");
   expect((await hook(host)).voiceMode).toBe("text");
 
-  // Switch to Translated only — a V4 attempt must start (the
-  // voice-over IS the product in the spoken modes).
+  // Switch to Translated only (Hear) — Gemini 4 is attempted
+  // first (voice mode), speculative V4 fallback serves when it
+  // cannot establish in the VM.
   const before = (await hook(host)).engineAttempts.length;
   // Dec 10 (reference layout): Hear translation lives in Settings — open the sheet first.
   await host.getByTestId("settings-btn").click();
@@ -216,10 +217,10 @@ test("1b. Gemini 4 starts first, speculative V4 fallback serves (Dec 12)", async
   await dismissEarphone(host);
   const after = await waitForHook(
     host,
-    (h) => h.engineAttempts.length > before && h.engineAttempts.slice(before).includes("v4"),
+    (h) => h.engineAttempts.length > before && h.engineAttempts.slice(before).includes("gemini4"),
     15_000,
   );
-  expect(after.engineAttempts.slice(before)).toContain("v4");
+  expect(after.engineAttempts.slice(before)[0]).toBe("gemini4");
   expect(after.voiceMode).toBe("translated");
 
   // Switch back to Text only — a V4 attempt must start again
@@ -774,7 +775,7 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   // B2a: the device id rides the hello and the media-call
   // metadata, and the host replaces on a match.
   expect(page).toContain("getOrCreateDeviceId");
-  expect(page).toContain('conn.send({ type: "hello", lang: myLangRef.current, deviceId: deviceIdRef.current })');
+  expect(page).toContain('conn.send({ type: "hello", lang: myLangRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current })');
   expect(page).toContain("deviceId: deviceIdRef.current");
   expect(page).toContain("replacePeerId(deviceMatchId, fromId, validMetaLang)");
 
@@ -814,7 +815,7 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   expect(page).toContain('text: "Read translation"');
   expect(page).not.toContain("<textarea");
   const textInputs = (page.match(/<input\n\s+type="text"/g) ?? []).length;
-  expect(textInputs).toBe(1);
+  expect(textInputs).toBe(3); // room-code join + name fields (Dec 11 conference); still no chat input
 
   // Dec 5 follow-up #1 (re-test UAT): a tab close must not end
   // the survivor's call with a relay error. PeerJS's typed
@@ -840,12 +841,14 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   // engine — Live, Groq, or Web Speech — from the peer records.
   // V5 Phase 3 (D3, §7.5): the pill/diagnostics are built by the
   // single derivation table in lib/v5-outcome-ledger.ts (rows 5/9
-  // name the serving leg, "Listening via V4 · <leg>"), fed from
+  // name the serving engine (H1 Dec 12: engineName(p) — V4
+  // keeps its leg suffix, Gemini 4/Live/Groq/Web Speech are
+  // named plainly, never a hardcoded V4), fed from
   // the per-peer translation states on the page — the old
   // `activeEngine` template and the `some((r) => r.live/groq)`
   // scans are deleted.
-  expect(ledger).toContain("Listening via V4 · ${leg(p)}");
-  expect(ledger).toContain("Translation live via V4 · ${leg(p)}");
+  expect(ledger).toContain("Listening via ${engineName(p)}");
+  expect(ledger).toContain("Translation live via ${engineName(p)}");
   expect(page).toContain("deriveTranslationDisplay");
   expect(page).toContain("peerTranslationStatesRef");
   expect(page).toContain('r.translatorKind === "webspeech"');
@@ -872,7 +875,7 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   // clearVoiceOverSources + clearModeStartTimers (rapid-switch
   // timer cancellation + voice-over source clearing on switches
   // into call/text) — the expected substring follows the source.
-  expect(page).toContain("updateWebSpeechSession, broadcastRoster, clearVoiceOverSources, clearModeStartTimers],");
+  expect(page).toContain("updateWebSpeechSession, broadcastRoster, clearVoiceOverSources, clearModeStartTimers, primaryEngine],"); // + primaryEngine (Dec 12 H3 mode-boundary restart)
   expect(page).toContain("fromHost");
   expect(page).toContain("msg.modeAt >= modeStampRef.current");
 

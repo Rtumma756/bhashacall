@@ -305,7 +305,7 @@ check("D3/table row 4: failed-over, no live peer", () => {
   );
   assert.equal(d.row, 4);
   assert.equal(d.pill, "Translation via fallback");
-  assert.equal(d.diagnostics, "Translation via fallback (groq) • V4 failed (v4-failed)");
+  assert.equal(d.diagnostics, "Translation via fallback • Groq failed (v4-failed)");
 });
 
 check("D3/table row 5: degraded peer", () => {
@@ -318,7 +318,7 @@ check("D3/table row 5: degraded peer", () => {
   );
   assert.equal(d.row, 5);
   assert.equal(d.pill, "Listening via V4 · Transcribe Live (chunked)");
-  assert.equal(d.diagnostics, "Translation degraded — Transcribe Live dead (live-stall) • serving: Transcribe Live (chunked)");
+  assert.equal(d.diagnostics, "Translation degraded — Transcribe Live dead (live-stall) • serving: V4 · Transcribe Live (chunked)");
 });
 
 check("D3/table row 6: live + translating > 1s", () => {
@@ -347,6 +347,29 @@ check("D3/table row 9: live, otherwise", () => {
   assert.equal(d.row, 9);
   assert.equal(d.pill, "Listening via V4 · Transcribe Live");
   assert.equal(d.diagnostics, "Translation live via V4 · Transcribe Live");
+});
+
+check("H1: pill/diagnostics name Gemini 4 while it serves, never V4", () => {
+  const g4 = [{ state: "live", cause: null, engine: "gemini4", deadLeg: null, servingLeg: null, reProbeInSec: null }];
+  const d9 = deriveTranslationDisplay(baseInput({ peers: g4 }));
+  assert.equal(d9.pill, "Listening via Gemini 4 Live Translate");
+  assert.equal(d9.diagnostics, "Translation live via Gemini 4 Live Translate");
+  const d6 = deriveTranslationDisplay(baseInput({ peers: g4, translatingSecs: 3, translatingTurnId: "g4-1" }));
+  assert.equal(d6.diagnostics, "Translation live via Gemini 4 Live Translate • turn g4-1 translating 3s");
+  const d7 = deriveTranslationDisplay(baseInput({ peers: g4, liveState: "speaking", speakingTurnId: "g4-1" }));
+  assert.equal(d7.diagnostics, "Translation live via Gemini 4 Live Translate • speaking turn g4-1");
+  const d8 = deriveTranslationDisplay(baseInput({ peers: g4, queueDepth: 2 }));
+  assert.equal(d8.diagnostics, "Translation live via Gemini 4 Live Translate • queue depth 2");
+  const d5 = deriveTranslationDisplay(baseInput({ peers: [{ ...g4[0], state: "degraded", cause: "stall" }] }));
+  assert.equal(d5.pill, "Listening via Gemini 4 Live Translate");
+  assert.ok(!d5.diagnostics.includes("V4"), d5.diagnostics);
+  const d4 = deriveTranslationDisplay(baseInput({ peers: [{ state: "failed-over", cause: "rate-limited", engine: "gemini4", deadLeg: null, servingLeg: null, reProbeInSec: null }] }));
+  assert.equal(d4.diagnostics, "Translation via fallback • Gemini 4 Live Translate failed (rate-limited)");
+  // Other engines are named accurately too (no V4 hardcode).
+  for (const [engine, name] of [["live", "Gemini Live"], ["groq", "Groq"], ["webspeech", "Web Speech"]]) {
+    const d = deriveTranslationDisplay(baseInput({ peers: [{ state: "live", cause: null, engine, deadLeg: null, servingLeg: null, reProbeInSec: null }] }));
+    assert.equal(d.pill, `Listening via ${name}`, engine);
+  }
 });
 
 check("D3/table row 10: starting < 10s, no peer flag", () => {

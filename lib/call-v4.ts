@@ -1960,6 +1960,28 @@ export class CallV4Session {
     }
   }
 
+  /**
+   * M7 (QA Dec 12): seed held remote input rescued from a failed
+   * Gemini 4 session (words spoken while its voice-over played).
+   * Feeds the same PCM path as capture: buffered while the STT
+   * session connects, sent at once when it is live — so the
+   * fallback translates those words instead of starting from
+   * live audio only. Order vs live capture frames is best-effort
+   * (rescued audio is older; a small interleave at the seam is
+   * preferable to losing the words).
+   */
+  seedHeldInput(chunks: Int16Array[]): void {
+    if (this.ended || this.failed) return;
+    for (const chunk of chunks) {
+      if (chunk.length === 0) continue;
+      // While connecting, seed AHEAD of the 8 s capture buffer
+      // cap: rescued audio can be up to the 30 s held cap, and
+      // trimming it here would re-drop the oldest words silently.
+      if (!this.liveSession) this.pcmBuffer.push(chunk);
+      else this.sendPcm(chunk);
+    }
+  }
+
   private sendPcm(pcm: Int16Array): void {
     if (!this.liveSession) {
       // Buffer while connecting (bounded — 8 s of audio); the

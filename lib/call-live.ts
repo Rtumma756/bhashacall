@@ -46,6 +46,7 @@ import {
   classifyGemini4Error,
   GEMINI4_MODEL,
   GEMINI4_SYSTEM_INSTRUCTION,
+  streamVoiceGateOpen,
 } from "./gemini4-live-translate";
 import {
   engineTurnId,
@@ -163,6 +164,10 @@ export const REMOTE_INPUT_CLOSE_GRACE_MS = 600;
 export interface HeldTurn {
   audio: string[];
   text: string;
+  /** Engine turn identity (Dec 12 M5): first-audio latency for a
+   * pause-queued streamed turn is stamped when it actually
+   * plays, against the same turn id the text carried. */
+  turnMeta?: EngineTurnMeta;
 }
 
 /** Everything a dying session holds that the next session must
@@ -232,12 +237,27 @@ export interface CallLiveCallbacks {
   /** Dec 12 (Gemini 4): server usageMetadata (quota accounting —
    * totals as reported, never estimated) + GoAway/resumption
    * signals for instrumentation. */
-  onUsage?: (usage: { totalTokens: number | null }) => void;
+  onUsage?: (usage: { totalTokens: number | null; sessionKey?: string }) => void;
   onGoAway?: () => void;
   onResumed?: () => void;
-  /** First translated-audio chunk of a turn is about to play
-   * (streaming playback) — latency instrumentation hook. */
-  onFirstAudio?: (meta?: EngineTurnMeta) => void;
+  /** First translated audio of a turn is about to be HEARD:
+   * `firstAudioAt` includes the playback lead (M5), and the
+   * stamp is taken at gate release / queue play, never at chunk
+   * arrival while the voice is still held. */
+  onFirstAudio?: (meta?: EngineTurnMeta, firstAudioAt?: number) => void;
+  /** Speech onset seen by the capture RMS signal (M5): the
+   * honest start of the latency clock, claimed by the next turn
+   * on the page. Fires on a quiet→speech transition only. */
+  onSpeechOnset?: (atMs: number) => void;
+  /** Held remote input dropped at the buffer cap (M7): surfaced
+   * with its size, never silent. */
+  onHeldInputLost?: (lostMs: number) => void;
+  /** Held remote input rescued on session failure (M7): the
+   * page seeds it into the fallback engine so words spoken
+   * during playback are translated, not discarded with the
+   * dead session. Near-silence (echo) pieces are filtered out
+   * exactly as on a normal flush. */
+  onHeldInputRescue?: (input: Int16Array[]) => void;
   onFailure: (kind: CallLiveFailureKind) => void;
   /** A turn's voice-over just started playing (its text). The page
    * counts these across session restarts — a per-session counter
@@ -556,11 +576,20 @@ export interface CallLiveOptions {
    * streamPlayback). Capture / queue / barge-in / resumption /
    * GoAway mechanics are shared with the dialogue session. */
   translationTargetLang?: Lang;
-  /** Stream translated audio to playback chunk-by-chunk instead
-   * of holding the whole turn for turnComplete + a pause. The
-   * input gate still holds remote frames while playback sounds
-   * (echo guard) and flushes them after — no dropped turns. */
+  /** Stream translated audio chunk-by-chunk once the H2 gate
+   * opens (translated text displayed + pause/local-quiet gate,
+   * with the legacy max-wait escapes) instead of holding the
+   * whole turn for turnComplete. Chunks arriving before the
+   * gate opens are buffered, never played blind and never
+   * dropped; a turn that completes while still gated hands
+   * over to the legacy pause queue. The input gate still holds
+   * remote frames while playback sounds (echo guard). */
   streamPlayback?: boolean;
+  /** Another voice-over (conference fan-out TTS / repeat / a
+   * fallback engine) is sounding on this phone right now — the
+   * streamed voice must not start over it (H2). The page owns
+   * the aggregate; this session's own playback is excluded. */
+  isOtherVoiceOverPlaying?: () => boolean;
 }
 
 export class CallLiveSession {
@@ -777,6 +806,13 @@ export class CallLiveSession {
   private turnSeq = 1;
   private patchSeqCounter = 0;
   private streamedTurnPlayed = false;
+  /** H2: the current turn's streamed voice has passed the
+   * display-first + pause gate and chunks now play as they
+   * arrive. Reset per turn / on interrupt. */
+  private streamReleased = false;
+  private streamGateTimer: ReturnType<typeof setInterval> | null = null;
+  /** M7: cumulative held input lost at the cap, this session. */
+  private heldInputLostMsTotal = 0;
   private turnMeta(): EngineTurnMeta {
     return {
       turnId: engineTurnId("g4", this.turnEpoch, this.turnSeq),
@@ -859,6 +895,11 @@ export class CallLiveSession {
       reconnectJitterMs: this.opts.reconnectJitterMs ?? 0,
       gated: !this.inputSendAllowed(),
       inputBufferSamples: this.inputBufferSamples,
+      streamGateHeld:
+        Boolean(this.opts.streamPlayback) &&
+        !this.streamReleased &&
+        this.pendingAudio.length > 0,
+      heldInputLostMs: this.heldInputLostMsTotal,
     };
   }
 
@@ -928,6 +969,24 @@ export class CallLiveSession {
   takeHeldState(): HeldState {
     const queue = this.queuedSpeech;
     this.queuedSpeech = [];
+    // H2/M7: gated streamed chunks are held state too — hand
+    // them over as a queued turn (text already displayed) so a
+    // restart/failure handoff never silently drops the voice.
+    if (this.pendingAudio.length > 0) {
+      queue.unshift({
+        audio: this.pendingAudio,
+        text: this.translatedTranscript,
+        turnMeta: this.turnMeta(),
+      });
+      this.pendingAudio = [];
+      this.pendingAudioSince = 0;
+    }
+    this.streamReleased = false;
+    this.clearStreamGateCheck();
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
     this.syncQueuedNotification();
     if (this.pauseCheckTimer) {
       clearInterval(this.pauseCheckTimer);
@@ -1046,6 +1105,19 @@ export class CallLiveSession {
       get inputBufferedMs() {
         return Math.round((self.inputBufferSamples / LIVE_INPUT_RATE) * 1000);
       },
+      get streamGateHeld() {
+        return (
+          Boolean(self.opts.streamPlayback) &&
+          !self.streamReleased &&
+          self.pendingAudio.length > 0
+        );
+      },
+      get streamReleased() {
+        return self.streamReleased;
+      },
+      get heldInputLostMs() {
+        return self.heldInputLostMsTotal;
+      },
       get inputFlushedFrames() {
         return self.inputFlushedFrames;
       },
@@ -1162,9 +1234,21 @@ export class CallLiveSession {
     while (this.inputBufferSamples > maxSamples && this.inputBuffer.length > 0) {
       const dropped = this.inputBuffer.shift();
       this.inputBufferSamples -= dropped ? dropped.length : 0;
-      // Silent diagnostics: remote audio dropped from the gated
-      // input buffer — the peer's words in it never reach the model.
-      if (dropped) this.diagEvent("buffer-drop", `${dropped.length} samples`);
+      if (dropped) {
+        // M7: cap overflow is SURFACED, never silent — diag event
+        // with the cumulative loss, a session counter on the
+        // debug/snapshot hooks, and a page callback that lands
+        // in the diagnostics strip the user reports back.
+        const lostMs = Math.round((dropped.length / LIVE_INPUT_RATE) * 1000);
+        this.heldInputLostMsTotal += lostMs;
+        this.diagEvent(
+          "buffer-drop",
+          `${dropped.length} samples (${lostMs}ms, ${this.heldInputLostMsTotal}ms lost this session)`,
+        );
+        try {
+          this.opts.callbacks.onHeldInputLost?.(lostMs);
+        } catch { /* surfacing only */ }
+      }
     }
     this.debug();
   }
@@ -1231,7 +1315,19 @@ export class CallLiveSession {
       sum += s * s;
     }
     const rms = Math.sqrt(sum / pcm.length);
-    if (rms >= SPEECH_RMS_THRESHOLD) this.lastRemoteSpeechAt = Date.now();
+    if (rms >= SPEECH_RMS_THRESHOLD) {
+      const now = Date.now();
+      // M5 speech onset: a quiet→speech transition (no speech
+      // for a full pause gate) is the start of an utterance —
+      // the honest latency-clock start, earlier than the first
+      // heard interim the server sends back.
+      if (now - this.lastRemoteSpeechAt >= PAUSE_GATE_MS) {
+        try {
+          this.opts.callbacks.onSpeechOnset?.(now);
+        } catch { /* instrumentation only */ }
+      }
+      this.lastRemoteSpeechAt = now;
+    }
     this.noteRemoteSpeechBurst(rms >= INTERRUPT_RMS_THRESHOLD);
   }
 
@@ -1306,6 +1402,11 @@ export class CallLiveSession {
   testSetRemoteSpeechActive(active: boolean | null) {
     this.testSpeechActive = active;
     if (active === true) {
+      if (Date.now() - this.lastRemoteSpeechAt >= PAUSE_GATE_MS) {
+        try {
+          this.opts.callbacks.onSpeechOnset?.(Date.now());
+        } catch { /* instrumentation only */ }
+      }
       this.lastRemoteSpeechAt = Date.now();
       this.noteRemoteSpeechBurst(true);
     } else if (active === false) {
@@ -1412,7 +1513,7 @@ export class CallLiveSession {
     this.opts.seedHeldState = undefined;
     for (const chunk of seed.input) this.bufferInput(chunk);
     this.flushInputBuffer();
-    for (const turn of seed.queue) this.enqueueSpeech(turn.audio, turn.text);
+    for (const turn of seed.queue) this.enqueueSpeech(turn.audio, turn.text, turn.turnMeta);
     if (seed.queue.length > 0) this.armPauseCheck();
     this.debug();
   }
@@ -1699,22 +1800,17 @@ export class CallLiveSession {
             typeof msg.usageMetadata.totalTokenCount === "number"
               ? msg.usageMetadata.totalTokenCount
               : null,
+          // M5: per-session cumulative — the page keys usage by
+          // session so conference totals sum, never mix.
+          sessionKey: String(this.turnEpoch),
         });
       } catch { /* instrumentation only */ }
     }
-    if (msg.goAway) {
-      try { this.opts.callbacks.onGoAway?.(); } catch { /* instrumentation only */ }
-      // Server will end the call soon — resume proactively instead,
-      // but not mid-reply: hold it until the turn completes.
-      if (this.state === "speaking" || this.playSources.size > 0) {
-        this.resumptionPending = true;
-        this.armResumptionDeadline();
-        this.debug();
-      } else {
-        void this.reconnectWithResumption();
-      }
-      return;
-    }
+    // M1 (QA Dec 12): GoAway is handled AFTER the content below.
+    // A frame can bundle goAway with serverContent (transcription
+    // / audio / turnComplete); the old early return discarded
+    // that content, leaving turnSeq/transcripts un-reset so the
+    // next turn merged into the previous turn id/row.
     if (content?.inputTranscription?.text) {
       const text = content.inputTranscription.text;
       // Mixed speech (Dec 1, 2026): the peer's sentence can hold
@@ -1752,6 +1848,10 @@ export class CallLiveSession {
       // voice must never duck.
       if (this.speakTranslation) this.setState("speaking");
       this.opts.callbacks.onTranslatedText(this.translatedTranscript, !!content.outputTranscription.finished, this.turnMeta());
+      // H2: the earliest translated chunk is now DISPLAYED —
+      // buffered streamed voice may start if the pause gate is
+      // also open (display first, then speak).
+      this.maybeReleaseStreamedVoice();
     }
     const parts = content?.modelTurn?.parts ?? [];
     for (const part of parts) {
@@ -1777,22 +1877,31 @@ export class CallLiveSession {
         // the translation, and nothing is spoken.
         if (!this.speakTranslation) continue;
         this.setState("speaking");
-        // Dec 12 (Gemini 4 streaming): play each chunk as it
-        // arrives (scheduled gaplessly at volume 1 — direct to
-        // destination, loudness-matched with the TTS paths) so
-        // first-audio latency is the model's, not turnComplete's.
-        // Text still rolls in beside it (subtitles both sides);
-        // the input gate holds remote frames while this sounds
-        // and flushes them after, so continuous speech is held,
-        // never dropped. Barge-in: server `interrupted` /
-        // loud remote speech stops playback as before.
+        // Dec 12 (Gemini 4 streaming) + H2 gate (QA Dec 12):
+        // chunks play as they arrive ONLY after this turn's
+        // voice has passed the display-first + pause gate
+        // (maybeReleaseStreamedVoice). Before that they buffer
+        // in pendingAudio — never voiced before their translated
+        // text is on screen, never over my voice or another
+        // voice-over, and never dropped: turnComplete hands a
+        // still-gated turn to the legacy pause queue. Once
+        // released, playback is gapless at volume 1 (loudness-
+        // matched with the TTS paths) and the input gate holds
+        // remote frames while it sounds (echo guard).
         if (this.opts.streamPlayback) {
-          if (!this.streamedTurnPlayed) {
-            this.streamedTurnPlayed = true;
-            this.playedTurnCount++;
-            try { this.opts.callbacks.onFirstAudio?.(this.turnMeta()); } catch { /* instrumentation */ }
+          if (this.streamReleased) {
+            this.playAudio(inline.data);
+            continue;
           }
-          this.playAudio(inline.data);
+          if (this.pendingAudio.length === 0) this.pendingAudioSince = Date.now();
+          this.pendingAudio.push(inline.data);
+          this.armStreamGateCheck();
+          // Stale escape hatch stays armed: a turn whose
+          // turnComplete/text never arrives flushes through the
+          // legacy queue path instead of holding voice forever.
+          this.armFlushTimer();
+          this.maybeReleaseStreamedVoice();
+          this.debug();
           continue;
         }
         // Display first, then speak: hold this turn's audio until
@@ -1869,6 +1978,84 @@ export class CallLiveSession {
       this.flushPendingAudio(true);
       this.finishTurn();
     }
+    if (msg.goAway) {
+      // M1: co-bundled content above is fully processed first
+      // (turn closed, transcripts reset) — only now resume.
+      try { this.opts.callbacks.onGoAway?.(); } catch { /* instrumentation only */ }
+      // Server will end the call soon — resume proactively instead,
+      // but not mid-reply: hold it until the turn completes.
+      if (this.state === "speaking" || this.playSources.size > 0 || this.queuedSpeech.length > 0) {
+        this.resumptionPending = true;
+        this.armResumptionDeadline();
+        this.debug();
+      } else {
+        void this.reconnectWithResumption();
+      }
+    }
+  }
+
+  /** H2 gate check: release this turn's buffered streamed voice
+   * the moment translated text is displayed AND the pause gate
+   * (remote quiet + local quiet + no other voice-over) is open,
+   * or a legacy max-wait escape fires. First-audio is stamped
+   * here — at release + playback lead — so measured latency
+   * includes the gate wait honestly (M5). */
+  private maybeReleaseStreamedVoice() {
+    if (!this.opts.streamPlayback || this.streamReleased) return;
+    if (this.ended || !this.speakTranslation) return;
+    if (this.pendingAudio.length === 0) return;
+    let otherVoice = false;
+    try {
+      otherVoice = this.opts.isOtherVoiceOverPlaying?.() ?? false;
+    } catch {
+      otherVoice = false;
+    }
+    const open = streamVoiceGateOpen({
+      translatedTextDisplayed: this.translatedTranscript.trim().length > 0,
+      remotePaused: this.isRemotePaused(),
+      localSpeaking: this.isLocalSpeaking(),
+      otherVoiceOverPlaying: otherVoice,
+      waitedMs: this.pendingAudioSince > 0 ? Date.now() - this.pendingAudioSince : 0,
+      maxWaitMs: this.maxQueueWaitMs,
+      maxWaitAbsoluteMs: this.maxQueueWaitAbsoluteMs,
+      maxWaitNeedsLocalQuiet: this.maxQueueWaitNeedsLocalQuiet,
+    });
+    if (!open) return;
+    this.streamReleased = true;
+    this.clearStreamGateCheck();
+    const chunks = this.pendingAudio;
+    this.pendingAudio = [];
+    this.pendingAudioSince = 0;
+    if (!this.streamedTurnPlayed) {
+      this.streamedTurnPlayed = true;
+      this.playedTurnCount++;
+      try {
+        this.opts.callbacks.onFirstAudio?.(
+          this.turnMeta(),
+          Date.now() + PLAYBACK_LEAD_S * 1000,
+        );
+      } catch { /* instrumentation */ }
+    }
+    for (const data of chunks) this.playAudio(data);
+    this.debug();
+  }
+
+  private armStreamGateCheck() {
+    if (this.streamGateTimer) return;
+    this.streamGateTimer = setInterval(() => {
+      if (this.ended || this.streamReleased || this.pendingAudio.length === 0) {
+        this.clearStreamGateCheck();
+        return;
+      }
+      this.maybeReleaseStreamedVoice();
+    }, PAUSE_CHECK_MS);
+  }
+
+  private clearStreamGateCheck() {
+    if (this.streamGateTimer) {
+      clearInterval(this.streamGateTimer);
+      this.streamGateTimer = null;
+    }
   }
 
   private finishTurn() {
@@ -1879,6 +2066,9 @@ export class CallLiveSession {
     this.translatedTranscript = "";
     this.turnSeq++;
     this.streamedTurnPlayed = false;
+    // H2: the next turn's voice must pass the gate afresh.
+    this.streamReleased = false;
+    this.clearStreamGateCheck();
     // The next turn starts un-finalised: its text must be marked
     // final before any of its audio is voiced.
     this.turnTextFinal = false;
@@ -1960,13 +2150,22 @@ export class CallLiveSession {
     // Belt and braces: the mode can flip while audio is buffered —
     // a turn that arrives after the switch stays text-only.
     if (!this.speakTranslation) return;
+    const meta = this.turnMeta();
     if (this.isPaused()) {
       this.playedTurnCount++;
       this.notePlayedText(this.translatedTranscript);
+      // M5: a gated streamed turn that plays via this path
+      // stamps first-audio now (+ playback lead), once.
+      if (this.opts.streamPlayback && !this.streamedTurnPlayed) {
+        this.streamedTurnPlayed = true;
+        try {
+          this.opts.callbacks.onFirstAudio?.(meta, Date.now() + PLAYBACK_LEAD_S * 1000);
+        } catch { /* instrumentation */ }
+      }
       for (const data of chunks) this.playAudio(data);
       return;
     }
-    this.enqueueSpeech(chunks, this.translatedTranscript);
+    this.enqueueSpeech(chunks, this.translatedTranscript, meta);
     this.armPauseCheck();
   }
 
@@ -1974,9 +2173,9 @@ export class CallLiveSession {
    * session's cap the OLDEST queued turn is dropped (its text is
    * already on screen). The max-wait clock starts when the queue
    * goes from empty to non-empty. */
-  private enqueueSpeech(chunks: string[], text: string) {
+  private enqueueSpeech(chunks: string[], text: string, turnMeta?: EngineTurnMeta) {
     if (this.queuedSpeech.length === 0) this.queueSince = Date.now();
-    this.queuedSpeech.push({ audio: chunks, text });
+    this.queuedSpeech.push({ audio: chunks, text, turnMeta });
     while (this.queuedSpeech.length > this.queuedTurnsMax) {
       const dropped = this.queuedSpeech.shift();
       // Silent diagnostics: a voice-over dropped from the queue —
@@ -2066,6 +2265,17 @@ export class CallLiveSession {
     this.playedTurnCount++;
     this.notePlayedText(turn.text);
     this.setState("speaking");
+    // M5: first-audio for a pause-queued turn stamps at actual
+    // play (+ lead) against its own turn id — the gate/queue
+    // wait is part of the latency the user felt.
+    if (this.opts.streamPlayback && turn.turnMeta) {
+      try {
+        this.opts.callbacks.onFirstAudio?.(
+          turn.turnMeta,
+          Date.now() + PLAYBACK_LEAD_S * 1000,
+        );
+      } catch { /* instrumentation */ }
+    }
     for (const data of turn.audio) this.playAudio(data);
   }
 
@@ -2114,6 +2324,7 @@ export class CallLiveSession {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
+    this.clearStreamGateCheck();
     this.pendingAudio = [];
     this.pendingAudioSince = 0;
     this.turnCompleteSeen = false;
@@ -2599,6 +2810,9 @@ export class CallLiveSession {
    * later out of order. (Bug 2: the queued turn is dropped here
    * too — stopPlayback is the one stop site for every path.) */
   private stopPlayback(reason: "interrupt" | null = null) {
+    // H2: an interrupted/stopped turn's later chunks must pass
+    // the gate again — release never carries over a stop.
+    this.streamReleased = false;
     this.clearPendingAudio();
     this.clearQueuedSpeech();
     this.queuedPlaybackActive = false;
@@ -2641,6 +2855,44 @@ export class CallLiveSession {
   private fail(kind: CallLiveFailureKind) {
     if (this.ended) return;
     this.diagEvent("live-failed", kind);
+    // M7 failure rescue: held remote input (words spoken while
+    // the voice-over played / the session was down) is handed
+    // to the page BEFORE teardown discards it, so the fallback
+    // engine translates those words instead of starting from
+    // live audio only. Near-silence pieces are filtered exactly
+    // as on a normal flush (voice-over echo, not speech).
+    if (this.inputBuffer.length > 0) {
+      const total = this.inputBufferSamples;
+      const merged = new Int16Array(total);
+      let off = 0;
+      for (const chunk of this.inputBuffer) {
+        merged.set(chunk, off);
+        off += chunk.length;
+      }
+      const rescued: Int16Array[] = [];
+      for (let i = 0; i < merged.length; i += INPUT_BUFFER_FLUSH_CHUNK) {
+        const piece = merged.slice(
+          i,
+          Math.min(i + INPUT_BUFFER_FLUSH_CHUNK, merged.length),
+        );
+        let sum = 0;
+        for (let n = 0; n < piece.length; n++) {
+          const v = piece[n] / 32768;
+          sum += v * v;
+        }
+        if (Math.sqrt(sum / piece.length) < INPUT_BUFFER_FLUSH_RMS) continue;
+        rescued.push(piece);
+      }
+      if (rescued.length > 0) {
+        const rescuedMs = Math.round(
+          (rescued.reduce((n, c) => n + c.length, 0) / LIVE_INPUT_RATE) * 1000,
+        );
+        this.diagEvent("quiet-note", `held input rescued on failure (${rescuedMs}ms)`);
+        try {
+          this.opts.callbacks.onHeldInputRescue?.(rescued);
+        } catch { /* rescue is best-effort, failure path continues */ }
+      }
+    }
     this.end("failed");
     this.opts.callbacks.onFailure(kind);
   }
@@ -2672,6 +2924,7 @@ export class CallLiveSession {
     this.inputBuffer = [];
     this.inputBufferSamples = 0;
     this.resumptionPending = false;
+    this.clearStreamGateCheck();
     this.stopPlayback();
     this.clearQueuedSpeech();
     this.closeSessionOnly();
