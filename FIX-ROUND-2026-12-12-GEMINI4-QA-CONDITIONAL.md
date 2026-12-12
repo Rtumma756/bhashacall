@@ -5,8 +5,9 @@ Fix round on `justalk-v5` against
 `08d3442`, Preview `bhashacall-qko44wdms-rtumma756.vercel.app`).
 Production UNTOUCHED, no merge. Always-free unchanged.
 
-Preview: PENDING-DEPLOY
-Commit: PENDING-COMMIT
+Preview: https://bhashacall-36h6q51tm-rtumma756.vercel.app
+(deployment `dpl_94JpEPTszTVApugAqbfWABuX9Jjv`, READY, target null/Preview)
+Commit: `4f2c090` on `justalk-v5` (pushed; Git-triggered Preview)
 
 ## Fixes
 
@@ -105,7 +106,15 @@ remains UNPROVEN until the phone test.
 
 ## Preview verification
 
-PENDING-DEPLOY
+- Deployment READY, target null (Preview), branch `justalk-v5`,
+  commit `4f2c090`. Production unchanged: latest production
+  deployment still `dpl_93KDgmVGwgvUEWo46REGBXvvjchU`, `main`
+  `c43e0b7`. No merge, no alias move.
+- `GET /` → 200. `GET /api/gemini4-live-token` → 200
+  `{"configured":true,"model":"gemini-4-live-translate"}`.
+- Quota used this round: zero — no token mint, no session.
+  Whether the free-tier key accepts the Live Translate setup,
+  real latency/voice/subtitle timing remain phone-test items.
 
 Gate unchanged: independent re-QA + live-browser UAT + phone
 test (real Safari, Preview link) before any production merge,
