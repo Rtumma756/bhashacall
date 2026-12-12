@@ -695,6 +695,10 @@ export type RosterPeer = {
    * converge on every phone from one source of truth. */
   name?: string | null;
   muted?: boolean;
+  /** Stable avatar colour slot assigned by the host at join
+   * (Dec 11 conference fix D9) — a departure never recolours
+   * the survivors. Absent from old clients (roster index). */
+  colorIndex?: number | null;
 };
 // The host's current voice mode rides along (modeAt is its
 // switch timestamp) so a late joiner — or a peer whose data
@@ -848,6 +852,12 @@ export type TurnSyncMessage = {
   fanout?: boolean;
   targetLang?: Lang;
   sourceLang?: Lang | null;
+  /** Dec 11 conference fix D3: this fan-out comes from a
+   * same-target listener who self-designated after the
+   * designated translator stayed silent past the takeover
+   * timeout. Receivers accept it only while the designated
+   * translator is still silent on their side (D4). */
+  takeover?: boolean;
   at: number;
 };
 
@@ -867,6 +877,21 @@ export type ProfileMessage = {
  * participant to mute (their own app honours it — a page cannot
  * force another phone's mic) or end the call for everyone.
  * Receivers honour it only from the current host id. */
+/** Presence heartbeat (Dec 11 conference fix D2): a guest tells
+ * the host "I am still here" every few seconds, with its
+ * profile, so the host can prune a departed guest even when
+ * the bye/leaving signals never arrive (data channel down).
+ * Sent on the data channel when open, and as media-call
+ * metadata ({presence:true}) when it is not. */
+export type PresenceMessage = {
+  type: "presence";
+  from: string;
+  lang: Lang;
+  name?: string;
+  muted?: boolean;
+  at: number;
+};
+
 export type HostControlMessage = {
   type: "host-control";
   action: "mute-request" | "end-for-all";
@@ -893,6 +918,7 @@ export type PeerMessage =
   | WsTextMessage
   | TurnSyncMessage
   | ProfileMessage
+  | PresenceMessage
   | HostControlMessage;
 
 export function isFloorMessage(m: unknown): m is FloorMessage {
@@ -960,7 +986,10 @@ export function isRosterMessage(m: unknown): m is RosterMessage {
           (p as { name?: unknown }).name === null ||
           typeof (p as { name?: unknown }).name === "string") &&
         ((p as { muted?: unknown }).muted === undefined ||
-          typeof (p as { muted?: unknown }).muted === "boolean"),
+          typeof (p as { muted?: unknown }).muted === "boolean") &&
+        ((p as { colorIndex?: unknown }).colorIndex === undefined ||
+          (p as { colorIndex?: unknown }).colorIndex === null ||
+          typeof (p as { colorIndex?: unknown }).colorIndex === "number"),
     )
   );
 }
@@ -1047,6 +1076,7 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
     patchSeq?: unknown;
     guardDropped?: unknown;
     fanout?: unknown;
+    takeover?: unknown;
     targetLang?: unknown;
     sourceLang?: unknown;
     at?: unknown;
@@ -1074,6 +1104,7 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
     (o.patchSeq === undefined || typeof o.patchSeq === "number") &&
     (o.guardDropped === undefined || typeof o.guardDropped === "boolean") &&
     (o.fanout === undefined || typeof o.fanout === "boolean") &&
+    (o.takeover === undefined || typeof o.takeover === "boolean") &&
     (o.targetLang === undefined ||
       o.targetLang === "hi" || o.targetLang === "te" ||
       o.targetLang === "gu" || o.targetLang === "en") &&
@@ -1110,3 +1141,16 @@ export function isHostControlMessage(m: unknown): m is HostControlMessage {
 }
 
 export type { DataConnection, MediaConnection };
+
+export function isPresenceMessage(m: unknown): m is PresenceMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; from?: unknown; lang?: unknown; name?: unknown; muted?: unknown; at?: unknown };
+  return (
+    o.type === "presence" &&
+    typeof o.from === "string" &&
+    (o.lang === "hi" || o.lang === "te" || o.lang === "gu" || o.lang === "en") &&
+    (o.name === undefined || typeof o.name === "string") &&
+    (o.muted === undefined || typeof o.muted === "boolean") &&
+    typeof o.at === "number"
+  );
+}

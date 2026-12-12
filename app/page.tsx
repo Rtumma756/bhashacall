@@ -53,6 +53,7 @@ import {
 } from "@/lib/v5-latency";
 import { ConferenceStage, InviteQr, ParticipantAvatar, type ConferenceTile } from "@/components/conference/ConferenceStage";
 import {
+  assignColorIndex,
   avatarColorFor,
   canHostControl,
   ConferenceLatency,
@@ -60,10 +61,18 @@ import {
   displayNameFor,
   FanoutRegistry,
   initialsFor,
+  LATENCY_STAGE_LABELS,
   myRoutingAction,
+  parsePeerUnavailableId,
+  PRESENCE_HEARTBEAT_MS,
   routingPlan,
   sanitizeDisplayName,
+  shouldPruneSilentPeer,
+  shouldTakeoverDesignated,
+  verifyFanoutSender,
+  verifyHostControlSender,
   type ConfParticipant,
+  type LatencyStage,
 } from "@/lib/conference";
 import { warmUpVoices, pickVoiceForLang } from "@/lib/voice-warmup";
 import {
@@ -86,6 +95,7 @@ import {
   isFullMessage,
   isHelloMessage,
   isHostControlMessage,
+  isPresenceMessage,
   isProfileMessage,
   isLeavingMessage,
   isModeMessage,
@@ -108,6 +118,7 @@ import {
   type FloorMessage,
   type FloorStateMessage,
   type HostControlMessage,
+  type PresenceMessage,
   type ProfileMessage,
   type FloorTakeMessage,
   type IceCandidateErrorInfo,
@@ -1080,6 +1091,9 @@ export default function Home() {
      * send one). */
     deviceId: string | null;
     mediaConn: MediaConnection | null;
+    /** When the current media conn was wired (D2: a conn hanging
+     * in ICE "new" past its budget is stale, not establishing). */
+    mediaConnAt: number;
     dataConn: DataConnection | null;
     pc: RTCPeerConnection | null;
     iceState: string | null;
@@ -1615,6 +1629,26 @@ export default function Home() {
     // signal never got out", and the old code could not tell a
     // dead channel from a signal that never fired.
     const sent = sendToAllDataConnsRef.current({ type: "backgrounded", at: Date.now() });
+    if (!sent) {
+      // D2: media-path fallback — without it a minimised guest
+      // whose data channel is down looks departed to the host's
+      // presence prune instead of stepped-away (3-minute grace).
+      try {
+        const peer = peerRef.current;
+        if (peer && !peer.destroyed) {
+          for (const entry of rosterRef.current) {
+            if (entry.id === myPeerIdRef.current) continue;
+            const back = peer.call(entry.id, localStreamRef.current ?? new MediaStream(), {
+              metadata: { lang: myLangRef.current, backgrounded: true },
+            });
+            back.on("error", () => {});
+            setTimeout(() => { try { back.close(); } catch { /* closed */ } }, 10000);
+          }
+        }
+      } catch {
+        /* best-effort */
+      }
+    }
     diagRef.current?.noteEngineEvent(
       "backgrounded",
       sent ? "tab hidden — peers told" : "tab hidden — data channel dead, peers NOT told",
@@ -1686,7 +1720,21 @@ export default function Home() {
     if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
     if (callStateRef.current !== "connected" && callStateRef.current !== "connecting") return;
     try {
-      sendToAllDataConnsRef.current({ type: "leaving", at: Date.now() });
+      const sent = sendToAllDataConnsRef.current({ type: "leaving", at: Date.now() });
+      if (!sent) {
+        // D2 media-path fallback (see sendBackgrounded).
+        const peer = peerRef.current;
+        if (peer && !peer.destroyed) {
+          for (const entry of rosterRef.current) {
+            if (entry.id === myPeerIdRef.current) continue;
+            const back = peer.call(entry.id, localStreamRef.current ?? new MediaStream(), {
+              metadata: { lang: myLangRef.current, leaving: true },
+            });
+            back.on("error", () => {});
+            setTimeout(() => { try { back.close(); } catch { /* closed */ } }, 10000);
+          }
+        }
+      }
     } catch {
       /* best-effort only */
     }
@@ -2279,6 +2327,42 @@ export default function Home() {
   const confVoiceQueueRef = useRef(new ConferenceVoiceQueue());
   const confVoiceDrainingRef = useRef(false);
   const confTurnStartedAtRef = useRef(new Map<string, number>());
+  // Conference fix round (Dec 11, QA D2/D3/D5/D6):
+  // - peerLastSeenRef: last proof-of-life per peer (any data
+  //   message, media call/stream, presence beat) — the host
+  //   prunes a conference peer silent past the presence
+  //   threshold, so a leave is seen even with the data channel
+  //   down and ICE never connected.
+  // - peerUnavailableRef: consecutive peer-unavailable evidence
+  //   per peer (the host heartbeat dialling a departed guest).
+  // - takeoverSpeakersRef: speakers I self-designated for after
+  //   the designated translator stayed silent (D3).
+  // - lastDesignatedFanoutRef: last fan-out patch received from
+  //   the designated translator per speaker|target (D3/D4).
+  // - confLatencyRecordedRef: latency stages already recorded
+  //   per speaker|turn|stage — once per turn, not per patch (D6).
+  // - lastOwnFanoutSentRef: my last fan-out send per speaker —
+  //   a designated phone whose engine died accepts a takeover
+  //   copy instead of starving with everyone else (D3).
+  const peerLastSeenRef = useRef(new Map<string, number>());
+  const peerUnavailableRef = useRef(new Map<string, { count: number; firstAt: number }>());
+  const takeoverSpeakersRef = useRef(new Set<string>());
+  const lastDesignatedFanoutRef = useRef(new Map<string, number>());
+  const confLatencyRecordedRef = useRef(new Set<string>());
+  const lastOwnFanoutSentRef = useRef(new Map<string, number>());
+  const confSpeechRef = useRef(new Map<string, { startedAt: number; lastAt: number }>());
+  const endLiveForRef = useRef<(peerId: string) => void>(() => {});
+  // D1: the ONE host-control handler (wire + inject seam), taking
+  // the connection sender id explicitly. Assigned after endCall.
+  const applyHostControlRef = useRef<(msg: HostControlMessage, connectionSenderId?: string) => void>(() => {});
+  // D2: peer-unavailable evidence handler (host prune), assigned
+  // with the other group helpers below.
+  const notePeerUnavailableRef = useRef<(err: unknown) => void>(() => {});
+  const notePeerSeen = useCallback((id: string | null | undefined) => {
+    if (!id || id === myPeerIdRef.current) return;
+    peerLastSeenRef.current.set(id, Date.now());
+    peerUnavailableRef.current.delete(id);
+  }, []);
   /** The room as the conference router sees it: roster order
    * (shared), my entry always carrying my CURRENT lang/name/mute,
    * peer entries falling back to the peer record when the roster
@@ -2295,6 +2379,7 @@ export default function Home() {
         muted: isMe ? mutedRef.current : (entry.muted ?? rec?.muted ?? false),
         isHost: entry.id === hostIdRef.current,
         deviceId: rec?.deviceId ?? null,
+        colorIndex: entry.colorIndex ?? null,
       };
     });
     if (myId && !list.some((p) => p.id === myId)) {
@@ -2332,6 +2417,7 @@ export default function Home() {
   const HOST_SILENCE_MS = 15000;
   const lastRosterAtRef = useRef(0);
   const lastHeartbeatAtRef = useRef(0);
+  const lastPresenceSentAtRef = useRef(0);
   // Dec 3 fallback chain: the speaker-side Web Speech session
   // (one per call, not per peer) and whether it is running.
   const webSpeechRef = useRef<CallWebSpeechSession | null>(null);
@@ -2934,6 +3020,8 @@ export default function Home() {
         ),
         fanout: fanoutRegistryRef.current.snapshot(),
         latency: confLatencyRef.current.summary(),
+        takeoverSpeakers: [...takeoverSpeakersRef.current],
+        peerLastSeen: Object.fromEntries(peerLastSeenRef.current),
         voiceQueueSize: confVoiceQueueRef.current.size,
         voiceQueueOrder: confVoiceQueueRef.current.peekOrder(),
       },
@@ -2955,18 +3043,12 @@ export default function Home() {
         syncRemoteAudioDuck();
         syncParticipants();
       },
-      injectHostControl: (msg: HostControlMessage) => {
-        if (msg.from !== hostIdRef.current || msg.from === myPeerIdRef.current) return;
-        if (msg.action === "end-for-all") endCall("The host ended the call.");
-        else if (msg.action === "mute-request" && msg.target === myPeerIdRef.current) {
-          const stream = localStreamRef.current;
-          if (stream) for (const track of stream.getAudioTracks()) track.enabled = false;
-          mutedRef.current = true;
-          setMuted(true);
-          setHostNotice("The host muted you. Tap Unmute to speak again.");
-          broadcastProfileRef.current();
-        }
-      },
+      // D1: the seam models the wire — connectionSenderId is the
+      // data connection's peer id. Omitting it models delivery
+      // from msg.from itself; a spoof passes a guest sender with
+      // from=<hostId> and must be refused.
+      injectHostControl: (msg: HostControlMessage, connectionSenderId?: string) =>
+        applyHostControlRef.current(msg, connectionSenderId),
       peerCount: participants.length,
       myPeerId: myPeerIdRef.current,
       hostId: hostIdRef.current,
@@ -3025,7 +3107,8 @@ export default function Home() {
       // the two-phone test must confirm real sync). Goes through
       // the same applyTurnSync as the wire, including the own-side
       // mapping and the sync-<id> namespacing.
-      injectTurnSync: (msg: TurnSyncMessage) => applyTurnSync(msg),
+      injectTurnSync: (msg: TurnSyncMessage, connectionSenderId?: string) =>
+        applyTurnSync(msg, connectionSenderId),
       // Test-only: simulate the host saying the room is full.
       injectFull: () => handleFull(),
       // Test-only (group Moderated): simulate receiving a
@@ -3308,9 +3391,14 @@ export default function Home() {
     if (remoteAudioRef.current) elPeers.push({ el: remoteAudioRef.current, peerId: primaryPeerIdRef.current });
     for (const [id, el] of remoteAudioElsRef.current) elPeers.push({ el, peerId: id });
     if (elPeers.length === 0) return;
+    // D8: ANY translated-voice source ducks the original — Live,
+    // v4/groq/synth voice-overs and the conference queue alike.
+    // The old check counted only Live + conference, so a
+    // same-language speaker stayed at volume 1 over the engine's
+    // TTS for another speaker on the designated phone.
     const ttsSpeaking =
       (liveFailedRef.current === null && liveStateRef.current === "speaking") ||
-      voiceOverSourcesRef.current.has("conference");
+      voiceOverSourcesRef.current.size > 0;
     const isConference = rosterRef.current.length >= 3;
     const targetFor = (peerId: string | null): number => {
       if (!speakerOnRef.current) return 0;
@@ -4427,15 +4515,19 @@ export default function Home() {
     if (playing) {
       voiceOverSourcesRef.current.add(source);
       syncModeratedGates();
+      // D8: every TTS source ducks the originals (incl. the
+      // same-language one) from the moment it starts.
+      syncRemoteAudioDuck();
       return;
     }
     voiceOverSourcesRef.current.delete(source);
+    syncRemoteAudioDuck();
     if (voiceOverSourcesRef.current.size > 0) return;
     voiceOverUnmuteTimerRef.current = setTimeout(() => {
       voiceOverUnmuteTimerRef.current = null;
       if (voiceOverSourcesRef.current.size === 0) syncModeratedGates();
     }, 150);
-  }, [syncModeratedGates]);
+  }, [syncModeratedGates, syncRemoteAudioDuck]);
 
   // Live voice-over playing (Dec 4): the aggregate liveState is
   // "speaking" while any Live session's model audio plays — that
@@ -4469,7 +4561,8 @@ export default function Home() {
       /* synthesis unavailable */
     }
     syncModeratedGates();
-  }, [syncModeratedGates]);
+    syncRemoteAudioDuck();
+  }, [syncModeratedGates, syncRemoteAudioDuck]);
 
   // Dec 10 (Item 2): cancel every pending staggered translator
   // start a mode switch scheduled — a rapid switch back to Call
@@ -4633,8 +4726,11 @@ export default function Home() {
       const conf = confParticipants();
       const isConference = conf.length >= 3 && peersRef.current.size >= 2;
       if (!isConference && peersRef.current.size !== 1) return;
-      if (patch.heard !== undefined && patch.heard.trim() && !confTurnStartedAtRef.current.has(turnId)) {
-        confTurnStartedAtRef.current.set(turnId, Date.now());
+      // Speaker-scoped turn clock (D7): two phones can mint the
+      // same engine turn id in the same ms.
+      const turnClockKey = `${speakerPeerId}|${turnId}`;
+      if (patch.heard !== undefined && patch.heard.trim() && !confTurnStartedAtRef.current.has(turnClockKey)) {
+        confTurnStartedAtRef.current.set(turnClockKey, Date.now());
         if (confTurnStartedAtRef.current.size > 500) {
           confTurnStartedAtRef.current = new Map([...confTurnStartedAtRef.current].slice(-250));
         }
@@ -4644,13 +4740,25 @@ export default function Home() {
         // counts the translation; a duplicate claim (roster
         // divergence electing two translators) is counted as
         // refused in diagnostics but the turn still syncs — hold /
-        // no-drop outranks dedup purity in a divergence.
-        fanoutRegistryRef.current.claim(speakerPeerId, turnId, myLangRef.current);
-        const started = confTurnStartedAtRef.current.get(turnId);
-        if (started) {
+        // no-drop outranks dedup purity in a divergence. D5: my
+        // own interim patches of the same turn are NOT duplicates
+        // (claimant-scoped claim), so the refused count stays
+        // honest in a healthy call.
+        fanoutRegistryRef.current.claim(speakerPeerId, turnId, myLangRef.current, myPeerIdRef.current);
+        lastOwnFanoutSentRef.current.set(speakerPeerId, Date.now());
+        // D6: latency once per turn per stage (first interim,
+        // final) — never per patch. Start = first heard interim
+        // seen on THIS (designated) phone; the diag labels say so.
+        const stage: LatencyStage = patch.translatedFinal ? "final" : "partial";
+        const latKey = `${speakerPeerId}|${turnId}|${stage}`;
+        const started = confTurnStartedAtRef.current.get(turnClockKey);
+        if (started && !confLatencyRecordedRef.current.has(latKey)) {
+          confLatencyRecordedRef.current.add(latKey);
+          if (confLatencyRecordedRef.current.size > 2000) {
+            confLatencyRecordedRef.current = new Set([...confLatencyRecordedRef.current].slice(-1000));
+          }
           confLatencyRef.current.record(
-            speakerPeerId, myLangRef.current,
-            patch.translatedFinal ? "final" : "partial", Date.now() - started,
+            speakerPeerId, myLangRef.current, stage, Date.now() - started,
           );
         }
       }
@@ -4695,6 +4803,10 @@ export default function Home() {
         ...(isConference
           ? {
               fanout: true,
+              // D3: I self-designated for this speaker after the
+              // designated translator went silent — receivers
+              // accept this copy only while that silence holds.
+              ...(takeoverSpeakersRef.current.has(speakerPeerId) ? { takeover: true } : {}),
               targetLang: myLangRef.current,
               sourceLang:
                 conf.find((p) => p.id === speakerPeerId)?.lang ??
@@ -4754,10 +4866,22 @@ export default function Home() {
           (r) => r.speaking || (r.peerSpeaking && Date.now() - r.peerSpeakingAt < SPEAKING_SIGNAL_TTL_MS),
         );
         confVoiceQueueRef.current.setActiveSpeaker(active?.id ?? null);
+        // D7 no-drop: peek first — a turn is dequeued only when
+        // it can actually voice. Text/Call mode or speaker-off
+        // HOLDS the queue (poll until the mode/speaker returns
+        // or the call ends); the old dequeue-then-continue
+        // dropped the turn forever (seen-set blocked re-queue).
+        if (
+          voiceModeRef.current === "text" ||
+          voiceModeRef.current === "call" ||
+          !speakerOnRef.current
+        ) {
+          if (tearingDownRef.current || screenRef.current !== "calling") break;
+          await new Promise((r) => setTimeout(r, 500));
+          continue;
+        }
         const item = confVoiceQueueRef.current.next();
         if (!item) break;
-        if (voiceModeRef.current === "text" || voiceModeRef.current === "call") continue;
-        if (!speakerOnRef.current) continue;
         setVoiceOverSource("conference", true);
         syncRemoteAudioDuck();
         const queuedAt = item.at;
@@ -4779,23 +4903,73 @@ export default function Home() {
   }, [setVoiceOverSource, syncRemoteAudioDuck]);
 
   const applyTurnSync = useCallback(
-    (msg: TurnSyncMessage): void => {
+    (msg: TurnSyncMessage, connectionSenderId?: string): void => {
+      // D7: speaker-scoped sync id — identical engine turn ids
+      // minted by two phones in the same ms can never merge into
+      // one transcript row or dedupe each other away.
+      const syncId = `sync-${msg.speaker}-${msg.turnId}`;
       // Conference fan-out receive (Dec 11): route by language.
       if (msg.fanout === true && msg.targetLang) {
         const conf = confParticipants();
         const plan = routingPlan(conf, msg.speaker);
         const iAmSpeaker = msg.speaker === myPeerIdRef.current;
-        const sourceLang = msg.sourceLang ?? plan.speakerLang;
+        // Roster language is authoritative; the message's claimed
+        // sourceLang must match it (verifyFanoutSender, D4).
+        const sourceLang = plan.speakerLang ?? msg.sourceLang ?? null;
         const iHearOriginal = !iAmSpeaker && sourceLang !== null && myLangRef.current === sourceLang;
         const forMe = !iAmSpeaker && msg.targetLang === myLangRef.current && !iHearOriginal;
+        // D4 sender verification: the connection's sender id
+        // (PeerJS conn.peer, set by signalling) must be the
+        // designated translator for this target — or a D3
+        // takeover listener while the designated is silent.
+        // msg.from alone is self-asserted and never suffices.
+        // The inject seam passes the simulated connection sender
+        // explicitly; without one it models a wire delivery from
+        // msg.from itself.
+        const senderId = connectionSenderId ?? msg.from;
+        const verdict = verifyFanoutSender({
+          participants: conf,
+          connectionSenderId: senderId,
+          claimedFrom: msg.from,
+          speakerId: msg.speaker,
+          targetLang: msg.targetLang,
+          sourceLang: msg.sourceLang ?? null,
+          takeover: msg.takeover === true,
+          lastDesignatedFanoutAt:
+            lastDesignatedFanoutRef.current.get(`${msg.speaker}|${msg.targetLang}`) ?? 0,
+        });
+        if (!verdict.ok) return;
+        if (verdict.via === "designated") {
+          lastDesignatedFanoutRef.current.set(`${msg.speaker}|${msg.targetLang}`, Date.now());
+          // D3: the designated translator is delivering again —
+          // my takeover for this speaker stands down.
+          if (takeoverSpeakersRef.current.delete(msg.speaker)) {
+            endLiveForRef.current(msg.speaker);
+          }
+        }
+        // D6: fan-out hop, once per turn, plausible values only
+        // (sender wall clock — skew shows as dropped, labelled).
+        const hopKey = `${msg.speaker}|${msg.turnId}|fanout`;
+        if (!confLatencyRecordedRef.current.has(hopKey)) {
+          confLatencyRecordedRef.current.add(hopKey);
+          confLatencyRef.current.record(msg.speaker, msg.targetLang, "fanout", Date.now() - msg.at);
+        }
         // Roster divergence elected two translators for my target:
         // if I am designated, my own engine owns this turn — a
-        // second fan-out copy would render it twice.
+        // second fan-out copy would render it twice. D3 exception:
+        // a takeover copy while MY engine has sent nothing for
+        // this speaker recently (my chain is the dead one) is
+        // accepted instead of starving with everyone else.
         if (
           forMe &&
-          msg.from !== myPeerIdRef.current &&
+          senderId !== myPeerIdRef.current &&
           myRoutingAction(conf, myPeerIdRef.current, msg.speaker).action === "translate"
-        ) return;
+        ) {
+          const lastOwn = lastOwnFanoutSentRef.current.get(msg.speaker) ?? 0;
+          const acceptTakeover =
+            verdict.via === "takeover" && Date.now() - lastOwn >= 6000;
+          if (!acceptTakeover) return;
+        }
         if (!forMe) {
           // Speaker + same-language listeners render the HEARD line
           // from exactly one fan-out (the first target language in
@@ -4808,7 +4982,7 @@ export default function Home() {
           const heardSource = plan.targetLangs[0];
           if ((!iAmSpeaker && !iHearOriginal) || msg.targetLang !== heardSource) return;
           if (msg.removeForce === true || msg.guardDropped === true) {
-            guardDroppedTurnIdsRef.current.add(`sync-${msg.turnId}`);
+            guardDroppedTurnIdsRef.current.add(syncId);
           }
           updateTranscriptTurn(msg.speaker, sourceLang, {
             heard: msg.heard,
@@ -4821,7 +4995,7 @@ export default function Home() {
               : {}),
             patchSeq: msg.patchSeq,
             guardDropped: msg.guardDropped,
-            turnId: `sync-${msg.turnId}`,
+            turnId: syncId,
             detectedLang: msg.detectedLang,
             turnRms: msg.turnRms,
             failed: msg.failed,
@@ -4831,9 +5005,10 @@ export default function Home() {
           return;
         }
         // For me: render heard + translated, voice the final.
-        fanoutRegistryRef.current.noteReceived();
+        // D5: received counts TURNS, not patches.
+        fanoutRegistryRef.current.noteReceived(msg.speaker, msg.turnId, msg.targetLang);
         if (msg.removeForce === true || msg.guardDropped === true) {
-          guardDroppedTurnIdsRef.current.add(`sync-${msg.turnId}`);
+          guardDroppedTurnIdsRef.current.add(syncId);
         }
         updateTranscriptTurn(msg.speaker, sourceLang, {
           heard: msg.heard,
@@ -4842,7 +5017,7 @@ export default function Home() {
           translatedFinal: msg.translatedFinal,
           patchSeq: msg.patchSeq,
           guardDropped: msg.guardDropped,
-          turnId: `sync-${msg.turnId}`,
+          turnId: syncId,
           detectedLang: msg.detectedLang,
           turnRms: msg.turnRms,
           sameLanguage: msg.sameLanguage,
@@ -4857,7 +5032,7 @@ export default function Home() {
           (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated")
         ) {
           confVoiceQueueRef.current.enqueue({
-            turnId: `sync-${msg.turnId}`,
+            turnId: syncId,
             speakerId: msg.speaker,
             text: msg.translated.trim(),
             lang: myLangRef.current,
@@ -4867,6 +5042,10 @@ export default function Home() {
         }
         return;
       }
+      // Sender verification (D4 pattern, 1:1 too): a synced turn
+      // whose claimed sender is not the connection sender is
+      // refused, never rendered as the other person's speech.
+      if (connectionSenderId && msg.from !== connectionSenderId) return;
       const localPeerId =
         msg.speaker === myPeerIdRef.current ? (myPeerIdRef.current ?? msg.speaker) : msg.speaker;
       // The speaker's language: my own language when the turn
@@ -4881,7 +5060,7 @@ export default function Home() {
       // sync id so a late throttled interim sync cannot
       // resurrect the guard-dropped row on this phone either.
       if (msg.removeForce === true || msg.guardDropped === true) {
-        guardDroppedTurnIdsRef.current.add(`sync-${msg.turnId}`);
+        guardDroppedTurnIdsRef.current.add(syncId);
       }
       updateTranscriptTurn(localPeerId, fromLang, {
         heard: msg.heard,
@@ -4890,7 +5069,7 @@ export default function Home() {
         translatedFinal: msg.translatedFinal,
         patchSeq: msg.patchSeq,
         guardDropped: msg.guardDropped,
-        turnId: `sync-${msg.turnId}`,
+        turnId: syncId,
         detectedLang: msg.detectedLang,
         turnRms: msg.turnRms,
         sameLanguage: msg.sameLanguage,
@@ -5955,6 +6134,7 @@ export default function Home() {
     }
     aggregateLiveStateRef.current();
   }, []);
+  endLiveForRef.current = endLiveFor;
 
   const endLive = useCallback(() => {
     // Dec 10 (Item 2): ending the sessions cancels every pending
@@ -6067,8 +6247,12 @@ export default function Home() {
   // translation). In Translated only / Moderated it is voiced
   // with my phone's own voices.
   const applyWsText = useCallback(
-    (msg: WsTextMessage) => {
-      const fromId = msg.from;
+    (msg: WsTextMessage, connectionSenderId?: string) => {
+      // Sender verification (D4 pattern): the connection sender
+      // is authoritative; a mismatched self-asserted from is
+      // refused, never rendered/voiced as someone else.
+      if (connectionSenderId && msg.from !== connectionSenderId) return;
+      const fromId = connectionSenderId ?? msg.from;
       const rec = peersRef.current.get(fromId);
       const fromLang = rec?.lang ?? null;
       if (msg.translated) {
@@ -7212,7 +7396,21 @@ export default function Home() {
       // designated listener's fan-out takes over, and open heard
       // turns are rescued before the session dies (catch-up inside
       // endLiveFor callers / rescue watchdog).
-      const routing = myRoutingAction(confParticipants(), myPeerIdRef.current, peerId);
+      const conf = confParticipants();
+      const routing = myRoutingAction(conf, myPeerIdRef.current, peerId);
+      // D9: speaker language unknown in a conference — wait for
+      // it instead of every listener starting an engine (dedup
+      // broken at join). 1:1 keeps the legacy start (the engine
+      // detects the language itself).
+      if (routing.action === "none" && conf.length >= 3) return;
+      // D3: I self-designated for this speaker (designated
+      // translator silent past the timeout) — my engine runs
+      // even though routing says receive-fanout, until the
+      // designated delivers again (applyTurnSync stands me down).
+      if (routing.action === "receive-fanout" && takeoverSpeakersRef.current.has(peerId)) {
+        startV4For(peerId);
+        return;
+      }
       if (routing.action === "receive-fanout" || routing.action === "original") {
         const rec = peersRef.current.get(peerId);
         if (rec?.v4 || rec?.groq || rec?.live) {
@@ -7239,6 +7437,67 @@ export default function Home() {
   }, [maybeStartTranslatorFor]);
   const reevaluateConferenceRoutingRef = useRef(reevaluateConferenceRouting);
   reevaluateConferenceRoutingRef.current = reevaluateConferenceRouting;
+
+  // D3 designated-failure takeover tick (1 s, conference only):
+  // track each speaker's speech (RMS / speaking signal); if they
+  // spoke and no fan-out patch arrived during that speech past
+  // the timeout, the designated translator's engine/data path is
+  // dead — self-designate and start my engine for that speaker.
+  // The missed sentence itself may already be gone (capture
+  // starts now); every following turn is saved, and my fan-out
+  // is tagged takeover so same-target listeners accept it while
+  // the designated stays silent on their side too.
+  useEffect(() => {
+    if (screen !== "calling") return;
+    const id = setInterval(() => {
+      if (tearingDownRef.current) return;
+      if (voiceModeRef.current === "call") return;
+      const conf = confParticipants();
+      if (conf.length < 3) return;
+      const now = Date.now();
+      for (const rec of peersRef.current.values()) {
+        const speaking =
+          rec.speaking ||
+          (rec.peerSpeaking && now - rec.peerSpeakingAt < SPEAKING_SIGNAL_TTL_MS);
+        const tracked = confSpeechRef.current.get(rec.id);
+        if (speaking) {
+          if (!tracked || now - tracked.lastAt > 3000) {
+            confSpeechRef.current.set(rec.id, { startedAt: now, lastAt: now });
+            continue;
+          }
+          tracked.lastAt = now;
+          // Fall through: continuous speech past the cap with no
+          // fan-out is also a dead designated path (D3).
+          if (now - tracked.startedAt < 15000) continue;
+        }
+        if (!tracked) continue;
+        const routing = myRoutingAction(conf, myPeerIdRef.current, rec.id);
+        if (routing.action !== "receive-fanout") {
+          takeoverSpeakersRef.current.delete(rec.id);
+          continue;
+        }
+        if (takeoverSpeakersRef.current.has(rec.id)) continue;
+        const lastFanout =
+          lastDesignatedFanoutRef.current.get(`${rec.id}|${myLangRef.current}`) ?? 0;
+        if (
+          shouldTakeoverDesignated({
+            now,
+            speechStartedAt: tracked.startedAt,
+            lastSpeechAt: tracked.lastAt,
+            lastFanoutAt: lastFanout,
+          })
+        ) {
+          takeoverSpeakersRef.current.add(rec.id);
+          diagRef.current?.noteEngineEvent(
+            "conference-takeover",
+            `designated silent for ${shortPeerId(rec.id)} — self-designated`,
+          );
+          maybeStartTranslatorFor(rec.id);
+        }
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [screen, confParticipants, maybeStartTranslatorFor]);
 
   const maybeStartTranslator = useCallback(() => {
     const pid = primaryPeerIdRef.current;
@@ -7385,6 +7644,7 @@ export default function Home() {
         muted: false,
         deviceId: null,
         mediaConn: null,
+        mediaConnAt: 0,
         dataConn: null,
         pc: null,
         iceState: null,
@@ -7513,7 +7773,13 @@ export default function Home() {
             roleLabel,
           ),
           initials: initialsFor(confName, roleLabel),
-          color: avatarColorFor(rIdx === 999 ? -1 : rIdx, id),
+          // D9: the host-assigned colour slot from the roster —
+          // stable when someone ahead leaves. Roster index only
+          // as the old-client fallback.
+          color: avatarColorFor(
+            entry?.colorIndex ?? (rIdx === 999 ? -1 : rIdx),
+            id,
+          ),
           rosterIndex: rIdx === 999 ? -1 : rIdx,
           muted:
             id === myId ? mutedRef.current : (entry?.muted ?? rec?.muted ?? false),
@@ -7803,6 +8069,7 @@ export default function Home() {
             lang: existing?.lang ?? rec?.lang ?? (id === myPeerIdRef.current ? myLangRef.current : null),
             name: existing?.name ?? rec?.name ?? (id === myPeerIdRef.current ? myNameRef.current || null : null),
             muted: existing?.muted ?? rec?.muted ?? (id === myPeerIdRef.current ? mutedRef.current : false),
+            colorIndex: existing?.colorIndex ?? null,
           };
         });
         broadcastRoster();
@@ -7826,9 +8093,17 @@ export default function Home() {
     if (rosterRef.current.length >= MAX_PARTICIPANTS) return;
     rosterVersionRef.current += 1;
     const recForRoster = peersRef.current.get(id);
+    // D9 stable colour slot + D2 liveness clock start at admission.
+    if (!peerLastSeenRef.current.has(id)) peerLastSeenRef.current.set(id, Date.now());
     rosterRef.current = [
       ...rosterRef.current,
-      { id, lang: lang ?? recForRoster?.lang ?? null, name: recForRoster?.name ?? null, muted: recForRoster?.muted ?? false },
+      {
+        id,
+        lang: lang ?? recForRoster?.lang ?? null,
+        name: recForRoster?.name ?? null,
+        muted: recForRoster?.muted ?? false,
+        colorIndex: assignColorIndex(rosterRef.current.map((p) => p.colorIndex)),
+      },
     ];
     broadcastRoster();
     syncParticipants();
@@ -7975,8 +8250,33 @@ export default function Home() {
       if (tearingDownRef.current) return;
       if (!rosterRef.current.some((p) => p.id === id)) return;
       const rec = peersRef.current.get(id);
-      if (rec?.mediaConn) return; // a conn is live or establishing — do not duplicate it
-      if (rec && rec.redialAttempts >= 10) {
+      if (!rec) return;
+      const now = Date.now();
+      // Proven alive recently (presence/hello/media/data): the
+      // flap is over — reset the budget and stop.
+      const mediaAlive =
+        rec.iceState === "connected" || rec.iceState === "completed" || !!rec.stream;
+      if (mediaAlive) {
+        // ICE connected/completed or a live stream IS proof of
+        // life (consent freshness kills it within ~15 s of a
+        // real departure) — never budget-prune a live peer just
+        // because no message stamped lastSeen lately.
+        rec.redialAttempts = 0;
+        return;
+      }
+      // D2: a conn object hanging in ICE "new"/"checking" with no
+      // stream is NOT "establishing forever" — the old early
+      // return here meant the redial budget never exhausted for
+      // a departed peer whose conn never closed (QA D2: roster
+      // stuck at 4 for 60 s+). A young conn gets its chance; a
+      // stale hanging conn is closed and re-dialled, and the
+      // check re-arms until the peer proves alive or the budget
+      // (10 attempts) prunes them.
+      if (rec.mediaConn && !mediaAlive && now - rec.mediaConnAt < 4000) {
+        scheduleRedial(id);
+        return;
+      }
+      if (rec.redialAttempts >= 10) {
         // Give up on this peer: drop them (the host also takes
         // them off the roster). If they come back they rejoin
         // as a new peer.
@@ -7984,8 +8284,17 @@ export default function Home() {
         removePeerRef.current(id, "left");
         return;
       }
-      if (rec) rec.redialAttempts += 1;
+      rec.redialAttempts += 1;
+      if (rec.mediaConn && !mediaAlive) {
+        try {
+          rec.mediaConn.close();
+        } catch {
+          /* already closed */
+        }
+        rec.mediaConn = null;
+      }
       dialPeerRef.current(id);
+      scheduleRedial(id);
     }, 1500);
     redialTimersRef.current.set(id, t);
   }, [removeFromRoster]);
@@ -7999,7 +8308,18 @@ export default function Home() {
   // give-up for a peer that never connected does not).
   const removePeer = useCallback((id: string, _reason: "bye" | "flap" | "left") => {
     const rec = peersRef.current.get(id);
-    if (!rec) return;
+    peerLastSeenRef.current.delete(id);
+    peerUnavailableRef.current.delete(id);
+    takeoverSpeakersRef.current.delete(id);
+    confSpeechRef.current.delete(id);
+    if (!rec) {
+      // D2: roster entry without a peer record (prune path) —
+      // still take them off the roster so peerCount converges.
+      if (roleRef.current === "host") removeFromRoster(id);
+      syncParticipants();
+      reevaluateConferenceRoutingRef.current();
+      return;
+    }
     // Dec 5: a removed peer is gone, not away — clear the
     // backgrounded timestamp and the away note with them, so
     // the "stepped away" note never lingers for someone who
@@ -8158,12 +8478,16 @@ export default function Home() {
     }
     const wasPrimary = primaryPeerIdRef.current === oldId;
     peersRef.current.delete(oldId);
+    peerLastSeenRef.current.set(newId, Date.now());
+    peerLastSeenRef.current.delete(oldId);
     if (roleRef.current === "host") {
       const entry = rosterRef.current.find((p) => p.id === oldId);
       if (entry) {
         rosterVersionRef.current += 1;
         rosterRef.current = rosterRef.current.map((p) =>
-          p.id === oldId ? { id: newId, lang: lang ?? p.lang } : p,
+          // Preserve name/muted/colour slot across the rejoin —
+          // identity must not reset because the peer id changed.
+          p.id === oldId ? { ...p, id: newId, lang: lang ?? p.lang } : p,
         );
         broadcastRoster();
       }
@@ -8419,7 +8743,81 @@ export default function Home() {
             removePeerRef.current(pid, "left");
           }
         }
+        // D2: prune conference peers silent past the presence
+        // threshold — the leave the data channel never delivered
+        // (bye lost, ICE never connected, media conn hanging in
+        // "new"). Backgrounded peers keep their 3-minute grace;
+        // a wrongly pruned live peer re-admits on its next beat.
+        for (const entry of [...rosterRef.current]) {
+          if (entry.id === myPeerIdRef.current) continue;
+          if (
+            shouldPruneSilentPeer({
+              now,
+              rosterSize: rosterRef.current.length,
+              lastSeenAt: peerLastSeenRef.current.get(entry.id) ?? 0,
+              backgroundedAt: backgroundedPeersRef.current.get(entry.id) ?? null,
+              backgroundedGraceMs: BACKGROUNDED_GRACE_MS,
+            })
+          ) {
+            diagRef.current?.noteEngineEvent(
+              "conference-prune",
+              `silent peer ${shortPeerId(entry.id)} pruned from roster`,
+            );
+            removePeerRef.current(entry.id, "left");
+          }
+        }
         return;
+      }
+      // D2 presence beat (guest -> host): proof of life every
+      // PRESENCE_HEARTBEAT_MS, data channel when open, media-path
+      // metadata call when it is not — the host's prune above is
+      // only as good as this beat.
+      const presenceHostId = hostIdRef.current;
+      if (
+        presenceHostId &&
+        presenceHostId !== myPeerIdRef.current &&
+        now - lastPresenceSentAtRef.current >= PRESENCE_HEARTBEAT_MS
+      ) {
+        lastPresenceSentAtRef.current = now;
+        const hostRec = peersRef.current.get(presenceHostId);
+        const msg: PresenceMessage = {
+          type: "presence",
+          from: myPeerIdRef.current ?? "",
+          lang: myLangRef.current,
+          name: myNameRef.current || undefined,
+          muted: mutedRef.current,
+          at: now,
+        };
+        let sent = false;
+        if (hostRec?.dataConn?.open) {
+          try {
+            hostRec.dataConn.send(msg);
+            sent = true;
+          } catch {
+            /* fall through to the media path */
+          }
+        }
+        if (!sent) {
+          try {
+            const peer = peerRef.current;
+            if (peer && !peer.destroyed) {
+              const back = peer.call(presenceHostId, localStreamRef.current ?? new MediaStream(), {
+                metadata: {
+                  lang: myLangRef.current,
+                  name: myNameRef.current || undefined,
+                  muted: mutedRef.current,
+                  presence: true,
+                },
+              });
+              back.on("error", () => {});
+              setTimeout(() => {
+                try { back.close(); } catch { /* already closed */ }
+              }, 10000);
+            }
+          } catch {
+            /* host unreachable — its silence watchdog governs */
+          }
+        }
       }
       const hostId = hostIdRef.current;
       if (!hostId || lastRosterAtRef.current === 0) return;
@@ -8528,10 +8926,45 @@ export default function Home() {
 
   dialPeerRef.current = dialPeer;
   removePeerRef.current = removePeer;
+  // D2: a peer-unavailable naming a roster peer is leave evidence
+  // (the host roster heartbeat / redial dialling a departed
+  // guest). Three in a row with no proof of life since the first
+  // prunes them from the conference roster — the bye that never
+  // arrived can no longer leave a phantom. 1:1 is untouched
+  // (recovery graces govern there); a reloading peer re-admits
+  // via presence/media when it returns.
+  notePeerUnavailableRef.current = (err: unknown) => {
+    if (roleRef.current !== "host") return;
+    if (rosterRef.current.length < 3) return;
+    const message = (err as { message?: unknown } | undefined)?.message;
+    const goneId = parsePeerUnavailableId(message);
+    if (!goneId || goneId === myPeerIdRef.current) return;
+    if (!rosterRef.current.some((p) => p.id === goneId)) return;
+    if (backgroundedPeersRef.current.has(goneId)) return;
+    const now = Date.now();
+    const lastSeen = peerLastSeenRef.current.get(goneId) ?? 0;
+    const prev = peerUnavailableRef.current.get(goneId);
+    if (!prev || lastSeen > prev.firstAt) {
+      peerUnavailableRef.current.set(goneId, { count: 1, firstAt: now });
+      return;
+    }
+    const count = prev.count + 1;
+    if (count >= 3) {
+      peerUnavailableRef.current.delete(goneId);
+      diagRef.current?.noteEngineEvent(
+        "conference-prune",
+        `peer-unavailable x${count} for ${shortPeerId(goneId)} — pruned from roster`,
+      );
+      removePeerRef.current(goneId, "left");
+      return;
+    }
+    peerUnavailableRef.current.set(goneId, { count, firstAt: prev.firstAt });
+  };
   sendToAllDataConnsRef.current = sendToAllDataConns;
 
   const onRemoteStream = useCallback(
     (stream: MediaStream, peerId: string, isFake = false) => {
+      notePeerSeen(peerId);
       const rec = peersRef.current.get(peerId) ?? ensurePeerRecord(peerId);
       const isPrimary = peerId === primaryPeerIdRef.current;
       const existing = rec.stream;
@@ -8750,7 +9183,7 @@ export default function Home() {
     // out of the deps: it is defined below this callback (TDZ at
     // render time) and is stable — its own deps never change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [maybeStartTranslatorFor, removePeer, scheduleRedial, isGroupCall, startTimer, syncRemoteAudioDuck, tryPlayRemoteAudio],
+    [maybeStartTranslatorFor, removePeer, scheduleRedial, isGroupCall, startTimer, syncRemoteAudioDuck, tryPlayRemoteAudio, notePeerSeen],
   );
 
   // TEST ONLY (no production effect unless the suite calls it):
@@ -8933,6 +9366,8 @@ export default function Home() {
         rtpStalledRef.current = false;
       }
       rec.mediaConn = conn;
+      rec.mediaConnAt = Date.now();
+      notePeerSeen(id);
       rec.mediaFlowing = false;
       rec.prevBytes = 0;
       rec.rtpDelta = 0;
@@ -9098,6 +9533,18 @@ export default function Home() {
             startRecoveryRef.current("media-close");
           } else {
             scheduleRedial(id);
+            // D2: a CLEAN media close (no negotiation-failed) in a
+            // conference is leave evidence when the bye never
+            // arrived (data down) — arm the leaving grace; a
+            // return (hello/media/presence) cancels it, silence
+            // prunes them. Backgrounded peers keep their grace.
+            if (
+              cleanCloseRef.current.has(id) &&
+              !backgroundedPeersRef.current.has(id) &&
+              rosterRef.current.length >= 3
+            ) {
+              handlePeerLeavingRef.current(id);
+            }
           }
         } else {
           startRecoveryRef.current("media-close");
@@ -9168,7 +9615,7 @@ export default function Home() {
       });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [maybeStartTranslator, onRemoteStream, ensurePeerRecord, scheduleRedial, isGroupCall],
+    [maybeStartTranslator, onRemoteStream, ensurePeerRecord, scheduleRedial, isGroupCall, notePeerSeen],
   );
 
   wireMediaConnRef.current = wireMediaConn;
@@ -9197,6 +9644,9 @@ export default function Home() {
             recallFrom?: unknown;
             full?: unknown;
             bye?: unknown;
+            presence?: unknown;
+            backgrounded?: unknown;
+            leaving?: unknown;
             wsText?: unknown;
             wsTextMsg?: unknown;
             /** Stable per-browser-profile id (Dec 5): the same
@@ -9271,6 +9721,55 @@ export default function Home() {
           /* ignore */
         }
       };
+
+      // D2: any incoming call from this peer is proof of life.
+      notePeerSeen(fromId);
+      // 0a. Presence beat on the media path (guest -> host, data
+      // channel down): stamp + profile, re-admit a wrongly pruned
+      // live peer, close at once — never media.
+      if (meta?.presence === true) {
+        try {
+          incoming.close();
+        } catch {
+          /* ignore */
+        }
+        if (roleRef.current === "host") {
+          const recP = ensurePeerRecord(fromId, validMetaLang ?? undefined);
+          learnIdentity(recP);
+          if (validMetaLang) recP.lang = validMetaLang;
+          clearPeerBackgroundedRef.current(fromId);
+          cancelLeavingGraceRef.current(fromId);
+          setRosterProfile(fromId, {
+            ...(validMetaLang ? { lang: validMetaLang } : {}),
+            ...(metaName ? { name: metaName } : {}),
+            ...(metaMuted !== null ? { muted: metaMuted } : {}),
+          });
+          if (
+            !rosterRef.current.some((p) => p.id === fromId) &&
+            !fullRejectedRef.current.has(fromId) &&
+            rosterRef.current.length < MAX_PARTICIPANTS &&
+            (screenRef.current === "calling" || screenRef.current === "waiting")
+          ) {
+            addToRoster(fromId, validMetaLang ?? recP.lang);
+          }
+          syncParticipants();
+        }
+        return;
+      }
+
+      // 0a2. Backgrounded/leaving on the media path (data down):
+      // stepped-away grace / fast-close grace, exactly as the
+      // data-channel messages. Never media.
+      if (meta?.backgrounded === true || meta?.leaving === true) {
+        try {
+          incoming.close();
+        } catch {
+          /* ignore */
+        }
+        if (meta.backgrounded === true) markPeerBackgroundedRef.current(fromId);
+        else handlePeerLeavingRef.current(fromId);
+        return;
+      }
 
       // 0. Full: the host is telling us the room is full (a return
       // call carrying {full:true} — the data channel carries it
@@ -9356,7 +9855,7 @@ export default function Home() {
         // carried on the media path because their data channel
         // is down. Apply it, then close at once.
         if (meta.wsText === true && meta.wsTextMsg && isWsTextMessage(meta.wsTextMsg)) {
-          applyWsText(meta.wsTextMsg);
+          applyWsText(meta.wsTextMsg, fromId);
         }
         try {
           incoming.close();
@@ -9635,7 +10134,7 @@ export default function Home() {
       admitAndReply(fromId);
       syncParticipants();
     },
-    [maybeStartTranslatorFor, wireMediaConn, applyRoster, applyWsText, addToRoster, replacePeerId, currentRosterMessage, handleFull, ensurePeerRecord, syncParticipants, admitAndReply, setRosterLang, setRosterProfile],
+    [maybeStartTranslatorFor, wireMediaConn, applyRoster, applyWsText, addToRoster, replacePeerId, currentRosterMessage, handleFull, ensurePeerRecord, syncParticipants, admitAndReply, setRosterLang, setRosterProfile, notePeerSeen],
   );
 
   const wireDataConn = useCallback(
@@ -9675,6 +10174,7 @@ export default function Home() {
         trackIce();
       }
       conn.on("open", () => {
+        notePeerSeen(id);
         dataOpenCountRef.current += 1;
         setDataReady(true);
         // Dec 9 (V5 fix round): a data channel opened — the other
@@ -9774,6 +10274,8 @@ export default function Home() {
         }
       });
       conn.on("data", (data: unknown) => {
+        // D2: any message from this connection is proof of life.
+        notePeerSeen(id);
         if (isFloorMessage(data)) {
           // Moderated mode, 1:1 only: the other side's floor claim
           // / handover. Group mode uses floor-state / floor-take
@@ -9908,19 +10410,19 @@ export default function Home() {
           // Web Speech fallback: a peer's speech, translated on
           // their phone into my language (or the original, when
           // their keyless MT failed).
-          applyWsText(data);
+          applyWsText(data, id);
         } else if (isTurnSyncMessage(data)) {
           // Dec 9 (P2): the other phone transcribed MY speech
           // (or a third peer's) and synced the turn — it renders
           // on my side of the transcript. Never diag-counted
           // (the transcriber counted it), never re-synced.
-          applyTurnSync(data);
+          applyTurnSync(data, id);
         } else if (isFullMessage(data)) {
           // The host says the room is full.
           handleFull();
         } else if (isFloorTakeMessage(data)) {
           // Group Moderated: a peer asks the host for the floor.
-          if (amHost) enqueueFloorTake(data.from);
+          if (amHost) enqueueFloorTake(id); // connection sender, not self-asserted from
         } else if (isFloorStateMessage(data)) {
           // Group Moderated: the host's floor state (non-hosts
           // only — the host never takes a floor-state from a peer).
@@ -9974,26 +10476,49 @@ export default function Home() {
           reevaluateConferenceRoutingRef.current();
           syncRemoteAudioDuck();
           syncParticipants();
-        } else if (isHostControlMessage(data)) {
-          // Minimal host controls: honoured only from the current
-          // host. Mute-request: my own app mutes me and broadcasts
-          // the muted state (a page cannot force another mic).
-          if (data.from === hostIdRef.current && data.from !== myPeerIdRef.current) {
-            if (data.action === "end-for-all") {
-              endCall("The host ended the call.");
-            } else if (data.action === "mute-request" && data.target === myPeerIdRef.current) {
-              const stream = localStreamRef.current;
-              if (stream) for (const track of stream.getAudioTracks()) track.enabled = false;
-              mutedRef.current = true;
-              setMuted(true);
-              setHostNotice("The host muted you. Tap Unmute to speak again.");
-              broadcastProfileRef.current();
+        } else if (isPresenceMessage(data)) {
+          // D2 presence beat (guest -> host): proof of life +
+          // profile convergence. The connection sender id is
+          // authoritative; data.from must agree.
+          if (data.from === id) {
+            clearPeerBackgroundedRef.current(id);
+            cancelLeavingGraceRef.current(id);
+            const langChanged = rec.lang !== null && rec.lang !== data.lang;
+            rec.lang = data.lang;
+            if (data.name !== undefined) rec.name = sanitizeDisplayName(data.name) || null;
+            if (data.muted !== undefined) rec.muted = data.muted;
+            setRosterProfile(id, {
+              lang: data.lang,
+              ...(data.name !== undefined ? { name: rec.name } : {}),
+              ...(data.muted !== undefined ? { muted: rec.muted } : {}),
+            });
+            // A live peer wrongly pruned (timer throttling) re-
+            // admits itself with its next beat — unless the room
+            // filled meanwhile or it was turned away at the cap.
+            if (
+              roleRef.current === "host" &&
+              !rosterRef.current.some((p) => p.id === id) &&
+              !fullRejectedRef.current.has(id) &&
+              rosterRef.current.length < MAX_PARTICIPANTS &&
+              (screenRef.current === "calling" || screenRef.current === "waiting")
+            ) {
+              addToRoster(id, data.lang);
             }
+            if (langChanged) {
+              endLiveFor(id);
+              reevaluateConferenceRoutingRef.current();
+            }
+            syncParticipants();
           }
+        } else if (isHostControlMessage(data)) {
+          // D1: honoured only from the host's own connection —
+          // the connection sender id, never the self-asserted
+          // data.from (see applyHostControlRef).
+          applyHostControlRef.current(data, id);
         } else if (isClarifyMessage(data)) {
           // Conversation repair (Dec 2): a peer asked me to repeat
           // that — a small notice only, never an interruption.
-          applyClarifyMessageRef.current(data.from, data.turnId);
+          applyClarifyMessageRef.current(id, data.turnId);
         }
       });
       conn.on("close", () => {
@@ -10006,6 +10531,20 @@ export default function Home() {
         // it) governs the call lifetime (round 5).
         dataOpenCountRef.current = Math.max(0, dataOpenCountRef.current - 1);
         setDataReady(dataOpenCountRef.current > 0);
+        // D2: in a conference, a data close while the media path
+        // is also dead (no live stream / ICE not connected) arms
+        // the leaving grace — a return (hello/media/presence)
+        // cancels it; silence prunes them instead of a phantom
+        // roster entry. Backgrounded peers keep their grace.
+        if (
+          rosterRef.current.length >= 3 &&
+          rosterRef.current.some((p) => p.id === id) &&
+          !backgroundedPeersRef.current.has(id) &&
+          rec.iceState !== "connected" &&
+          rec.iceState !== "completed"
+        ) {
+          handlePeerLeavingRef.current(id);
+        }
       });
       conn.on("error", () => {
         /* media path carries the call; data errors alone are not fatal */
@@ -10042,7 +10581,7 @@ export default function Home() {
     // P0-2: scheduleHostDial is intentionally absent — it is
     // defined below (after getMic) and is only ever invoked from
     // a data event, long after the component has rendered.
-    [maybeStartTranslatorFor, applyRoster, enqueueFloorTake, applyFloorHolder, removePeer, handleFull, ensurePeerRecord, isGroupCall, currentRosterMessage, syncParticipants, replacePeerId, setRosterLang, setRosterProfile, applyTurnSync, endLiveFor, syncRemoteAudioDuck],
+    [maybeStartTranslatorFor, applyRoster, enqueueFloorTake, applyFloorHolder, removePeer, handleFull, ensurePeerRecord, isGroupCall, currentRosterMessage, syncParticipants, replacePeerId, setRosterLang, setRosterProfile, applyTurnSync, endLiveFor, syncRemoteAudioDuck, notePeerSeen, addToRoster],
   );
 
   wireDataConnRef.current = wireDataConn;
@@ -10140,6 +10679,11 @@ export default function Home() {
     hostIdRef.current = null;
     rosterRef.current = [];
     confVoiceQueueRef.current.clear();
+    peerLastSeenRef.current.clear();
+    peerUnavailableRef.current.clear();
+    takeoverSpeakersRef.current.clear();
+    lastDesignatedFanoutRef.current.clear();
+    confSpeechRef.current.clear();
     setHostNotice(null);
     rosterVersionRef.current = 0;
     lastRosterVersionRef.current = 0;
@@ -10352,9 +10896,17 @@ export default function Home() {
       // the bye offers go out before the peer is destroyed
       // (PeerJS sends the offer asynchronously).
       const peer = peerRef.current;
-      const liveStream = localStreamRef.current;
-      if (peer && liveStream) {
-        for (const id of [...peersRef.current.keys()]) {
+      // D2: empty-stream fallback (mic blocked / already stopped
+      // must not silence the bye) and every roster member gets
+      // one, not only peers with a live record here.
+      const liveStream = localStreamRef.current ?? new MediaStream();
+      if (peer) {
+        const byeTargets = new Set<string>([
+          ...peersRef.current.keys(),
+          ...rosterRef.current.map((p) => p.id),
+        ]);
+        byeTargets.delete(myPeerIdRef.current ?? "");
+        for (const id of byeTargets) {
           try {
             const back = peer.call(id, liveStream, {
               metadata: { lang: myLangRef.current, bye: true },
@@ -10382,7 +10934,7 @@ export default function Home() {
         if (!tearingDownRef.current) return;
         teardown();
         setScreen("ended");
-      }, 400);
+      }, 900); // D2: let the media-bye offers flush before destroy
     },
     [teardown, sendToAllDataConns],
   );
@@ -10419,6 +10971,34 @@ export default function Home() {
   // and the call only ends if nothing comes back within the grace.
   const endCallRef = useRef(endCall);
   endCallRef.current = endCall;
+
+  // D1 host-control handler: honoured ONLY when the data
+  // connection's sender id is the current host (verifyHostControl-
+  // Sender + canHostControl). msg.from is self-asserted — any
+  // guest knows the host id from the roster and could otherwise
+  // end the call for everyone with a modified client.
+  applyHostControlRef.current = (msg: HostControlMessage, connectionSenderId?: string) => {
+    const senderId = connectionSenderId ?? msg.from;
+    if (
+      !verifyHostControlSender({
+        connectionSenderId: senderId,
+        claimedFrom: msg.from,
+        hostId: hostIdRef.current,
+        myId: myPeerIdRef.current,
+      })
+    ) return;
+    if (!canHostControl(confParticipants(), senderId, msg.action, msg.target)) return;
+    if (msg.action === "end-for-all") {
+      endCall("The host ended the call.");
+    } else if (msg.action === "mute-request" && msg.target === myPeerIdRef.current) {
+      const stream = localStreamRef.current;
+      if (stream) for (const track of stream.getAudioTracks()) track.enabled = false;
+      mutedRef.current = true;
+      setMuted(true);
+      setHostNotice("The host muted you. Tap Unmute to speak again.");
+      broadcastProfileRef.current();
+    }
+  };
 
   const setReconnectingBoth = useCallback((v: boolean) => {
     reconnectingRef.current = v;
@@ -11258,7 +11838,7 @@ export default function Home() {
     // changes, even after a handover — a promoted survivor never
     // outranks it if it comes back.
     originalHostIdRef.current = hostPeerId(code);
-    rosterRef.current = [{ id: hostPeerId(code), lang: myLangRef.current, name: myNameRef.current || null, muted: mutedRef.current }];
+    rosterRef.current = [{ id: hostPeerId(code), lang: myLangRef.current, name: myNameRef.current || null, muted: mutedRef.current, colorIndex: 0 }];
     rosterVersionRef.current = 0;
     lastRosterVersionRef.current = 0;
     syncParticipants();
@@ -11366,7 +11946,10 @@ export default function Home() {
         teardown();
         setScreen("home");
       } else if (type === "peer-unavailable") {
-        // Host side: the joiner is gone; keep waiting.
+        // Host side: the joiner is gone; keep waiting — but in a
+        // conference, repeated peer-unavailable for a roster peer
+        // is leave evidence and prunes the phantom (D2).
+        notePeerUnavailableRef.current(err);
       } else if (type === "network" || type === "socket-error" || type === "server-error") {
         // A dead socket mid-call is a flap, not a failure: recover
         // (re-register the peer id) instead of tearing the call
@@ -11493,7 +12076,7 @@ export default function Home() {
       // Dec 3 host-drop resilience: the original host id (see
       // createCall) — a promoted survivor never outranks it.
       originalHostIdRef.current = hostId;
-      rosterRef.current = [{ id: myId, lang: myLangRef.current, name: myNameRef.current || null, muted: mutedRef.current }];
+      rosterRef.current = [{ id: myId, lang: myLangRef.current, name: myNameRef.current || null, muted: mutedRef.current, colorIndex: 1 }];
       rosterVersionRef.current = 0;
       lastRosterVersionRef.current = 0;
       syncParticipants();
@@ -11670,6 +12253,9 @@ export default function Home() {
           teardown();
           setScreen("home");
         } else if (type === "peer-unavailable") {
+        // D2: if I was promoted to host, this is leave evidence
+        // for a roster peer (no-op for a plain joiner).
+        notePeerUnavailableRef.current(err);
         // During recovery a failed re-call to a gone peer is not a
         // setup failure — the grace timer governs the end.
         if (reconnectingRef.current) return;
@@ -13427,13 +14013,31 @@ export default function Home() {
                 <>
                   <br />
                   <span data-testid="call-diag-conference">
-                    Conference fan-out: {fanoutRegistryRef.current.snapshot().translated} translated
-                    {" · "}{fanoutRegistryRef.current.snapshot().received} received
+                    Conference fan-out: {fanoutRegistryRef.current.snapshot().translated} translated turns
+                    {" · "}{fanoutRegistryRef.current.snapshot().received} received turns
                     {" · "}{fanoutRegistryRef.current.snapshot().duplicatesRefused} duplicates refused
                     {" · "}voice queue {confVoiceQueueRef.current.size}
-                    {Object.entries(confLatencyRef.current.summary()).slice(0, 4).map(([k, v]) => (
-                      <span key={k}>{" · "}{k} p50 {v.p50}ms p95 {v.p95}ms (n={v.count})</span>
-                    ))}
+                    {takeoverSpeakersRef.current.size > 0
+                      ? ` · takeover active for ${takeoverSpeakersRef.current.size} speaker(s)`
+                      : ""}
+                    {/* D6: honest stage labels + speaker names, sorted —
+                        never raw peer ids or a queue wait dressed as
+                        speech-to-voice. */}
+                    {Object.entries(confLatencyRef.current.summary())
+                      .sort(([a], [b]) => a.localeCompare(b))
+                      .slice(0, 6)
+                      .map(([k, v]) => {
+                        const m = /^(.*)->(hi|te|gu|en):(partial|final|voice|fanout)$/.exec(k);
+                        const speakerName =
+                          participants.find((pp) => pp.id === m?.[1])?.displayName ?? "speaker";
+                        const stageLabel = m ? LATENCY_STAGE_LABELS[m[3] as LatencyStage] : k;
+                        return (
+                          <span key={k}>
+                            {" · "}{speakerName}→{m?.[2] ?? "?"} {stageLabel} p50 {v.p50}ms p95 {v.p95}ms (n={v.count}
+                            {v.dropped > 0 ? `, dropped ${v.dropped}` : ""})
+                          </span>
+                        );
+                      })}
                   </span>
                 </>
               )}

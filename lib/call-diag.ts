@@ -124,7 +124,10 @@ export type DiagEventKind =
   | "catch-up"
   // Dec 4: an open heard turn was translated through the Groq
   // route while its Live session was still up (lag watchdog).
-  | "lag-rescue";
+  | "lag-rescue"
+  // Dec 11 conference fix D3/D2 (see DiagEngineEventKind).
+  | "conference-takeover"
+  | "conference-prune";
 
 export interface DiagEvent {
   /** ms since call start. */
@@ -308,7 +311,13 @@ export type DiagEngineEventKind =
   // (1011 server internal vs 1006 network vs 1000 clean). The
   // close code was never captured, so the outage log could not
   // say WHY sessions died.
-  | "live-close";
+  | "live-close"
+  // Dec 11 conference fix D3: a fan-out listener self-designated
+  // after the designated translator stayed silent.
+  | "conference-takeover"
+  // Dec 11 conference fix D2: the host pruned a silent roster
+  // peer (presence heartbeat missed / peer-unavailable evidence).
+  | "conference-prune";
 
 function emptySummary(): DiagSummary {
   return {

@@ -50,7 +50,7 @@ check("identity: sanitize, initials, stable distinct slot colours, display name"
   const colors = room.map((p, i) => C.avatarColorFor(i, p.id));
   assert.equal(new Set(colors).size, 4, "4 people, 4 distinct colours");
   assert.equal(C.avatarColorFor(0, "anyone"), colors[0], "slot colour same on every phone");
-  assert.equal(C.displayNameFor(room[0], "Host"), "Rakesh Tumma (Host)");
+  assert.equal(C.displayNameFor(room[0], "Host"), "Rakesh Tumma", "no redundant (Host) suffix — chip carries it (D9)");
   assert.equal(C.displayNameFor({ id: "x", lang: "en" }, "Guest 1"), "Guest 1");
 });
 
@@ -164,6 +164,13 @@ check("latency instrumentation: per pair/stage percentiles + honest floors", () 
   const s = lat.summary();
   assert.equal(s["g-ben->hi:partial"].count, 5);
   assert.equal(s["g-ben->hi:partial"].p50, 900);
+  const lat2 = new C.ConferenceLatency();
+  lat2.record("g-ben", "hi", "partial", 700); lat2.record("g-ben", "hi", "partial", 900);
+  assert.equal(lat2.summary()["g-ben->hi:partial"].p50, 800, "interpolated p50 (D6)");
+  lat2.record("g-ben", "hi", "fanout", -50);
+  assert.equal(lat2.summary()["g-ben->hi:fanout"].dropped, 1, "implausible sample counted dropped (D6)");
+  assert.match(C.LATENCY_STAGE_LABELS.voice, /queue wait/, "voice stage labelled honestly (D6)");
+  assert.match(C.LATENCY_STAGE_LABELS.fanout, /fan-out hop/);
   assert.equal(s["g-ben->hi:partial"].max, 2000);
   assert.ok(C.CONFERENCE_LATENCY_FLOORS.speculativePartialMs >= 600, "floor is honest, not marketing");
 });
@@ -226,6 +233,114 @@ check("fan-out receiver transcript: speculative holds, final lands once", () => 
   assert.equal(turns[0].translated, "हम कल दस बजे मिलेंगे");
 });
 
+
+check("D1 host-control sender verification: guest spoofing host from is refused", () => {
+  const base = { claimedFrom: "bc-room1", hostId: "bc-room1", myId: "g-ana" };
+  assert.equal(C.verifyHostControlSender({ ...base, connectionSenderId: "bc-room1" }), true, "real host connection");
+  assert.equal(C.verifyHostControlSender({ ...base, connectionSenderId: "g-ben" }), false, "guest connection claiming from=host refused");
+  assert.equal(C.verifyHostControlSender({ ...base, connectionSenderId: "g-ana" }), false, "self refused");
+  assert.equal(C.verifyHostControlSender({ connectionSenderId: "bc-room1", claimedFrom: "g-ben", hostId: "bc-room1", myId: "g-ana" }), false, "from mismatch refused");
+  assert.equal(C.verifyHostControlSender({ ...base, connectionSenderId: null }), false);
+});
+
+check("D4 fan-out sender verification: only designated (or silent-designated takeover)", () => {
+  // Ben speaks; Hindi designated is bc-room1 (lowest hi id).
+  const args = { participants: room, speakerId: "g-ben", targetLang: "hi", sourceLang: "en" };
+  assert.equal(C.verifyFanoutSender({ ...args, connectionSenderId: "bc-room1", claimedFrom: "bc-room1" }).ok, true);
+  assert.equal(C.verifyFanoutSender({ ...args, connectionSenderId: "g-ana", claimedFrom: "bc-room1" }).ok, false, "from mismatch");
+  assert.equal(C.verifyFanoutSender({ ...args, connectionSenderId: "g-ana", claimedFrom: "g-ana" }).ok, false, "non-designated same-target refused");
+  assert.equal(C.verifyFanoutSender({ ...args, connectionSenderId: "g-cid", claimedFrom: "g-cid" }).ok, false, "wrong-language sender refused");
+  assert.equal(C.verifyFanoutSender({ ...args, connectionSenderId: "g-ben", claimedFrom: "g-ben" }).ok, false, "speaker cannot fan out own turn");
+  assert.equal(C.verifyFanoutSender({ ...args, connectionSenderId: "bc-room1", claimedFrom: "bc-room1", sourceLang: "te" }).ok, false, "source mismatch vs roster");
+  assert.equal(C.verifyFanoutSender({ ...args, speakerId: "g-eve", connectionSenderId: "bc-room1", claimedFrom: "bc-room1" }).ok, false, "speaker not in roster");
+  // D3 takeover copy: accepted only while designated silent.
+  const now = 100000;
+  assert.equal(C.verifyFanoutSender({ ...args, connectionSenderId: "g-ana", claimedFrom: "g-ana", takeover: true, lastDesignatedFanoutAt: now - 1000, now }).ok, false, "designated recently delivered — takeover refused");
+  const tk = C.verifyFanoutSender({ ...args, connectionSenderId: "g-ana", claimedFrom: "g-ana", takeover: true, lastDesignatedFanoutAt: now - 7000, now });
+  assert.equal(tk.ok, true); assert.equal(tk.via, "takeover");
+  assert.equal(C.verifyFanoutSender({ ...args, connectionSenderId: "g-ana", claimedFrom: "g-ana", takeover: true, lastDesignatedFanoutAt: 0, now }).ok, true, "designated never delivered");
+});
+
+check("D3 takeover decision: silent designated after speech, not when delivering", () => {
+  const t0 = 100000;
+  // Spoke 2s, ended 7s ago, no fan-out since speech start.
+  assert.equal(C.shouldTakeoverDesignated({ now: t0 + 9000, speechStartedAt: t0, lastSpeechAt: t0 + 2000, lastFanoutAt: t0 - 60000 }), true);
+  // Fan-out arrived during speech: designated alive.
+  assert.equal(C.shouldTakeoverDesignated({ now: t0 + 9000, speechStartedAt: t0, lastSpeechAt: t0 + 2000, lastFanoutAt: t0 + 500 }), false);
+  // Just ended: too soon.
+  assert.equal(C.shouldTakeoverDesignated({ now: t0 + 4000, speechStartedAt: t0, lastSpeechAt: t0 + 2000, lastFanoutAt: 0 }), false);
+  // Continuous speech past cap, no fan-out.
+  assert.equal(C.shouldTakeoverDesignated({ now: t0 + 16000, speechStartedAt: t0, lastSpeechAt: t0 + 16000, lastFanoutAt: 0 }), true);
+  // Noise blip too short.
+  assert.equal(C.shouldTakeoverDesignated({ now: t0 + 9000, speechStartedAt: t0, lastSpeechAt: t0 + 200, lastFanoutAt: 0 }), false);
+});
+
+check("D2 leave detection: presence prune + peer-unavailable parse", () => {
+  const now = 1000000;
+  assert.equal(C.shouldPruneSilentPeer({ now, rosterSize: 4, lastSeenAt: now - 21000 }), true, "silent conference peer pruned");
+  assert.equal(C.shouldPruneSilentPeer({ now, rosterSize: 4, lastSeenAt: now - 10000 }), false, "recently seen kept");
+  assert.equal(C.shouldPruneSilentPeer({ now, rosterSize: 2, lastSeenAt: now - 60000 }), false, "1:1 graces untouched");
+  assert.equal(C.shouldPruneSilentPeer({ now, rosterSize: 4, lastSeenAt: now - 60000, backgroundedAt: now - 60000 }), false, "backgrounded grace kept");
+  assert.equal(C.shouldPruneSilentPeer({ now, rosterSize: 4, lastSeenAt: now - 200000, backgroundedAt: now - 200000 }), true, "backgrounded past grace pruned");
+  assert.equal(C.shouldPruneSilentPeer({ now, rosterSize: 4, lastSeenAt: 0 }), false, "never-seen not pruned by this rule");
+  assert.equal(C.parsePeerUnavailableId("Could not connect to peer g-cid123"), "g-cid123");
+  assert.equal(C.parsePeerUnavailableId("Could not connect to peer bc-abc."), "bc-abc");
+  assert.equal(C.parsePeerUnavailableId("network error"), null);
+  assert.equal(C.parsePeerUnavailableId(undefined), null);
+});
+
+check("D5 diag counts: own patches are not duplicates; received counts turns", () => {
+  const reg = new C.FanoutRegistry();
+  // Designated translator streams 6 patches of one turn.
+  for (let i = 0; i < 6; i++) reg.claim("g-ben", "t1", "hi", "bc-room1");
+  let snap = reg.snapshot();
+  assert.equal(snap.translated, 1);
+  assert.equal(snap.duplicatesRefused, 0, "own interim patches not refused");
+  // A second claimant for the same turn IS a duplicate.
+  reg.claim("g-ben", "t1", "hi", "g-ana");
+  assert.equal(reg.snapshot().duplicatesRefused, 1);
+  // Received: 6 patches of one turn count once.
+  for (let i = 0; i < 6; i++) reg.noteReceived("g-ben", "t1", "hi");
+  reg.noteReceived("g-ben", "t2", "hi");
+  assert.equal(reg.snapshot().received, 2);
+});
+
+check("D7 voice queue: same turn id from two speakers both voice; peek holds", () => {
+  const q = new C.ConferenceVoiceQueue();
+  assert.equal(q.enqueue({ turnId: "sync-v4-1", speakerId: "g-ben", text: "one", lang: "hi", at: 1 }), true);
+  assert.equal(q.enqueue({ turnId: "sync-v4-1", speakerId: "g-cid", text: "two", lang: "hi", at: 2 }), true, "speaker+turn dedup");
+  assert.equal(q.enqueue({ turnId: "sync-v4-1", speakerId: "g-ben", text: "dup", lang: "hi", at: 3 }), false);
+  assert.equal(q.peek().text, "one");
+  assert.equal(q.size, 2, "peek does not dequeue (no-drop drain)");
+  assert.equal(q.next().text, "one");
+  assert.equal(q.next().text, "two");
+});
+
+check("D9 identity: role-suffix/bidi/zero-width names, stable colour, one host", () => {
+  assert.equal(C.sanitizeDisplayName("Ana (Host)"), "Ana");
+  assert.equal(C.sanitizeDisplayName("Ana (You) (Host)"), "Ana");
+  assert.equal(C.sanitizeDisplayName("Ana\u202Etxt"), "Ana txt");
+  assert.ok(!/[\u200b-\u200f\u202a-\u202e]/.test(C.sanitizeDisplayName("A\u200Bn\u202Ea")));
+  assert.equal(C.assignColorIndex([0, 1, 3]), 2);
+  assert.equal(C.assignColorIndex([0, 2]), 1, "freed slot reused, survivors keep theirs");
+  // Colour stability across leave via roster reducer slots.
+  let r = { participants: [] };
+  for (const p of room) r = C.applyRosterEvent(r.participants, { kind: "join", participant: { ...p, deviceId: `dev-${p.id}` } });
+  const cidColor = r.participants.find((p) => p.id === "g-cid").colorIndex;
+  r = C.applyRosterEvent(r.participants, { kind: "leave", id: "g-ana" });
+  assert.equal(r.participants.find((p) => p.id === "g-cid").colorIndex, cidColor, "Cid colour unchanged after Ana leaves");
+  // Second host claim stripped; host same-device rejoin keeps flag.
+  const second = C.applyRosterEvent(r.participants, { kind: "join", participant: { id: "g-eve", lang: "en", isHost: true } });
+  assert.equal(second.participants.filter((p) => p.isHost).length, 1);
+  const hostRejoin = C.applyRosterEvent(r.participants, { kind: "join", participant: { id: "bc-room1-b", lang: "hi", deviceId: "dev-bc-room1" } });
+  assert.equal(hostRejoin.participants.filter((p) => p.isHost).length, 1, "host flag survives rejoin");
+  assert.equal(hostRejoin.participants.find((p) => p.id === "bc-room1-b").isHost, true);
+  // Unknown speaker language: no election.
+  const unknown = room.map((p) => (p.id === "g-ben" ? { ...p, lang: null } : p));
+  assert.deepEqual(C.routingPlan(unknown, "g-ben").targetLangs, []);
+  assert.equal(C.conferenceEnginePlan(unknown).filter((e) => e.speakerId === "g-ben").length, 0);
+});
+
 check("page wiring: routing gate, fan-out, same-lang duck, avatars, QR, host controls", () => {
   assert.match(page, /myRoutingAction\(confParticipants\(\)/, "routing gate wired");
   assert.match(page, /fanout: true/, "fan-out broadcast tagged");
@@ -241,6 +356,24 @@ check("page wiring: routing gate, fan-out, same-lang duck, avatars, QR, host con
   assert.match(page, /host-mute-\$\{i\}/);
   assert.match(page, /type: "profile"/, "profile broadcast");
   assert.match(page, /reevaluateConferenceRoutingRef\.current\(\)/, "takeover re-evaluation");
+  // Fix round D1-D9 wiring.
+  assert.match(page, /verifyHostControlSender\(\{/, "D1 connection-sender host-control check");
+  assert.match(page, /applyHostControlRef\.current\(data, id\)/, "D1 wire passes connection sender");
+  assert.match(page, /verifyFanoutSender\(\{/, "D4 fan-out sender verification");
+  assert.match(page, /applyTurnSync\(data, id\)/, "D4 wire passes connection sender");
+  assert.match(page, /shouldPruneSilentPeer\(\{/, "D2 presence prune");
+  assert.match(page, /notePeerUnavailableRef\.current\(err\)/, "D2 peer-unavailable evidence");
+  assert.match(page, /type: "presence"/, "D2 presence heartbeat");
+  assert.match(page, /shouldTakeoverDesignated\(\{/, "D3 takeover tick");
+  assert.match(page, /takeover: true/, "D3 takeover fan-out tag");
+  assert.match(page, /claim\(speakerPeerId, turnId, myLangRef\.current, myPeerIdRef\.current\)/, "D5 claimant-scoped claim");
+  assert.match(page, /noteReceived\(msg\.speaker, msg\.turnId, msg\.targetLang\)/, "D5 received per turn");
+  assert.match(page, /LATENCY_STAGE_LABELS/, "D6 honest diag labels");
+  assert.match(page, /"fanout", Date\.now\(\) - msg\.at/, "D6 fan-out hop recorded");
+  assert.match(page, /voiceOverSourcesRef\.current\.size > 0/, "D8 all TTS sources duck");
+  assert.match(page, /assignColorIndex\(rosterRef\.current/, "D9 stable colour slot");
+  assert.match(peer, /isPresenceMessage/);
+  assert.match(peer, /takeover\?: boolean/);
   assert.match(peer, /isProfileMessage/);
   assert.match(peer, /isHostControlMessage/);
   assert.match(stage, /conference-avatar/);

@@ -43,6 +43,10 @@ export type ConfParticipant = {
   muted?: boolean;
   isHost?: boolean;
   deviceId?: string | null;
+  /** Stable avatar colour slot, assigned by the host at join and
+   * carried in the roster — leaving/rejoining never recolours
+   * the people who stay (D9). */
+  colorIndex?: number | null;
 };
 
 /* ------------------------------------------------------------------ */
@@ -55,8 +59,21 @@ export const AVATAR_COLORS = ["#0f766e", "#7c3aed", "#b45309", "#be185d"] as con
 
 export function sanitizeDisplayName(raw: unknown, fallback = ""): string {
   if (typeof raw !== "string") return fallback;
-  const clean = raw.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-  return clean.slice(0, 24) || fallback;
+  // D9: strip control chars, bidi overrides/isolates (U+202A-202E,
+  // U+2066-2069, U+061C) and zero-width chars — a name must render
+  // as typed, never reorder or hide the role suffix after it.
+  let clean = raw
+    .replace(/[\u0000-\u001f\u007f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  // D9: role suffixes are the app's to add, never the guest's to
+  // claim — "Ana (Host)" / "Ana (You)" sanitise to "Ana".
+  for (;;) {
+    const stripped = clean.replace(/\s*\((?:host|you)\)\s*$/i, "").trim();
+    if (stripped === clean) break;
+    clean = stripped;
+  }
+  return clean.slice(0, 24).trim() || fallback;
 }
 
 /** Initials from a display name ("Rakesh Tumma" → "RT", "Ana" → "A").
@@ -91,8 +108,20 @@ export function displayNameFor(
 ): string {
   const name = sanitizeDisplayName(p.name ?? "");
   if (!name) return roleLabel;
-  if (p.isHost && !/\(host\)/i.test(name)) return `${name} (Host)`;
+  // The tile chip already says "· Host" and the tile name adds
+  // "(You)" for me — suffixing "(Host)" here too read as
+  // "Rakesh Tumma (Host) (You) · Host" (D9). The name is the
+  // name; authority shows in the chip / role label.
   return name;
+}
+
+/** Lowest free avatar colour slot (0..3) among the people already
+ * in the room — assigned once at join, kept in the roster, so a
+ * departure never recolours the survivors (D9). */
+export function assignColorIndex(taken: Array<number | null | undefined>): number {
+  const used = new Set(taken.filter((n): n is number => typeof n === "number"));
+  for (let i = 0; i < AVATAR_COLORS.length; i++) if (!used.has(i)) return i;
+  return taken.length % AVATAR_COLORS.length;
 }
 
 /* ------------------------------------------------------------------ */
@@ -127,6 +156,13 @@ export function routingPlan(
 ): RoutingPlan {
   const speaker = participants.find((p) => p.id === speakerId);
   const speakerLang = speaker?.lang ?? null;
+  // D9: unknown speaker language — no election yet. Electing
+  // designated translators for a null-language speaker made every
+  // listener translate until the language landed (dedup broken
+  // exactly at join, when it matters most).
+  if (!speakerLang) {
+    return { speakerId, speakerLang, targetLangs: [], designated: {}, originalListeners: [], fanoutListeners: [] };
+  }
   const designated: Partial<Record<Lang, string>> = {};
   const originalListeners: string[] = [];
   const fanoutListeners: string[] = [];
@@ -222,31 +258,57 @@ export function fanoutKey(speakerId: string, turnId: string, targetLang: Lang): 
  * per turn equals the number of distinct target languages.
  */
 export class FanoutRegistry {
-  private claimed = new Set<string>();
+  private claimed = new Map<string, string | null>();
   private perTarget = new Map<Lang, number>();
+  private receivedKeys = new Set<string>();
   duplicatesRefused = 0;
   received = 0;
 
   /** Claim the right to translate this turn into targetLang.
-   * True = first claim (translate it); false = already claimed. */
-  claim(speakerId: string, turnId: string, targetLang: Lang): boolean {
+   * True = first claim (translate it); false = already claimed.
+   * D5: the designated translator claims on EVERY patch (interims
+   * + final) — repeats by the SAME claimant are the same turn
+   * still streaming, not duplicates, and must not inflate the
+   * refused count the phone test reads. A claim by a DIFFERENT
+   * claimant for the same (speaker, turn, target) is the real
+   * duplicate (roster divergence electing two) and counts once
+   * per extra claimant turn. Calls without a claimant keep the
+   * old strict behaviour (any repeat is a duplicate). */
+  claim(speakerId: string, turnId: string, targetLang: Lang, claimantId?: string | null): boolean {
     const key = fanoutKey(speakerId, turnId, targetLang);
     if (this.claimed.has(key)) {
+      const owner = this.claimed.get(key);
+      if (claimantId && owner === claimantId) return false; // own next patch
+      if (claimantId && owner === null) {
+        // First identified claimant adopts an anonymous claim.
+        this.claimed.set(key, claimantId);
+        return false;
+      }
       this.duplicatesRefused += 1;
       return false;
     }
-    this.claimed.add(key);
+    this.claimed.set(key, claimantId ?? null);
     this.perTarget.set(targetLang, (this.perTarget.get(targetLang) ?? 0) + 1);
     // Bounded memory over a long call: turn ids are unique, old
     // claims can never be re-claimed legitimately after ~500 turns.
     if (this.claimed.size > 2000) {
-      const keep = [...this.claimed].slice(-1000);
-      this.claimed = new Set(keep);
+      const keep = [...this.claimed.entries()].slice(-1000);
+      this.claimed = new Map(keep);
     }
     return true;
   }
 
-  noteReceived(): void {
+  /** D5: count a received fan-out TURN once, not every patch of
+   * it. Keyed calls dedupe; keyless calls keep counting. */
+  noteReceived(speakerId?: string, turnId?: string, targetLang?: Lang): void {
+    if (speakerId && turnId && targetLang) {
+      const key = fanoutKey(speakerId, turnId, targetLang);
+      if (this.receivedKeys.has(key)) return;
+      this.receivedKeys.add(key);
+      if (this.receivedKeys.size > 2000) {
+        this.receivedKeys = new Set([...this.receivedKeys].slice(-1000));
+      }
+    }
     this.received += 1;
   }
 
@@ -290,8 +352,13 @@ export class ConferenceVoiceQueue {
 
   enqueue(item: QueuedVoice): boolean {
     if (!item.text.trim()) return false;
-    if (this.seen.has(item.turnId)) return false;
-    this.seen.add(item.turnId);
+    // D7: dedup by speaker+turn, never turn id alone — engine
+    // epochs are ms-timestamp + per-page counter, so two phones
+    // can mint identical turn ids in the same ms and one
+    // speaker's final must not dedupe another's out of the queue.
+    const key = `${item.speakerId}|${item.turnId}`;
+    if (this.seen.has(key)) return false;
+    this.seen.add(key);
     if (this.seen.size > 2000) this.seen = new Set([...this.seen].slice(-1000));
     this.items.push(item);
     return true;
@@ -312,6 +379,20 @@ export class ConferenceVoiceQueue {
     }
     const [item] = this.items.splice(idx, 1);
     return item;
+  }
+
+  /** The next turn WITHOUT removing it — the drain peeks first
+   * and only dequeues when it can actually voice, so a mode /
+   * speaker-off moment holds the turn instead of dropping it
+   * (D7 no-drop drain). */
+  peek(): QueuedVoice | null {
+    if (this.items.length === 0) return null;
+    let idx = 0;
+    if (this.activeSpeakerId) {
+      const activeIdx = this.items.findIndex((i) => i.speakerId === this.activeSpeakerId);
+      if (activeIdx > 0) idx = activeIdx;
+    }
+    return this.items[idx];
   }
 
   peekOrder(): string[] {
@@ -362,36 +443,230 @@ export const CONFERENCE_LATENCY_FLOORS = {
 
 export type LatencyStage = "partial" | "final" | "voice" | "fanout";
 
+/** D6: what each stage actually measures, in plain words — the
+ * diagnostics strip shows these labels, never the raw stage
+ * name, so a queue wait can never be misread as speech→voice. */
+export const LATENCY_STAGE_LABELS: Record<LatencyStage, string> = {
+  // First heard interim seen on the designated phone -> first
+  // translated interim it produced (once per turn).
+  partial: "heard→translated interim",
+  // First heard interim -> translated final (once per turn).
+  final: "heard→translated final",
+  // Fan-out final received (queued) -> TTS start on this phone.
+  // Queue wait only — NOT speech→voice end to end.
+  voice: "voice queue wait",
+  // Designated phone send -> this phone receive, from the
+  // sender's wall clock: indicative only (clock skew between
+  // phones), recorded once per turn when plausible.
+  fanout: "fan-out hop (clock-skew affected)",
+};
+
 export class ConferenceLatency {
   private samples = new Map<string, number[]>();
+  private droppedCounts = new Map<string, number>();
 
   static pairKey(speakerId: string, targetLang: Lang, stage: LatencyStage): string {
     return `${speakerId}->${targetLang}:${stage}`;
   }
 
-  record(speakerId: string, targetLang: Lang, stage: LatencyStage, ms: number): void {
-    if (!Number.isFinite(ms) || ms < 0 || ms > 120_000) return;
+  record(speakerId: string, targetLang: Lang, stage: LatencyStage, ms: number): boolean {
     const key = ConferenceLatency.pairKey(speakerId, targetLang, stage);
+    if (!Number.isFinite(ms) || ms < 0 || ms > 120_000) {
+      // D6: implausible samples are counted as dropped, never
+      // silently vanished — a skew-ridden fan-out hop shows up
+      // as dropped, not as a fake fast p50.
+      this.droppedCounts.set(key, (this.droppedCounts.get(key) ?? 0) + 1);
+      return false;
+    }
     const list = this.samples.get(key) ?? [];
     list.push(ms);
     if (list.length > 200) list.splice(0, list.length - 200);
     this.samples.set(key, list);
+    return true;
   }
 
-  summary(): Record<string, { count: number; p50: number; p95: number; max: number }> {
-    const out: Record<string, { count: number; p50: number; p95: number; max: number }> = {};
-    for (const [key, list] of this.samples) {
+  summary(): Record<string, { count: number; p50: number; p95: number; max: number; dropped: number }> {
+    const out: Record<string, { count: number; p50: number; p95: number; max: number; dropped: number }> = {};
+    const keys = new Set([...this.samples.keys(), ...this.droppedCounts.keys()]);
+    for (const key of keys) {
+      const list = this.samples.get(key) ?? [];
       const sorted = [...list].sort((a, b) => a - b);
-      const pick = (q: number) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+      // D6: interpolated percentiles — p50 of [700, 900] is 800,
+      // not the upper pick 900 the old floor-index produced.
+      const pick = (q: number) => {
+        if (sorted.length === 0) return 0;
+        const pos = q * (sorted.length - 1);
+        const lo = Math.floor(pos);
+        const hi = Math.ceil(pos);
+        return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+      };
       out[key] = {
         count: sorted.length,
         p50: Math.round(pick(0.5)),
         p95: Math.round(pick(0.95)),
-        max: Math.round(sorted[sorted.length - 1]),
+        max: sorted.length ? Math.round(sorted[sorted.length - 1]) : 0,
+        dropped: this.droppedCounts.get(key) ?? 0,
       };
     }
     return out;
   }
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Sender verification (D1/D4) + designated-failure takeover (D3)     */
+/* ------------------------------------------------------------------ */
+
+/** D1: a host-control is honoured only when the DATA CONNECTION's
+ * sender id (PeerJS conn.peer — set by the signalling server, not
+ * by the message author) is the current host. The message's own
+ * `from` field is self-asserted and must agree, never suffice. */
+export function verifyHostControlSender(args: {
+  connectionSenderId: string | null | undefined;
+  claimedFrom: string | null | undefined;
+  hostId: string | null | undefined;
+  myId: string | null | undefined;
+}): boolean {
+  const { connectionSenderId, claimedFrom, hostId, myId } = args;
+  if (!connectionSenderId || !hostId || !myId) return false;
+  if (connectionSenderId !== hostId) return false;
+  if (connectionSenderId === myId) return false;
+  if (claimedFrom !== undefined && claimedFrom !== null && claimedFrom !== connectionSenderId) return false;
+  return true;
+}
+
+export type FanoutVerdict =
+  | { ok: true; via: "designated" | "takeover" }
+  | { ok: false; reason: string };
+
+/**
+ * D4: a fan-out turn is accepted only from the designated
+ * translator for its target language — verified against the
+ * connection sender id, the roster (speaker exists, source
+ * language matches the roster, sender is a same-target listener,
+ * never the speaker) — or, D3, from a same-target listener who
+ * took over because the designated translator has been silent
+ * past the takeover timeout. A guest can no longer inject a
+ * fake "translation" attributed to any speaker while the real
+ * designated translator is healthy.
+ */
+export function verifyFanoutSender(args: {
+  participants: ConfParticipant[];
+  connectionSenderId: string | null | undefined;
+  claimedFrom: string | null | undefined;
+  speakerId: string;
+  targetLang: Lang;
+  sourceLang?: Lang | null;
+  takeover?: boolean;
+  /** When the designated translator last delivered a fan-out
+   * patch for this speaker+target (receiver clock), 0 = never. */
+  lastDesignatedFanoutAt?: number;
+  now?: number;
+  takeoverTimeoutMs?: number;
+}): FanoutVerdict {
+  const { participants, connectionSenderId, claimedFrom, speakerId, targetLang } = args;
+  if (!connectionSenderId) return { ok: false, reason: "no connection sender" };
+  if (claimedFrom && claimedFrom !== connectionSenderId) return { ok: false, reason: "from mismatch" };
+  const speaker = participants.find((p) => p.id === speakerId);
+  if (!speaker) return { ok: false, reason: "speaker not in roster" };
+  if (!speaker.lang) return { ok: false, reason: "speaker language unknown" };
+  if (args.sourceLang && args.sourceLang !== speaker.lang) return { ok: false, reason: "source language mismatch" };
+  if (connectionSenderId === speakerId) return { ok: false, reason: "speaker cannot fan out own turn" };
+  const sender = participants.find((p) => p.id === connectionSenderId);
+  if (!sender) return { ok: false, reason: "sender not in roster" };
+  if (sender.lang !== targetLang) return { ok: false, reason: "sender language is not the target" };
+  const plan = routingPlan(participants, speakerId);
+  const designatedId = plan.designated[targetLang] ?? null;
+  if (!designatedId) return { ok: false, reason: "no designated translator for target" };
+  if (connectionSenderId === designatedId) return { ok: true, via: "designated" };
+  // D3 takeover copy: only while the designated translator is
+  // demonstrably silent past the timeout on THIS receiver.
+  if (args.takeover === true) {
+    const now = args.now ?? Date.now();
+    const timeout = args.takeoverTimeoutMs ?? DESIGNATED_TAKEOVER_TIMEOUT_MS;
+    const last = args.lastDesignatedFanoutAt ?? 0;
+    if (last === 0 || now - last >= timeout) return { ok: true, via: "takeover" };
+    return { ok: false, reason: "designated translator is not silent" };
+  }
+  return { ok: false, reason: "sender is not the designated translator" };
+}
+
+/** How long a designated translator may stay silent while their
+ * speaker is talking before a same-target listener self-elects
+ * (D3). Speech-end + this, or continuous speech past the cap. */
+export const DESIGNATED_TAKEOVER_TIMEOUT_MS = 6000;
+export const DESIGNATED_TAKEOVER_SPEECH_CAP_MS = 15000;
+
+/**
+ * D3: should a fan-out listener self-designate for this speaker?
+ * True when the speaker demonstrably spoke (speaking signal /
+ * RMS) and no fan-out patch for them arrived during that speech
+ * — the designated phone's engine died, it is stuck in Call-only
+ * (mode sync missed), or its data channel is down. A fan-out
+ * patch after speech start means the designated path is alive.
+ */
+export function shouldTakeoverDesignated(args: {
+  now: number;
+  speechStartedAt: number;
+  lastSpeechAt: number;
+  lastFanoutAt: number;
+  timeoutMs?: number;
+  speechCapMs?: number;
+}): boolean {
+  const { now, speechStartedAt, lastSpeechAt, lastFanoutAt } = args;
+  if (!speechStartedAt || !lastSpeechAt) return false;
+  if (lastFanoutAt >= speechStartedAt) return false; // designated delivered
+  const timeout = args.timeoutMs ?? DESIGNATED_TAKEOVER_TIMEOUT_MS;
+  const cap = args.speechCapMs ?? DESIGNATED_TAKEOVER_SPEECH_CAP_MS;
+  const speechEndedAgo = now - lastSpeechAt;
+  const speechSpan = lastSpeechAt - speechStartedAt;
+  if (speechEndedAgo >= timeout && speechSpan >= 800) return true;
+  if (now - speechStartedAt >= cap && speechEndedAgo < timeout) return true;
+  return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Leave detection when the data channel is down (D2)                 */
+/* ------------------------------------------------------------------ */
+
+/** Guest presence heartbeat cadence (to the host) and the host's
+ * prune threshold: ~4 missed beats. Presence rides the data
+ * channel when open and a media-path return call when it is not,
+ * so a dead data channel can no longer hide a leave. */
+export const PRESENCE_HEARTBEAT_MS = 5000;
+export const PRESENCE_PRUNE_MS = 20000;
+
+/** D2: should the host prune this roster peer as gone? Only in a
+ * conference (3+; 1:1 recovery graces are untouched), only after
+ * the presence threshold, and never while the peer is in their
+ * backgrounded grace (a minimised phone's timers are suspended —
+ * that is stepped-away, not left). A wrongly pruned live peer
+ * re-admits itself with its next presence beat. */
+export function shouldPruneSilentPeer(args: {
+  now: number;
+  rosterSize: number;
+  lastSeenAt: number;
+  backgroundedAt?: number | null;
+  backgroundedGraceMs?: number;
+  pruneMs?: number;
+}): boolean {
+  if (args.rosterSize < CONFERENCE_MIN_PEOPLE) return false;
+  if (!args.lastSeenAt) return false;
+  if (args.now - args.lastSeenAt < (args.pruneMs ?? PRESENCE_PRUNE_MS)) return false;
+  const bg = args.backgroundedAt ?? null;
+  if (bg !== null && args.now - bg <= (args.backgroundedGraceMs ?? 180_000)) return false;
+  return true;
+}
+
+/** PeerJS reports a dial to a gone peer as a peer-level
+ * "peer-unavailable" error whose message names the peer:
+ * "Could not connect to peer <id>". Parse it so the host's
+ * roster heartbeat to a departed guest counts as leave evidence
+ * instead of being ignored (D2). */
+export function parsePeerUnavailableId(message: unknown): string | null {
+  if (typeof message !== "string") return null;
+  const m = /could not connect to peer\s+(\S+)/i.exec(message);
+  return m ? m[1].replace(/[.,;]+$/, "") : null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -471,10 +746,21 @@ export function applyRosterEvent(
   if (base.length >= CONFERENCE_MAX_PEOPLE) {
     return { participants, refused: "full" };
   }
+  // D9: exactly one host. A second join claiming isHost is
+  // stripped (it must never gain end-for-all); a same-device
+  // rejoin of the host KEEPS the host flag and colour slot (the
+  // old reducer dropped both — hosts [] after a host rejoin).
+  const existingHost = base.some((p) => p.isHost);
+  const isHost = stale?.isHost === true || (incoming.isHost === true && !existingHost);
   return {
     participants: [
       ...base,
-      { ...incoming, name: sanitizeDisplayName(incoming.name ?? "") || null },
+      {
+        ...incoming,
+        isHost,
+        colorIndex: stale?.colorIndex ?? incoming.colorIndex ?? assignColorIndex(base.map((p) => p.colorIndex)),
+        name: sanitizeDisplayName(incoming.name ?? "") || null,
+      },
     ],
     ...(stale ? { replacedId: stale.id } : {}),
   };

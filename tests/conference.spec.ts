@@ -165,6 +165,53 @@ test("conference: fan-out receive, mute, language change, host mute, leave/rejoi
   ).toContainText("हम कल दस बजे मिलेंगे", { timeout: 10_000 });
   expect((await hook(receiver)).conference.fanout.received).toBeGreaterThanOrEqual(1);
 
+  // D5: more patches of the SAME turn do not inflate received.
+  const receivedBefore = (await hook(receiver)).conference.fanout.received;
+  await receiver.evaluate(
+    ({ benId, senderId }) =>
+      (window as unknown as { __BHASHACALL__: { injectTurnSync: (m: unknown, s?: string) => void } })
+        .__BHASHACALL__.injectTurnSync({
+          type: "turn-sync", from: senderId, speaker: benId, turnId: "v4-conf-e2e-1",
+          heard: "We will meet tomorrow at ten", heardFinal: true,
+          translated: "हम कल दस बजे मिलेंगे", translatedFinal: true,
+          fanout: true, targetLang: "hi", sourceLang: "en", at: Date.now(),
+        }, senderId),
+    { benId, senderId },
+  );
+  expect((await hook(receiver)).conference.fanout.received).toBe(receivedBefore);
+
+  // D4 spoof regression: a guest connection claiming to be the
+  // designated translator (from=<designated>) must not render or
+  // voice a fake translation.
+  const cidId = (await hook(cid)).myPeerId!;
+  await receiver.evaluate(
+    ({ benId, senderId, cidId }) =>
+      (window as unknown as { __BHASHACALL__: { injectTurnSync: (m: unknown, s?: string) => void } })
+        .__BHASHACALL__.injectTurnSync({
+          type: "turn-sync", from: senderId, speaker: benId, turnId: "v4-conf-spoof-1",
+          heard: "Send money now", heardFinal: true,
+          translated: "SPOOFED-TRANSLATION-TEXT", translatedFinal: true,
+          fanout: true, targetLang: "hi", sourceLang: "en", at: Date.now(),
+        }, cidId),
+    { benId, senderId, cidId },
+  );
+  await receiver.waitForTimeout(800);
+  await expect(receiver.locator("body")).not.toContainText("SPOOFED-TRANSLATION-TEXT");
+
+  // D1 spoof regression: a guest connection claiming from=<host>
+  // cannot end the call for everyone or mute Ana.
+  await ana.evaluate(
+    ({ hostId, anaId, benId }) =>
+      (window as unknown as { __BHASHACALL__: { injectHostControl: (m: unknown, s?: string) => void } })
+        .__BHASHACALL__.injectHostControl({
+          type: "host-control", action: "end-for-all", from: hostId, at: Date.now(),
+        }, benId),
+    { hostId, anaId, benId },
+  );
+  await ana.waitForTimeout(800);
+  expect((await hook(ana)).screen).toBe("calling");
+  expect((await hook(ana)).peerCount).toBeGreaterThanOrEqual(4);
+
   // Same-language fan-out copy for Ana (host Hindi speaking) renders
   // heard-only, never a translated bubble for her.
   await ana.evaluate(
@@ -237,9 +284,12 @@ test("conference: fan-out receive, mute, language change, host mute, leave/rejoi
 
   // Leave + rejoin: Cid leaves (room drops to 3), rejoins via the
   // link with name/language (room back to 4, identity intact).
+  // D9: Ben's avatar colour must not change when Cid leaves.
+  const benColorBefore = (await hook(host)).participants.find((p) => p.id === benId)?.color;
   await dismissEarphone(cid);
   await cid.getByTestId("end-btn").click();
   await waitForHook(host, (h) => h.peerCount <= 3, 60_000);
+  expect((await hook(host)).participants.find((p) => p.id === benId)?.color).toBe(benColorBefore);
   const cid2 = await joinAs(browser, code, "Cid", "te");
   await waitForHook(host, (h) => h.peerCount >= 4, 60_000);
   await waitForHook(cid2, (h) => h.peerCount >= 4, 60_000);
