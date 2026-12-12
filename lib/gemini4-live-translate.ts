@@ -48,11 +48,17 @@ export const GEMINI4_FREE_TIER_TPM = 20_000;
 export const GEMINI4_DISCLOSURE =
   "Beta: translation runs on Gemini 4 Live Translate (Google free tier). " +
   "On the free tier Google may use call content to improve its products — " +
-  "don't share anything sensitive. If it's busy, JusTalk switches to the backup engine automatically.";
+  "don't share anything sensitive. If it's busy, Hindi, Telugu, Gujarati and English " +
+  "switch to the backup engine automatically; other languages pause and retry.";
 
 export const GEMINI4_ENGINE_LABEL = "Gemini 4 Live Translate (beta)";
 export const FALLBACK_ENGINE_LABEL =
   "Backup engine: speculative pipeline (transcribe + translate + voice)";
+/** Non-core pair, Gemini 4 down: NO backup was started (it cannot
+ * serve the 69), so the label says paused/retrying — never backup. */
+export const GEMINI4_PAUSED_LABEL =
+  "Translation paused — retrying Gemini Live Translate " +
+  "(the backup engine covers Hindi, Telugu, Gujarati and English)";
 
 /** Target language codes for translationConfig. Docs examples use
  * plain BCP-47 primary codes ("es", "fr"); the four app languages
@@ -203,6 +209,12 @@ export function gemini4RetryAction(opts: {
  * config is built once per such pair, never per listener. */
 export function buildGemini4Config(opts: {
   targetLang: Lang;
+  /** Dec 12 hero: full Gemini Live Translate catalogue code
+   * (lib/justtalk-languages.ts) when the listener picked one of
+   * the 69 non-core languages. Overrides the core-four mapping;
+   * `targetLang` still carries the core fallback the rest of the
+   * app routes on. Absent = core behaviour, byte-identical. */
+  targetLanguageCodeOverride?: string;
   /** BCP-47 transcription hints (speaker candidates / target). */
   sourceLanguageCodes?: string[];
   targetLanguageCode?: string;
@@ -215,7 +227,7 @@ export function buildGemini4Config(opts: {
   return {
     responseModalities: ["AUDIO"],
     translationConfig: {
-      targetLanguageCode: GEMINI4_TARGET_CODE[opts.targetLang],
+      targetLanguageCode: opts.targetLanguageCodeOverride ?? GEMINI4_TARGET_CODE[opts.targetLang],
       echoTargetLanguage: false,
     },
     ...(opts.systemInstruction

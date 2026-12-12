@@ -37,6 +37,7 @@ async function fourPersonRoom(browser: Browser) {
   const host = await hostCtx.newPage();
   await host.goto("/");
   await host.getByTestId("name-input").fill("Rakesh Tumma");
+  await host.getByTestId("your-lang-btn").click();
   await host.getByTestId("lang-hi").click();
   await host.getByTestId("create-btn").click();
   await host.getByTestId("room-code").waitFor({ timeout: 15_000 });

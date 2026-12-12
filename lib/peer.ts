@@ -631,6 +631,12 @@ export async function getPeerConfig(): Promise<PeerConfig> {
 export type HelloMessage = {
   type: "hello";
   lang: Lang;
+  /** Dec 12 hero: full Gemini Live Translate catalogue code
+   * (lib/justtalk-languages.ts) when the sender picked a
+   * non-core language; `lang` stays the core fallback every
+   * existing path routes on. Absent from old clients and for
+   * core picks that need no override. */
+  langCode?: string;
   /** Conference identity (Dec 11): chosen display name + mute
    * state, so every phone renders the same avatar/name/chip.
    * Absent from old clients — they render as Host / Guest N. */
@@ -690,6 +696,13 @@ export const MAX_PARTICIPANTS = 4;
 export type RosterPeer = {
   id: string;
   lang: Lang | null;
+  /** Dec 12 hero fix: full catalogue code (e.g. "fr"/"es") when
+   * the participant picked a non-core language; `lang` then holds
+   * only the core fallback ("en") and must never be shown as
+   * their language. Rides the host roster so every phone labels
+   * the peer correctly even when the data channel (hello) never
+   * opens. Absent from old clients = core pick, `lang` is truth. */
+  langCode?: string | null;
   /** Conference identity (Dec 11): display name + mute state ride
    * the host roster so join/leave/rejoin and mid-call changes
    * converge on every phone from one source of truth. */
@@ -868,6 +881,9 @@ export type ProfileMessage = {
   type: "profile";
   from: string;
   lang: Lang;
+  /** Full catalogue code, as HelloMessage.langCode (the hello
+   * is the join carrier; profile keeps it current on changes). */
+  langCode?: string;
   name?: string;
   muted?: boolean;
   at: number;
@@ -887,6 +903,8 @@ export type PresenceMessage = {
   type: "presence";
   from: string;
   lang: Lang;
+  /** Full catalogue code, as HelloMessage.langCode. */
+  langCode?: string;
   name?: string;
   muted?: boolean;
   at: number;
@@ -951,7 +969,10 @@ export function isHelloMessage(m: unknown): m is HelloMessage {
     ((m as { name?: unknown }).name === undefined ||
       typeof (m as { name?: unknown }).name === "string") &&
     ((m as { muted?: unknown }).muted === undefined ||
-      typeof (m as { muted?: unknown }).muted === "boolean")
+      typeof (m as { muted?: unknown }).muted === "boolean") &&
+    ((m as { langCode?: unknown }).langCode === undefined ||
+      (typeof (m as { langCode?: unknown }).langCode === "string" &&
+        ((m as { langCode: string }).langCode.length <= 12)))
   );
 }
 
@@ -989,7 +1010,11 @@ export function isRosterMessage(m: unknown): m is RosterMessage {
           typeof (p as { muted?: unknown }).muted === "boolean") &&
         ((p as { colorIndex?: unknown }).colorIndex === undefined ||
           (p as { colorIndex?: unknown }).colorIndex === null ||
-          typeof (p as { colorIndex?: unknown }).colorIndex === "number"),
+          typeof (p as { colorIndex?: unknown }).colorIndex === "number") &&
+        ((p as { langCode?: unknown }).langCode === undefined ||
+          (p as { langCode?: unknown }).langCode === null ||
+          (typeof (p as { langCode?: unknown }).langCode === "string" &&
+            (p as { langCode: string }).langCode.length <= 12)),
     )
   );
 }
@@ -1117,11 +1142,12 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
 
 export function isProfileMessage(m: unknown): m is ProfileMessage {
   if (!m || typeof m !== "object") return false;
-  const o = m as { type?: unknown; from?: unknown; lang?: unknown; name?: unknown; muted?: unknown; at?: unknown };
+  const o = m as { type?: unknown; from?: unknown; lang?: unknown; langCode?: unknown; name?: unknown; muted?: unknown; at?: unknown };
   return (
     o.type === "profile" &&
     typeof o.from === "string" &&
     (o.lang === "hi" || o.lang === "te" || o.lang === "gu" || o.lang === "en") &&
+    (o.langCode === undefined || (typeof o.langCode === "string" && o.langCode.length <= 12)) &&
     (o.name === undefined || typeof o.name === "string") &&
     (o.muted === undefined || typeof o.muted === "boolean") &&
     typeof o.at === "number"
@@ -1144,11 +1170,12 @@ export type { DataConnection, MediaConnection };
 
 export function isPresenceMessage(m: unknown): m is PresenceMessage {
   if (!m || typeof m !== "object") return false;
-  const o = m as { type?: unknown; from?: unknown; lang?: unknown; name?: unknown; muted?: unknown; at?: unknown };
+  const o = m as { type?: unknown; from?: unknown; lang?: unknown; langCode?: unknown; name?: unknown; muted?: unknown; at?: unknown };
   return (
     o.type === "presence" &&
     typeof o.from === "string" &&
     (o.lang === "hi" || o.lang === "te" || o.lang === "gu" || o.lang === "en") &&
+    (o.langCode === undefined || (typeof o.langCode === "string" && o.langCode.length <= 12)) &&
     (o.name === undefined || typeof o.name === "string") &&
     (o.muted === undefined || typeof o.muted === "boolean") &&
     typeof o.at === "number"

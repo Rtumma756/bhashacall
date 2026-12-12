@@ -308,6 +308,41 @@ check("D3/table row 4: failed-over, no live peer", () => {
   assert.equal(d.diagnostics, "Translation via fallback • Groq failed (v4-failed)");
 });
 
+check("D3/table row 4a: paused (non-core, no backup) — pill/diagnostics paused, never fallback", () => {
+  const d = deriveTranslationDisplay(
+    baseInput({
+      peers: [{ state: "paused", cause: "rate-limited", engine: "gemini4", deadLeg: null, servingLeg: null, reProbeInSec: null }],
+    }),
+  );
+  assert.equal(d.row, 4);
+  assert.equal(d.pill, "Translation paused — retrying");
+  assert.equal(
+    d.diagnostics,
+    "Translation paused — retrying Gemini 4 Live Translate • Gemini 4 Live Translate failed (rate-limited) • no backup engine for this language pair",
+  );
+  assert.ok(!d.pill.includes("fallback") && !d.diagnostics.includes("via fallback"));
+  // Paused beats failed-over (a peer with no translation outranks
+  // one served by a fallback); a live peer suppresses it, like row 4.
+  const mixed = deriveTranslationDisplay(
+    baseInput({
+      peers: [
+        { state: "failed-over", cause: "rate-limited", engine: "gemini4", deadLeg: null, servingLeg: null, reProbeInSec: null },
+        { state: "paused", cause: "rate-limited", engine: "gemini4", deadLeg: null, servingLeg: null, reProbeInSec: null },
+      ],
+    }),
+  );
+  assert.equal(mixed.pill, "Translation paused — retrying");
+  const withLive = deriveTranslationDisplay(
+    baseInput({
+      peers: [
+        { state: "paused", cause: "rate-limited", engine: "gemini4", deadLeg: null, servingLeg: null, reProbeInSec: null },
+        { state: "live", cause: null, engine: "gemini4", deadLeg: null, servingLeg: null, reProbeInSec: null },
+      ],
+    }),
+  );
+  assert.equal(withLive.row, 9);
+});
+
 check("D3/table row 5: degraded peer", () => {
   const d = deriveTranslationDisplay(
     baseInput({

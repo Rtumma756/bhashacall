@@ -576,6 +576,10 @@ export interface CallLiveOptions {
    * streamPlayback). Capture / queue / barge-in / resumption /
    * GoAway mechanics are shared with the dialogue session. */
   translationTargetLang?: Lang;
+  /** Dec 12 hero: non-core catalogue code for the Gemini 4
+   * target (see buildGemini4Config). Only read when
+   * translationTargetLang is set. */
+  translationTargetCodeOverride?: string;
   /** Stream translated audio chunk-by-chunk once the H2 gate
    * opens (translated text displayed + pause/local-quiet gate,
    * with the legacy max-wait escapes) instead of holding the
@@ -1523,6 +1527,7 @@ export class CallLiveSession {
     const config: Record<string, unknown> = this.isGemini4
       ? buildGemini4Config({
           targetLang: this.opts.translationTargetLang!,
+          targetLanguageCodeOverride: this.opts.translationTargetCodeOverride,
           sourceLanguageCodes: this.opts.sourceLanguageCodes,
           targetLanguageCode: this.opts.targetLanguageCode,
           resumptionHandle,

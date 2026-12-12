@@ -12,9 +12,9 @@
  *    `dropped-no-speech-detected` 1/3, dedup 0 weight but a
  *    surfaced terminal event; empty translation full weight).
  *  - the per-peer translation state
- *    (`live | degraded | failed-over | failed-open | off-by-mode |
- *    unknown` + cause + failedAt) and the single §7.5 derivation
- *    table for pill + diagnostics (exact strings, priority order,
+ *    (`live | degraded | failed-over | paused | failed-open |
+ *    off-by-mode | unknown` + cause + failedAt) and the single
+ *    §7.5 derivation table for pill + diagnostics (exact strings, priority order,
  *    no `else` fallthrough — row 13 is the only no-match row).
  *  - the bounded-await helper (S1, design value 5 s decode bound)
  *    with generation guarding for late completions.
@@ -331,6 +331,13 @@ export type V5TranslationState =
   | "live"
   | "degraded"
   | "failed-over"
+  // Dec 12 hero re-QA: Gemini 4 failed for a NON-CORE pair and
+  // NO backup engine was started (it covers hi/te/gu/en only) —
+  // translation is paused while Gemini 4 retries. Distinct from
+  // `failed-over`, which means a fallback IS serving; conflating
+  // the two made the pill claim "Translation via fallback" above
+  // the paused engine label when nothing was serving.
+  | "paused"
   | "failed-open"
   | "off-by-mode"
   | "unknown";
@@ -473,6 +480,21 @@ export function deriveTranslationDisplay(input: V5DerivationInput): V5DerivedDis
       pill: "Original audio only — translation unavailable",
       pillTone: "bad",
       diagnostics: `Translation failed-open — all engines failed (${p.cause ?? "unknown"}) • re-probe in ${p.reProbeInSec ?? 60}s`,
+    };
+  }
+  // Row 4a — any peer paused (non-core pair, Gemini 4 down, no
+  // backup started) and none live. Beats row 4: a peer with NO
+  // translation at all outranks one being served by a fallback,
+  // and the pill must never claim a fallback for the paused
+  // peer. Same row number as 4 so the §7.5 numbering (and every
+  // reference to rows 5–13) stays stable.
+  if (any("paused") && none("live")) {
+    const p = first("paused")!;
+    return {
+      row: 4,
+      pill: "Translation paused — retrying",
+      pillTone: "warn",
+      diagnostics: `Translation paused — retrying ${failedName(p)} • ${failedName(p)} failed (${p.cause ?? "unknown"}) • no backup engine for this language pair`,
     };
   }
   // Row 4 — any peer failed-over and none live.

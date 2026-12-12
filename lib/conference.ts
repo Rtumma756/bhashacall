@@ -39,6 +39,9 @@ export const CONFERENCE_MAX_PEOPLE = 4;
 export type ConfParticipant = {
   id: string;
   lang: Lang | null;
+  /** Full catalogue code for a non-core pick (Dec 12 hero);
+   * routing still keys on the core `lang`, labels read this. */
+  langCode?: string | null;
   name?: string | null;
   muted?: boolean;
   isHost?: boolean;

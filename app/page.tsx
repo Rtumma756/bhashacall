@@ -29,6 +29,7 @@ import {
   fallbackDecision,
   GEMINI4_DISCLOSURE,
   GEMINI4_ENGINE_LABEL,
+  GEMINI4_PAUSED_LABEL,
   Gemini4Instrumentation,
   gemini4RetryAction,
   GEMINI4_STAGE_LABELS,
@@ -66,6 +67,14 @@ import {
   TRANSLATION_TTS_VOLUME,
 } from "@/lib/v5-latency";
 import { ConferenceStage, InviteQr, ParticipantAvatar, type ConferenceTile } from "@/components/conference/ConferenceStage";
+import { JustTalkHero, JustTalkWaveMark, type JustTalkHeroState } from "@/components/justtalk/JustTalkHero";
+import { LanguageDropdown } from "@/components/justtalk/LanguageDropdown";
+import {
+  coreLangForCode,
+  isCoreLanguageCode,
+  isJustTalkLanguageCode,
+  justTalkLanguage,
+} from "@/lib/justtalk-languages";
 import {
   assignColorIndex,
   avatarColorFor,
@@ -163,6 +172,17 @@ const SPEAKING_SIGNAL_TTL_MS = 4000;
 
 const FREE_NOTE =
   "Free — calls run on Gemini's free tier. Fair use applies; if the free tier is busy, translation retries on its own a few times — or tap Retry to restart it.";
+
+/** Display name for a participant: the full catalogue name when
+ * they picked a non-core language (their core `lang` is only the
+ * English fallback and must never label them), else the core
+ * name. Null when neither is known yet. */
+function participantLanguageName(
+  langCode: string | null | undefined,
+  lang: Lang | null | undefined,
+): string | null {
+  return justTalkLanguage(langCode)?.name ?? (lang ? LANG_NAME[lang] : null);
+}
 
 /**
  * The network this device is on, best-effort. The Network
@@ -753,7 +773,18 @@ function readSession(): SavedSession | null {
 
 export default function Home() {
   const [screen, setScreen] = useState<Screen>("home");
-  const [myLang, setMyLang] = useState<Lang>("te");
+  const [myLang, setMyLang] = useState<Lang>("en");
+  // Dec 12 hero: full Gemini Live Translate catalogue codes for
+  // the Your / Their dropdowns (lib/justtalk-languages.ts).
+  // Defaults per the approved reference: Your English, Their
+  // Telugu. `myLang` above stays the CORE language every engine
+  // path routes on — for a non-core pick it holds the "en"
+  // fallback and myLangCode carries the real selection, which
+  // the Gemini 4 session uses as its target code. Their is a
+  // preference/invite hint only: the guest still picks their own
+  // language independently on the joiner screen.
+  const [myLangCode, setMyLangCode] = useState<string>("en");
+  const [theirLangCode, setTheirLangCode] = useState<string>("te");
   // Conference identity (Dec 11): my chosen display name, remembered
   // on this device. Empty = render as Host / Guest N (old behaviour).
   const [myName, setMyName] = useState("");
@@ -798,7 +829,7 @@ export default function Home() {
   const [chainDeadStep, setChainDeadStep] = useState<"transcribe" | "translate" | null>(null);
   /** V5 Phase 3 (D3): per-peer translation state — the single
    * failure-flag authority (§7.2-D3). Each peer owns
-   * `translationState ∈ {live, degraded, failed-over,
+   * `translationState ∈ {live, degraded, failed-over, paused,
    * failed-open, off-by-mode, unknown}` + cause + failedAt, set
    * through `setPeerTranslationState` by EVERY engine onFailure.
    * The pill + diagnostics derive from these flags via the §7.5
@@ -816,9 +847,11 @@ export default function Home() {
   /** Dec 12: Gemini 4 Live Translate is the PRIMARY engine;
    * `?engine=v4|v5|speculative` pins the speculative pipeline.
    * `engineUi` is what the label honestly shows right now:
-   * gemini4 serving, or the backup engine serving (fallback). */
+   * gemini4 serving, the backup engine serving (fallback /
+   * speculative), or "paused" — a non-core pair whose Gemini 4
+   * session is down and for whom NO backup was started. */
   const [primaryEngine] = useState<PrimaryEngine>(() => readPrimaryEngine());
-  const [engineUi, setEngineUi] = useState<"gemini4" | "fallback" | "speculative">(
+  const [engineUi, setEngineUi] = useState<"gemini4" | "fallback" | "speculative" | "paused">(
     () => (readPrimaryEngine() === "gemini4" ? "gemini4" : "speculative"),
   );
   const gemini4InstrRef = useRef(new Gemini4Instrumentation());
@@ -1057,6 +1090,13 @@ export default function Home() {
   // the home screen. Null = no language in the link (old links) —
   // the joiner gets the normal home screen and picks their own.
   const [inviteHostLang, setInviteHostLang] = useState<Lang | null>(null);
+  // Dec 12 hero: full catalogue codes riding the invite link —
+  // the host's real pick (?hostLangCode=fr) and the guest
+  // language the host suggested (?guestLang=te). The guest's own
+  // pick stays independent: guestLang only pre-selects the
+  // joiner dropdown, the core cards still join in one tap.
+  const [inviteHostLangCode, setInviteHostLangCode] = useState<string | null>(null);
+  const [inviteGuestLangCode, setInviteGuestLangCode] = useState<string>("te");
   // Silence auto-fallback: the call is connected but the translation
   // has produced no audio for a while — hear the other person raw
   // instead of sitting on "Listening…" in silence.
@@ -1131,6 +1171,10 @@ export default function Home() {
   type PeerRecord = {
     id: string;
     lang: Lang | null;
+    /** Dec 12 hero: the peer's full catalogue code when they
+     * picked a non-core language (hello/profile/presence
+     * langCode). Null/absent = core pick, `lang` is the truth. */
+    langCode?: string | null;
     /** Conference identity (Dec 11): chosen name + mute state,
      * learned from hello/profile/roster/metadata. */
     name: string | null;
@@ -1238,6 +1282,9 @@ export default function Home() {
   type ParticipantView = {
     id: string;
     lang: Lang | null;
+    /** Full catalogue code (non-core pick) — labels read this,
+     * never the core fallback in `lang`. */
+    langCode: string | null;
     /** Conference identity (Dec 11): name, initials, roster-slot
      * colour (same on every phone), mute state. */
     name: string | null;
@@ -2326,7 +2373,9 @@ export default function Home() {
   const everHeardSoundRef = useRef(false);
   const diagTickRef = useRef(0);
   const screenRef = useRef<Screen>("home");
-  const myLangRef = useRef<Lang>("te");
+  const myLangRef = useRef<Lang>("en");
+  const myLangCodeRef = useRef<string>("en");
+  const theirLangCodeRef = useRef<string>("te");
   const peerLangRef = useRef<Lang | null>(null);
   // Dec 10 (phone-test-3, reference layout): the guest card's
   // language dropdown is a LOCAL override of the peer's declared
@@ -2432,6 +2481,9 @@ export default function Home() {
       return {
         id: entry.id,
         lang: isMe ? myLangRef.current : (entry.lang ?? rec?.lang ?? null),
+        langCode: isMe
+          ? myLangCodeRef.current
+          : (entry.langCode ?? rec?.langCode ?? null),
         name: isMe ? (myNameRef.current || null) : (entry.name ?? rec?.name ?? null),
         muted: isMe ? mutedRef.current : (entry.muted ?? rec?.muted ?? false),
         isHost: entry.id === hostIdRef.current,
@@ -2441,7 +2493,8 @@ export default function Home() {
     });
     if (myId && !list.some((p) => p.id === myId)) {
       list.unshift({
-        id: myId, lang: myLangRef.current, name: myNameRef.current || null,
+        id: myId, lang: myLangRef.current, langCode: myLangCodeRef.current,
+        name: myNameRef.current || null,
         muted: mutedRef.current, isHost: myId === hostIdRef.current,
       });
     }
@@ -2483,6 +2536,8 @@ export default function Home() {
 
   screenRef.current = screen;
   myLangRef.current = myLang;
+  myLangCodeRef.current = myLangCode;
+  theirLangCodeRef.current = theirLangCode;
   peerLangRef.current = peerLang;
   callStateRef.current = callState;
   liveStateRef.current = liveState;
@@ -2533,8 +2588,12 @@ export default function Home() {
         setChainDead(null);
         setChainDeadStep(null);
       }
+      // `paused` (non-core pair, no backup serving) counts as
+      // failed for the live-error banner + manual Retry — only
+      // the pill/diagnostics wording differs from `failed-over`.
       const anyFailed = Object.values(next).some(
-        (s) => s.state === "failed-over" || s.state === "failed-open",
+        (s) =>
+          s.state === "failed-over" || s.state === "paused" || s.state === "failed-open",
       );
       setLiveFailed(anyFailed ? "unavailable" : null);
     },
@@ -2552,6 +2611,13 @@ export default function Home() {
       // joiner is asked one question instead of the home screen.
       // An unknown/missing value falls back to the normal home flow.
       if (hostLang) setInviteHostLang(hostLang);
+      const hostLangCode = params.get("hostLangCode");
+      if (hostLangCode && isJustTalkLanguageCode(hostLangCode)) {
+        setInviteHostLangCode(hostLangCode);
+        if (!hostLang) setInviteHostLang(coreLangForCode(hostLangCode) ?? "en");
+      }
+      const guestLang = params.get("guestLang");
+      if (guestLang && isJustTalkLanguageCode(guestLang)) setInviteGuestLangCode(guestLang);
     }
     // Reload restore (round 5, extended round 6, Dec 4 joiner +
     // URL restores): a call was live on this device when the
@@ -2598,6 +2664,8 @@ export default function Home() {
       setRoomCode(saved.room);
       setMyLang(saved.myLang);
       myLangRef.current = saved.myLang;
+      setMyLangCode(saved.myLang);
+      myLangCodeRef.current = saved.myLang;
       if (saved.peerLang) {
         setPeerLang(saved.peerLang);
         peerLangRef.current = saved.peerLang;
@@ -2646,6 +2714,8 @@ export default function Home() {
       setRoomCode(room);
       setMyLang(urlHost.myLang);
       myLangRef.current = urlHost.myLang;
+      setMyLangCode(urlHost.myLang);
+      myLangCodeRef.current = urlHost.myLang;
       setInviteHostLang(null);
     } else if (saved && room && room !== saved.room) {
       clearSession();
@@ -2909,6 +2979,7 @@ export default function Home() {
       // starts Groq first and the spoken modes start Live first.
       engineAttempts: [...engineAttemptsRef.current],
       primaryEngine,
+      engineUi,
       gemini4: gemini4InstrRef.current.snapshot(),
       webSpeechActive: webSpeechActiveRef.current,
       // The floor in Moderated mode: "open" (nobody speaking),
@@ -3032,6 +3103,9 @@ export default function Home() {
       // simulates receiving a peer's signal, through the same
       // handler as the wire.
       localSpeaking,
+      // Dec 12 hero: catalogue codes the dropdowns selected.
+      myLangCode,
+      theirLangCode,
       lastSpeakingSent: lastSpeakingSentRef.current,
       // Turn sync (Dec 9 P2): the last turn-sync send attempt
       // (message + whether any data conn was open) — recorded
@@ -5173,6 +5247,12 @@ export default function Home() {
       // back. The listener's phone owns the rescue for my speech
       // and syncs the final here (success sync below).
       if (peerId === myPeerIdRef.current) return;
+      // Dec 12 hero fix: the rescue POST targets my CORE language
+      // (myLang). When I picked a non-core language that is the
+      // English fallback — rescuing would caption the turn in the
+      // wrong language. Skip; the Gemini 4 retry is the recovery
+      // path and the turn stays pending, never wrongly translated.
+      if (!isCoreLanguageCode(myLangCodeRef.current)) return;
       const from = peersRef.current.get(peerId)?.lang ?? null;
       const to = myLangRef.current;
       // Dec 11 fix round (D2a): NO declared-language early
@@ -5968,7 +6048,7 @@ export default function Home() {
         displayName: p.displayName,
         initials: p.initials,
         color: p.color,
-        langName: p.lang ? LANG_NAME[p.lang] : null,
+        langName: participantLanguageName(p.langCode, p.lang),
         speaking: p.speaking,
         muted: p.muted,
         isMe: p.isMe,
@@ -7097,6 +7177,11 @@ export default function Home() {
     // its first listening logs again.
     rec.liveStartedLogged = false;
     const to = myLangRef.current;
+    // Dec 12 hero: catalogue codes. My pick is the Gemini 4
+    // target; the peer's pick (hello langCode) is the source
+    // hint. Core picks keep the exact legacy values.
+    const myCode = myLangCodeRef.current;
+    const peerCode = rec.langCode ?? null;
     const isPrimary = peerId === primaryPeerIdRef.current;
     // Held state from the session this one replaces (an ICE-flap
     // recall ended it mid-queue): consume it here, once — the new
@@ -7119,7 +7204,16 @@ export default function Home() {
       // Dec 12: Gemini 4 Live Translate variant — same session
       // mechanics, translate model + streaming playback.
       ...(variant === "gemini4"
-        ? { translationTargetLang: to, streamPlayback: true }
+        ? {
+            translationTargetLang: to,
+            // Non-core Your-language: the real catalogue code is
+            // the translationConfig target. Core = no override,
+            // byte-identical legacy config.
+            ...(isCoreLanguageCode(myCode)
+              ? {}
+              : { translationTargetCodeOverride: myCode }),
+            streamPlayback: true,
+          }
         : {}),
       // H2: streamed voice must not start over another
       // voice-over sounding on this phone (conference fan-out
@@ -7134,8 +7228,13 @@ export default function Home() {
       // pinned code, and never empty-list auto-detect (the
       // "debería" case). The engine drops transcribed chunks in
       // scripts outside the app's world.
-      sourceLanguageCodes: asrLanguageCodes(from),
-      targetLanguageCode: LANG_BCP47[to],
+      sourceLanguageCodes:
+        peerCode && !isCoreLanguageCode(peerCode)
+          ? [justTalkLanguage(peerCode)?.bcp47 ?? peerCode]
+          : asrLanguageCodes(from),
+      targetLanguageCode: isCoreLanguageCode(myCode)
+        ? LANG_BCP47[to]
+        : (justTalkLanguage(myCode)?.bcp47 ?? myCode),
       // Bug 7: the voice-over must not start while I am speaking —
       // the engine reads my local-mic meter through this callback.
       isLocalSpeaking: localSpeechActive,
@@ -7276,13 +7375,18 @@ export default function Home() {
         },
         onHeardText: (text, isFinal, meta) => {
           const fromLang = rec.lang;
+          // Dec 12 hero: a non-core peer speaks a script outside
+          // the core four by definition — the guard below would
+          // drop every heard caption. Voice is unaffected either
+          // way; captions for non-core peers pass through.
+          const peerNonCore = !!rec.langCode && !isCoreLanguageCode(rec.langCode);
           // Second net behind the engine's chunk guard: never show
           // text as the peer's words when it reads as no language
           // the app supports (mixed speech: a Telugu sentence can
           // hold English and Hindi words — the guard accepts any
           // supported script). The previous caption stays until
           // real words land.
-          if (text.trim() && fromLang && !textMatchesSupportedScripts(text)) return;
+          if (text.trim() && fromLang && !peerNonCore && !textMatchesSupportedScripts(text)) return;
           // Dec 6 UAT: "." / "00" is no speech, not a turn —
           // drop it before the diag counts it or the transcript
           // shows it. The script guard above passes letter-less
@@ -7446,11 +7550,33 @@ export default function Home() {
             gemini4InstrRef.current.sessionsFailed++;
             if (kind === "rate-limited") gemini4InstrRef.current.rateLimited++;
             if (rec.translatorKind === "gemini4") rec.translatorKind = null;
-            setPeerTranslationState(peerId, "failed-over", kind, "gemini4", "transcribe");
-            setEngineUi("fallback");
+            // Dec 12 hero fix (QA MEDIUM): the speculative backup
+            // only covers hi/te/gu/en. For a non-core pair no
+            // backup is started below, so the label must say
+            // paused/retrying — never "Backup engine …".
+            // Re-QA residual: the per-peer state must say so too.
+            // `failed-over` derives pill/diagnostics "Translation
+            // via fallback" (§7.5 row 4) — false when nothing was
+            // started. Non-core gets the distinct `paused` state
+            // (row 4a: "Translation paused — retrying"); core
+            // pairs keep `failed-over` and the fallback pill,
+            // because the backup really serves them below.
+            const nonCorePair =
+              !isCoreLanguageCode(myLangCodeRef.current) ||
+              (!!rec.langCode && !isCoreLanguageCode(rec.langCode));
+            setPeerTranslationState(
+              peerId,
+              nonCorePair ? "paused" : "failed-over",
+              kind,
+              "gemini4",
+              "transcribe",
+            );
+            setEngineUi(nonCorePair ? "paused" : "fallback");
             diagRef.current?.noteEngineEvent(
               "quiet-note",
-              `gemini4 failed (${kind}) — speculative fallback serving`,
+              nonCorePair
+                ? `gemini4 failed (${kind}) — non-core pair, translation paused, retrying`
+                : `gemini4 failed (${kind}) — speculative fallback serving`,
               shortPeerId(peerId),
             );
             const decision = fallbackDecision(kind as Gemini4FailureKind, rec.gemini4Retries);
@@ -7486,7 +7612,11 @@ export default function Home() {
                 })();
               }, decision.retryDelayMs);
             }
-            if (!tearingDownRef.current && screenRef.current === "calling") {
+            // For a non-core pair the backup would translate
+            // into the core fallback language — wrong words in
+            // the wrong language. Pause honestly instead; the
+            // Gemini 4 retry timer above is the recovery path.
+            if (!nonCorePair && !tearingDownRef.current && screenRef.current === "calling") {
               startV4For(peerId);
             }
             aggregateLiveStateRef.current();
@@ -7634,8 +7764,44 @@ export default function Home() {
       const rec = peersRef.current.get(peerId);
       if (!rec) return;
       const from = peerLangOverrideRef.current ?? rec.lang;
-      // H3: Gemini 4 only in voice modes — Read/text restores
-      // speculative-first (no AUDIO session, no token burn).
+      // Dec 12 hero: a non-core language on either side can only
+      // run on Gemini 4 Live Translate (the speculative backup
+      // covers hi/te/gu/en only). Force the Gemini 4 dispatch
+      // even when the core fallbacks look same-language (e.g. I
+      // picked French, core fallback "en", peer speaks English).
+      // Read/text included (QA MEDIUM fix): the session is built
+      // with the real catalogue target code and
+      // speakTranslation=false in Read mode, so captions land in
+      // my real language with no voice-over — never the
+      // speculative pipeline's English fallback. The hero/joiner
+      // notes say exactly this.
+      const nonCorePair =
+        !isCoreLanguageCode(myLangCodeRef.current) ||
+        (!!rec.langCode && !isCoreLanguageCode(rec.langCode));
+      if (nonCorePair && voiceModeRef.current !== "call") {
+        if (myLangCodeRef.current === (rec.langCode ?? from)) {
+          // Same real language both sides: nothing to translate.
+          // Never start the speculative pipeline — it would
+          // target the core fallback. Original voice + heard
+          // captions are the truth here.
+          setEngineUi("paused");
+          return;
+        }
+        if (primaryEngine !== "gemini4") {
+          // Pinned speculative engine cannot serve a non-core
+          // pair; say paused instead of translating into the
+          // English fallback.
+          setEngineUi("paused");
+          return;
+        }
+        if (rec.live && rec.translatorKind === "gemini4") return;
+        startLiveFor(peerId, "gemini4");
+        return;
+      }
+      // H3 (core pairs): Gemini 4 only in voice modes —
+      // Read/text restores speculative-first (no AUDIO session,
+      // no token burn). Non-core pairs returned above: their
+      // Read captions run on Gemini 4 with the real target.
       if (
         shouldUseGemini4({
           primary: primaryEngine,
@@ -8065,6 +8231,10 @@ export default function Home() {
         return {
           id,
           lang: entry?.lang ?? rec?.lang ?? (id === myId ? myLangRef.current : null),
+          langCode:
+            id === myId
+              ? myLangCodeRef.current
+              : (entry?.langCode ?? rec?.langCode ?? null),
           name: confName,
           displayName: displayNameFor(
             { id, lang: entry?.lang ?? rec?.lang ?? null, name: confName, isHost: id === hostId },
@@ -8185,13 +8355,14 @@ export default function Home() {
       rosterRef.current.length > 0
         ? rosterRef.current.map((entry) =>
             entry.id === myPeerIdRef.current
-              ? { ...entry, lang: myLangRef.current, name: myNameRef.current || null, muted: mutedRef.current }
+              ? { ...entry, lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || null, muted: mutedRef.current }
               : entry,
           )
         : [
             {
               id: hostIdRef.current ?? myPeerIdRef.current ?? "",
               lang: myLangRef.current,
+              langCode: myLangCodeRef.current,
               name: myNameRef.current || null,
               muted: mutedRef.current,
             },
@@ -8258,6 +8429,7 @@ export default function Home() {
         const back = peer.call(rec.id, liveStream, {
           metadata: {
             lang: myLangRef.current,
+            langCode: myLangCodeRef.current,
             name: myNameRef.current || undefined,
             muted: mutedRef.current,
             returnCall: true,
@@ -8288,6 +8460,7 @@ export default function Home() {
       type: "profile",
       from: myPeerIdRef.current ?? "",
       lang: myLangRef.current,
+      langCode: myLangCodeRef.current,
       name: myNameRef.current || undefined,
       muted: mutedRef.current,
       at: Date.now(),
@@ -8295,7 +8468,7 @@ export default function Home() {
     if (roleRef.current === "host") {
       rosterRef.current = rosterRef.current.map((entry) =>
         entry.id === myPeerIdRef.current
-          ? { ...entry, lang: myLangRef.current, name: myNameRef.current || null, muted: mutedRef.current }
+          ? { ...entry, lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || null, muted: mutedRef.current }
           : entry,
       );
       rosterVersionRef.current += 1;
@@ -8365,6 +8538,7 @@ export default function Home() {
           return {
             id,
             lang: existing?.lang ?? rec?.lang ?? (id === myPeerIdRef.current ? myLangRef.current : null),
+            langCode: existing?.langCode ?? rec?.langCode ?? (id === myPeerIdRef.current ? myLangCodeRef.current : null),
             name: existing?.name ?? rec?.name ?? (id === myPeerIdRef.current ? myNameRef.current || null : null),
             muted: existing?.muted ?? rec?.muted ?? (id === myPeerIdRef.current ? mutedRef.current : false),
             colorIndex: existing?.colorIndex ?? null,
@@ -8398,6 +8572,7 @@ export default function Home() {
       {
         id,
         lang: lang ?? recForRoster?.lang ?? null,
+        langCode: recForRoster?.langCode ?? null,
         name: recForRoster?.name ?? null,
         muted: recForRoster?.muted ?? false,
         colorIndex: assignColorIndex(rosterRef.current.map((p) => p.colorIndex)),
@@ -8459,17 +8634,18 @@ export default function Home() {
   // broadcasts so joiners' copies update as well. No-op when
   // the entry is missing or already carries the language.
   const setRosterProfile = useCallback(
-    (id: string, profile: { lang?: Lang; name?: string | null; muted?: boolean }) => {
+    (id: string, profile: { lang?: Lang; langCode?: string | null; name?: string | null; muted?: boolean }) => {
       if (roleRef.current !== "host") return;
       const entry = rosterRef.current.find((p) => p.id === id);
       if (!entry) return;
       const next: RosterPeer = {
         ...entry,
         ...(profile.lang !== undefined ? { lang: profile.lang } : {}),
+        ...(profile.langCode !== undefined ? { langCode: profile.langCode } : {}),
         ...(profile.name !== undefined ? { name: profile.name } : {}),
         ...(profile.muted !== undefined ? { muted: profile.muted } : {}),
       };
-      if (next.lang === entry.lang && next.name === entry.name && next.muted === entry.muted) return;
+      if (next.lang === entry.lang && (next.langCode ?? null) === (entry.langCode ?? null) && next.name === entry.name && next.muted === entry.muted) return;
       rosterVersionRef.current += 1;
       rosterRef.current = rosterRef.current.map((p) => (p.id === id ? next : p));
       broadcastRoster();
@@ -8514,7 +8690,7 @@ export default function Home() {
         // the host recognises a rejoin from the same browser
         // profile and replaces the stale roster entry instead of
         // counting a second person.
-        metadata: { lang: myLangRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, roster: currentRosterMessage(), deviceId: deviceIdRef.current },
+        metadata: { lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, roster: currentRosterMessage(), deviceId: deviceIdRef.current },
       });
       wireMediaConnRef.current(call, id);
     } catch {
@@ -8965,6 +9141,15 @@ export default function Home() {
       if (rec) {
         if (p.name !== undefined) rec.name = p.name;
         if (p.muted !== undefined) rec.muted = p.muted;
+        // Dec 12 hero fix: the roster is the data-down path for
+        // the peer's real catalogue code — fold it into the
+        // record so labels, the Gemini 4 source hint and the
+        // non-core caption guard all read the real code.
+        if (isJustTalkLanguageCode(p.langCode) && rec.langCode !== p.langCode) {
+          rec.langCode = p.langCode;
+          if (rec.v4 || rec.groq || rec.live) endLiveFor(p.id);
+          maybeStartTranslatorFor(p.id);
+        }
       }
       if (p.lang && rec && rec.lang !== p.lang) {
         const hadSession = !!(rec.v4 || rec.groq || rec.live);
@@ -8979,7 +9164,11 @@ export default function Home() {
         if (hadSession) endLiveFor(p.id);
         maybeStartTranslatorFor(p.id);
       }
-      if (!rec || !rec.mediaConn) dialPeerRef.current(p.id, p.lang ?? null);
+      if (!rec || !rec.mediaConn) {
+        dialPeerRef.current(p.id, p.lang ?? null);
+        const dialed = peersRef.current.get(p.id);
+        if (dialed && isJustTalkLanguageCode(p.langCode)) dialed.langCode = p.langCode;
+      }
     }
     for (const id of [...peersRef.current.keys()]) {
       if (!msg.peers.some((p) => p.id === id)) removePeerRef.current(id, "left");
@@ -9082,6 +9271,7 @@ export default function Home() {
           type: "presence",
           from: myPeerIdRef.current ?? "",
           lang: myLangRef.current,
+          langCode: myLangCodeRef.current,
           name: myNameRef.current || undefined,
           muted: mutedRef.current,
           at: now,
@@ -9102,6 +9292,7 @@ export default function Home() {
               const back = peer.call(presenceHostId, localStreamRef.current ?? new MediaStream(), {
                 metadata: {
                   lang: myLangRef.current,
+                  langCode: myLangCodeRef.current,
                   name: myNameRef.current || undefined,
                   muted: mutedRef.current,
                   presence: true,
@@ -9576,6 +9767,7 @@ export default function Home() {
         const back = peer.call(id, liveStream, {
           metadata: {
             lang: myLangRef.current,
+            langCode: myLangCodeRef.current,
             name: myNameRef.current || undefined,
             muted: mutedRef.current,
             returnCall: true,
@@ -9952,6 +10144,10 @@ export default function Home() {
             deviceId?: unknown;
             name?: unknown;
             muted?: unknown;
+            /** Full catalogue code (non-core pick) — the media
+             * path is the reliable handshake when the data
+             * channel never opens. */
+            langCode?: unknown;
           }
         | undefined;
       const metaLang = meta?.lang;
@@ -9965,6 +10161,10 @@ export default function Home() {
       // placeInitialCall) and the re-call branch below would
       // otherwise never see it.
       const metaDeviceId = typeof meta?.deviceId === "string" ? meta.deviceId : null;
+      const validMetaLangCode =
+        typeof meta?.langCode === "string" && isJustTalkLanguageCode(meta.langCode)
+          ? meta.langCode
+          : null;
       const metaName = typeof meta?.name === "string" ? sanitizeDisplayName(meta.name) || null : null;
       const metaMuted = typeof meta?.muted === "boolean" ? meta.muted : null;
       const learnIdentity = (rec: { name: string | null; muted: boolean } | undefined) => {
@@ -10035,10 +10235,12 @@ export default function Home() {
           const recP = ensurePeerRecord(fromId, validMetaLang ?? undefined);
           learnIdentity(recP);
           if (validMetaLang) recP.lang = validMetaLang;
+          if (validMetaLangCode) recP.langCode = validMetaLangCode;
           clearPeerBackgroundedRef.current(fromId);
           cancelLeavingGraceRef.current(fromId);
           setRosterProfile(fromId, {
             ...(validMetaLang ? { lang: validMetaLang } : {}),
+            ...(validMetaLangCode ? { langCode: validMetaLangCode } : {}),
             ...(metaName ? { name: metaName } : {}),
             ...(metaMuted !== null ? { muted: metaMuted } : {}),
           });
@@ -10131,6 +10333,11 @@ export default function Home() {
       if (meta?.returnCall === true || meta?.rosterPush === true) {
         const rec = peersRef.current.get(fromId);
         learnIdentity(rec);
+        if (rec && validMetaLangCode && rec.langCode !== validMetaLangCode) {
+          rec.langCode = validMetaLangCode;
+          setRosterProfile(fromId, { langCode: validMetaLangCode });
+          syncParticipants();
+        }
         if (rec && (metaName || metaMuted !== null)) {
           setRosterProfile(fromId, {
             ...(metaName ? { name: metaName } : {}),
@@ -10206,6 +10413,11 @@ export default function Home() {
         // seen. Without it the host never knows the device, and
         // a later rejoin under a new id can never be matched.
         if (metaDeviceId) rec.deviceId = metaDeviceId;
+        if (validMetaLangCode && rec.langCode !== validMetaLangCode) {
+          rec.langCode = validMetaLangCode;
+          setRosterProfile(fromId, { langCode: validMetaLangCode });
+          syncParticipants();
+        }
         // Dec 5: same-device dedupe, ALSO on this known-peer
         // path — and BEFORE the cap check below. A new peer's
         // record is usually created by its data connection
@@ -10425,6 +10637,7 @@ export default function Home() {
       // again, but a fast second rejoin must not miss the match
       // while the hello is still in flight.
       const newRec = ensurePeerRecord(fromId, validMetaLang);
+      if (validMetaLangCode) newRec.langCode = validMetaLangCode;
       if (metaDeviceId) newRec.deviceId = metaDeviceId;
       learnIdentity(newRec);
       incoming.answer(liveStream);
@@ -10538,7 +10751,7 @@ export default function Home() {
         // profile and replaces the stale roster entry instead of
         // counting a second person.
         try {
-          conn.send({ type: "hello", lang: myLangRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current });
+          conn.send({ type: "hello", lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current });
         } catch {
           /* conn closing */
         }
@@ -10601,19 +10814,29 @@ export default function Home() {
           cancelLeavingGraceRef.current(id);
           const langChanged = rec.lang !== null && rec.lang !== data.lang;
           rec.lang = data.lang;
+          // Dec 12 hero: full catalogue code (non-core picks).
+          // A code change rebuilds my engine for them, same as a
+          // core language change — the Gemini 4 source hint and
+          // same-language decision read it.
+          const codeChanged =
+            isJustTalkLanguageCode(data.langCode) &&
+            (rec.langCode ?? null) !== data.langCode;
+          if (isJustTalkLanguageCode(data.langCode)) rec.langCode = data.langCode;
           if (data.name !== undefined) rec.name = sanitizeDisplayName(data.name) || null;
           if (data.muted !== undefined) rec.muted = data.muted;
           // Dec 6: the roster entry learns it too (host-side) —
           // see setRosterProfile — so a later save carries it.
           setRosterProfile(id, {
             lang: data.lang,
+            ...(isJustTalkLanguageCode(data.langCode) ? { langCode: data.langCode } : {}),
             ...(data.name !== undefined ? { name: rec.name } : {}),
             ...(data.muted !== undefined ? { muted: rec.muted } : {}),
           });
-          if (langChanged) {
+          if (langChanged || codeChanged) {
             // Speaker changed language: rebuild my engine for them
             // with the new source language (routing gate decides).
             endLiveFor(id);
+            if (codeChanged && !langChanged) reevaluateConferenceRoutingRef.current();
           }
           // Dec 5: learn the peer's stable device id, and — on
           // the host — recognise a rejoin from the same device
@@ -10759,10 +10982,15 @@ export default function Home() {
           // (same-language original audibility may have changed).
           const langChanged = rec.lang !== null && rec.lang !== data.lang;
           rec.lang = data.lang;
+          const codeChanged =
+            isJustTalkLanguageCode(data.langCode) &&
+            (rec.langCode ?? null) !== data.langCode;
+          if (isJustTalkLanguageCode(data.langCode)) rec.langCode = data.langCode;
           if (data.name !== undefined) rec.name = sanitizeDisplayName(data.name) || null;
           if (data.muted !== undefined) rec.muted = data.muted;
           setRosterProfile(id, {
             lang: data.lang,
+            ...(isJustTalkLanguageCode(data.langCode) ? { langCode: data.langCode } : {}),
             ...(data.name !== undefined ? { name: rec.name } : {}),
             ...(data.muted !== undefined ? { muted: rec.muted } : {}),
           });
@@ -10770,7 +10998,7 @@ export default function Home() {
             setPeerLang(data.lang);
             peerLangRef.current = data.lang;
           }
-          if (langChanged) endLiveFor(id);
+          if (langChanged || codeChanged) endLiveFor(id);
           reevaluateConferenceRoutingRef.current();
           syncRemoteAudioDuck();
           syncParticipants();
@@ -10783,10 +11011,15 @@ export default function Home() {
             cancelLeavingGraceRef.current(id);
             const langChanged = rec.lang !== null && rec.lang !== data.lang;
             rec.lang = data.lang;
+            const codeChanged =
+              isJustTalkLanguageCode(data.langCode) &&
+              (rec.langCode ?? null) !== data.langCode;
+            if (isJustTalkLanguageCode(data.langCode)) rec.langCode = data.langCode;
             if (data.name !== undefined) rec.name = sanitizeDisplayName(data.name) || null;
             if (data.muted !== undefined) rec.muted = data.muted;
             setRosterProfile(id, {
               lang: data.lang,
+              ...(isJustTalkLanguageCode(data.langCode) ? { langCode: data.langCode } : {}),
               ...(data.name !== undefined ? { name: rec.name } : {}),
               ...(data.muted !== undefined ? { muted: rec.muted } : {}),
             });
@@ -10802,7 +11035,7 @@ export default function Home() {
             ) {
               addToRoster(id, data.lang);
             }
-            if (langChanged) {
+            if (langChanged || codeChanged) {
               endLiveFor(id);
               reevaluateConferenceRoutingRef.current();
             }
@@ -10868,7 +11101,7 @@ export default function Home() {
         setTimeout(() => {
           try {
             if (!conn.open)
-              conn.send({ type: "hello", lang: myLangRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current });
+              conn.send({ type: "hello", lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current });
           } catch {
             /* send on a closing connection */
           }
@@ -11359,7 +11592,7 @@ export default function Home() {
         // id changed since the call started. The device id rides
         // along (Dec 5) so the host (re-)learns it on a re-call.
         const rec2 = p.call(t, s, {
-          metadata: { lang: myLangRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, recall: true, deviceId: deviceIdRef.current },
+          metadata: { lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, recall: true, deviceId: deviceIdRef.current },
         });
         wireMediaConn(rec2);
       } catch {
@@ -11997,7 +12230,7 @@ export default function Home() {
       const rec = peer.call(target, stream, {
         // The device id rides along (Dec 5) so the far side
         // (re-)learns it on a re-dial after the mic returns.
-        metadata: { lang: myLangRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, recall: true, deviceId: deviceIdRef.current },
+        metadata: { lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, recall: true, deviceId: deviceIdRef.current },
       });
       wireMediaConn(rec);
     } catch {
@@ -12136,7 +12369,7 @@ export default function Home() {
     // changes, even after a handover — a promoted survivor never
     // outranks it if it comes back.
     originalHostIdRef.current = hostPeerId(code);
-    rosterRef.current = [{ id: hostPeerId(code), lang: myLangRef.current, name: myNameRef.current || null, muted: mutedRef.current, colorIndex: 0 }];
+    rosterRef.current = [{ id: hostPeerId(code), lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || null, muted: mutedRef.current, colorIndex: 0 }];
     rosterVersionRef.current = 0;
     lastRosterVersionRef.current = 0;
     syncParticipants();
@@ -12374,7 +12607,7 @@ export default function Home() {
       // Dec 3 host-drop resilience: the original host id (see
       // createCall) — a promoted survivor never outranks it.
       originalHostIdRef.current = hostId;
-      rosterRef.current = [{ id: myId, lang: myLangRef.current, name: myNameRef.current || null, muted: mutedRef.current, colorIndex: 1 }];
+      rosterRef.current = [{ id: myId, lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || null, muted: mutedRef.current, colorIndex: 1 }];
       rosterVersionRef.current = 0;
       lastRosterVersionRef.current = 0;
       syncParticipants();
@@ -12436,6 +12669,7 @@ export default function Home() {
           const call = peerNow.call(hostIdNow, streamNow, {
             metadata: {
               lang: myLangRef.current,
+              langCode: myLangCodeRef.current,
               name: myNameRef.current || undefined,
               muted: mutedRef.current,
               deviceId: deviceIdRef.current,
@@ -13068,16 +13302,18 @@ export default function Home() {
   // mode is live; in Call only they just re-label the cards.
   const changeMyLang = useCallback(
     (lang: Lang) => {
-      if (lang === myLangRef.current) return;
+      if (lang === myLangRef.current && myLangCodeRef.current === lang) return;
       setMyLang(lang);
       myLangRef.current = lang;
+      setMyLangCode(lang);
+      myLangCodeRef.current = lang;
       // Conference: language change propagates to the whole room
       // (profile broadcast + host roster fold) and designated
       // translators re-elect for the new language grouping.
       broadcastProfileRef.current();
       if (roleRef.current !== "host") {
         try {
-          sendToAllDataConns({ type: "hello", lang, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current });
+          sendToAllDataConns({ type: "hello", lang, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current });
         } catch {
           /* data channel down — the media-call metadata carries it on the next dial */
         }
@@ -13092,6 +13328,7 @@ export default function Home() {
       const firstGuest = [...peersRef.current.values()][0];
       if (firstGuest) {
         firstGuest.lang = lang;
+        firstGuest.langCode = lang;
         peerLangOverrideRef.current = lang;
         peerLangRef.current = lang;
         setPeerLang(lang);
@@ -13115,16 +13352,23 @@ export default function Home() {
     // Swap both at once, then restart once (not once per side).
     setMyLang(peer);
     myLangRef.current = peer;
+    setMyLangCode(peer);
+    myLangCodeRef.current = peer;
+    setTheirLangCode(mine);
+    theirLangCodeRef.current = mine;
     peerLangOverrideRef.current = mine;
     peerLangRef.current = mine;
     setPeerLang(mine);
     const firstGuest = [...peersRef.current.values()][0];
-    if (firstGuest) firstGuest.lang = mine;
+    if (firstGuest) {
+      firstGuest.lang = mine;
+      firstGuest.langCode = mine;
+    }
     syncParticipants();
     if (roleRef.current === "host") broadcastRoster();
     else {
       try {
-        sendToAllDataConns({ type: "hello", lang: peer, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current });
+        sendToAllDataConns({ type: "hello", lang: peer, langCode: peer, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current });
       } catch {
         /* data channel down */
       }
@@ -13244,8 +13488,11 @@ export default function Home() {
   /** The share link carries the host's language (?hostLang=te) so the
    * joiner is asked one question on open. The room code is unchanged. */
   const shareLink = useCallback(() => {
-    return `${window.location.origin}/?room=${roomCode}&hostLang=${myLang}`;
-  }, [roomCode, myLang]);
+    // Dec 12 hero: the link also carries the full catalogue
+    // codes — my real pick and the guest language I suggested.
+    // hostLang (core) stays for old clients / the joiner cards.
+    return `${window.location.origin}/?room=${roomCode}&hostLang=${myLang}&hostLangCode=${myLangCode}&guestLang=${theirLangCode}`;
+  }, [roomCode, myLang, myLangCode, theirLangCode]);
 
   const copyLink = useCallback(async () => {
     const link = shareLink();
@@ -13682,6 +13929,74 @@ export default function Home() {
         ? "Hearing sound"
         : "No sound arriving";
 
+  /* Dec 12 hero: mascot state derived from existing states only
+   * (no engine changes). Mapping: home=idle, waiting/connecting=
+   * connecting, reconnecting mid-call=interrupted, voice-over or
+   * a turn in flight=translating, my mic live=speaking (left
+   * monkey), peer talking / connected quiet=listening (right
+   * monkey glows while they speak), ended=ended. There is no
+   * distinct "interrupted" engine state (barge-in is internal),
+   * so reconnecting/audio-stuck is the honest closest map. */
+  const heroState: JustTalkHeroState =
+    screen === "ended"
+      ? "ended"
+      : screen === "home"
+        ? "idle"
+        : screen === "waiting" || callState !== "connected"
+          ? "connecting"
+          : reconnecting || audioStuck
+            ? "interrupted"
+            : liveState === "speaking" || translationPending
+              ? "translating"
+              : localSpeaking
+                ? "speaking"
+                : "listening";
+  const heroSpeakingSide: "left" | "right" | null =
+    screen !== "calling"
+      ? null
+      : localSpeaking
+        ? "left"
+        : speakingPeer || heroState === "translating"
+          ? "right"
+          : null;
+
+  // Dec 12 hero language picks. Your: catalogue code + core
+  // fallback for every legacy path. Their: preference/invite
+  // hint only — the guest picks independently when they join.
+  const pickMyLanguage = (code: string) => {
+    if (!isJustTalkLanguageCode(code)) return;
+    setMyLangCode(code);
+    myLangCodeRef.current = code;
+    const core = coreLangForCode(code);
+    const fallback: Lang = core ?? "en";
+    setMyLang(fallback);
+    myLangRef.current = fallback;
+    if (core) speakHello(core);
+  };
+  const pickTheirLanguage = (code: string) => {
+    if (!isJustTalkLanguageCode(code)) return;
+    setTheirLangCode(code);
+    theirLangCodeRef.current = code;
+    const core = coreLangForCode(code);
+    if (core) speakHello(core);
+  };
+  const nonCoreSelected =
+    !isCoreLanguageCode(myLangCode) || !isCoreLanguageCode(theirLangCode);
+  const myLanguageName = justTalkLanguage(myLangCode)?.name ?? LANG_NAME[myLang];
+  const theirLanguageName =
+    justTalkLanguage(theirLangCode)?.name ?? theirLangCode;
+  const primaryPeerCode =
+    (primaryPeerIdRef.current
+      ? (peersRef.current.get(primaryPeerIdRef.current)?.langCode ?? null)
+      : null) ??
+    otherParticipant?.langCode ??
+    null;
+  // In-call non-core pair (either real pick outside the core
+  // four) — drives the honest engine/mode wording below.
+  const inCallNonCore =
+    !isCoreLanguageCode(myLangCode) ||
+    (!!primaryPeerCode && !isCoreLanguageCode(primaryPeerCode));
+
   // Test-only: force a render crash to prove the error boundary
   // renders a message + reload button instead of a white page.
   if (
@@ -13694,7 +14009,7 @@ export default function Home() {
   }
 
   return (
-    <main className="container py-3" style={{ maxWidth: screen === "calling" ? 980 : 560 }}>
+    <main className="jt-main">
       {/* Raw-audio fallback (hidden): the remote stream is attached
           here, so the call carries voice from the moment it connects.
           It plays continuously — while the translation speaks it
@@ -13727,377 +14042,529 @@ export default function Home() {
             ref={remoteAudioElRef}
           />
         ))}
-      <header className="d-flex align-items-center justify-content-between mb-3">
-        <div>
-          <h1 className="h4 mb-0 fw-bold">JusTalk</h1>
-          <div className="text-muted small">Talk. Each hears their own language.</div>
-        </div>
-        <span className="badge bg-success fs-6" data-testid="free-badge">Free</span>
-      </header>
+      {screen !== "home" && (
+        <JustTalkHero state={heroState} speakingSide={heroSpeakingSide} variant="call" />
+      )}
 
-      {/* Reload restore (round 5): a call was live in this tab when
-          the page went away (reload, discarded background tab).
-          Offer to rejoin the same room instead of silently losing it. */}
-      {screen === "home" && restoreSession && (
-        <div className="card mb-3 border-warning" data-testid="restore-call">
-          <div className="card-body">
-            <h2 className="h5 fw-bold mb-1">Your call was interrupted</h2>
-            <p className="mb-3">
-              Room {restoreSession.room.toUpperCase()} — you were{" "}
-              {restoreSession.role === "host" ? "the host" : "in the call"} as{" "}
-              {LANG_NAME[restoreSession.myLang]}. Tap to rejoin the same room.
-            </p>
-            <div className="d-grid gap-2">
-              <button
-                type="button"
-                data-testid="rejoin-btn"
-                className="btn btn-success btn-lg fw-bold"
-                onClick={() => void rejoinCall()}
-              >
-                📞 Rejoin the call
-              </button>
-              <button
-                type="button"
-                data-testid="restore-dismiss-btn"
-                className="btn btn-outline-secondary"
-                onClick={() => {
-                  clearSession();
-                  pendingRejoinRef.current = null;
-                  setRejoining(false);
-                  setRestoreSession(null);
-                }}
-              >
-                Start a new call instead
-              </button>
+      {screen === "home" && (!inviteHostLang || restoreSession) && (
+        <>
+          <section className="jt-home">
+            <JustTalkHero state={heroState} speakingSide={heroSpeakingSide} />
+            <nav className="jt-nav" aria-label="Just Talk">
+              <a className="jt-logo" href="/" aria-label="Just Talk home">
+                <JustTalkWaveMark />
+                <span>
+                  Just <span className="jt-logo-talk">Talk</span>
+                  <sup>™</sup>
+                </span>
+              </a>
+              <div className="jt-nav-links">
+                <a href="#how-it-works">How it Works</a>
+                <a href="#features">Features</a>
+                <a href="#use-cases">Use Cases</a>
+                <a className="jt-get-started" href="#jt-talk-panel">
+                  Get Started
+                </a>
+              </div>
+            </nav>
+
+            <div className="jt-heading">
+              <JustTalkWaveMark />
+              <h1>
+                Just <span className="jt-talk-word">Talk</span>
+              </h1>
+              <p className="jt-sub">Talk to anyone, in any language.</p>
+              <p className="jt-tagline">
+                Real-time voice translation. Simple. Natural. Seamless.
+              </p>
+            </div>
+
+            {/* Reload restore (round 5): a call was live in this tab
+                when the page went away. Offer to rejoin the same
+                room instead of silently losing it. */}
+            {restoreSession && (
+              <div className="jt-restore-card" data-testid="restore-call">
+                <h2 className="h5 fw-bold mb-1">Your call was interrupted</h2>
+                <p className="mb-3">
+                  Room {restoreSession.room.toUpperCase()} — you were{" "}
+                  {restoreSession.role === "host" ? "the host" : "in the call"} as{" "}
+                  {LANG_NAME[restoreSession.myLang]}. Tap to rejoin the same room.
+                </p>
+                <div className="d-grid gap-2">
+                  <button
+                    type="button"
+                    data-testid="rejoin-btn"
+                    className="btn btn-success btn-lg fw-bold"
+                    onClick={() => void rejoinCall()}
+                  >
+                    📞 Rejoin the call
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="restore-dismiss-btn"
+                    className="btn btn-outline-light"
+                    onClick={() => {
+                      clearSession();
+                      pendingRejoinRef.current = null;
+                      setRejoining(false);
+                      setRestoreSession(null);
+                    }}
+                  >
+                    Start a new call instead
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!isOnline && (
+              <div className="alert alert-danger jt-home-alert" role="alert" data-testid="offline-banner">
+                You&apos;re offline — check your connection. A call can&apos;t start until
+                you&apos;re back online.
+              </div>
+            )}
+            {error && (
+              <div className="alert alert-danger jt-home-alert" role="alert" data-testid="error">
+                {error}
+              </div>
+            )}
+
+            <div className="jt-home-spacer" />
+
+            <div className="jt-home-bottom" id="jt-talk-panel">
+              <div className="jt-panel">
+                <LanguageDropdown
+                  label="Your Language"
+                  value={myLangCode}
+                  onPick={pickMyLanguage}
+                  testIdPrefix="your-lang"
+                  optionTestId={(code) => `lang-${code}`}
+                />
+                <div className="jt-talk-wrap">
+                  <button
+                    type="button"
+                    data-testid="create-btn"
+                    className="jt-talk-btn"
+                    aria-label={`Talk — create a call in ${myLanguageName} (up to 4 people)`}
+                    onClick={() => void createCall()}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.02-.24 11.4 11.4 0 0 0 3.57.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1.02l-2.2 2.2Z" />
+                    </svg>
+                  </button>
+                  <span className="jt-talk-label" aria-hidden="true">
+                    Talk
+                  </span>
+                </div>
+                <LanguageDropdown
+                  label="Their Language"
+                  value={theirLangCode}
+                  onPick={pickTheirLanguage}
+                  testIdPrefix="their-lang"
+                  align="right"
+                />
+              </div>
+
+              {nonCoreSelected && (
+                <p className="jt-engine-note" data-testid="lang-engine-note">
+                  {!isCoreLanguageCode(myLangCode) && !isCoreLanguageCode(theirLangCode)
+                    ? `${myLanguageName} and ${theirLanguageName} run on Gemini Live Translate`
+                    : !isCoreLanguageCode(myLangCode)
+                      ? `${myLanguageName} runs on Gemini Live Translate`
+                      : `${theirLanguageName} runs on Gemini Live Translate`}
+                  {" "}— if it&apos;s busy, translation in that language pauses and retries
+                  (the backup engine covers Hindi, Telugu, Gujarati and English). Read
+                  translation captions run on Gemini too, with no spoken translation in
+                  that mode. Your guest still picks their own language when they join.
+                </p>
+              )}
+
+              <div className="jt-home-strip">
+                <input
+                  type="text"
+                  data-testid="name-input"
+                  className="jt-strip-input"
+                  placeholder="Your name (optional)"
+                  maxLength={24}
+                  value={myName}
+                  onChange={(e) => setMyNameBoth(e.target.value)}
+                  aria-label="Your name (optional — shown to the call)"
+                />
+                <div className="jt-join-group">
+                  <input
+                    type="text"
+                    data-testid="join-input"
+                    className="jt-strip-input"
+                    placeholder="Have a code?"
+                    maxLength={6}
+                    value={joinCode}
+                    onChange={(e) =>
+                      setJoinCode(e.target.value.toLowerCase().replace(/[^a-z0-9]/g, ""))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void joinByCode();
+                    }}
+                    aria-label="Room code"
+                  />
+                  <button
+                    type="button"
+                    data-testid="join-btn"
+                    className="jt-join-btn"
+                    onClick={() => void joinByCode()}
+                  >
+                    Join
+                  </button>
+                </div>
+              </div>
+              {/* Free-tier disclosure stays visible before any
+                  call (G4-3) — small, under the panel strip. */}
+              <p className="jt-disclosure" data-testid="gemini4-disclosure-home">
+                {GEMINI4_DISCLOSURE}
+              </p>
+            </div>
+          </section>
+
+          <div className="jt-sections">
+            <div className="jt-sections-inner">
+              <section className="jt-section-block" id="how-it-works">
+                <h2>
+                  How it <span className="jt-talk-word">Works</span>
+                </h2>
+                <p className="jt-section-sub">
+                  Pick your language, tap Talk, share the link. Each person speaks their own
+                  language and hears the other in theirs.{" "}
+                  <span className="jt-free-badge" data-testid="free-badge">
+                    Free
+                  </span>
+                </p>
+
+                {/* Looping silent demo: Hindi ↔ Telugu, translated live. */}
+                <div className="card mb-4" data-testid="demo-animation">
+                  <div className="card-body py-2">
+                    <div className="fw-semibold small mb-1">Watch it work — a silent demo</div>
+                    <div className="demo-stage" aria-hidden="true">
+                      <div className="demo-exchange">
+                        <div className="demo-row">
+                          <span className="demo-avatar demo-avatar-hi">हि</span>
+                          <div className="demo-bubble">नमस्ते, कैसे हो?</div>
+                          <span className="demo-tag">Hindi</span>
+                        </div>
+                        <div className="demo-mid">
+                          <span className="demo-dot" />
+                          <span className="demo-dot" />
+                          <span className="demo-dot" />
+                          <span className="demo-mid-text">translating…</span>
+                        </div>
+                        <div className="demo-row demo-row-end">
+                          <span className="demo-tag">Telugu</span>
+                          <div className="demo-bubble demo-bubble-te">నమస్తే, ఎలా ఉన్నారు?</div>
+                          <span className="demo-avatar demo-avatar-te">తె</span>
+                        </div>
+                      </div>
+                      <div className="demo-exchange demo-exchange-2">
+                        <div className="demo-row">
+                          <span className="demo-avatar demo-avatar-te">తె</span>
+                          <div className="demo-bubble demo-bubble-te">నేను బాగున్నాను, నువ్వు?</div>
+                          <span className="demo-tag">Telugu</span>
+                        </div>
+                        <div className="demo-mid">
+                          <span className="demo-dot" />
+                          <span className="demo-dot" />
+                          <span className="demo-dot" />
+                          <span className="demo-mid-text">translating…</span>
+                        </div>
+                        <div className="demo-row demo-row-end">
+                          <span className="demo-tag">Hindi</span>
+                          <div className="demo-bubble">मैं ठीक हूँ, तुम बताओ?</div>
+                          <span className="demo-avatar demo-avatar-hi">हि</span>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-muted small">
+                      One speaks Hindi, the other hears Telugu — and back again.
+                    </div>
+                  </div>
+                </div>
+
+                <div className="jt-cards">
+                  <section
+                    data-testid="step-1"
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={openStep === 1}
+                    className="jt-card"
+                    onClick={() => setOpenStep(1)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setOpenStep(1);
+                      }
+                    }}
+                  >
+                    <span className="step-num">1</span>
+                    <h3>I speak…</h3>
+                    <p>Pick your language — then tap Talk to create the call.</p>
+                    {openStep === 1 && (
+                      <div data-testid="step-1-detail" className="mt-2">
+                        <p>
+                          You: <strong>{myLanguageName}</strong> · Them:{" "}
+                          <strong>{theirLanguageName}</strong>. Change either in the panel
+                          above — 73 languages, searchable. Up to 4 people can join the call.
+                        </p>
+                      </div>
+                    )}
+                  </section>
+                  <section
+                    data-testid="step-2"
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={openStep === 2}
+                    className="jt-card"
+                    onClick={() => setOpenStep(2)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setOpenStep(2);
+                      }
+                    }}
+                  >
+                    <span className="step-num">2</span>
+                    <h3>Share the link</h3>
+                    <p>Send the code — or join with one you got.</p>
+                    {openStep === 2 && (
+                      <div data-testid="step-2-detail" className="mt-2">
+                        <p>
+                          Got a link instead? Open it — the code fills in for you. Creating a
+                          call gives you a link to share, and your guest picks their own
+                          language when they join.
+                        </p>
+                      </div>
+                    )}
+                  </section>
+                  <section
+                    data-testid="step-3"
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={openStep === 3}
+                    className="jt-card"
+                    onClick={() => setOpenStep(3)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setOpenStep(3);
+                      }
+                    }}
+                  >
+                    <span className="step-num">3</span>
+                    <h3>Talk</h3>
+                    <p>Each person hears the other in their own language.</p>
+                    {openStep === 3 && (
+                      <div data-testid="step-3-detail" className="mt-2">
+                        <p>
+                          Speak in short sentences and pause — the translation plays after each
+                          one. Earphones give the clearest sound.
+                        </p>
+                        <p className="small mt-2">{FREE_NOTE}</p>
+                        <p className="small mt-2" data-testid="gemini4-disclosure">
+                          {GEMINI4_DISCLOSURE}
+                        </p>
+                      </div>
+                    )}
+                  </section>
+                </div>
+              </section>
+
+              <section className="jt-section-block" id="features">
+                <h2>
+                  <span className="jt-talk-word">Features</span>
+                </h2>
+                <p className="jt-section-sub">
+                  Real-time voice translation, live captions, and no account — free.
+                </p>
+                <div className="jt-cards">
+                  <div className="jt-card">
+                    <h3>73 languages</h3>
+                    <p>
+                      The full Gemini Live Translate list, searchable on both sides. Hindi,
+                      Telugu, Gujarati and English also run on the backup engine.
+                    </p>
+                  </div>
+                  <div className="jt-card">
+                    <h3>Live captions</h3>
+                    <p>
+                      See what they said and the translation as it lands — read it, hear it, or
+                      both. Modes switch mid-call.
+                    </p>
+                  </div>
+                  <div className="jt-card">
+                    <h3>No account, no recording</h3>
+                    <p>
+                      Calls are peer-to-peer and nothing is stored. Share a link, talk, hang
+                      up — that&apos;s the whole record.
+                    </p>
+                  </div>
+                </div>
+              </section>
+
+              <section className="jt-section-block" id="use-cases">
+                <h2>
+                  Use <span className="jt-talk-word">Cases</span>
+                </h2>
+                <p className="jt-section-sub">For the conversations language used to block.</p>
+                <div className="jt-cards">
+                  <div className="jt-card">
+                    <h3>Family across languages</h3>
+                    <p>Grandparents in Telugu, grandkids in English — one call, both heard.</p>
+                  </div>
+                  <div className="jt-card">
+                    <h3>Travel &amp; everyday help</h3>
+                    <p>Hotels, drivers, shops, appointments — speak yours, hear theirs.</p>
+                  </div>
+                  <div className="jt-card">
+                    <h3>Work without interpreters</h3>
+                    <p>Small teams and customers across languages, up to 4 people per call.</p>
+                  </div>
+                </div>
+              </section>
+
+              {showInstall && (
+                <div
+                  className="alert alert-light border d-flex justify-content-between align-items-start"
+                  role="note"
+                >
+                  <div className="small">
+                    <strong>Install it like an app:</strong>{" "}
+                    {isIOS
+                      ? "tap Share, then “Add to Home Screen”."
+                      : "open your browser menu, then “Install app” or “Add to Home Screen”."}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-close ms-2"
+                    aria-label="Dismiss install hint"
+                    onClick={() => setShowInstall(false)}
+                  />
+                </div>
+              )}
+
+              <p className="text-muted small">
+                No account. No recording, no stored calls. Calls are peer-to-peer, with a relay
+                server to help on strict networks — a few very strict office networks may still
+                fail to connect. Translation runs on Google&apos;s speech service: your voice
+                audio is sent to Google to be translated, and nothing is stored. Speak in short
+                sentences and pause — the translation plays after each sentence.
+              </p>
             </div>
           </div>
-        </div>
+        </>
       )}
 
       {screen === "home" && inviteHostLang && !restoreSession && (
-        <div data-testid="joiner-question">
-          <div className="card mb-3">
-            <div className="card-body">
-              <h2 className="h4 fw-bold mb-1">They speak {LANG_NAME[inviteHostLang]}.</h2>
-              <p className="fs-5 mb-3">What do you speak?</p>
-              <input
-                type="text"
-                data-testid="joiner-name-input"
-                className="form-control mb-3 conf-name-input"
-                placeholder="Your name (optional — shown to the call)"
-                maxLength={24}
-                value={myName}
-                onChange={(e) => setMyNameBoth(e.target.value)}
-                aria-label="Your name"
-              />
-              <LangCards
-                selected={null}
-                testIdPrefix="joiner-lang"
-                onPick={(l) => {
-                  // One tap joins directly with the right pair: my
-                  // language is the card just tapped; theirs came in
-                  // the link. Set the refs too — joinCall reads them
-                  // for the handshake metadata, and the translator
-                  // starts as soon as the stream arrives (the pair
-                  // is already known — no round-trip needed).
-                  setMyLang(l);
-                  myLangRef.current = l;
+        <section className="jt-home">
+          <JustTalkHero state={heroState} speakingSide={heroSpeakingSide} />
+          <nav className="jt-nav" aria-label="Just Talk">
+            <a className="jt-logo" href="/" aria-label="Just Talk home">
+              <JustTalkWaveMark />
+              <span>
+                Just <span className="jt-logo-talk">Talk</span>
+                <sup>™</sup>
+              </span>
+            </a>
+          </nav>
+          <div className="jt-joiner-card" data-testid="joiner-question">
+            <h2 className="h4 fw-bold mb-1">
+              They speak{" "}
+              {justTalkLanguage(inviteHostLangCode)?.name ?? LANG_NAME[inviteHostLang]}.
+            </h2>
+            <p className="fs-5 mb-3">What do you speak?</p>
+            <input
+              type="text"
+              data-testid="joiner-name-input"
+              className="form-control mb-3 conf-name-input"
+              placeholder="Your name (optional)"
+              maxLength={24}
+              value={myName}
+              onChange={(e) => setMyNameBoth(e.target.value)}
+              aria-label="Your name"
+            />
+            <LangCards
+              selected={null}
+              testIdPrefix="joiner-lang"
+              onPick={(l) => {
+                // One tap joins directly with the right pair: my
+                // language is the card just tapped; theirs came in
+                // the link. Set the refs too — joinCall reads them
+                // for the handshake metadata, and the translator
+                // starts as soon as the stream arrives (the pair
+                // is already known — no round-trip needed).
+                setMyLang(l);
+                myLangRef.current = l;
+                setMyLangCode(l);
+                myLangCodeRef.current = l;
+                if (inviteHostLang) {
+                  setPeerLang(inviteHostLang);
+                  peerLangRef.current = inviteHostLang;
+                }
+                // Dec 4 — Move to Safari: ?peer= from the move
+                // link re-registers as the same peer (recall).
+                void joinCall(joinCode, mountPeerIdRef.current ?? undefined);
+              }}
+            />
+            <div className="mt-3">
+              <LanguageDropdown
+                label="Or pick from all 73 languages"
+                value={inviteGuestLangCode}
+                testIdPrefix="joiner-more-lang"
+                onPick={(code) => {
+                  // Guest's independent choice (Dec 12): any of
+                  // the 73, joined in one pick. Non-core runs on
+                  // Gemini Live Translate (labelled in the menu).
+                  setInviteGuestLangCode(code);
+                  pickMyLanguage(code);
                   if (inviteHostLang) {
                     setPeerLang(inviteHostLang);
                     peerLangRef.current = inviteHostLang;
                   }
-                  // Dec 4 — Move to Safari: ?peer= from the move
-                  // link re-registers as the same peer (recall).
                   void joinCall(joinCode, mountPeerIdRef.current ?? undefined);
                 }}
               />
-              <p className="text-muted small mt-3 mb-2">Room {joinCode.toUpperCase()}</p>
-              <button
-                type="button"
-                data-testid="joiner-back"
-                className="btn btn-link btn-sm p-0"
-                onClick={() => setInviteHostLang(null)}
-              >
-                ← Not this call? Go back
-              </button>
+              {(!isCoreLanguageCode(inviteGuestLangCode) ||
+                (inviteHostLangCode && !isCoreLanguageCode(inviteHostLangCode))) && (
+                <p className="small text-muted mt-2 mb-0" data-testid="joiner-lang-note">
+                  {!isCoreLanguageCode(inviteGuestLangCode)
+                    ? `${justTalkLanguage(inviteGuestLangCode)?.name} runs on Gemini Live Translate`
+                    : `${justTalkLanguage(inviteHostLangCode)?.name} runs on Gemini Live Translate`}
+                  {" "}— if it&apos;s busy, translation pauses and retries (the backup
+                  engine covers Hindi, Telugu, Gujarati and English). Read translation
+                  captions run on Gemini too, with no spoken translation in that mode.
+                </p>
+              )}
             </div>
+            <p className="text-muted small mt-3 mb-2">Room {joinCode.toUpperCase()}</p>
+            <button
+              type="button"
+              data-testid="joiner-back"
+              className="btn btn-link btn-sm p-0"
+              onClick={() => setInviteHostLang(null)}
+            >
+              ← Not this call? Go back
+            </button>
+            {error && (
+              <div className="alert alert-danger mt-3" role="alert" data-testid="error">
+                {error}
+              </div>
+            )}
+            <p className="text-muted small mt-3">{FREE_NOTE}</p>
+            <p className="text-muted small" data-testid="gemini4-disclosure">
+              {GEMINI4_DISCLOSURE}
+            </p>
           </div>
-          {error && (
-            <div className="alert alert-danger" role="alert" data-testid="error">
-              {error}
-            </div>
-          )}
-          <p className="text-muted small">{FREE_NOTE}</p>
-          <p className="text-muted small" data-testid="gemini4-disclosure">{GEMINI4_DISCLOSURE}</p>
-        </div>
-      )}
-
-      {screen === "home" && !inviteHostLang && (
-        <div>
-          {/* P2-5: offline — a call cannot start without a connection. */}
-          {!isOnline && (
-            <div className="alert alert-danger" role="alert" data-testid="offline-banner">
-              You&apos;re offline — check your connection. A call can&apos;t start until you&apos;re back
-              online.
-            </div>
-          )}
-          {/* Looping silent demo: Hindi ↔ Telugu, translated live. */}
-          <div className="card mb-3" data-testid="demo-animation">
-            <div className="card-body py-2">
-              <div className="fw-semibold small mb-1">Watch it work — a silent demo</div>
-              <div className="demo-stage" aria-hidden="true">
-                <div className="demo-exchange">
-                  <div className="demo-row">
-                    <span className="demo-avatar demo-avatar-hi">हि</span>
-                    <div className="demo-bubble">नमस्ते, कैसे हो?</div>
-                    <span className="demo-tag">Hindi</span>
-                  </div>
-                  <div className="demo-mid">
-                    <span className="demo-dot" />
-                    <span className="demo-dot" />
-                    <span className="demo-dot" />
-                    <span className="demo-mid-text">translating…</span>
-                  </div>
-                  <div className="demo-row demo-row-end">
-                    <span className="demo-tag">Telugu</span>
-                    <div className="demo-bubble demo-bubble-te">నమస్తే, ఎలా ఉన్నారు?</div>
-                    <span className="demo-avatar demo-avatar-te">తె</span>
-                  </div>
-                </div>
-                <div className="demo-exchange demo-exchange-2">
-                  <div className="demo-row">
-                    <span className="demo-avatar demo-avatar-te">తె</span>
-                    <div className="demo-bubble demo-bubble-te">నేను బాగున్నాను, నువ్వు?</div>
-                    <span className="demo-tag">Telugu</span>
-                  </div>
-                  <div className="demo-mid">
-                    <span className="demo-dot" />
-                    <span className="demo-dot" />
-                    <span className="demo-dot" />
-                    <span className="demo-mid-text">translating…</span>
-                  </div>
-                  <div className="demo-row demo-row-end">
-                    <span className="demo-tag">Hindi</span>
-                    <div className="demo-bubble">मैं ठीक हूँ, तुम बताओ?</div>
-                    <span className="demo-avatar demo-avatar-hi">हि</span>
-                  </div>
-                </div>
-              </div>
-              <div className="text-muted small">
-                One speaks Hindi, the other hears Telugu — and back again.
-              </div>
-            </div>
-          </div>
-
-          {/* Step 1 — pick your language & create the call. */}
-          <section
-            data-testid="step-1"
-            role="button"
-            tabIndex={0}
-            aria-expanded={openStep === 1}
-            className={`step-card step-enter mb-3 ${openStep === 1 ? "open" : ""}`}
-            style={{ backgroundImage: "url(/steps/step1.jpg)", animationDelay: "0.05s" }}
-            onClick={() => setOpenStep(1)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                setOpenStep(1);
-              }
-            }}
-          >
-            <div className="step-scrim" />
-            <div className="step-body p-3">
-              <div className="d-flex align-items-start justify-content-between">
-                <div>
-                  <span className="step-num">1</span>
-                  <h2 className="h5 mb-0 mt-2 fw-bold">I speak…</h2>
-                  <div className="small step-sub">Tap your language — then create the call.</div>
-                </div>
-                <span className={`step-chevron ${openStep === 1 ? "rot" : ""}`} aria-hidden="true">
-                  ▾
-                </span>
-              </div>
-              {openStep === 1 && (
-                <div data-testid="step-1-detail" className="mt-3" onClick={(e) => e.stopPropagation()}>
-                  <input
-                    type="text"
-                    data-testid="name-input"
-                    className="form-control mb-2 conf-name-input"
-                    placeholder="Your name (optional — shown to the call)"
-                    maxLength={24}
-                    value={myName}
-                    onChange={(e) => setMyNameBoth(e.target.value)}
-                    aria-label="Your name"
-                  />
-                  <LangCards
-                    selected={myLang}
-                    testIdPrefix="lang"
-                    onPick={(l) => {
-                      // Set the ref directly as well as the state: a
-                      // tap on Create can follow within milliseconds,
-                      // before React has re-rendered and synced the ref.
-                      setMyLang(l);
-                      myLangRef.current = l;
-                    }}
-                  />
-                  <button
-                    type="button"
-                    data-testid="create-btn"
-                    className="btn btn-success btn-lg w-100 py-3 mt-3 fw-bold"
-                    onClick={() => void createCall()}
-                  >
-                    📞 Create a call (up to 4 people)
-                  </button>
-                </div>
-              )}
-            </div>
-          </section>
-
-          {/* Step 2 — share the link / code, or join with one you got. */}
-          <section
-            data-testid="step-2"
-            role="button"
-            tabIndex={0}
-            aria-expanded={openStep === 2}
-            className={`step-card step-enter mb-3 ${openStep === 2 ? "open" : ""}`}
-            style={{ backgroundImage: "url(/steps/step2.jpg)", animationDelay: "0.15s" }}
-            onClick={() => setOpenStep(2)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                setOpenStep(2);
-              }
-            }}
-          >
-            <div className="step-scrim" />
-            <div className="step-body p-3">
-              <div className="d-flex align-items-start justify-content-between">
-                <div>
-                  <span className="step-num">2</span>
-                  <h2 className="h5 mb-0 mt-2 fw-bold">Share the link</h2>
-                  <div className="small step-sub">Send the code — or join with one you got.</div>
-                </div>
-                <span className={`step-chevron ${openStep === 2 ? "rot" : ""}`} aria-hidden="true">
-                  ▾
-                </span>
-              </div>
-              {openStep === 2 && (
-                <div data-testid="step-2-detail" className="mt-3" onClick={(e) => e.stopPropagation()}>
-                  <div className="input-group input-group-lg">
-                    <input
-                      type="text"
-                      data-testid="join-input"
-                      className="form-control text-uppercase"
-                      placeholder="6-letter code"
-                      maxLength={6}
-                      value={joinCode}
-                      onChange={(e) => setJoinCode(e.target.value.toLowerCase().replace(/[^a-z0-9]/g, ""))}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void joinByCode();
-                      }}
-                      aria-label="Room code"
-                    />
-                    <button
-                      type="button"
-                      data-testid="join-btn"
-                      className="btn btn-primary fw-bold"
-                      onClick={() => void joinByCode()}
-                    >
-                      Join
-                    </button>
-                  </div>
-                  <p className="small mt-2 mb-0" style={{ color: "rgba(255,255,255,0.85)" }}>
-                    Got a link instead? Open it — the code fills in for you. Creating a call
-                    gives you a link to share.
-                  </p>
-                </div>
-              )}
-            </div>
-          </section>
-
-          {error && (
-            <div className="alert alert-danger" role="alert" data-testid="error">
-              {error}
-            </div>
-          )}
-
-          {/* Step 3 — talk; each hears the other in their own language. */}
-          <section
-            data-testid="step-3"
-            role="button"
-            tabIndex={0}
-            aria-expanded={openStep === 3}
-            className={`step-card step-enter mb-3 ${openStep === 3 ? "open" : ""}`}
-            style={{ backgroundImage: "url(/steps/step3.jpg)", animationDelay: "0.25s" }}
-            onClick={() => setOpenStep(3)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                setOpenStep(3);
-              }
-            }}
-          >
-            <div className="step-scrim" />
-            <div className="step-body p-3">
-              <div className="d-flex align-items-start justify-content-between">
-                <div>
-                  <span className="step-num">3</span>
-                  <h2 className="h5 mb-0 mt-2 fw-bold">Talk</h2>
-                  <div className="small step-sub">Each person hears the other in their own language.</div>
-                </div>
-                <span className={`step-chevron ${openStep === 3 ? "rot" : ""}`} aria-hidden="true">
-                  ▾
-                </span>
-              </div>
-              {openStep === 3 && (
-                <div data-testid="step-3-detail" className="mt-3" onClick={(e) => e.stopPropagation()}>
-                  <p className="mb-2" style={{ color: "rgba(255,255,255,0.92)" }}>
-                    Speak in short sentences and pause — the translation plays after each one.
-                    Earphones give the clearest sound.
-                  </p>
-                  <p className="small mb-0" style={{ color: "rgba(255,255,255,0.85)" }}>
-                    {FREE_NOTE}
-                  </p>
-                  <p className="small mb-0 mt-2" style={{ color: "rgba(255,255,255,0.85)" }} data-testid="gemini4-disclosure">
-                    {GEMINI4_DISCLOSURE}
-                  </p>
-                </div>
-              )}
-            </div>
-          </section>
-
-          {showInstall && (
-            <div className="alert alert-light border d-flex justify-content-between align-items-start" role="note">
-              <div className="small">
-                <strong>Install it like an app:</strong>{" "}
-                {isIOS
-                  ? "tap Share, then “Add to Home Screen”."
-                  : "open your browser menu, then “Install app” or “Add to Home Screen”."}
-              </div>
-              <button
-                type="button"
-                className="btn-close ms-2"
-                aria-label="Dismiss install hint"
-                onClick={() => setShowInstall(false)}
-              />
-            </div>
-          )}
-
-          <p className="text-muted small" data-testid="gemini4-disclosure-home">
-            {GEMINI4_DISCLOSURE}
-          </p>
-          <p className="text-muted small">
-            No account. No recording, no stored calls. Calls are peer-to-peer, with a relay
-            server to help on strict networks — a few very strict office networks may still
-            fail to connect. Translation runs on Google&apos;s speech service: your voice audio
-            is sent to Google to be translated, and nothing is stored. Speak in short
-            sentences and pause — the translation plays after each sentence.
-          </p>
-        </div>
+          <div className="jt-home-spacer" />
+        </section>
       )}
 
       {screen === "waiting" && (
-        <div className="text-center">
+        <div className="jt-call-shell">
+        <div className="jt-call-inner text-center">
           {/* P2-5: offline — nobody can join until the connection is back. */}
           {!isOnline && (
             <div className="alert alert-danger" role="alert" data-testid="offline-banner">
@@ -14196,7 +14663,7 @@ export default function Home() {
           )}
           <p className="text-muted small">
             They open the link, tap their language, and join. Your language:{" "}
-            <strong>{LANG_NAME[myLang]}</strong>.
+            <strong>{myLanguageName}</strong>.
           </p>
           {/* P0-2: the mic is requested when someone joins — the
             link is created without it, so a blocked mic never
@@ -14222,9 +14689,12 @@ export default function Home() {
             Cancel
           </button>
         </div>
+        </div>
       )}
 
       {screen === "calling" && (
+        <div className="jt-call-shell">
+        <div className="jt-call-inner jt-call-inner-wide">
         <div className="d-lg-flex gap-3 align-items-start">
           <div onClick={retryAudioOnTap} className="flex-grow-1" style={{ minWidth: 0 }}>
           {/* Dec 10 (phone-test-3, reference layout): the call
@@ -14290,9 +14760,15 @@ export default function Home() {
             <div className="text-muted small" data-testid="engine-label">
               {engineUi === "gemini4"
                 ? GEMINI4_ENGINE_LABEL
-                : engineUi === "fallback"
-                  ? `${FALLBACK_ENGINE_LABEL} — Gemini 4 unavailable`
-                  : FALLBACK_ENGINE_LABEL}
+                : engineUi === "paused"
+                  ? primaryPeerCode && myLangCode === primaryPeerCode
+                    ? "Same language — no translation needed"
+                    : primaryEngine !== "gemini4"
+                      ? "Translation paused — the backup engine covers Hindi, Telugu, Gujarati and English only"
+                      : GEMINI4_PAUSED_LABEL
+                  : engineUi === "fallback"
+                    ? `${FALLBACK_ENGINE_LABEL} — Gemini 4 unavailable`
+                    : FALLBACK_ENGINE_LABEL}
             </div>
           )}
           {infoOpen && (
@@ -14304,10 +14780,11 @@ export default function Home() {
                 Mode: <strong>{MODE_LABEL[voiceMode]}</strong>
               </div>
               <div>
-                You hear <strong>{LANG_NAME[myLang]}</strong>
-                {cardPeerLang ? (
+                You hear <strong>{myLanguageName}</strong>
+                {participantLanguageName(primaryPeerCode, cardPeerLang) ? (
                   <>
-                    {" "}· They speak <strong>{LANG_NAME[cardPeerLang]}</strong>
+                    {" "}· They speak{" "}
+                    <strong>{participantLanguageName(primaryPeerCode, cardPeerLang)}</strong>
                   </>
                 ) : null}
               </div>
@@ -14540,7 +15017,9 @@ export default function Home() {
             {voiceMode === "call"
               ? "A plain voice call — no text, no translation."
               : voiceMode === "text"
-                ? "You hear their voice and read the translation. Use this if the spoken translation sounds off."
+                ? inCallNonCore
+                  ? "You hear their voice and read the translation. Captions run on Gemini Live Translate for this language pair — if it's busy they pause and retry; there is no backup engine for these languages."
+                  : "You hear their voice and read the translation. Use this if the spoken translation sounds off."
                 : voiceMode === "translated"
                   ? "You hear just the translated voice — the raw voice is muted. Cleanest when you talk over each other."
                   : "One person speaks at a time — your mic is held while you wait, and your turn comes only after their full translation has played. You hear only the translated voice."}
@@ -14555,11 +15034,21 @@ export default function Home() {
           <div className="ref-lang-row">
             <div className="ref-lang-card" data-testid="lang-card-peer">
               <span className="ref-flag" aria-hidden="true">
-                {cardPeerLang ? LANG_FLAG_CALL[cardPeerLang] : "🌐"}
+                {primaryPeerCode && !isCoreLanguageCode(primaryPeerCode)
+                  ? (justTalkLanguage(primaryPeerCode)?.flag ?? "🌐")
+                  : cardPeerLang
+                    ? LANG_FLAG_CALL[cardPeerLang]
+                    : "🌐"}
               </span>
               <span className="ref-lang-text">
                 <span className="ref-lang-who">{otherCardWho}</span>
-                <span className="ref-lang-name">{cardPeerLang ? LANG_NAME[cardPeerLang] : "…"}</span>
+                <span className="ref-lang-name">
+                  {primaryPeerCode && !isCoreLanguageCode(primaryPeerCode)
+                    ? (justTalkLanguage(primaryPeerCode)?.name ?? primaryPeerCode)
+                    : cardPeerLang
+                      ? LANG_NAME[cardPeerLang]
+                      : "…"}
+                </span>
                 {otherParticipant?.speaking && (
                   <span className="ref-speaking-dot" data-testid="peer-speaking-dot">
                     ● Speaking
@@ -14608,11 +15097,13 @@ export default function Home() {
             </button>
             <div className="ref-lang-card" data-testid="lang-card-mine">
               <span className="ref-flag" aria-hidden="true">
-                {LANG_FLAG_CALL[myLang]}
+                {isCoreLanguageCode(myLangCode)
+                  ? LANG_FLAG_CALL[myLang]
+                  : (justTalkLanguage(myLangCode)?.flag ?? "🌐")}
               </span>
               <span className="ref-lang-text">
                 <span className="ref-lang-who">{myCardWho}</span>
-                <span className="ref-lang-name">{LANG_NAME[myLang]}</span>
+                <span className="ref-lang-name">{myLanguageName}</span>
                 {meParticipant?.speaking && (
                   <span className="ref-speaking-dot" data-testid="my-speaking-dot">
                     ● Speaking
@@ -14755,7 +15246,9 @@ export default function Home() {
                         />
                         <span>
                           {label}
-                          {p.lang ? ` — ${LANG_NAME[p.lang]}` : ""}
+                          {participantLanguageName(p.langCode, p.lang)
+                            ? ` — ${participantLanguageName(p.langCode, p.lang)}`
+                            : ""}
                           {p.isHost && !p.name ? " (Host)" : ""}
                           {p.muted ? " · Muted" : ""}
                         </span>
@@ -15181,7 +15674,7 @@ export default function Home() {
                   <div className="fs-3 fw-bold">
                     🎙️{" "}
                     {participants.length > 2 && floorHolderRef.current
-                      ? `${LANG_NAME[participants.find((p) => p.id === floorHolderRef.current)?.lang ?? "en"]} speaker is talking`
+                      ? `${participantLanguageName(participants.find((p) => p.id === floorHolderRef.current)?.langCode, participants.find((p) => p.id === floorHolderRef.current)?.lang) ?? "Peer"} speaker is talking`
                       : "They're talking"}{" "}
                     — please wait for your turn
                   </div>
@@ -15424,6 +15917,8 @@ export default function Home() {
             section in the main column (>=992px it becomes a
             true two-column grid). */}
         </div>
+        </div>
+        </div>
       )}
 
       {/* Dec 9 (P2): the phone slide-over drawer is retired —
@@ -15431,7 +15926,8 @@ export default function Home() {
         the 📜 Feed button and feedOpen state are gone with it. */}
 
       {screen === "ended" && (
-        <div className="text-center">
+        <div className="jt-call-shell">
+        <div className="jt-call-inner text-center">
           <div className="card mb-3">
             <div className="card-body">
               <h2 className="h5">Call ended</h2>
@@ -15450,6 +15946,7 @@ export default function Home() {
               </button>
             </div>
           </div>
+        </div>
         </div>
       )}
     </main>

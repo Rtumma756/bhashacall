@@ -233,6 +233,12 @@ check("disclosure + labels: free-tier data use stated, fallback labelled", () =>
   assert.match(G.GEMINI4_DISCLOSURE, /may use call content to improve/);
   assert.match(G.GEMINI4_DISCLOSURE, /beta/i);
   assert.match(G.FALLBACK_ENGINE_LABEL, /Backup engine/);
+  // QA fix round: disclosure must not claim backup cover for
+  // the 69 non-core languages; paused label says retrying.
+  assert.match(G.GEMINI4_DISCLOSURE, /other languages pause and retry/);
+  assert.doesNotMatch(G.GEMINI4_DISCLOSURE, /JusTalk switches to the backup engine automatically/);
+  assert.match(G.GEMINI4_PAUSED_LABEL, /Translation paused — retrying Gemini Live Translate/);
+  assert.doesNotMatch(G.GEMINI4_PAUSED_LABEL, /^Backup engine/);
   assert.ok(page.includes("gemini4-disclosure"), "disclosure rendered");
   assert.ok(page.includes('data-testid="engine-label"'), "engine label rendered");
   assert.ok(page.includes("GEMINI4_ENGINE_LABEL"), "gemini4 label wired");

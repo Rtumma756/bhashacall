@@ -775,7 +775,7 @@ test("1k. Dec 5 fixes present in source (not drivable in the VM)", async () => {
   // B2a: the device id rides the hello and the media-call
   // metadata, and the host replaces on a match.
   expect(page).toContain("getOrCreateDeviceId");
-  expect(page).toContain('conn.send({ type: "hello", lang: myLangRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current })');
+  expect(page).toContain('conn.send({ type: "hello", lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current })');
   expect(page).toContain("deviceId: deviceIdRef.current");
   expect(page).toContain("replacePeerId(deviceMatchId, fromId, validMetaLang)");
 

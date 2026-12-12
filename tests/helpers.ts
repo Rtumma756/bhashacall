@@ -71,9 +71,11 @@ export type Hook = {
   muted: boolean;
   myName: string;
   myLang: string;
+  myLangCode: string;
+  theirLangCode: string;
   hostNotice: string | null;
   conference: {
-    participants: Array<{ id: string; lang: string | null; name?: string | null; muted?: boolean; isHost?: boolean }>;
+    participants: Array<{ id: string; lang: string | null; langCode?: string | null; name?: string | null; muted?: boolean; isHost?: boolean }>;
     routing: Record<string, { action: string; designatedId: string | null; targetLang: string | null }>;
     plans: Record<string, { targetLangs: string[]; designated: Record<string, string>; originalListeners: string[]; fanoutListeners: string[] }>;
     fanout: { translated: number; byTarget: Record<string, number>; duplicatesRefused: number; received: number };
@@ -118,6 +120,7 @@ export type Hook = {
   // the injectTurn test seam (FIFO pairing probe).
   engineAttempts: string[];
   primaryEngine: string;
+  engineUi: string;
   gemini4: { sessionsStarted: number; sessionsAttempted: number; sessionsFailed: number; rateLimited: number; goAways: number; resumptions: number; heldInputLostMs: number; heldInputRescuedMs: number; totalTokensReported: number | null; observedTokensPerMinute: number | null; latency: Record<string, { p50: number; p95: number; count: number; dropped: number }> };
   injectTurn: (peerId: string, patch: { heard?: string; heardFinal?: boolean; translated?: string; translatedFinal?: boolean }) => void;
   // Dec 4 lag rescue: run the shared rescue for one peer (the
@@ -223,10 +226,14 @@ export async function waitForHook(
   throw new Error(`hook condition not met in ${timeoutMs}ms; last=${JSON.stringify(last)}`);
 }
 
-/** Host creates a room (default language te) and lands on the
- * waiting screen. Returns the 6-letter room code. */
+/** Host creates a room (Telugu — the hero default is English
+ * since the Dec 12 redesign, so pick Telugu in the Your Language
+ * dropdown first) and lands on the waiting screen. Returns the
+ * 6-letter room code. */
 export async function createRoom(page: Page): Promise<string> {
   await page.goto("/");
+  await page.getByTestId("your-lang-btn").click();
+  await page.getByTestId("lang-te").click();
   await page.getByTestId("create-btn").click();
   await page.getByTestId("room-code").waitFor({ timeout: 15_000 });
   const code = ((await page.getByTestId("room-code").textContent()) ?? "").trim().toLowerCase();
