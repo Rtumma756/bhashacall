@@ -67,7 +67,22 @@ export type Hook = {
   hostId: string | null;
   myPeerId: string | null;
   iceServers: Array<{ urls?: string | string[] }>;
-  participants: Array<{ id: string; isMe: boolean; isHost: boolean; speaking: boolean; lang: string | null; isAway: boolean; hasAudio: boolean; awayKind: "away" | "no-audio" | null }>;
+  participants: Array<{ id: string; isMe: boolean; isHost: boolean; speaking: boolean; lang: string | null; isAway: boolean; hasAudio: boolean; awayKind: "away" | "no-audio" | null; name: string | null; displayName: string; initials: string; color: string; muted: boolean }>;
+  muted: boolean;
+  myName: string;
+  myLang: string;
+  hostNotice: string | null;
+  conference: {
+    participants: Array<{ id: string; lang: string | null; name?: string | null; muted?: boolean; isHost?: boolean }>;
+    routing: Record<string, { action: string; designatedId: string | null; targetLang: string | null }>;
+    plans: Record<string, { targetLangs: string[]; designated: Record<string, string>; originalListeners: string[]; fanoutListeners: string[] }>;
+    fanout: { translated: number; byTarget: Record<string, number>; duplicatesRefused: number; received: number };
+    latency: Record<string, { count: number; p50: number; p95: number; max: number }>;
+    voiceQueueSize: number;
+    voiceQueueOrder: string[];
+  };
+  injectProfile: (msg: { type: "profile"; from: string; lang: string; name?: string; muted?: boolean; at: number }) => void;
+  injectHostControl: (msg: { type: "host-control"; action: string; from: string; target?: string; at: number }) => void;
   peers: Array<{
     id: string;
     deviceId: string | null;
@@ -167,6 +182,9 @@ export type Hook = {
     detectedLang?: string | null;
     turnRms?: number;
     sameLanguage?: boolean;
+    fanout?: boolean;
+    targetLang?: string;
+    sourceLang?: string | null;
     at: number;
   }) => void;
   injectBackgrounded: (from: string) => void;

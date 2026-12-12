@@ -631,6 +631,11 @@ export async function getPeerConfig(): Promise<PeerConfig> {
 export type HelloMessage = {
   type: "hello";
   lang: Lang;
+  /** Conference identity (Dec 11): chosen display name + mute
+   * state, so every phone renders the same avatar/name/chip.
+   * Absent from old clients — they render as Host / Guest N. */
+  name?: string;
+  muted?: boolean;
   /** Stable per-browser-profile id (Dec 5): the host recognises
    * a rejoin from the same device and replaces the stale roster
    * entry instead of counting a second person. Absent from old
@@ -682,7 +687,15 @@ export const MAX_PARTICIPANTS = 4;
  * when it is not — the data channel is the flakiest part of
  * WebRTC, and a joiner that never learns the roster can never
  * mesh. */
-export type RosterPeer = { id: string; lang: Lang | null };
+export type RosterPeer = {
+  id: string;
+  lang: Lang | null;
+  /** Conference identity (Dec 11): display name + mute state ride
+   * the host roster so join/leave/rejoin and mid-call changes
+   * converge on every phone from one source of truth. */
+  name?: string | null;
+  muted?: boolean;
+};
 // The host's current voice mode rides along (modeAt is its
 // switch timestamp) so a late joiner — or a peer whose data
 // channel was down during a switch — converges on the room's
@@ -826,6 +839,39 @@ export type TurnSyncMessage = {
   patchSeq?: number;
   /** Dec 11 hold fix round 2 (D5/D8): terminal guard drop mark. */
   guardDropped?: boolean;
+  /** Dec 11 conference fan-out: this turn was translated ONCE by
+   * the designated listener for `targetLang` and broadcast to the
+   * room. Receivers whose language is targetLang render + voice
+   * it; same-language-as-speaker receivers render the heard line
+   * only and hear the original (no TTS); other targets ignore the
+   * translated half (their own designated listener serves them). */
+  fanout?: boolean;
+  targetLang?: Lang;
+  sourceLang?: Lang | null;
+  at: number;
+};
+
+/** Conference profile update (Dec 11): name / language / mute
+ * changed mid-call. Broadcast to every peer; the host folds it
+ * into the roster so late joiners converge too. */
+export type ProfileMessage = {
+  type: "profile";
+  from: string;
+  lang: Lang;
+  name?: string;
+  muted?: boolean;
+  at: number;
+};
+
+/** Minimal host controls (Dec 11): the host may ask one
+ * participant to mute (their own app honours it — a page cannot
+ * force another phone's mic) or end the call for everyone.
+ * Receivers honour it only from the current host id. */
+export type HostControlMessage = {
+  type: "host-control";
+  action: "mute-request" | "end-for-all";
+  from: string;
+  target?: string;
   at: number;
 };
 
@@ -845,7 +891,9 @@ export type PeerMessage =
   | ReplacedMessage
   | LeavingMessage
   | WsTextMessage
-  | TurnSyncMessage;
+  | TurnSyncMessage
+  | ProfileMessage
+  | HostControlMessage;
 
 export function isFloorMessage(m: unknown): m is FloorMessage {
   if (!m || typeof m !== "object") return false;
@@ -873,7 +921,11 @@ export function isHelloMessage(m: unknown): m is HelloMessage {
     (m as { type?: unknown }).type === "hello" &&
     ["hi", "te", "gu", "en"].includes((m as { lang?: unknown }).lang as string) &&
     ((m as { deviceId?: unknown }).deviceId === undefined ||
-      typeof (m as { deviceId?: unknown }).deviceId === "string")
+      typeof (m as { deviceId?: unknown }).deviceId === "string") &&
+    ((m as { name?: unknown }).name === undefined ||
+      typeof (m as { name?: unknown }).name === "string") &&
+    ((m as { muted?: unknown }).muted === undefined ||
+      typeof (m as { muted?: unknown }).muted === "boolean")
   );
 }
 
@@ -903,7 +955,12 @@ export function isRosterMessage(m: unknown): m is RosterMessage {
           (p as { lang?: unknown }).lang === "hi" ||
           (p as { lang?: unknown }).lang === "te" ||
           (p as { lang?: unknown }).lang === "gu" ||
-          (p as { lang?: unknown }).lang === "en"),
+          (p as { lang?: unknown }).lang === "en") &&
+        ((p as { name?: unknown }).name === undefined ||
+          (p as { name?: unknown }).name === null ||
+          typeof (p as { name?: unknown }).name === "string") &&
+        ((p as { muted?: unknown }).muted === undefined ||
+          typeof (p as { muted?: unknown }).muted === "boolean"),
     )
   );
 }
@@ -989,6 +1046,9 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
     removeForce?: unknown;
     patchSeq?: unknown;
     guardDropped?: unknown;
+    fanout?: unknown;
+    targetLang?: unknown;
+    sourceLang?: unknown;
     at?: unknown;
   };
   return (
@@ -1013,6 +1073,38 @@ export function isTurnSyncMessage(m: unknown): m is TurnSyncMessage {
     (o.removeForce === undefined || typeof o.removeForce === "boolean") &&
     (o.patchSeq === undefined || typeof o.patchSeq === "number") &&
     (o.guardDropped === undefined || typeof o.guardDropped === "boolean") &&
+    (o.fanout === undefined || typeof o.fanout === "boolean") &&
+    (o.targetLang === undefined ||
+      o.targetLang === "hi" || o.targetLang === "te" ||
+      o.targetLang === "gu" || o.targetLang === "en") &&
+    (o.sourceLang === undefined || o.sourceLang === null ||
+      o.sourceLang === "hi" || o.sourceLang === "te" ||
+      o.sourceLang === "gu" || o.sourceLang === "en") &&
+    typeof o.at === "number"
+  );
+}
+
+export function isProfileMessage(m: unknown): m is ProfileMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; from?: unknown; lang?: unknown; name?: unknown; muted?: unknown; at?: unknown };
+  return (
+    o.type === "profile" &&
+    typeof o.from === "string" &&
+    (o.lang === "hi" || o.lang === "te" || o.lang === "gu" || o.lang === "en") &&
+    (o.name === undefined || typeof o.name === "string") &&
+    (o.muted === undefined || typeof o.muted === "boolean") &&
+    typeof o.at === "number"
+  );
+}
+
+export function isHostControlMessage(m: unknown): m is HostControlMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as { type?: unknown; action?: unknown; from?: unknown; target?: unknown; at?: unknown };
+  return (
+    o.type === "host-control" &&
+    (o.action === "mute-request" || o.action === "end-for-all") &&
+    typeof o.from === "string" &&
+    (o.target === undefined || typeof o.target === "string") &&
     typeof o.at === "number"
   );
 }
