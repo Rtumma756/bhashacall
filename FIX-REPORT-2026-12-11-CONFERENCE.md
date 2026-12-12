@@ -229,5 +229,15 @@ language kept running).
 
 ## Preview
 
-<!-- filled at deploy: Preview URL, commit, deployment id/target,
-     production alias check -->
+- Preview: https://bhashacall-o0s894xpc-rtumma756.vercel.app
+  (deployment `dpl_6ZVjihnczPtJ88m88kq55DTjoaWZ`, READY,
+  target null = Preview, branch `justalk-v5`, commit `7222b30`).
+  Branch alias pattern from prior rounds also pushed
+  (`justalk-v5-pt3-deploy` at the same commit).
+- Verified: Preview GET 200 with new conference copy
+  ("up to 4 people"); `/api/v4/config` 200 with groq/gemini/
+  openrouter present (env attached, booleans only).
+- Production untouched: `https://bhashacall-one.vercel.app`
+  GET 200 without the new copy; latest production deployment is
+  still `main` commit `c43e0b7`
+  (`dpl_93KDgmVGwgvUEWo46REGBXvvjchU`). No alias moved, no charges.
