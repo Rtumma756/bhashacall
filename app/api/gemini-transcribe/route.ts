@@ -69,6 +69,18 @@ export async function POST(req: Request): Promise<NextResponse> {
     return NextResponse.json({ error: "bad_request", reason: "language_required" }, { status: 400 });
   }
 
+  // Dec 13 holding: Gemini inlineData deterministically 400s
+  // on the iOS mp4 container (phone log: upstream 400 x10).
+  // Refuse the shape here with 415 so the client cools the leg
+  // and fails fast instead of burning an upstream call per
+  // turn; the client now sends WAV.
+  const mime = normalizeAudioMime(file.type);
+  if (mime === "audio/mp4" || mime === "audio/x-m4a" || mime === "audio/m4a") {
+    return NextResponse.json(
+      { error: "unsupported_audio_format", reason: "mp4_container_not_accepted_send_wav", upstreamStatus: 400 },
+      { status: 415 },
+    );
+  }
   let audioBase64: string;
   try {
     audioBase64 = Buffer.from(await file.arrayBuffer()).toString("base64");
@@ -89,7 +101,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     result = await geminiTranscribeAudio({
       apiKey,
       audioBase64,
-      mimeType: normalizeAudioMime(file.type),
+      mimeType: mime,
       signal: controller.signal,
     });
   } finally {

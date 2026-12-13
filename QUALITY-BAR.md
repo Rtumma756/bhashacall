@@ -723,6 +723,20 @@ Last updated: Dec 13, 2026.
     (Proven by unit echo-guard; same-room phone test is
     final proof.)
 
+60. **A shown translation never vanishes; quiet speech completes
+    (Dec 13 holding round)** — once a speculative translation is
+    displayed, the turn promotes to a held final (original +
+    translation, synced to the peer) even if the final leg is
+    guard-dropped; no guard erases a user-visible row (echo
+    force-remove is the only deletion). Capture gates match the
+    iOS scale: silence/speech RMS 0.004-0.006 (was 0.02, 3-10x
+    above measured quiet Telugu 0.002-0.006), turn energy is
+    speech-undiluted, bleed band below quiet speech, AGC on
+    every EC rung, float analyser. Deterministic upstream 400
+    (mp4 named .webm) is shape-fixed (WAV/filename/415) and the
+    leg cooled per-leg — fail fast, never burn the budget
+    re-asking. (Proven by unit holding; phone test final proof.)
+
 ## Process rule (user, Dec 3)
 
 New fixes must never compromise the basics. Regression test cases run

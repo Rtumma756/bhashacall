@@ -175,12 +175,12 @@ check("v4 backup: confirm budget, grace, timeout, te/gu order", () => {
   assert.match(v4, /export const V4_CONFIRM_BUDGET_MS = 2000;/);
   assert.match(v4, /export const V4_LATE_FINAL_GRACE_MS = 400;/);
   assert.match(v4, /export const V4_LATE_FINAL_GRACE_NO_PARTIAL_MS = 150;/);
-  assert.match(v4, /export const V4_TRANSCRIBE_TIMEOUT_MS = 6000;/);
+  assert.match(v4, /export const V4_TRANSCRIBE_TIMEOUT_MS = 4500;/);
   assert.match(v4, /export const V4_SILENCE_MS = 350;/);
   assert.match(v4, /Promise\.race\(\[\s*this\.confirmWithOpenRouter/);
   assert.match(v4, /const openRouterFirst = await openRouterLeg\(\);/);
   assert.match(v4, /captureWorkletSource\("v4-capture"\)/);
-  assert.match(v4, /resampleFloatToPcm16k\(buf\.getChannelData\(0\), buf\.sampleRate\)/);
+  assert.match(readFileSync(join(ROOT, "lib/stt-capture.ts"), "utf8"), /resampleFloatToPcm16k\(channel, buf\.sampleRate\)/); // Dec 13 holding: wav helpers moved to stt-capture
 });
 
 check("chunk leg pacing 4x + same-clock wait", () => {
@@ -191,7 +191,7 @@ check("chunk leg pacing 4x + same-clock wait", () => {
 });
 
 check("groq fallback: 5s leg timeout, 250ms backoff, peak RMS", () => {
-  assert.match(groq, /export const GROQ_TRANSCRIBE_TIMEOUT_MS = 5000;/);
+  assert.match(groq, /export const GROQ_TRANSCRIBE_TIMEOUT_MS = 4000;/);
   assert.match(groq, /export const GEMINI_TRANSCRIBE_BACKOFF_MS = 250;/);
   assert.match(groq, /export const GROQ_SILENCE_MS = 350;/);
   assert.match(groq, /const turnRms = this\.turnRmsPeak;/);

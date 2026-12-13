@@ -77,15 +77,15 @@ check("hold: remove promotes shown translation, fails heard-only, drops empty", 
   // allowed only for true no-speech outcomes (page decision).
   assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-no-speech-detected"), "remove");
   assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-bleed"), "remove");
-  // Fix round 2 (D5): duplicate/quiet are terminal guard drops.
-  assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-duplicate"), "guard-drop");
-  assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-quiet-speech"), "guard-drop");
+  // Dec 13 holding: heard-only quiet/duplicate holds for rescue.
+  assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-duplicate"), "hold-failed");
+  assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-quiet-speech"), "hold-failed");
   assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-queue-shed"), "hold-failed");
   assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-stt-all-legs-failed"), "hold-failed");
   const shown = { ...turns[0], translated: "उम" };
-  // Fix round 2: duplicate shown still guard-drops (D5, no
-  // duplicate card); bleed/no-speech shown HOLDS (D8).
-  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-duplicate"), "guard-drop");
+  // Dec 13 holding: ANY shown translation promotes (user read
+  // it — guard must never erase it), duplicate included.
+  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-duplicate"), "promote-final");
   assert.equal(T.holdActionForDroppedTurn(shown, "dropped-bleed"), "promote-final");
   assert.equal(T.holdActionForDroppedTurn(shown, "dropped-no-speech-detected"), "promote-final");
 });

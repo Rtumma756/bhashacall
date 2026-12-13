@@ -47,6 +47,7 @@ import { speakWithSpeechSynthesis } from "./call-webspeech";
 import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from "./v5-lid";
 import { isBleedSegment } from "./v4-routing";
 import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
+import { audioFilenameForMime, blobToWav16kBounded } from "./stt-capture";
 
 export type GroqState = "connecting" | "listening" | "failed" | "ended";
 
@@ -119,7 +120,7 @@ export const GROQ_MIN_TURN_MS = 600;
 export const GROQ_MAX_TURN_MS = 15000;
 /** RMS below this is silence (same threshold as the page's remote
  * meter). */
-export const GROQ_SILENCE_RMS = 0.02;
+export const GROQ_SILENCE_RMS = 0.004; // Dec 13 holding: matched to iOS capture scale (was 0.02)
 /** Voice-over pause gate: hold the spoken turn while the peer is
  * talking, up to this long, then play anyway. */
 export const GROQ_TTS_MAX_HOLD_MS = 1500; // Dec 11: 8000 -> 1500, matching V4
@@ -136,7 +137,7 @@ export const GROQ_MAX_CONSECUTIVE_TURN_FAILURES = 3;
  * (re-measured warm on the Preview Dec 12: Groq 1.0-1.3 s,
  * Gemini 1.2-2.2 s) — a hung leg now falls through 3 s sooner
  * on this serial chain, still >2x the slowest healthy leg. */
-export const GROQ_TRANSCRIBE_TIMEOUT_MS = 5000;
+export const GROQ_TRANSCRIBE_TIMEOUT_MS = 4000;
 /** Pause after a Groq transcribe failure before trying Gemini
  * (Dec 6 UAT: turns flushed ~1/s during the outage and every
  * retry hit Gemini at once — 5 RPM — so Gemini 429'd and all
@@ -221,7 +222,7 @@ export class CallGroqSession {
   private recorderMime = "";
   private analyser: AnalyserNode | null = null;
   private analyserSource: MediaStreamAudioSourceNode | null = null;
-  private analyserData: Uint8Array | null = null;
+  private analyserData: Float32Array | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
   /** Blobs of the turn currently accumulating. */
@@ -420,7 +421,7 @@ export class CallGroqSession {
     source.connect(analyser);
     this.analyser = analyser;
     this.analyserSource = source;
-    this.analyserData = new Uint8Array(analyser.fftSize);
+    this.analyserData = new Float32Array(analyser.fftSize);
 
     // Mime-type fallbacks (AGENTS.md): iOS Safari records
     // audio/mp4, desktop Chrome audio/webm;opus. The first
@@ -496,10 +497,10 @@ export class CallGroqSession {
    * threshold. */
   private isSilentNow(): boolean {
     if (!this.analyser || !this.analyserData) return true;
-    this.analyser.getByteTimeDomainData(this.analyserData as Uint8Array<ArrayBuffer>);
+    this.analyser.getFloatTimeDomainData(this.analyserData as Float32Array<ArrayBuffer>);
     let sum = 0;
     for (let i = 0; i < this.analyserData.length; i++) {
-      const v = (this.analyserData[i] - 128) / 128;
+      const v = this.analyserData[i];
       sum += v * v;
     }
     return Math.sqrt(sum / this.analyserData.length) < GROQ_SILENCE_RMS;
@@ -534,10 +535,11 @@ export class CallGroqSession {
   /** RMS of the remote stream right now (0 when no analyser). */
   private currentRms(): number {
     if (!this.analyser || !this.analyserData) return 0;
-    this.analyser.getByteTimeDomainData(this.analyserData as Uint8Array<ArrayBuffer>);
+    // Float data: byte quantisation (1/128) buried quiet speech.
+    this.analyser.getFloatTimeDomainData(this.analyserData as Float32Array<ArrayBuffer>);
     let sum = 0;
     for (let i = 0; i < this.analyserData.length; i++) {
-      const v = (this.analyserData[i] - 128) / 128;
+      const v = this.analyserData[i];
       sum += v * v;
     }
     return Math.sqrt(sum / this.analyserData.length);
@@ -638,7 +640,7 @@ export class CallGroqSession {
     let groqStatus: number | "network" | "timeout" | "unusable-script" | null = null;
     try {
       const form = new FormData();
-      form.append("file", audio, "turn.webm");
+      form.append("file", audio, audioFilenameForMime(audio.type));
       // "auto" (Dec 3): never pin the peer's DECLARED language —
       // the peer may speak a different language than declared, and
       // Whisper's `language` is a lock, not a hint: a pinned wrong
@@ -675,7 +677,10 @@ export class CallGroqSession {
     // Backoff before the Gemini leg — and skip it entirely while
     // it is cooling down from a 429 (the turn still fails over
     // to Web Speech through the normal chain).
-    await sleep(backoffMs);
+    // Dec 13 holding: a Groq 502 is a clean upstream refusal —
+    // fail fast to the Gemini leg with no backoff sleep (the
+    // serial chain + sleep was part of the 20 s stall shape).
+    if (groqStatus !== 502) await sleep(backoffMs);
     if (this.ended || this.failed) return null;
     if (Date.now() < this.geminiCoolUntilMs) {
       this.callbacks.onDiagEvent?.("quiet-note", "gemini transcribe cooling down after 429");
@@ -683,8 +688,16 @@ export class CallGroqSession {
     }
     let geminiStatus: number | "network" | "timeout" | "cooling-down" | "unusable-script" | null = null;
     try {
+      // Dec 13 holding: Gemini inlineData rejects the iOS mp4
+      // container (deterministic upstream 400 x10 in the phone
+      // log) — send gain-normalised 16 kHz WAV, which every leg
+      // accepts. Decode failure falls back to the raw blob.
+      let geminiAudio: Blob = audio;
+      try {
+        geminiAudio = await blobToWav16kBounded(audio, this.audioCtx, 3000);
+      } catch { /* raw blob stands */ }
       const form2 = new FormData();
-      form2.append("file", audio, "turn.webm");
+      form2.append("file", geminiAudio, audioFilenameForMime(geminiAudio.type));
       form2.append("language", "auto");
       const res = await fetchWithTimeout(this.fetchFn, "/api/gemini-transcribe", { method: "POST", body: form2 }, timeoutMs);
       if (res === null) {
@@ -702,6 +715,18 @@ export class CallGroqSession {
       } else {
         geminiStatus = res.status;
         if (res.status === 429) this.geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;
+        // Deterministic shape refusal (400/415, or route 502
+        // carrying upstreamStatus 400): cool the leg 10 min —
+        // re-asking the identical shape burns budget per turn.
+        let upstreamStatus: number | null = null;
+        try {
+          const data = (await res.clone().json()) as { upstreamStatus?: unknown };
+          if (typeof data.upstreamStatus === "number") upstreamStatus = data.upstreamStatus;
+        } catch { /* non-JSON */ }
+        if (res.status === 400 || res.status === 415 || upstreamStatus === 400) {
+          this.geminiCoolUntilMs = Date.now() + 600_000;
+          this.callbacks.onDiagEvent?.("quiet-note", `gemini transcribe deterministic ${upstreamStatus ?? res.status} — leg cooled 10 min`);
+        }
       }
     } catch {
       geminiStatus = "network";

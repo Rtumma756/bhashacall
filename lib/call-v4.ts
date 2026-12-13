@@ -92,6 +92,7 @@ import {
   resolveTurnText,
   routeSttLegs,
   shouldSendToOpenRouter,
+  turnSpeechRms,
   type V4SttLeg,
 } from "./v4-routing";
 import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from "./v5-lid";
@@ -119,7 +120,10 @@ import {
 } from "./v5-latency";
 import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
 import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
-import { captureWorkletSource, Pcm16kResampler, resampleFloatToPcm16k } from "./stt-capture";
+import { audioFilenameForMime, blobToWav16kBounded, captureWorkletSource, encodeWav16kMono, Pcm16kResampler } from "./stt-capture";
+// Dec 13 holding: WAV encode/decode+gain live in stt-capture
+// (shared with the Groq engine); re-exported for existing tests.
+export { audioFilenameForMime, blobToWav16k, blobToWav16kBounded, encodeWav16kMono } from "./stt-capture";
 import {
   V5OutcomeLedger,
   V5TurnQueue,
@@ -314,7 +318,7 @@ export const V4_TRANSLATE_TIMEOUT_MS = 10_000;
  * OpenRouter ~2.2-3.8 s, Gemini ~1.2-2.2 s on the Preview;
  * 6 s keeps >1.5x headroom over the slowest healthy leg
  * while bounding a hung leg's serial cost). */
-export const V4_TRANSCRIBE_TIMEOUT_MS = 6000;
+export const V4_TRANSCRIBE_TIMEOUT_MS = 4500;
 /** Dec 12 STT fix: how long a te/gu turn may wait for the
  * OpenRouter confirmatory correction before the Live final
  * stands and the turn delivers. The confirmatory leg used to
@@ -494,89 +498,6 @@ async function configuredCheck(fetchFn: typeof fetch, url: string): Promise<bool
   } catch {
     return null;
   }
-}
-
-/**
- * Turn blob (webm/mp4) → 16 kHz mono PCM WAV for the chunked Live
- * fallback (/api/v4/stt-live). Decodes with the call's AudioContext
- * and resamples linearly — no server decoder, no native deps.
- */
-/**
- * Test-only: encode 16 kHz mono Float32 PCM as a WAV blob, for
- * injectTestTurn (the chunked legs decode the blob with
- * decodeAudioData, so the injected turn must be a real audio
- * file, not raw samples). Same header layout as blobToWav16k.
- */
-export function encodeWav16kMono(pcm: Float32Array): Blob {
-  const samples = new Int16Array(pcm.length);
-  for (let i = 0; i < pcm.length; i++) {
-    const s = Math.max(-1, Math.min(1, pcm[i]));
-    samples[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-  }
-  const header = new ArrayBuffer(44);
-  const view = new DataView(header);
-  const writeStr = (off: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-  };
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + samples.byteLength, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, 16000, true);
-  view.setUint32(28, 16000 * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, samples.byteLength, true);
-  return new Blob([header, samples.buffer as ArrayBuffer], { type: "audio/wav" });
-}
-
-export async function blobToWav16k(blob: Blob, audioCtx: AudioContext): Promise<Blob> {
-  const buf = await audioCtx.decodeAudioData(await blob.arrayBuffer());
-  // Dec 12 STT fix: windowed-sinc decimation (anti-aliased),
-  // not point-sampled linear interpolation — same shared DSP
-  // as the streaming capture (lib/stt-capture.ts).
-  const pcm = resampleFloatToPcm16k(buf.getChannelData(0), buf.sampleRate);
-  const header = new ArrayBuffer(44);
-  const view = new DataView(header);
-  const writeStr = (off: number, str: string) => {
-    for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
-  };
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + pcm.byteLength, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, 16000, true);
-  view.setUint32(28, 16000 * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, pcm.byteLength, true);
-  return new Blob([header, pcm.buffer as ArrayBuffer], { type: "audio/wav" });
-}
-
-/**
- * V5 Phase 3 (S1, §7.3): the ONE unbounded await in V4
- * (`blobToWav16k` / `decodeAudioData` inside `transcribeChunked`)
- * is bounded — design value 5 s. On timeout the turn falls
- * through to the next STT leg with cause
- * `dropped-decode-timeout` (full-weight failure) and the hung
- * decode's late completion is discarded (the race rejects; the
- * underlying decode promise is never awaited again, so a late
- * result can never attach to a superseded turn).
- */
-export async function blobToWav16kBounded(
-  blob: Blob,
-  audioCtx: AudioContext,
-  timeoutMs: number = V4_DECODE_TIMEOUT_MS,
-): Promise<Blob> {
-  return withTimeout(blobToWav16k(blob, audioCtx), timeoutMs, "decodeAudioData");
 }
 
 interface LiveFinalEntry {
@@ -800,7 +721,7 @@ export class CallV4Session {
   private recorderMime = "";
   private analyser: AnalyserNode | null = null;
   private analyserSource: MediaStreamAudioSourceNode | null = null;
-  private analyserData: Uint8Array | null = null;
+  private analyserData: Float32Array | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
   /** Blobs of the turn currently accumulating. */
@@ -863,6 +784,14 @@ export class CallV4Session {
    * speculative result for one of these is dropped, never
    * written over the final. */
   private translatedFinalIds = new Set<string>();
+  /** Dec 13 holding: turns whose speculative translation was
+   * EMITTED (user-visible). Their final must never be guard-
+   * dropped (bleed/hallucination) — shown text holds. */
+  private speculativeShownIds = new Set<string>();
+  /** Dec 13 holding: chunked legs that answered a deterministic
+   * upstream 400 (request shape) — cooled per-leg so the same
+   * shape is not re-burned every turn; other legs still run. */
+  private deterministicLegCoolUntilMs = new Map<string, number>();
   /** Dec 11 fix round (D7): turns whose FINAL translation has
    * STARTED (streaming interim may already be on screen). A
    * stale speculative result for one of these is dropped —
@@ -1572,7 +1501,7 @@ export class CallV4Session {
       isBleedSegment({
         detectedLang,
         otherLang: this.targetLang,
-        turnRms: audioRms(this.turnRmsSamples),
+        turnRms: turnSpeechRms(this.turnRmsSamples),
       })
     ) {
       return;
@@ -1632,6 +1561,7 @@ export class CallV4Session {
           "quiet-note",
           `v4 speculative translation ${turnId} in ${Date.now() - started} ms (${text.split(/\s+/).length} words)`,
         );
+        this.speculativeShownIds.add(turnId);
         this.callbacks.onTranslatedText(translated, false, { turnId, detectedLang, patchSeq });
       } catch {
         /* speculative failures are silent by design */
@@ -1830,7 +1760,7 @@ export class CallV4Session {
     analyserSource.connect(analyser);
     this.analyser = analyser;
     this.analyserSource = analyserSource;
-    this.analyserData = new Uint8Array(analyser.fftSize);
+    this.analyserData = new Float32Array(analyser.fftSize);
 
     // Live capture: AudioWorklet resampling to 16 kHz PCM. Falls
     // back to ScriptProcessorNode where worklets are unavailable.
@@ -2011,10 +1941,13 @@ export class CallV4Session {
   /** RMS of the remote stream right now. */
   private currentRms(): number {
     if (!this.analyser || !this.analyserData) return 0;
-    this.analyser.getByteTimeDomainData(this.analyserData as Uint8Array<ArrayBuffer>);
+    // Dec 13 holding: FLOAT time-domain data. Byte data
+    // quantises at 1/128 = 0.0078 per step, so quiet iOS speech
+    // (rms 0.002-0.006) read as sub-LSB noise under every gate.
+    this.analyser.getFloatTimeDomainData(this.analyserData as Float32Array<ArrayBuffer>);
     let sum = 0;
     for (let i = 0; i < this.analyserData.length; i++) {
-      const v = (this.analyserData[i] - 128) / 128;
+      const v = this.analyserData[i];
       sum += v * v;
     }
     return Math.sqrt(sum / this.analyserData.length);
@@ -2029,7 +1962,7 @@ export class CallV4Session {
   private flushTurn(): void {
     const blobs = this.turnBlobs;
     this.turnBlobs = [];
-    const turnRms = audioRms(this.turnRmsSamples);
+    const turnRms = turnSpeechRms(this.turnRmsSamples);
     this.turnRmsSamples = [];
     this.turnStartedAt = Date.now();
     this.silentMs = 0;
@@ -2079,7 +2012,7 @@ export class CallV4Session {
         this.captureDegradedCount++;
         this.terminateTurn(record, "dropped-no-audio-blobs", "audio flowed but recorder produced zero blobs");
       } else {
-        this.terminateTurn(record, "dropped-no-speech-detected", "silent window — rms < 0.02, no final, no blobs");
+        this.terminateTurn(record, "dropped-no-speech-detected", "silent window — rms under gate, no final, no blobs");
       }
       return;
     }
@@ -2629,8 +2562,8 @@ export class CallV4Session {
           outcome === "dropped-stt-all-legs-failed"
             ? "speech present, all STT legs failed"
             : outcome === "dropped-quiet-speech"
-              ? `rms ${turnRms.toFixed(3)} < 0.02 with audio energy present, no Live final`
-              : `quiet: rms ${turnRms.toFixed(3)} < 0.02, no final`;
+              ? `rms ${turnRms.toFixed(3)} < ${V4_SILENCE_RMS} with audio energy present, no Live final`
+              : `quiet: rms ${turnRms.toFixed(3)} < ${V4_SILENCE_RMS}, no final`;
         this.terminateTurn(rec, outcome, detail);
         // Engine-side failure: the budget check lives here as
         // well as in countTurnFailure (which normally counts
@@ -2755,6 +2688,7 @@ export class CallV4Session {
     // at bleed-level RMS, detected in the other peer's language
     // (the translation target). Filtered, never shown, 0 weight.
     if (
+      !this.speculativeShownIds.has(turnId) &&
       detectedLang !== null &&
       !lid.codeSwitch &&
       // D5: Roman te/gu markers mean real mixed speech, not bleed.
@@ -2783,7 +2717,7 @@ export class CallV4Session {
     // V5-S2: recorder-dead finals snapshot as a turn). The
     // guard must never send a digital-silence turn to the
     // chunked legs for confirmation — that is the gate's job.
-    if (turnRms > 0 && turnRms < V4_SILENCE_RMS && heard.leg === "live") {
+    if (turnRms > 0 && turnRms < V4_SILENCE_RMS && heard.leg === "live" && !this.speculativeShownIds.has(turnId)) {
       // Dec 9 QA DEFECT 2: the confirmation probe must respect
       // the all-502 cooldown. While cooling down, drop the
       // quiet final as unconfirmed WITHOUT probing — probing
@@ -3075,8 +3009,12 @@ export class CallV4Session {
       // and delivers now; the late correction is discarded.
       if (route.confirmatory === "openrouter") {
         let confirmSettled = false;
+        // Dec 13 holding: abort the confirm fetch when the
+        // budget expires — a discarded correction must not keep
+        // burning upstream time behind the delivered final.
+        const confirmAbort = new AbortController();
         const confirmed = await Promise.race([
-          this.confirmWithOpenRouter(audio, turnRms).then((v) => {
+          this.confirmWithOpenRouter(audio, turnRms, confirmAbort.signal).then((v) => {
             confirmSettled = true;
             return v;
           }),
@@ -3085,6 +3023,7 @@ export class CallV4Session {
             // (QA Dec 12: the uncancelled sleep fired the note on
             // every te/gu turn, even when correction won fast).
             if (!confirmSettled) {
+              confirmAbort.abort();
               this.callbacks.onDiagEvent?.(
                 "quiet-note",
                 `v4 confirm budget ${V4_CONFIRM_BUDGET_MS}ms spent — Live final stands`,
@@ -3143,14 +3082,14 @@ export class CallV4Session {
   /** te/gu confirmation: the turn blob through OpenRouter, behind
    * the silence gate. Returns the transcript, or null when the
    * gate blocks it / the leg fails (the Live text stands). */
-  private async confirmWithOpenRouter(audio: Blob, turnRms: number): Promise<string | null> {
+  private async confirmWithOpenRouter(audio: Blob, turnRms: number, signal?: AbortSignal): Promise<string | null> {
     if (!shouldSendToOpenRouter(turnRms)) {
       this.callbacks.onDiagEvent?.("quiet-note", "v4 silence gate: te/gu turn not sent to OpenRouter");
       return null;
     }
     try {
       const form = new FormData();
-      form.append("file", audio, "turn.webm");
+      form.append("file", audio, audioFilenameForMime(audio.type));
       // Dec 11 code-mix: "auto", never the declared language —
       // the speaker may mix languages whatever pair was selected.
       form.append("language", "auto");
@@ -3158,11 +3097,12 @@ export class CallV4Session {
       if (ctx.length > 0) {
         form.append("context", JSON.stringify(ctx));
       }
-      const res = await fetchWithTimeout(
+      const res = await fetchWithTimeoutAndSignal(
         this.fetchFn,
         "/api/v4/stt-openrouter",
         { method: "POST", body: form },
         V4_TRANSCRIBE_TIMEOUT_MS,
+        signal,
       );
       if (res === null || !res.ok) return null;
       const data = (await res.json()) as { text?: string };
@@ -3225,12 +3165,34 @@ export class CallV4Session {
     // abort records "network", but the winner returns before the
     // cooldown check, so it can never arm or block the backoff.
     const legStatuses: Array<number | "timeout" | "network" | null> = [];
+    // Dec 13 holding: deterministic upstream 400 (request
+    // shape — e.g. mp4 bytes named .webm) will fail identically
+    // every turn. Cool THAT leg for 10 min and fail fast to the
+    // next leg instead of burning the retry budget re-asking.
+    const legCooled = (name: string): boolean =>
+      Date.now() < (this.deterministicLegCoolUntilMs.get(name) ?? 0);
+    const noteLegResponse = async (name: string, res: Response | null): Promise<void> => {
+      if (!res || res.ok) return;
+      let upstreamStatus: number | null = null;
+      try {
+        const data = (await res.clone().json()) as { upstreamStatus?: unknown };
+        if (typeof data.upstreamStatus === "number") upstreamStatus = data.upstreamStatus;
+      } catch { /* non-JSON error body */ }
+      if (res.status === 400 || res.status === 415 || upstreamStatus === 400) {
+        this.deterministicLegCoolUntilMs.set(name, Date.now() + 600_000);
+        this.callbacks.onDiagEvent?.(
+          "quiet-note",
+          `v4 ${name} leg deterministic ${upstreamStatus ?? res.status} — leg cooled 10 min, failing fast to next leg`,
+        );
+      }
+    };
     const confirmOnly = opts?.confirmOnly === true;
     const decodeTimeoutMs = v4TestOverrides().decodeTimeoutMs ?? V4_DECODE_TIMEOUT_MS;
 
     const liveChunkLeg = async (
       signal?: AbortSignal,
     ): Promise<{ text: string; leg: V4SttLeg } | null> => {
+      if (legCooled("live-chunk")) return null;
       try {
         const wav = await blobToWav16kBounded(audio, this.audioCtx, decodeTimeoutMs);
         const form = new FormData();
@@ -3244,6 +3206,7 @@ export class CallV4Session {
           signal,
         );
         legStatuses.push(res === null ? "timeout" : res.status);
+        await noteLegResponse("live-chunk", res);
         if (res !== null && res.ok) {
           const data = (await res.json()) as { finalText?: string };
           if (typeof data.finalText === "string" && data.finalText.trim()) {
@@ -3277,9 +3240,10 @@ export class CallV4Session {
       // silence; the gate already passed here — turnRms >=
       // threshold — but re-check, the gate is the rule).
       if (!shouldSendToOpenRouter(turnRms)) return null;
+      if (legCooled("openrouter")) return null;
       try {
         const form = new FormData();
-        form.append("file", audio, "turn.webm");
+        form.append("file", audio, audioFilenameForMime(audio.type));
         form.append("language", "auto");
         const ctx = this.effectiveContext();
         if (ctx.length > 0) {
@@ -3293,6 +3257,7 @@ export class CallV4Session {
           signal,
         );
         legStatuses.push(res === null ? "timeout" : res.status);
+        await noteLegResponse("openrouter", res);
         if (res !== null && res.ok) {
           const data = (await res.json()) as { text?: string };
           if (typeof data.text === "string" && data.text.trim()) {
@@ -3314,9 +3279,10 @@ export class CallV4Session {
     ): Promise<{ text: string; leg: V4SttLeg } | null> => {
       // hi/en ONLY — Whisper cannot do te/gu (§3.2).
       if (this.sourceLang !== "hi" && this.sourceLang !== "en") return null;
+      if (legCooled("groq-whisper")) return null;
       try {
         const form = new FormData();
-        form.append("file", audio, "turn.webm");
+        form.append("file", audio, audioFilenameForMime(audio.type));
         form.append("language", "auto");
         const res = await fetchWithTimeoutAndSignal(
           this.fetchFn,
@@ -3326,6 +3292,7 @@ export class CallV4Session {
           signal,
         );
         legStatuses.push(res === null ? "timeout" : res.status);
+        await noteLegResponse("groq-whisper", res);
         if (res !== null && res.ok) {
           const data = (await res.json()) as { text?: string };
           if (typeof data.text === "string" && data.text.trim()) {
@@ -3627,7 +3594,7 @@ export class CallV4Session {
     this.lastConfirmAt = Date.now();
     try {
       const form = new FormData();
-      form.append("file", audio, "turn.webm");
+      form.append("file", audio, audioFilenameForMime(audio.type));
       form.append("language", "auto");
       const res = await fetchWithTimeout(
         this.fetchFn,

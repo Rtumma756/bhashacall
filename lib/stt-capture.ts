@@ -77,7 +77,11 @@ export const MIC_CONSTRAINT_LADDER: MediaTrackConstraints[] = [
   {
     echoCancellation: true,
     noiseSuppression: false,
-    autoGainControl: false,
+    // Dec 13 holding round: AGC stays ON on the ideal rung.
+    // Dropping it here was the quiet-host mechanism: phones
+    // landing on this rung captured at rms 0.002-0.006, under
+    // every 0.02 gate. If this grant fails, rung 3 still lands.
+    autoGainControl: true,
     channelCount: 1,
   },
   { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
@@ -134,13 +138,101 @@ export async function enforceEchoCancellation(
   track: MediaStreamTrack | null | undefined,
 ): Promise<MicSettingsSnapshot | null> {
   const before = micSettingsSnapshot(track);
-  if (!track || !before || before.echoCancellation !== false) return before;
+  if (!track || !before) return before;
+  // Dec 13 holding: enforce AGC too — a grant that landed with
+  // AGC silently off captures quiet speech under every gate.
+  if (before.echoCancellation !== false && before.autoGainControl !== false) return before;
   try {
-    await track.applyConstraints({ echoCancellation: true });
+    await track.applyConstraints({ echoCancellation: true, autoGainControl: true });
   } catch {
     /* refused — the granted track stands */
   }
   return micSettingsSnapshot(track);
+}
+
+/** Dec 13 holding: gain for a decoded turn before it is sent to
+ * a chunked STT leg. Quiet iOS capture (rms ~0.005, peak ~0.03)
+ * transcribes poorly / 400s on some legs; normalise peak
+ * toward 0.7 with a 16x cap. Near-silence (rms < 0.0015) is
+ * left alone — amplifying room noise invents speech. */
+export function quietSpeechGain(peak: number, rms: number): number {
+  if (!(peak > 0) || rms < 0.0015) return 1;
+  return Math.min(16, Math.max(1, 0.7 / peak));
+}
+
+/** Encode 16 kHz mono Float32 PCM as a WAV blob (audio/wav —
+ * the container every chunked leg accepts; iOS mp4 named .webm
+ * was the deterministic upstream-400 shape). */
+export function encodeWav16kMono(pcm: Float32Array): Blob {
+  const samples = new Int16Array(pcm.length);
+  for (let i = 0; i < pcm.length; i++) {
+    const v = Math.max(-1, Math.min(1, pcm[i]));
+    samples[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  const header = new ArrayBuffer(44);
+  const view = new DataView(header);
+  const writeStr = (off: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + samples.byteLength, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 16000, true);
+  view.setUint32(28, 16000 * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, samples.byteLength, true);
+  return new Blob([header, samples.buffer as ArrayBuffer], { type: "audio/wav" });
+}
+
+/** Turn blob (webm/mp4) -> gain-normalised 16 kHz mono WAV. */
+export async function blobToWav16k(blob: Blob, audioCtx: AudioContext): Promise<Blob> {
+  const buf = await audioCtx.decodeAudioData(await blob.arrayBuffer());
+  const channel = buf.getChannelData(0);
+  let peak = 0;
+  let sum = 0;
+  for (let i = 0; i < channel.length; i++) {
+    const a = Math.abs(channel[i]);
+    if (a > peak) peak = a;
+    sum += channel[i] * channel[i];
+  }
+  const rms = channel.length ? Math.sqrt(sum / channel.length) : 0;
+  const gain = quietSpeechGain(peak, rms);
+  const pcm16 = resampleFloatToPcm16k(channel, buf.sampleRate);
+  const pcm = new Float32Array(pcm16.length);
+  for (let i = 0; i < pcm16.length; i++) {
+    pcm[i] = Math.max(-1, Math.min(1, (pcm16[i] / 0x8000) * gain));
+  }
+  return encodeWav16kMono(pcm);
+}
+
+/** Bounded blobToWav16k: a hung decode falls through to the
+ * next leg instead of stalling the turn. */
+export async function blobToWav16kBounded(
+  blob: Blob,
+  audioCtx: AudioContext,
+  timeoutMs = 5000,
+): Promise<Blob> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      blobToWav16k(blob, audioCtx),
+      new Promise<Blob>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error("decodeAudioData timed out") as Error & { code?: string };
+          err.code = "V5_TIMEOUT";
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
@@ -357,6 +449,19 @@ export function appendFinalSegment(
  */
 export function normalizeAudioMime(mimeType: string | null | undefined): string {
   const base = (mimeType ?? "").split(";")[0].trim().toLowerCase();
+  if (base === "audio/x-wav" || base === "audio/wave" || base === "audio/vnd.wave") return "audio/wav";
   if (base.startsWith("audio/")) return base;
   return "audio/webm";
+}
+
+/** Dec 13 holding: filename must match the container — iOS
+ * records mp4; naming those bytes turn.webm made Whisper /
+ * Gemini reject the shape deterministically (upstream 400). */
+export function audioFilenameForMime(mimeType: string): string {
+  const m = (mimeType || "").toLowerCase();
+  if (m.includes("mp4") || m.includes("m4a")) return "turn.m4a";
+  if (m.includes("wav")) return "turn.wav";
+  if (m.includes("ogg")) return "turn.ogg";
+  if (m.includes("mpeg") || m.includes("mp3")) return "turn.mp3";
+  return "turn.webm";
 }

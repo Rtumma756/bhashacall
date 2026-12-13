@@ -382,7 +382,7 @@ ok("wiring: mic gate, sync replay, badge, Groq leg, quiet-speech flush");
   assert.match(v4src, /groq-whisper leg dropped/, "Whisper race loser on wrong script is named in diag");
   const live2 = readFileSync("lib/call-live.ts", "utf8");
   assert.match(live2, /liveInputSendDecision\(/, "engine send site uses the continuous-streaming decision");
-  assert.match(live2, /SPEECH_RMS_THRESHOLD = 0\.02/,
+  assert.match(live2, /SPEECH_RMS_THRESHOLD = 0\.006/,
     "VAD speech threshold aligned to 0.02 for quiet Telugu (was 0.03)");
   assert.match(live2, /bargeInShouldCut\(/, "barge-in gated on ASR words in the engine");
   const qb = readFileSync("QUALITY-BAR.md", "utf8");

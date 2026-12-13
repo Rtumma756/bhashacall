@@ -193,8 +193,8 @@ check("registry: peer-tts + local-tts both recognised; clear() empties", () => {
 });
 
 check("playback-aware local-speech bar: raised only during playback, instant resume", () => {
-  assert.equal(E.localSpeechRmsThreshold(false), 0.02);
-  assert.equal(E.localSpeechRmsThreshold(true), 0.05);
+  assert.equal(E.localSpeechRmsThreshold(false), 0.006);
+  assert.equal(E.localSpeechRmsThreshold(true), 0.02);
   assert.match(page, /localSpeechRmsThreshold\(audibleVoiceOverSourcesRef\.current\.size > 0\)/, "bar keys off AUDIBLE playback, not generation/queue (QA D4)");
 });
 

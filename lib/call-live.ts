@@ -138,7 +138,7 @@ export const PAUSE_CHECK_MS = 250;
  * pause gate thought the peer was paused (voice-over started
  * over them) and the onset clock never started. 0.02 stays above
  * the measured bleed band, below normal close-mic speech. */
-export const SPEECH_RMS_THRESHOLD = 0.02;
+export const SPEECH_RMS_THRESHOLD = 0.006; // Dec 13 holding: iOS capture scale (quiet speech 0.005 turn RMS, peaks above)
 /** RMS above this counts as loud, clearly-real remote speech — the
  * interrupt threshold. Deliberately higher than the pause-gate
  * threshold so the echo of our own translation (attenuated twice
@@ -167,7 +167,7 @@ export const INPUT_BUFFER_MAX_MS = 30000;
  * pieces were dropped as "echo" and sentences lost words.
  * True silence is still dropped; echo residue is handled by
  * AEC + bleed/dedup guards, not by deleting quiet speech. */
-export const INPUT_BUFFER_FLUSH_RMS = 0.008;
+export const INPUT_BUFFER_FLUSH_RMS = 0.003; // Dec 13 holding: quiet overlap pieces read ~0.005
 /** Held audio is flushed in ~100 ms pieces. */
 export const INPUT_BUFFER_FLUSH_CHUNK = 1600;
 /** Most voice-overs that ever queue while the peer talks: past

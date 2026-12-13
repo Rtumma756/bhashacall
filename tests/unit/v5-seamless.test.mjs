@@ -218,7 +218,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
 }
 
 // 6. V4 hallucination guard, near-silence WITH energy: a Live
-// final on a turn at rms ~0.009 (below the 0.02 floor, energy
+// final on a turn at rms ~0.003 (below the 0.004 floor, energy
 // present) is dropped unless a second leg confirms it — here
 // no leg confirms, so the turn is dropped-quiet-speech and
 // never reaches the translate leg.
@@ -246,7 +246,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
       return { ok: false, status: 500, json: async () => ({}) };
     },
   });
-  session.injectTestTurn(sinePcm(0.013), "నమస్తే");
+  session.injectTestTurn(sinePcm(0.004), "నమస్తే");
   for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
   assert.equal(heard.length, 0, "unconfirmed quiet final is never surfaced");
   assert.equal(translated.length, 0);
@@ -331,7 +331,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
 }
 
 // 9. DEFECT 1, bleed-guard negative (C1): the same romanised
-// Hindi at quiet level (rms ~0.009) must NOT be outcome
+// Hindi at quiet level (rms ~0.003) must NOT be outcome
 // dropped-bleed. Before the fix LID tagged it en (= target),
 // so the bleed guard dropped the speaker's own quiet Hindi
 // as the other peer's bleed; now it reaches the hallucination
@@ -360,7 +360,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
       return { ok: false, status: 500, json: async () => ({}) };
     },
   });
-  session.injectTestTurn(sinePcm(0.013), "Okay. Main us par ja raha hun.");
+  session.injectTestTurn(sinePcm(0.004), "Okay. Main us par ja raha hun.");
   for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
   assert.equal(heard.length, 0, "unconfirmed quiet final is never surfaced");
   assert.equal(translateCalls, 0);
@@ -417,14 +417,14 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   // Turn 1: quiet final, every chunked leg 502 → confirmation
   // fails, cooldown arms (Live-chunk + Groq Whisper = 2 probes;
   // OpenRouter is skipped below the silence floor).
-  session.injectTestTurn(sinePcm(0.013), "Okay. Main us par ja raha hun.");
+  session.injectTestTurn(sinePcm(0.004), "Okay. Main us par ja raha hun.");
   for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
   assert.equal(sttCalls, 2, "turn 1 probed both attempted chunked legs");
   assert.equal(session.debug().chunked502CoolingDown, true, "all-502 confirmation armed the cooldown");
   assert.deepEqual(outcomes, [{ turnId: outcomes[0].turnId, outcome: "dropped-quiet-speech" }]);
   // Turn 2: same quiet shape inside the window — must drop
   // WITHOUT probing, so the STT count does not move.
-  session.injectTestTurn(sinePcm(0.013), "Okay. Main us par ja raha hun.");
+  session.injectTestTurn(sinePcm(0.004), "Okay. Main us par ja raha hun.");
   for (let i = 0; i < 100 && outcomes.length < 2; i++) await sleep(20);
   assert.equal(sttCalls, 2, "turn 2 probed nothing while cooling down");
   assert.equal(session.debug().chunked502CoolingDown, true, "the drop did not re-arm or clear the window");

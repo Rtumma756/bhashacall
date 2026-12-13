@@ -284,11 +284,26 @@ export function holdActionForDroppedTurn(
   turn: Pick<TranscriptTurn, "heard" | "translated" | "final">,
   outcome: string,
 ): HoldAction {
-  // Dec 11 hold fix round 2 (D5): duplicate / quiet-speech are
-  // TERMINAL guard drops — the dedup / hallucination guard
-  // already judged this row; rescuing or promoting it resurrects
-  // exactly what the guard suppressed (a duplicate final card, a
-  // hallucinated sentence) and burns rescue POSTs. Stay dropped.
+  // Dec 13 holding round (phone test ~16:10 EST): a speculative
+  // translation the user already READ must never vanish because
+  // the final leg was guard-dropped (quiet host Telugu at rms
+  // 0.002-0.006: speculative rendered in 281-524 ms, then the
+  // hallucination guard dropped the final and the row was
+  // force-removed). Shown text outranks every guard outcome —
+  // promote to a held final. This supersedes the Dec 11 D5
+  // terminal guard-drop for rows with a shown translation;
+  // echo rows are a different path (removeForce, page echo
+  // guard) and still delete.
+  if (turn.translated.trim()) return "promote-final";
+  // Heard-only quiet/duplicate: the interim original was also
+  // user-visible. Hold it heard-final and rescue-translate it
+  // (caption-first) instead of erasing it.
+  if (
+    (outcome === "dropped-duplicate" || outcome === "dropped-quiet-speech") &&
+    turn.heard.trim()
+  ) {
+    return "hold-failed";
+  }
   if (outcome === "dropped-duplicate" || outcome === "dropped-quiet-speech") {
     return "guard-drop";
   }
@@ -438,7 +453,9 @@ export function applyTranscriptTurnPatch(
     }
     const grow = next[gidx];
     if (grow.final && !grow.failed) return { turns: next, patched: grow, dropped: true };
-    grow.guardDropped = true;
+    // Dec 13 holding: a guardDropped mark must never hide a
+    // translation already shown — it holds complete instead.
+    if (!grow.translated.trim()) grow.guardDropped = true;
     grow.final = true;
     grow.heardFinal = true;
     return { turns: next, patched: grow };

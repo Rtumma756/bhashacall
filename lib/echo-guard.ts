@@ -484,8 +484,8 @@ export class EchoGuardRegistry {
  * it. The instant playback stops the bar is back at 0.02 —
  * computed per call, no timer, no tail.
  */
-export const LOCAL_SPEECH_RMS_THRESHOLD = 0.02;
-export const LOCAL_SPEECH_RMS_THRESHOLD_DURING_PLAYBACK = 0.05;
+export const LOCAL_SPEECH_RMS_THRESHOLD = 0.006; // Dec 13 holding: iOS capture scale
+export const LOCAL_SPEECH_RMS_THRESHOLD_DURING_PLAYBACK = 0.02;
 
 export function localSpeechRmsThreshold(voiceOverPlaying: boolean): number {
   return voiceOverPlaying

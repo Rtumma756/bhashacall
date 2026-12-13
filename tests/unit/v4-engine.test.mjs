@@ -99,8 +99,8 @@ check("pill labels name the live STT leg for every leg", () => {
 
 // --- Silence gate (§16.1: OpenRouter hallucinates on silence) ---
 
-check("silence gate threshold is 0.02 RMS", () => {
-  assert.equal(V4_SILENCE_RMS, 0.02);
+check("silence gate threshold is 0.004 RMS (Dec 13 holding recalibration)", () => {
+  assert.equal(V4_SILENCE_RMS, 0.004);
 });
 
 check("audioRms: digital silence is 0, speech is above the gate", () => {
@@ -112,9 +112,10 @@ check("audioRms: digital silence is 0, speech is above the gate", () => {
   const tone = new Float32Array(1600).fill(0.1);
   assert.ok(audioRms(tone) > 0.09 && audioRms(tone) < 0.11);
   assert.equal(shouldSendToOpenRouter(audioRms(tone)), true);
-  // Just under the gate stays gated (0.019 RMS).
-  assert.equal(shouldSendToOpenRouter(0.019), false);
-  assert.equal(shouldSendToOpenRouter(0.02), true);
+  // Quiet iOS speech (0.005) passes; under-gate stays gated.
+  assert.equal(shouldSendToOpenRouter(0.005), true);
+  assert.equal(shouldSendToOpenRouter(0.003), false);
+  assert.equal(shouldSendToOpenRouter(0.004), true);
 });
 
 check("silence gate: hallucinated text on a silent turn is never sent", () => {
@@ -397,18 +398,20 @@ function openRouterJson(translated) {
 
 // --- Dec 9 (V5 seamless fix): bleed guard + all-502 backoff ---
 
-check("bleed band is 0.001–0.019 RMS, below the 0.02 silence gate", () => {
-  assert.equal(V4_BLEED_RMS_MIN, 0.001);
-  assert.equal(V4_BLEED_RMS_MAX, 0.019);
+check("bleed band is 0.0005-0.0035 RMS, below quiet speech (Dec 13 holding)", () => {
+  assert.equal(V4_BLEED_RMS_MIN, 0.0005);
+  assert.equal(V4_BLEED_RMS_MAX, 0.0035);
   assert.ok(V4_BLEED_RMS_MAX < V4_SILENCE_RMS);
 });
 
 check("isBleedSegment: other-peer language at bleed RMS is bleed; own language or normal speech is not", () => {
   // Dec 9 phone test: English bleed on the Hindi peer's stream
   // at rms 0.009 — filtered.
-  assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0.009 }), true);
-  assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0.019 }), true);
+  assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0.002 }), true);
+  assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0.0035 }), true);
   assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0.001 }), true);
+  // Genuine quiet speech at 0.005 is NOT bleed (Dec 13 holding).
+  assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0.005 }), false);
   // Digital silence is no-speech, not bleed.
   assert.equal(isBleedSegment({ detectedLang: "en", otherLang: "en", turnRms: 0 }), false);
   // Genuine code-switch at normal speech level passes through.

@@ -4435,8 +4435,8 @@ export default function Home() {
           ? testHook.moderatedHolderSilenceMs
           : MODERATED_HOLDER_SILENCE_MS;
       const now = Date.now();
-      const localSpeech = override?.local ?? rmsOf(localAnalyserRef.current) > 0.02;
-      const remoteSpeech = override?.remote ?? rmsOf(analyserRef.current) > 0.02;
+      const localSpeech = override?.local ?? rmsOf(localAnalyserRef.current) > 0.006;
+      const remoteSpeech = override?.remote ?? rmsOf(analyserRef.current) > 0.006;
       if (localSpeech) lastLocalSpeechAtRef.current = now;
       if (localSpeech || remoteSpeech) silentFallbackCountRef.current = 0;
       if (remoteSpeech) {
@@ -4602,7 +4602,7 @@ export default function Home() {
       // Who is speaking right now (local + each peer)? The VM's
       // fake tones read as permanent speech, so the suite drives
       // these with groupFloorSpeech (per-peer) / floorSpeech.
-      const localSpeaking = groupOverride?.local ?? override?.local ?? rmsOf(localAnalyserRef.current) >= 0.03;
+      const localSpeaking = groupOverride?.local ?? override?.local ?? rmsOf(localAnalyserRef.current) >= 0.006;
       const peerSpeaking = new Map<string, boolean>();
       for (const rec of peersRef.current.values()) {
         const o =
@@ -4611,7 +4611,7 @@ export default function Home() {
             : undefined;
         peerSpeaking.set(
           rec.id,
-          o ?? (rec.id === primaryPeerIdRef.current ? (override?.remote ?? rmsOf(rec.analyser) >= 0.03) : rmsOf(rec.analyser) >= 0.03),
+          o ?? (rec.id === primaryPeerIdRef.current ? (override?.remote ?? rmsOf(rec.analyser) >= 0.006) : rmsOf(rec.analyser) >= 0.006),
         );
       }
       const isSpeaking = (id: string) =>
@@ -7357,11 +7357,11 @@ export default function Home() {
             } else if (outcome.startsWith("dropped-")) {
               // Dec 11 hold round + fix round 2 (D5/D8): per-class
               // policy for a dropped turn with a row in the feed.
-              // - duplicate/quiet (guard-drop): TERMINAL — the row
-              //   is removed and tombstoned, never rescued or
-              //   promoted (that resurrects what dedup / the
-              //   hallucination guard suppressed, plus rescue
-              //   POSTs against the free-tier budget).
+              // - duplicate/quiet: Dec 13 holding round — a row
+              //   with a shown speculative translation PROMOTES
+              //   to a held final (user already read it; the
+              //   guard must never erase it), heard-only holds
+              //   for rescue, only a text-less row guard-drops.
               // - bleed/no-speech: a shown translation HOLDS
               //   (promote-final — a false positive must not
               //   delete a read turn); no shown translation

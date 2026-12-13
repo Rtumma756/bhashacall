@@ -156,11 +156,11 @@ check("D4 failed turn holds shown speculative under retry", () => {
 
 // D5: duplicate/quiet guard drops stay dropped — no promote, no
 // rescue; tombstone wiring in the page outcome handler.
-check("D5 guard drops terminal: no promote/rescue resurrection", () => {
+check("D5 superseded Dec 13 holding: shown promotes, heard-only rescues", () => {
   const shown = { heard: "Yes please", translated: "हाँ कृपया", final: false };
-  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-duplicate"), "guard-drop");
-  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-quiet-speech"), "guard-drop");
-  assert.equal(T.holdActionForDroppedTurn({ ...shown, translated: "" }, "dropped-duplicate"), "guard-drop");
+  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-duplicate"), "promote-final");
+  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-quiet-speech"), "promote-final");
+  assert.equal(T.holdActionForDroppedTurn({ ...shown, translated: "" }, "dropped-duplicate"), "hold-failed");
   // Queue-shed / STT-fail / stale still hold (real speech).
   assert.equal(T.holdActionForDroppedTurn(shown, "dropped-queue-shed"), "promote-final");
   assert.equal(T.holdActionForDroppedTurn({ ...shown, translated: "" }, "dropped-stt-all-legs-failed"), "hold-failed");

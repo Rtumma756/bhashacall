@@ -62,7 +62,17 @@ export async function POST(req: Request): Promise<NextResponse> {
   const autoDetect = language === "auto";
 
   const upstreamForm = new FormData();
-  upstreamForm.append("file", file, "turn.webm");
+  // Dec 13 holding: filename must match container (iOS mp4
+  // bytes named .webm = deterministic upstream rejection).
+  const mime = (file.type || "").toLowerCase();
+  const filename = mime.includes("mp4") || mime.includes("m4a")
+    ? "turn.m4a"
+    : mime.includes("wav")
+      ? "turn.wav"
+      : mime.includes("ogg")
+        ? "turn.ogg"
+        : "turn.webm";
+  upstreamForm.append("file", file, filename);
   upstreamForm.append("model", GROQ_WHISPER_MODEL);
   if (!autoDetect) upstreamForm.append("language", language);
   // Auto-detect needs verbose_json: plain "json" never reports the
@@ -73,10 +83,13 @@ export async function POST(req: Request): Promise<NextResponse> {
 
   let upstream: Response;
   try {
+    // Dec 13 holding: bound the upstream call — a hung Groq
+    // leg stalled the serial client chain into the 20 s shape.
     upstream = await fetch(`${GROQ_BASE_URL}/audio/transcriptions`, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}` },
       body: upstreamForm,
+      signal: AbortSignal.timeout(4000),
     });
   } catch {
     return groqUnreachable();

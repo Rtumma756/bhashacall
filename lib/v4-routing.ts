@@ -91,9 +91,17 @@ export function routeSttLegs(sourceLang: Lang): V4SttRoute {
   };
 }
 
-/** RMS below this is silence — the same threshold as the page's
- * remote meter and the Groq session (GROQ_SILENCE_RMS). */
-export const V4_SILENCE_RMS = 0.02;
+/** RMS below this is silence. Dec 13 holding round: 0.02 was
+ * 3-10x above the actual iOS capture scale — the host phone's
+ * genuine Telugu measured turn RMS 0.002-0.006 (AGC-off ladder
+ * rung / byte-analyser quantisation), so quiet speech never
+ * reset the silence timer (turns sliced every ~600 ms), never
+ * reached OpenRouter, and its Live finals died in the
+ * hallucination guard (~90 dropped-quiet-speech in 50 s).
+ * 0.004 sits below measured quiet speech (0.005) and above
+ * digital silence / room floor; turnSpeechRms below removes
+ * the silence-dilution that dragged turn averages down. */
+export const V4_SILENCE_RMS = 0.004;
 
 /**
  * Dec 9 (V5 seamless fix) — speaker-bleed band. Both phones in
@@ -105,14 +113,19 @@ export const V4_SILENCE_RMS = 0.02;
  * bleed, not the speaker's words. The lower bound excludes
  * digital silence (rms ~0), which is no-speech, not bleed.
  */
-export const V4_BLEED_RMS_MIN = 0.001;
-export const V4_BLEED_RMS_MAX = 0.019;
+export const V4_BLEED_RMS_MIN = 0.0005;
+/** Dec 13: bleed band narrowed below measured quiet speech
+ * (0.005) — the old 0.001-0.019 band classified genuine quiet
+ * overlapping speech in the other language as bleed. Played-
+ * translation echo is caught by text matching (lib/echo-guard)
+ * at any level; this band now only catches faint raw bleed. */
+export const V4_BLEED_RMS_MAX = 0.0035;
 
 /**
  * Bleed test: detected language is the other peer's language
  * (the translation target — my language, heard on the peer's
  * mic) and the turn's energy is in the bleed band. Genuine
- * code-switching by the speaker at normal level (rms >= 0.02)
+ * code-switching by the speaker at speech level (rms >= 0.004)
  * is NOT bleed and passes through.
  */
 export function isBleedSegment(opts: {
@@ -164,6 +177,23 @@ export function audioRms(samples: ArrayLike<number>): number {
     sum += v * v;
   }
   return Math.sqrt(sum / samples.length);
+}
+
+/**
+ * Dec 13 holding round: a turn's SPEECH energy from its 100 ms
+ * RMS samples. The plain mean (audioRms over samples) dilutes
+ * speech with the silence before/after it inside the window —
+ * a 2 s quiet sentence at 0.008 inside a 6 s window averaged
+ * 0.003 and read as silence. Speech energy is the RMS of the
+ * loudest 30% of samples (at least 3): sustained speech reads
+ * at its own level however much silence surrounds it, while a
+ * single click (1 loud sample in 30) still reads low.
+ */
+export function turnSpeechRms(samples: ArrayLike<number>): number {
+  if (samples.length === 0) return 0;
+  const sorted = Array.from(samples as ArrayLike<number>).sort((a, b) => b - a);
+  const take = Math.max(3, Math.ceil(sorted.length * 0.3));
+  return audioRms(sorted.slice(0, Math.min(take, sorted.length)));
 }
 
 /**
