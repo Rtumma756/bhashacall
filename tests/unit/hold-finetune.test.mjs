@@ -256,4 +256,33 @@ check("finetune re-QA: TE negation, contractions, number-words", () => {
   );
 });
 
+// 11. Re-QA2 S1-S3: contraction set, TE paradigm, correction
+//     outranks second-number guard.
+check("finetune re-QA2: contractions, TE paradigm, S3 ordering", () => {
+  assert.equal(
+    T.chooseHeldText("She isn't coming to the office tomorrow morning", "She is coming tomorrow", { final: true }),
+    "She is coming tomorrow",
+  );
+  assert.equal(
+    T.chooseHeldText("I haven't finished the report for the meeting yet", "I have finished it", { final: true }),
+    "I have finished it",
+  );
+  assert.equal(
+    T.chooseHeldText("అతను రేపు ఉదయం రాడు అస్సలు", "అతను రేపు వస్తాడు", { final: true }),
+    "అతను రేపు వస్తాడు",
+  );
+  assert.equal(
+    T.chooseHeldText("నేను నిన్న ఆఫీసుకు వెళ్ళలేదు అస్సలు", "నేను నిన్న వెళ్ళాను", { final: true }),
+    "నేను నిన్న వెళ్ళాను",
+  );
+  assert.equal(
+    T.chooseHeldText("The train leaves at five from platform four", "The train leaves at six", { final: true }),
+    "The train leaves at six",
+  );
+  assert.equal(
+    T.chooseHeldText("Pay 2000 rupees at 5 in the evening", "Pay at 6", { final: true }),
+    "Pay 2000 rupees at 5 in the evening",
+  );
+});
+
 console.log(`hold-finetune: ${checks} checks passed`);

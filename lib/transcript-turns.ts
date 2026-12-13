@@ -391,8 +391,9 @@ export function twoLineFeedLines(t: TranscriptTurn, heardLangName: string): stri
  *   carried is shorter-worse and does not replace it.
  */
 const NEGATION_TOKENS = new Set([
-  "no", "not", "never", "don't", "dont", "can't", "cant", "won't", "wont",
-  "isn't", "aren't", "didn't", "doesn't", "without",
+  "no", "not", "never", "dont", "cant", "wont", "isnt", "arent",
+  "didnt", "doesnt", "havent", "hasnt", "couldnt", "wouldnt",
+  "shouldnt", "wasnt", "werent", "aint", "without",
   "नहीं", "मत", "nahi", "nahin",
   "కాదు", "లేదు", "వద్దు", "kaadu", "ledu",
   // Telugu negative verb forms (QA R1): affirmative వస్తాను
@@ -400,11 +401,15 @@ const NEGATION_TOKENS = new Set([
   "రాను", "రాదు", "రాలేను", "వెళ్ళను", "వెళ్లను", "వెళ్ళదు", "వెళ్లదు",
   "చేయను", "చేయదు", "తెలియదు", "కుదరదు", "అవదు", "ఇవ్వను",
   "తీసుకోను", "చూడను", "వినను", "అనను", "పెట్టను", "రాయను",
+  // Person/past paradigm for the listed verbs (QA S2).
+  "రాడు", "రావు", "రారు", "వెళ్ళడు", "వెళ్లడు", "చేయడు", "చెప్పను",
+  "మాట్లాడను", "తినను", "అవ్వదు", "రాలేదు", "వెళ్ళలేదు", "వెళ్లలేదు",
+  "చేయలేదు", "చెప్పలేదు", "తినలేదు", "చూడలేదు", "వినలేదు",
   "નહીં", "નથી", "nahi",
 ]);
 const NUMBER_WORDS = new Set([
   "one","two","three","four","five","six","seven","eight","nine","ten",
-  "eleven","twelve","twenty","thirty","forty","fifty","hundred","thousand",
+  "eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen","twenty","thirty","forty","fifty","hundred","thousand",
   "lakh","crore","ఒకటి","రెండు","మూడు","నాలుగు","ఐదు","ఆరు","ఏడు","ఎనిమిది","తొమ్మిది","పది","ఇరవై","ముప్పై","వంద","వెయ్యి","లక్ష",
   "एक","दो","तीन","चार","पाँच","छह","सात","आठ","नौ","दस","बीस","सौ","हज़ार",
   "એક","બે","ત્રણ","ચાર","પાંચ","છ","સાત","આઠ","નવ","દસ","સો","હજાર",
@@ -538,6 +543,19 @@ export function chooseHeldText(
     return shown;
   }
   // Final.
+  // QA S3: a correction (changed number / negation flip)
+  // with high overlap and >=50% length outranks the
+  // second-number-drop guard ("train at five from platform
+  // four" -> "train at six" wins; "Pay 2000 at 5" -> "Pay
+  // at 6" is too short/low-overlap and stays held).
+  const sharedFinal = incomingWords.filter((w) => shownWords.includes(w)).length;
+  if (
+    (hasCorrectionSignal(shown, incoming) || negationFlip(shown, incoming)) &&
+    incomingWords.length >= Math.ceil(shownWords.length * 0.5) &&
+    sharedFinal >= Math.ceil(incomingWords.length * 0.5)
+  ) {
+    return incoming;
+  }
   if (dropsNumber(shown, incoming) && incomingWords.length <= shownWords.length) {
     return shown;
   }
