@@ -118,12 +118,14 @@ always-free, no live provider burn in verification (mocks).
   directions separately, quiet/code-mix, overlap/echo,
   fallback forced down, sustained holding, caption vs audio
   latency). Not self-certified.
-- Preview deploy + fingerprint: see commit/deploy note below
-  (updated after deploy). Production untouched.
+- Preview: https://bhashacall-7v8lverqm-rtumma756.vercel.app
+  (dpl_GSE4g7No554Uy7i32JKFPyu6LoL8, target null = Preview,
+  commit ffa3741). Fingerprint + production-untouched check
+  in the builder report to parent. Production untouched.
 
 ## Phone test (final proof)
 
-Open the new Preview link in **real Safari on both phones**
+Open https://bhashacall-7v8lverqm-rtumma756.vercel.app in **real Safari on both phones**
 (long-press → Open in Safari; never the in-app webview).
 Host Telugu, guest English, Hear translation. No login.
 
