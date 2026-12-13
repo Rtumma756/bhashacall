@@ -201,3 +201,116 @@ the new code is what the Preview serves. Production GET /
 chunks — production untouched, not promoted. Deployment
 metadata verified via Vercel: READY, target null (Preview),
 commit a179fd2 on justalk-hero-deploy.
+
+## QA fix round (Dec 13, independent QA SHIP WITH NOTES — D1–D5)
+
+Preview: https://bhashacall-ei5r6fl1h-rtumma756.vercel.app
+(deployment dpl_8jbbqrZSLbNPdbnaKUfHVpuskZwn, READY,
+target null = Preview, githubCommitSha 59ff1ae, branch
+`justalk-hero-deploy`). Production untouched, not promoted.
+Quota note honoured: no live Groq/Whisper calls this round —
+unit/mocks/fixtures only (Groq backup allowance preserved
+for the phone retest; Gemini stays primary).
+
+- **D1 (Medium) late registration — fixed.** New engine
+  callback `onVoiceOverText` (echo registration only, no
+  counting side effects): streamed Live registers at gate
+  release (first audio) and on every translated-text growth
+  while sounding (`noteStreamedVoiceText`), not only
+  `finishTurn`; V4 registers the full text at translated-final
+  and each clause at synth `onStart`; Groq registers at
+  voice-over start and each chunk at audible start
+  (synth `onStart` / Orpheus `playGated`). Peer-tts now
+  registers on translated INTERIM syncs too (voice modes
+  only — Text/Call sounds nothing on the peer).
+  `EchoGuardRegistry.recordPlayed` is idempotent: same text
+  refreshes the window, a growing streamed text extends its
+  entry in place (token-prefix), a clause part of a
+  registered full text refreshes it — one turn counts once
+  in `registeredPlayed`; after window expiry a replay
+  counts anew.
+- **D2 (Medium-low) genuine quoting suppressed — fixed.**
+  Evidence now scales with length + word order
+  (`echoSimilarity.longestRun`, longest common contiguous
+  span): final ≥6 matched at ≥80% containment (run ≥4);
+  4–5 matched needs ≥90% (4/5 and 5/6 quoting replies
+  survive, verbatim fragments suppress); 3 matched needs
+  100% containment, ≥75% coverage, contiguity AND strong
+  window (3-of-5 subset survives even in strong window);
+  2-token rule unchanged + contiguity. Interim bar raised
+  to ≥5 matched. Prefix fuzz fixed: prefix pairs match only
+  on inflectional suffixes (s/es/ed/ing/d/ly/er/est) with a
+  ≥5-char stem (Indic agglutinative suffixes still match);
+  meet/meeting and office/officer no longer match, and the
+  edit-distance path is closed to prefix pairs. Scrambled
+  same-words candidates are retained (run requirement).
+  QA probe cases are unit tests (checks 17–20).
+- **D3 (Medium-low) short/partial echo escapes — improved
+  where safe.** Long partial tail (6-token fragment) and
+  long echo with ASR-inserted words (≥7 matched, ≥75%
+  containment, ≥6 run) suppress; 3-of-4 short-phrase echo
+  suppresses in the strong window. Remaining documented
+  trade: a ≤3-token fragment after the strong window, a
+  4/5- or 5/6-token near-quote, and a ≤5-token echo with an
+  inserted word are retained — indistinguishable from
+  genuine quoting, and genuine speech wins (overlap rule).
+- **D4 (Low) playback bar broader than sounding — narrowed.**
+  New audible-playback signal (`onAudiblePlayback`: Live
+  first scheduled buffer → drain/stop; V4/Groq synth
+  `onStart` → utterance end; conference/Repeat/ws-tts
+  `onStart`) drives `audibleVoiceOverSourcesRef`; ONLY the
+  local-speech RMS bar keys off it. Ducking/conference-wait
+  keep the broader `voiceOverSources` bracket unchanged.
+  Genuine speech during generation/queue/gate wait is now
+  judged at the normal 0.02 bar. Mic never held (re-pinned).
+- **D5 (Low) diag staleness — fixed.** `activeCount` prunes
+  expired entries before counting; mic constraint rung is
+  saved/restored on failed getMic/reacquire (never a stale
+  rung paired with the old track's settings); barge-in ASR
+  evidence is cleared at turn end and playback stop, and
+  stale (>2.5 s) ASR words are never judged for echo.
+
+Preserved: no mic hold during voice-over; overlap,
+host-Telugu, code-mix, message hold, caption-first, preset
+voices, always-free (no new models/services).
+
+### Tests (fix round)
+
+- echo-guard 25 checks (16 + 9 new QA-probe/wiring checks).
+- Full `test:unit` exit 0, 219 ok lines (210 baseline + 9).
+- `tsc --noEmit` clean; `npm run build` exit 0.
+- Playwright local gemini4 + justtalk-hero: exit 0,
+  8 passed + 1 flaky (G4-3, same as baseline), 5.1m.
+  No live Groq/Whisper calls (local mocks only).
+- Live checks (HTTP only, no live browser — stated limit):
+  Preview GET / 200 (20,143 B, "Just Talk"), page chunk
+  `3m13pevlewbzc.js` contains the "echo suppressed" marker;
+  production GET / 200 (14,543 B) with NO echo marker in
+  its chunks — production untouched. Deployment metadata:
+  READY, target null, commit 59ff1ae.
+
+### Phone test (fix round — real Safari, two phones)
+
+Open https://bhashacall-ei5r6fl1h-rtumma756.vercel.app in
+real Safari on both phones (long-press → Open in Safari).
+Host Telugu, guest English, Hear translation.
+
+1. Same-room speakerphone echo: both phones on speaker,
+   ~30 cm apart. Guest: "We will meet at the office
+   tomorrow morning"; then host a full Telugu sentence.
+   Repeat 3 turns each way. PASS: translation plays once,
+   zero duplicate/echo rows either phone, no loop.
+2. Long voice-over: guest says a LONG sentence (15+ words);
+   while it plays, nobody speaks. PASS: no echo row
+   appears mid-playback or after.
+3. Genuine quoting survives: after a translation, reply
+   quoting most of it with a new word (e.g. "Office
+   tomorrow morning works, yes" / repeat 3 words of a
+   5-word translation as your reply start + new words).
+   PASS: reply row appears whole.
+4. Overlap: talk over the voice-over with a NEW sentence
+   each side. PASS: both complete, correct attribution.
+5. Host Telugu→English + guest English→Telugu, code-mix
+   sentence each way, quiet voice. PASS: rows hold, badges
+   correct. Report any echo row (which phone/direction)
+   and whether quoting/overlap survived.
