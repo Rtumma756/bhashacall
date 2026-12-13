@@ -258,7 +258,7 @@ check("prompt: code-mix instruction, names/numbers, output-only, compact", () =>
   assert.match(prompt, /keep names\/numbers/);
   assert.match(prompt, /leave no fragment untranslated/);
   assert.match(prompt, /output ONLY the translation/);
-  assert.ok(prompt.length < 800, `prompt compact: ${prompt.length} chars`);
+  assert.ok(prompt.length < 900, `prompt compact: ${prompt.length} chars`); // Dec 13 fine-tune: meaning/person/idiom rules, still bounded
 });
 check("routes use the shared prompt builder (no drift)", () => {
   for (const route of ["app/api/v4/translate/route.ts", "app/api/groq-translate/route.ts"]) {
