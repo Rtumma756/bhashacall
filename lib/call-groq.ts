@@ -41,7 +41,7 @@
  * Speech fallback instead of retrying a missing key.
  */
 
-import { LANG_BCP47, hasSpeechText, isFillerOnly, type Lang } from "./peer";
+import { LANG_BCP47, hasSpeechText, isFillerOnly, sttResultUsable, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
 import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from "./v5-lid";
@@ -628,7 +628,7 @@ export class CallGroqSession {
     const overrides = groqTestOverrides();
     const timeoutMs = overrides.transcribeTimeoutMs ?? GROQ_TRANSCRIBE_TIMEOUT_MS;
     const backoffMs = overrides.geminiBackoffMs ?? GEMINI_TRANSCRIBE_BACKOFF_MS;
-    let groqStatus: number | "network" | "timeout" | null = null;
+    let groqStatus: number | "network" | "timeout" | "unusable-script" | null = null;
     try {
       const form = new FormData();
       form.append("file", audio, "turn.webm");
@@ -643,9 +643,21 @@ export class CallGroqSession {
         groqStatus = "timeout";
       } else if (res.ok) {
         const data = (await res.json()) as { text?: string };
-        this.lastTranscribeLeg = "groq";
-        this.callbacks.onLegUsed?.("transcribe", "groq");
-        return typeof data.text === "string" ? data.text : "";
+        const text = typeof data.text === "string" ? data.text : "";
+        // Dec 13: Whisper auto-detect on Telugu returns
+        // Tamil-script garbage (measured on Preview) — accepting
+        // it meant the page script guard dropped the heard text
+        // and its turn-sync, and the host's Telugu vanished. An
+        // unsupported-script result is a failed leg: fall through
+        // to the Gemini leg, which transcribes Telugu correctly.
+        // Empty/no-speech stays a result (silence is honest).
+        if (text.trim() && !sttResultUsable(text)) {
+          groqStatus = "unusable-script";
+        } else {
+          this.lastTranscribeLeg = "groq";
+          this.callbacks.onLegUsed?.("transcribe", "groq");
+          return text;
+        }
       } else {
         groqStatus = res.status;
       }
@@ -662,7 +674,7 @@ export class CallGroqSession {
       this.callbacks.onDiagEvent?.("quiet-note", "gemini transcribe cooling down after 429");
       return this.handleTranscribeBothFailed(groqStatus, "cooling-down");
     }
-    let geminiStatus: number | "network" | "timeout" | "cooling-down" | null = null;
+    let geminiStatus: number | "network" | "timeout" | "cooling-down" | "unusable-script" | null = null;
     try {
       const form2 = new FormData();
       form2.append("file", audio, "turn.webm");
@@ -672,9 +684,14 @@ export class CallGroqSession {
         geminiStatus = "timeout";
       } else if (res.ok) {
         const data = (await res.json()) as { text?: string };
-        this.lastTranscribeLeg = "gemini";
-        this.callbacks.onLegUsed?.("transcribe", "gemini");
-        return typeof data.text === "string" ? data.text : "";
+        const text = typeof data.text === "string" ? data.text : "";
+        if (text.trim() && !sttResultUsable(text)) {
+          geminiStatus = "unusable-script";
+        } else {
+          this.lastTranscribeLeg = "gemini";
+          this.callbacks.onLegUsed?.("transcribe", "gemini");
+          return text;
+        }
       } else {
         geminiStatus = res.status;
         if (res.status === 429) this.geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;
@@ -691,17 +708,19 @@ export class CallGroqSession {
    * unconfigured; rate-limited when any leg was throttled;
    * anything else counts once toward the 3-failure budget. */
   private handleTranscribeBothFailed(
-    groq: number | "network" | "timeout" | null,
-    gemini: number | "network" | "timeout" | "cooling-down" | null,
+    groq: number | "network" | "timeout" | "unusable-script" | null,
+    gemini: number | "network" | "timeout" | "cooling-down" | "unusable-script" | null,
   ): null {
-    const label = (s: number | "network" | "timeout" | "cooling-down" | null): string =>
+    const label = (s: number | "network" | "timeout" | "cooling-down" | "unusable-script" | null): string =>
       s === "network"
         ? "network error"
         : s === "timeout"
           ? "timeout"
           : s === "cooling-down"
             ? "cooling down after 429"
-            : `HTTP ${s}`;
+            : s === "unusable-script"
+              ? "unsupported-script transcript (dropped leg)"
+              : `HTTP ${s}`;
     const detail = `groq transcribe ${label(groq)}; gemini transcribe ${label(gemini)}`;
     if (groq === 503 && gemini === 503) {
       this.fail("no-key", detail, "transcribe");

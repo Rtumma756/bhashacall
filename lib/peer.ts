@@ -141,6 +141,44 @@ export function hasSpeechText(text: string): boolean {
 }
 
 /**
+ * Dominant core script of a text by letter count (te/hi/gu/en),
+ * or null when no core-script letters exist. Dec 13: the feed
+ * badge and STT-leg acceptance read the script actually on
+ * screen, not a possibly-wrong LID stamp.
+ */
+export function dominantScriptLang(text: string): Lang | null {
+  const counts: Record<Lang, number> = { hi: 0, te: 0, gu: 0, en: 0 };
+  for (const ch of text.match(/\p{L}/gu) ?? []) {
+    const cp = ch.codePointAt(0) ?? 0;
+    for (const lang of Object.keys(SCRIPT_RANGES) as Lang[]) {
+      if (SCRIPT_RANGES[lang].some(([lo, hi]) => cp >= lo && cp <= hi)) {
+        counts[lang]++;
+        break;
+      }
+    }
+  }
+  let best: Lang | null = null;
+  for (const lang of Object.keys(counts) as Lang[]) {
+    if (counts[lang] > 0 && (best === null || counts[lang] > counts[best])) best = lang;
+  }
+  return best;
+}
+
+/**
+ * Is an STT leg's result usable as the speaker's words? Dec 13
+ * (measured on Preview): Groq Whisper auto-detect on Telugu
+ * audio returns Tamil-script garbage ("detectedLanguage:
+ * Tamil") — the page script guard then dropped the heard text
+ * AND its turn-sync, so the host's Telugu vanished while the
+ * translation leg ran on garbage. A result with letters but no
+ * supported script is a failed leg: fall through to the next
+ * transcriber instead of surfacing/dropping it downstream.
+ */
+export function sttResultUsable(text: string): boolean {
+  return hasSpeechText(text) && textMatchesSupportedScripts(text);
+}
+
+/**
  * Is this transcription ONLY filler sounds — a thinking noise
  * repeated ("हम्म हम्म हम्म", "um um", "hmm hmm")? Dec 10
  * (guest-stall fix): the V4 translate route's prompt tells the

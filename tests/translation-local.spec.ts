@@ -482,7 +482,7 @@ test("1g. Groq translate falls back to OpenRouter ERNIE before giving up", async
   expect(chain).toContain('error: "rate_limited"');
 });
 
-test("1f. Dec 4 mechanisms are wired in source (lag watchdog, voice-over cap, mic mute)", async () => {
+test("1f. Dec 4 mechanisms are wired in source (lag watchdog, voice-over cap, voice-over sources)", async () => {
   const page = await readRepoFile("app/page.tsx");
 
   // Lag watchdog: a stalled Live turn is rescued through Groq
@@ -505,12 +505,15 @@ test("1f. Dec 4 mechanisms are wired in source (lag watchdog, voice-over cap, mi
   expect(live).toContain("maxQueueWaitAbsoluteMs");
   expect(live).toContain("waitedAbsolute");
 
-  // Mic mute during voice-over: Live speaking, Groq TTS and the
-  // speechSynthesis voice-overs all feed one source set, and the
-  // mic gate holds the track while any source plays.
+  // Voice-over sources: Live speaking, Groq TTS and the
+  // speechSynthesis voice-overs all feed one source set (ducking).
+  // Dec 13: the set NEVER holds the mic — overlap speech must
+  // complete (micTrackEnabled; host Telugu phone test).
   expect(page).toContain('setVoiceOverSource("live", liveState === "speaking")');
   expect(page).toContain('onVoiceOverPlaying: (playing) => setVoiceOverSource("groq", playing)');
   expect(page).toContain("voiceOverSourcesRef.current.size > 0");
+  expect(page).toContain("micTrackEnabled(");
+  expect(page).not.toContain("voiceOverMuted");
   const groq = await readRepoFile("lib/call-groq.ts");
   expect(groq).toContain("onVoiceOverPlaying");
 

@@ -158,3 +158,31 @@ export function applyModePolicy(
     at: nowMs,
   };
 }
+
+/**
+ * May the local mic track be enabled right now? Dec 13 (host
+ * Telugu phone test + overlap requirement): voice-over playback
+ * NEVER holds the mic. The old Dec 4 hold disabled the track
+ * while any voice-over source was active — and the Live source
+ * is active for the whole generation + queue + drain, not just
+ * audible playback — so speech during/overlapping the other
+ * side's translated voice-over never left the phone: the host's
+ * Telugu was simply not picked up, and talking over the other
+ * person cut my STT off entirely. Echo is handled where it
+ * belongs: mic echoCancellation, the receiver session's input
+ * gate while its own playback sounds, bleed/dedup guards, and
+ * echoTargetLanguage:false. Only the user's own mute and the
+ * Moderated floor (explicit take-turns) hold the mic.
+ */
+export function micTrackEnabled(opts: {
+  userMuted: boolean;
+  mode: V5VoiceMode;
+  floor: V5Floor;
+  /** Accepted for call-site clarity; deliberately never holds. */
+  voiceOverPlaying?: boolean;
+}): boolean {
+  void opts.voiceOverPlaying;
+  if (opts.userMuted) return false;
+  if (opts.mode === "moderated" && opts.floor === "theirs") return false;
+  return true;
+}

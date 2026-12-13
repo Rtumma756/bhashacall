@@ -150,11 +150,14 @@ export const INPUT_BUFFER_MAX_MS = 30000;
  * echoing back through the peer's mic across the room (two phones
  * on one table), not the peer speaking into their mic — it is
  * dropped on flush so the model never re-translates its own
- * voice. 0.02 (was 0.05): real close-mic speech is well above
- * this, but a quiet speaker's words read 0.02–0.05 and were
- * dropped as "echo" — a soft-spoken peer's sentences vanished
- * from the translation. True silence is still dropped. */
-export const INPUT_BUFFER_FLUSH_RMS = 0.02;
+ * voice. 0.008 (was 0.05, then 0.02): Dec 13 overlap rule —
+ * speech held while the voice-over played must complete, and
+ * quiet/overlapping speech pieces read 0.008–0.02 (the FLEURS
+ * Telugu fixture's whole-file RMS is 0.0157); at 0.02 those
+ * pieces were dropped as "echo" and sentences lost words.
+ * True silence is still dropped; echo residue is handled by
+ * AEC + bleed/dedup guards, not by deleting quiet speech. */
+export const INPUT_BUFFER_FLUSH_RMS = 0.008;
 /** Held audio is flushed in ~100 ms pieces. */
 export const INPUT_BUFFER_FLUSH_CHUNK = 1600;
 /** Most voice-overs that ever queue while the peer talks: past

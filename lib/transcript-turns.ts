@@ -28,7 +28,7 @@
  * in node; app/page.tsx `updateTranscriptTurn` delegates to it.
  */
 import type { Lang } from "./peer";
-import { hasSpeechText } from "./peer";
+import { dominantScriptLang, hasSpeechText } from "./peer";
 
 export interface TranscriptTurn {
   id: string;
@@ -191,6 +191,12 @@ export function engineTurnOrderKey(id: string): [string, number] | null {
 export type TurnFeedState = "complete" | "translating" | "heard-only" | "hidden" | "failed";
 
 export function turnFeedState(t: TranscriptTurn): TurnFeedState {
+  // Dec 13: a turn with NO text on either side never renders —
+  // the host phone showed an empty "You (Host) EN Speaking" card
+  // (an orphaned same-language sync whose heard side never
+  // arrived). Empty same-language/failed rows are hidden, not
+  // empty bubbles.
+  if (!t.heard.trim() && !t.translated.trim()) return "hidden";
   // A terminal guard drop with no shown translation is hidden
   // (clean terminal state, never "Translating…" forever — D8);
   // with a shown translation it holds as complete (D8).
@@ -207,6 +213,55 @@ export function turnFeedState(t: TranscriptTurn): TurnFeedState {
   if (t.translated.trim()) return "complete";
   if (t.heard.trim()) return "translating";
   return "hidden";
+}
+
+/**
+ * Dec 13: the language badge for a turn. A non-Latin heard
+ * script is unambiguous — Telugu heard text badges TE even when
+ * LID stamped EN (the Dec 13 empty-card screenshot's EN badge on
+ * the Telugu host's row). Latin heard text keeps the detected
+ * language (English words in a Telugu speaker's turn are
+ * English); with no heard text the speaker's declared language
+ * badges, never a stray detected stamp.
+ */
+export function turnBadgeLang(
+  t: Pick<TranscriptTurn, "heard" | "detectedLang" | "fromLang">,
+): Lang | null {
+  const script = dominantScriptLang(t.heard);
+  if (script && script !== "en") return script;
+  if (t.heard.trim()) return t.detectedLang ?? script ?? t.fromLang;
+  return t.fromLang ?? t.detectedLang ?? null;
+}
+
+/**
+ * Dec 13: enrich a final turn-sync patch with BOTH sides from
+ * the sender's store. Interim syncs throttle and a heard sync
+ * can be lost (data channel down, page script guard); the final
+ * sync must re-carry the heard original (and the translation,
+ * when known) so the speaker's phone renders the complete turn
+ * — original + translation — never an orphaned half.
+ */
+export function enrichSyncPatch(
+  turns: TranscriptTurn[],
+  speakerPeerId: string,
+  turnId: string,
+  patch: TranscriptTurnPatch,
+): TranscriptTurnPatch {
+  const isFinal =
+    patch.heardFinal === true || patch.translatedFinal === true;
+  if (!isFinal) return patch;
+  const stored = turns.find((t) => t.peerId === speakerPeerId && t.id === turnId);
+  if (!stored) return patch;
+  const out: TranscriptTurnPatch = { ...patch };
+  if (out.heard === undefined && stored.heard.trim()) {
+    out.heard = stored.heard;
+    out.heardFinal = stored.heardFinal === true || patch.translatedFinal === true;
+  }
+  if (out.translated === undefined && stored.translated.trim()) {
+    out.translated = stored.translated;
+    out.translatedFinal = stored.final === true;
+  }
+  return out;
 }
 
 /** Dec 11 hold round: strip a leaked language-label prefix
@@ -549,10 +604,39 @@ export function applyTranscriptTurnPatch(
   };
   if (patch.heard !== undefined) {
     let target: TranscriptTurn;
+    let heardHandled = false;
     if (idIndex >= 0) {
       target = next[idIndex];
       if (target.final) {
-        return { turns: next, patched: target, dropped: true };
+        // Dec 13: output transcription can finish BEFORE the
+        // input transcription final (translated-final closes the
+        // turn, heard-final lands after) — dropping the heard
+        // patch left translation-only rows with no original
+        // (screenshot: Telugu bubble, no original, under Guest).
+        // The heard-final for THIS turn id is authoritative for
+        // the original line: fill/replace it, keep the closed
+        // translation untouched. A non-final heard patch on a
+        // closed turn only fills an empty original.
+        if (patch.heard.trim() && (patch.heardFinal === true || !target.heard.trim())) {
+          target.heard = patch.heard;
+          if (patch.heardFinal === true) {
+            target.heardFinal = true;
+            target.heardFinalAt = target.heardFinalAt ?? now;
+          }
+          stampMeta(target);
+          if (patch.translated === undefined) {
+            return { turns: next, patched: target };
+          }
+          patched = target;
+        } else if (patch.translated === undefined) {
+          return { turns: next, patched: target, dropped: true };
+        } else {
+          patched = target;
+        }
+        // Fall through to the translated half (dedup/final
+        // guards there still apply); the heard remainder below
+        // must not re-apply onto the closed turn.
+        heardHandled = true;
       }
     } else if (patch.turnId) {
       // No turn with this id yet: the engine's interim
@@ -589,6 +673,7 @@ export function applyTranscriptTurnPatch(
       }
       target = idx < 0 ? newTurn() : next[idx];
     }
+    if (!heardHandled) {
     // Dec 11 hold round: an interim heard revision never shrinks
     // text already on screen (partial revisions flickered the
     // bubble); the heard-final is authoritative and replaces.
@@ -621,6 +706,7 @@ export function applyTranscriptTurnPatch(
     }
     stampMeta(target);
     patched = target;
+    }
   }
   if (patch.translated !== undefined) {
     // Re-resolve by id: the heard half of this same patch may

@@ -17,6 +17,7 @@ import {
 } from "@/lib/v5-outcome-ledger";
 import {
   applyModePolicy,
+  micTrackEnabled,
   newRecipientState,
   type V5Floor,
   type V5ModeApplied,
@@ -47,8 +48,10 @@ import {
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
   applyTranscriptTurnPatch,
+  enrichSyncPatch,
   holdActionForDroppedTurn,
   shouldAutoScrollFeed,
+  turnBadgeLang,
   turnFeedState,
   twoLineFeedLines,
   type DeliveredFinals,
@@ -2333,6 +2336,25 @@ export default function Home() {
   // once per 500 ms per turn, so the receiver's interim row
   // rolls without flooding the data channel; finals always sync.
   const turnSyncThrottleRef = useRef(new Map<string, number>());
+  // Dec 13: trailing-edge interim sync timers (key speaker|turn)
+  // — a throttled interim is re-sent when the window passes
+  // instead of dropped, so the speaker's screen catches up to
+  // the latest partial even if speech pauses right there.
+  const turnSyncTrailingRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  // Dec 13: final turn-syncs that could not be sent (data
+  // channel down) queue here and replay on channel open/hello —
+  // a final must never be lost to a channel flap, or the
+  // speaker's phone keeps an orphaned half-turn forever.
+  const pendingFinalSyncsRef = useRef<TurnSyncMessage[]>([]);
+  // Self-ref for the trailing-edge interim re-send (the
+  // callback re-enters itself after the throttle window).
+  const sendTurnSyncRef = useRef<
+    (
+      speakerPeerId: string,
+      meta: EngineTurnMeta | undefined,
+      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce" | "patchSeq" | "guardDropped">,
+    ) => void
+  >(() => {});
   // Dec 9 (P2, turn sync): the last turn-sync send attempt —
   // recorded even when the channel is down (same pattern as
   // lastSpeakingSent), so a harness can prove the sender built
@@ -2348,9 +2370,9 @@ export default function Home() {
   }>({ count: 0, last: null, lastSent: false, sent: [] });
   // Voice-over sources currently playing on this phone (Dec 4):
   // "live" (the model's audio), "groq" (Groq TTS / synth), "synth"
-  // (speechSynthesis voice-overs + Repeat). While any source is
-  // playing, the local mic is muted — the app's own TTS must never
-  // be picked up and translated again (the feedback loop).
+  // (speechSynthesis voice-overs + Repeat). Dec 13: sources drive
+  // remote-audio ducking only — they NEVER hold the local mic
+  // (overlap speech must complete; see micTrackEnabled).
   const voiceOverSourcesRef = useRef(new Set<string>());
   const voiceOverUnmuteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Remote-sound analyser (level meter on the remote stream).
@@ -4596,19 +4618,28 @@ export default function Home() {
   //   depth for a raced floor message or a failed sender gate).
   // - voice-over: Translated-only and Moderated turns are
   //   uninterruptible — they play to completion (the bursts fix).
-  // - voice-over mute (Dec 4): while ANY voice-over plays on this
-  //   phone — Live model audio, Groq TTS, or a speechSynthesis
-  //   voice-over — my local mic track is HELD too. The app's own
-  //   TTS must never be picked up by the mic and translated again
-  //   (the Dec 4 feedback loop: the translated voice was
-  //   re-translated on the other side, then re-translated back).
+  // - voice-over NEVER holds the mic (Dec 13, supersedes the
+  //   Dec 4 voice-over mute): the hold disabled the track for
+  //   the whole generation + queue + drain, so the host's
+  //   Telugu during/overlapping the translated voice-over never
+  //   left the phone ("not picking host talking in Telugu"), and
+  //   talking over the other person cut my STT off. Overlap rule:
+  //   both sides' speech completes and is retained. Echo is
+  //   handled by mic echoCancellation, the receiver session's
+  //   input gate during its own playback, bleed/dedup guards and
+  //   echoTargetLanguage:false — not by deleting my speech.
   const syncModeratedGates = useCallback(() => {
     const mode = voiceModeRef.current;
     const f = floorRef.current;
-    const held = mode === "moderated" && f === "theirs";
-    const voiceOverMuted = voiceOverSourcesRef.current.size > 0;
     const track = localStreamRef.current?.getAudioTracks()[0];
-    if (track) track.enabled = !mutedRef.current && !held && !voiceOverMuted;
+    if (track) {
+      track.enabled = micTrackEnabled({
+        userMuted: mutedRef.current,
+        mode,
+        floor: f,
+        voiceOverPlaying: voiceOverSourcesRef.current.size > 0,
+      });
+    }
     // Every peer's session gets the same gates (the receiver-side
     // gate drops a waiting peer's frames; the voice-over gate
     // keeps Translated/Moderated turns uninterruptible).
@@ -4634,13 +4665,12 @@ export default function Home() {
     liveRef.current?.setUninterruptiblePlayback(uninterruptible);
   }, []);
 
-  // Voice-over mic mute (Dec 4): mark one voice-over source
-  // playing or stopped. The mic stays muted while ANY source
-  // plays; when the last one stops, the unmute waits 150 ms so
-  // the speaker's ring-out does not leak into the mic either.
-  // A new voice-over starting inside that window cancels the
-  // unmute — the mic never flaps open between back-to-back
-  // voice-overs.
+  // Voice-over source tracking (Dec 4, re-scoped Dec 13): mark
+  // one voice-over source playing or stopped for remote-audio
+  // ducking. The mic is never held by a voice-over (overlap
+  // rule); the 150 ms tail re-syncs gates/ducking after the
+  // last source stops so back-to-back voice-overs don't flap
+  // the duck.
   const setVoiceOverSource = useCallback((source: string, playing: boolean) => {
     if (voiceOverUnmuteTimerRef.current) {
       clearTimeout(voiceOverUnmuteTimerRef.current);
@@ -4905,15 +4935,33 @@ export default function Home() {
         patch.remove === true ||
         patch.guardDropped === true;
       if (!isFinal) {
-        const last = turnSyncThrottleRef.current.get(turnId) ?? 0;
+        const throttleKey = `${speakerPeerId}|${turnId}`;
+        const last = turnSyncThrottleRef.current.get(throttleKey) ?? 0;
         // Interim sync throttle 150 ms in every topology (Dec 12
-        // STT fix: 1:1 was 500 ms and DROPPED interims inside
-        // the window, so the speaker's own phone — the screen
-        // the user watches while talking — lagged the rolling
-        // transcript by up to half a second a patch).
+        // STT fix). Dec 13: trailing edge — an interim inside
+        // the window is re-sent when it passes (latest patch
+        // wins), never dropped: if the speaker pauses there,
+        // the speaker's screen still catches up to the partial.
         const throttleMs = 150;
-        if (Date.now() - last < throttleMs) return;
-        turnSyncThrottleRef.current.set(turnId, Date.now());
+        const waitMs = throttleMs - (Date.now() - last);
+        if (waitMs > 0) {
+          const existing = turnSyncTrailingRef.current.get(throttleKey);
+          if (existing) clearTimeout(existing);
+          turnSyncTrailingRef.current.set(
+            throttleKey,
+            setTimeout(() => {
+              turnSyncTrailingRef.current.delete(throttleKey);
+              sendTurnSyncRef.current(speakerPeerId, meta, patch);
+            }, waitMs),
+          );
+          return;
+        }
+        turnSyncThrottleRef.current.set(throttleKey, Date.now());
+      } else {
+        // Dec 13: a final carries BOTH sides from the store, so
+        // a throttled/lost heard sync cannot orphan the
+        // translation on the speaker's phone (and vice versa).
+        patch = enrichSyncPatch(transcriptTurnsRef.current, speakerPeerId, turnId, patch);
       }
       const msg: TurnSyncMessage = {
         type: "turn-sync",
@@ -4956,6 +5004,16 @@ export default function Home() {
       // channel is down (see turnSyncSendsRef) — the harness
       // reads it to prove the message was built right.
       const sent = sendToAllDataConnsRef.current(msg);
+      if (isFinal && !sent) {
+        // Queue for replay on channel open/hello (Dec 13).
+        // Latest final per (speaker, turn) wins; capped.
+        pendingFinalSyncsRef.current = [
+          ...pendingFinalSyncsRef.current.filter(
+            (m) => !(m.speaker === msg.speaker && m.turnId === msg.turnId),
+          ),
+          msg,
+        ].slice(-50);
+      }
       const sentList = [...turnSyncSendsRef.current.sent, msg].slice(-50);
       turnSyncSendsRef.current = {
         count: turnSyncSendsRef.current.count + 1,
@@ -4966,6 +5024,20 @@ export default function Home() {
     },
     [confParticipants],
   );
+  sendTurnSyncRef.current = sendTurnSync;
+
+  // Dec 13: replay queued final turn-syncs (data channel was
+  // down when they finalised). Called on channel open and on
+  // hello; unsent ones stay queued for the next opening.
+  const replayPendingFinalSyncs = useCallback((): void => {
+    if (pendingFinalSyncsRef.current.length === 0) return;
+    const queued = pendingFinalSyncsRef.current;
+    pendingFinalSyncsRef.current = [];
+    for (const msg of queued) {
+      const sent = sendToAllDataConnsRef.current(msg);
+      if (!sent) pendingFinalSyncsRef.current.push(msg);
+    }
+  }, []);
 
   // Dec 9 (P2, turn sync): apply a synced turn from the other
   // phone. The speaker is the peer whose speech it is — when it
@@ -6043,7 +6115,7 @@ export default function Home() {
     for (const t of feedTurns) latestBySpeaker.set(t.peerId, t);
     const confTiles: ConferenceTile[] = participants.map((p) => {
       const turn = latestBySpeaker.get(p.id);
-      const heardLang = turn ? (turn.detectedLang ?? turn.fromLang) : null;
+      const heardLang = turn ? turnBadgeLang(turn) : null;
       const lines = turn ? twoLineFeedLines(turn, heardLang ? LANG_NAME[heardLang] : "") : [];
       return {
         id: p.id,
@@ -6112,7 +6184,7 @@ export default function Home() {
               // + language badge, light-blue original bubble,
               // light-green translation bubble, and a play button
               // (repeatTurn — the reference's speaker icon).
-              const heardLang = t.detectedLang ?? t.fromLang;
+              const heardLang = turnBadgeLang(t);
               const lines = twoLineFeedLines(t, heardLang ? LANG_NAME[heardLang] : "");
               const translating = turnFeedState(t) === "translating";
               // Dec 10 (guest-stall fix): a failed turn is final
@@ -10757,6 +10829,9 @@ export default function Home() {
         } catch {
           /* conn closing */
         }
+        // Dec 13: finals queued while the channel was down go
+        // out now — the speaker's phone completes those turns.
+        replayPendingFinalSyncs();
         // The host re-syncs a peer whose channel just opened (or
         // re-opened): the roster (which carries the room's mode)
         // and, in group Moderated mode, the floor state. A peer
