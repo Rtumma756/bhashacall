@@ -1601,7 +1601,21 @@ export class CallV4Session {
         this.turnHadSpeech = true;
         this.emitHeardInterim();
       } else if (interimText) {
-        this.livePartial = interimText;
+        // Dec 13 fine-tune: a shorter interim that is only a
+        // prefix of the partial on screen is stale — the held
+        // partial stands (no shrink/flicker, no speculative
+        // re-fire on the shorter text).
+        const shownPartial = this.livePartial.trim();
+        const nextPartial = interimText.trim();
+        if (
+          !(
+            shownPartial &&
+            nextPartial.length < shownPartial.length &&
+            shownPartial.startsWith(nextPartial)
+          )
+        ) {
+          this.livePartial = interimText;
+        }
         this.liveFallbackPartial = "";
         this.turnHadSpeech = true;
         this.emitHeardInterim();
@@ -1611,7 +1625,18 @@ export class CallV4Session {
         // silently held and cleared (QA D3). When input text
         // exists it stays authoritative and the fallback is
         // kept for the flush snapshot only.
-        if (this.liveFinals.length === 0) {
+        // Dec 13 fine-tune (re-QA R1): emit ONLY when no input
+        // partial is on screen, or the partial on screen IS
+        // the previous fallback (growing it). The old guard
+        // checked liveFinals only, so a shorter output frame
+        // overwrote a longer live interim, shrank the row,
+        // re-fired speculative on it, and could then promote
+        // over the interim it had just erased.
+        if (
+          this.liveFinals.length === 0 &&
+          (this.livePartial.trim() === "" ||
+            this.livePartial.trim() === this.liveFallbackPartial.trim())
+        ) {
           this.livePartial = fallback;
           this.liveFallbackPartial = fallback;
           this.turnHadSpeech = true;

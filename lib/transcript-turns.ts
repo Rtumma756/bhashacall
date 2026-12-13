@@ -371,6 +371,118 @@ export function twoLineFeedLines(t: TranscriptTurn, heardLangName: string): stri
   return [line1, line2];
 }
 
+/**
+ * Dec 13 fine-tune (user: "fine tune so the translation hold
+ * on screen on our side, with meaning and context"): the
+ * client-side held-text revision policy. A row the user is
+ * reading must never flicker, shrink, double its opening, or
+ * vanish; a revision lands only when it is meaning-complete
+ * and at least as good as what is shown.
+ * - Interim: grows, or corrects at the same word count with
+ *   high overlap; a shorter interim never replaces.
+ * - Final: replaces when comparably complete (>=70% of the
+ *   shown word count), when it carries a correction signal
+ *   the shown text lacks (negation / number), or when the
+ *   shown text was never meaning-complete. A final that is
+ *   a truncation of, or dramatically shorter than, a shown
+ *   meaning-complete line keeps the shown line (the turn
+ *   still closes) — longest meaning-complete version wins.
+ * - A final/interim that drops a number the shown line
+ *   carried is shorter-worse and does not replace it.
+ */
+const NEGATION_TOKENS = new Set([
+  "no", "not", "never", "don't", "dont", "can't", "cant", "won't", "wont",
+  "isn't", "aren't", "didn't", "doesn't", "without",
+  "नहीं", "मत", "nahi", "nahin",
+  "కాదు", "లేదు", "వద్దు", "kaadu", "ledu",
+  "નહીં", "નથી", "nahi",
+]);
+const NUMBER_WORDS = new Set([
+  "one","two","three","four","five","six","seven","eight","nine","ten",
+  "eleven","twelve","twenty","thirty","forty","fifty","hundred","thousand",
+  "lakh","crore","ఒకటి","రెండు","మూడు","నాలుగు","ఐదు","పది","వంద","వెయ్యి",
+  "ek","do","teen","char","paanch","das","sau","hazaar",
+]);
+function heldWords(text: string): string[] {
+  return text.trim().toLowerCase().replace(/[.,!?;:।"“”'‘’()]/g, " ").split(/\s+/).filter(Boolean);
+}
+function isMeaningComplete(text: string): boolean {
+  const t = text.trim();
+  return /[.!?।]$/.test(t) || heldWords(t).length >= 5;
+}
+function hasCorrectionSignal(shown: string, incoming: string): boolean {
+  const shownWords = new Set(heldWords(shown));
+  return heldWords(incoming).some(
+    (w) => !shownWords.has(w) && (NEGATION_TOKENS.has(w) || /\d/.test(w)),
+  );
+}
+function dropsNumber(shown: string, incoming: string): boolean {
+  const incomingWords = new Set(heldWords(incoming));
+  return heldWords(shown).some(
+    (w) => (/\d/.test(w) || NUMBER_WORDS.has(w)) && !incomingWords.has(w),
+  );
+}
+/** Collapse a doubled opening produced by cumulative-delta
+ * accumulation ("We will go tomorrow We will go today
+ * morning" -> "We will go today morning"): when the opening
+ * >=3 words recur and the recurrence carries the rest of the
+ * sentence, the later (revised) copy is the sentence. */
+export function collapseDoubledOpening(text: string): string {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 7) return text.trim();
+  const norm = (w: string) => w.toLowerCase().replace(/[.,!?;:।]/g, "");
+  for (let k = Math.min(6, Math.floor(words.length / 2)); k >= 3; k--) {
+    const opening = words.slice(0, k).map(norm).join(" ");
+    for (let i = k; i + k <= words.length; i++) {
+      if (words.slice(i, i + k).map(norm).join(" ") === opening) {
+        // Only collapse when the first copy is not already a
+        // complete sentence of its own (terminal punctuation
+        // before the recurrence = genuine repetition).
+        if (/[.!?।]$/.test(words[i - 1])) return text.trim();
+        return words.slice(i).join(" ");
+      }
+    }
+  }
+  return text.trim();
+}
+export function chooseHeldText(
+  shown: string,
+  incomingRaw: string,
+  opts: { final: boolean },
+): string {
+  const incoming = collapseDoubledOpening(incomingRaw);
+  if (!incoming.trim()) return shown;
+  if (!shown.trim()) return incoming;
+  const shownWords = heldWords(shown);
+  const incomingWords = heldWords(incoming);
+  if (shownWords.join(" ") === incomingWords.join(" ")) return incoming;
+  // Truncation: incoming is the shown line cut short.
+  if (
+    incomingWords.length < shownWords.length &&
+    shownWords.slice(0, incomingWords.length).join(" ") === incomingWords.join(" ")
+  ) {
+    return shown;
+  }
+  if (!opts.final) {
+    if (incomingWords.length > shownWords.length) return incoming;
+    if (incomingWords.length === shownWords.length) {
+      const shared = incomingWords.filter((w) => shownWords.includes(w)).length;
+      // Same-length correction of a word or two lands; a
+      // wholesale different line is a stale/other fragment.
+      if (shared >= Math.ceil(shownWords.length * 0.6)) return incoming;
+    }
+    return shown;
+  }
+  // Final.
+  if (dropsNumber(shown, incoming) && incomingWords.length <= shownWords.length) {
+    return shown;
+  }
+  if (incomingWords.length >= Math.ceil(shownWords.length * 0.7)) return incoming;
+  if (hasCorrectionSignal(shown, incoming)) return incoming;
+  if (!isMeaningComplete(shown)) return incoming;
+  return shown;
+}
+
 /** Normalise text for duplicate comparison: case, spacing and
  * surrounding whitespace must not hide the same translation
  * arriving twice. */
@@ -647,7 +759,9 @@ export function applyTranscriptTurnPatch(
         // translation untouched. A non-final heard patch on a
         // closed turn only fills an empty original.
         if (patch.heard.trim() && (patch.heardFinal === true || !target.heard.trim())) {
-          target.heard = patch.heard;
+          target.heard = chooseHeldText(target.heard, patch.heard, {
+            final: patch.heardFinal === true,
+          });
           if (patch.heardFinal === true) {
             target.heardFinal = true;
             target.heardFinalAt = target.heardFinalAt ?? now;
@@ -703,9 +817,10 @@ export function applyTranscriptTurnPatch(
       target = idx < 0 ? newTurn() : next[idx];
     }
     if (!heardHandled) {
-    // Dec 11 hold round: an interim heard revision never shrinks
-    // text already on screen (partial revisions flickered the
-    // bubble); the heard-final is authoritative and replaces.
+    // Dec 11 hold round + Dec 13 fine-tune: an interim heard
+    // revision never shrinks text already on screen (partial
+    // revisions flickered the bubble); the heard-final replaces
+    // only when meaning-complete/not shorter-worse.
     // Fix round 2 (D6): a stale interim (patchSeq not newer than
     // the shown text's) never replaces it, however long it is —
     // length alone let a longer stale revision overwrite fresher
@@ -716,15 +831,17 @@ export function applyTranscriptTurnPatch(
       target.heardSeq !== undefined &&
       patch.patchSeq <= target.heardSeq &&
       patch.heard !== target.heard;
-    if (
-      !heardStale &&
-      (patch.heardFinal === true ||
-        !target.heard.trim() ||
-        patch.heard.trim().length >= target.heard.trim().length ||
-        // Legacy caption-clear: an id-less empty heard still clears.
-        (patch.heard === "" && !patch.turnId))
-    ) {
-      target.heard = patch.heard;
+    if (!heardStale) {
+      // Dec 13 fine-tune: held-text policy (chooseHeldText) —
+      // interim grows/corrects, final replaces only when
+      // meaning-complete and not shorter-worse. Legacy
+      // caption-clear: an id-less empty heard still clears.
+      target.heard =
+        patch.heard === "" && !patch.turnId
+          ? ""
+          : chooseHeldText(target.heard, patch.heard, {
+              final: patch.heardFinal === true,
+            });
       if (patch.patchSeq !== undefined) {
         target.heardSeq = Math.max(target.heardSeq ?? 0, patch.patchSeq);
       }
@@ -831,8 +948,9 @@ export function applyTranscriptTurnPatch(
     // resets emit ""/shorter replacement text and stale
     // speculative results land after fresher streaming text;
     // both made the translation vanish/flicker instead of
-    // holding (Dec 11 phone test). The final is authoritative
-    // and always replaces, even when shorter.
+    // holding (Dec 11 phone test). Dec 13 fine-tune: the final
+    // replaces only when meaning-complete/not shorter-worse —
+    // a truncated final keeps the shown line.
     // Fix round 2 (D6): freshness beats length — an interim
     // whose patchSeq is not newer than the shown translation's
     // (a speculative result based on an older partial) is stale
@@ -845,13 +963,13 @@ export function applyTranscriptTurnPatch(
       target.translatedSeq !== undefined &&
       patch.patchSeq <= target.translatedSeq &&
       patch.translated !== target.translated;
-    if (
-      !translatedStale &&
-      ((patch.translatedFinal === true && patch.translated.trim()) ||
-        !target.translated.trim() ||
-        patch.translated.trim().length >= target.translated.trim().length)
-    ) {
-      target.translated = patch.translated;
+    if (!translatedStale && patch.translated.trim()) {
+      // Dec 13 fine-tune: held-text policy — a shorter-worse
+      // final no longer overwrites a shown meaning-complete
+      // translation; the turn still closes below.
+      target.translated = chooseHeldText(target.translated, patch.translated, {
+        final: patch.translatedFinal === true,
+      });
       if (patch.patchSeq !== undefined) {
         target.translatedSeq = Math.max(target.translatedSeq ?? 0, patch.patchSeq);
       }

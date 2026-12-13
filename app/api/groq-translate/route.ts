@@ -126,8 +126,8 @@ export async function POST(req: Request): Promise<NextResponse> {
   const contextLines = Array.isArray(context)
     ? context
         .filter((c): c is string => typeof c === "string" && !!c.trim())
-        .slice(-4)
-        .map((c) => c.trim().slice(0, 160))
+        .slice(-7)
+        .map((c) => c.trim().slice(0, 220))
     : [];
   const contextBlock =
     contextLines.length > 0

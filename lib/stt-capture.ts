@@ -416,6 +416,31 @@ registerProcessor('${processorName}', SttCaptureProcessor);
 `;
 }
 
+/** Dec 13 fine-tune (re-QA R3): shared opening words between
+ * two cumulative transcript versions, punctuation/case-blind. */
+function sharedOpeningWords(a: string, b: string): number {
+  const norm = (t: string) =>
+    t.trim().toLowerCase().replace(/[.,!?;:।"“”]/g, "").split(/\s+/).filter(Boolean);
+  const aw = norm(a);
+  const bw = norm(b);
+  let n = 0;
+  while (n < aw.length && n < bw.length && aw[n] === bw[n]) n++;
+  return n;
+}
+/** A cumulative restatement that REVISES an earlier word
+ * ("We will go tomorrow" -> "We will go today morning")
+ * shares most of its opening with the held text and is
+ * comparably long — it replaces, never appends whole (the
+ * doubled-opening row). A short fragment that merely starts
+ * with the same words is not a restatement. */
+function isCumulativeRevision(held: string, next: string): boolean {
+  const heldWords = held.trim().split(/\s+/).filter(Boolean).length;
+  const nextWords = next.trim().split(/\s+/).filter(Boolean).length;
+  if (heldWords < 3 || nextWords < heldWords - 1) return false;
+  const shared = sharedOpeningWords(held, next);
+  return shared >= 2 && shared >= Math.ceil(Math.min(heldWords, nextWords) / 2);
+}
+
 /**
  * Merge a rolling interim transcript with the finals already
  * accumulated for the turn. Interim text from the Live API is
@@ -439,6 +464,9 @@ export function mergeInterimTranscript(finalsText: string, interimText: string):
   // Stale interim that is only a prefix of the finals (QA Dec 12):
   // appending it would duplicate the opening words.
   if (finals.startsWith(interim + " ")) return finals;
+  // Dec 13 fine-tune (R3): interim restates the whole turn with
+  // a revised word — it is the display text, not an append.
+  if (isCumulativeRevision(finals, interim)) return interim;
   return `${finals} ${interim}`;
 }
 
@@ -492,6 +520,10 @@ export function appendTranscriptionDelta(
     return accumulated;
   }
   if (mode === "words") {
+    // Dec 13 fine-tune (R3): cumulative revision — delta
+    // restates the turn with an earlier word changed. Replace;
+    // appending whole doubled the opening on screen.
+    if (isCumulativeRevision(acc, next)) return next;
     // Overlapping fragment: held tail words == delta head
     // words (>=2 — a 1-word overlap is a genuine repeat).
     const accWords = acc.split(/\s+/);

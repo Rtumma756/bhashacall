@@ -286,28 +286,74 @@ export interface ContextTurnLike {
  * Build the compact both-sides context the page pushes to the
  * engines on turn final (off the critical path — precomputed,
  * zero added roundtrips). Last `maxTurns` completed turns from
- * BOTH sides, speaker-tagged, heard => translated, each side
- * truncated so a line stays ~80 chars. Same-language turns
- * contribute their heard line only. The route additionally caps
- * at the last 4 lines / 160 chars per line.
+ * BOTH sides, speaker-tagged, heard => translated. Same-language
+ * turns contribute their heard line only. The route additionally
+ * caps at the last 7 lines / 220 chars per line.
  */
 export function buildConversationContext(
   turns: ContextTurnLike[],
   myPeerId: string | null,
   opts?: { maxTurns?: number; perSideChars?: number },
 ): string[] {
-  const maxTurns = opts?.maxTurns ?? 4;
-  const perSide = opts?.perSideChars ?? 38;
+  // Dec 13 fine-tune (meaning + context): wider window and
+  // wider sides than the Dec 11 compact cut (4 turns x 38
+  // chars/side truncated names, numbers and — Telugu/Hindi
+  // being verb-final — the verb itself, so pronouns and
+  // references resolved against a sentence with its meaning
+  // cut off). Truncation now keeps head AND tail. A trailing
+  // glossary line pins names/numbers heard so far so the
+  // next turn renders them identically.
+  const maxTurns = opts?.maxTurns ?? 6;
+  const perSide = opts?.perSideChars ?? 80;
+  const clip = (t: string): string => {
+    const text = t.trim();
+    if (text.length <= perSide) return text;
+    const head = Math.ceil(perSide * 0.55);
+    const tail = perSide - head - 1;
+    return `${text.slice(0, head)}…${text.slice(-tail)}`;
+  };
   const done = turns.filter(
     (t) => t.final && t.heard.trim() && (t.translated.trim() || t.sameLanguage),
   );
-  return done.slice(-maxTurns).map((t) => {
+  const lines = done.slice(-maxTurns).map((t) => {
     const who = myPeerId !== null && t.peerId === myPeerId ? "Me" : "Peer";
-    const heard = t.heard.trim().slice(0, perSide);
+    const heard = clip(t.heard);
     if (t.sameLanguage || !t.translated.trim()) return `[${who}] ${heard}`;
-    const translated = t.translated.trim().slice(0, perSide);
-    return `[${who}] ${heard} => ${translated}`;
+    return `[${who}] ${heard} => ${clip(t.translated)}`;
   });
+  const glossary = extractContextGlossary(done.slice(-8));
+  if (glossary.length > 0) lines.push(`[Names/numbers: ${glossary.join(", ")}]`);
+  return lines;
+}
+
+/** Names (capitalised, not sentence-initial filler) and
+ * number tokens from recent final turns, deduped in hearing
+ * order, capped — the rolling glossary the interpreter
+ * prompt pins. Pure; exported for tests. */
+export function extractContextGlossary(
+  turns: Pick<ContextTurnLike, "heard" | "translated">[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (tok: string) => {
+    const key = tok.toLowerCase();
+    if (!seen.has(key) && out.length < 12) {
+      seen.add(key);
+      out.push(tok);
+    }
+  };
+  for (const t of turns) {
+    for (const side of [t.heard, t.translated]) {
+      const words = side.trim().split(/\s+/).filter(Boolean);
+      words.forEach((raw, i) => {
+        const tok = raw.replace(/^[("“']|[)"”'.,!?;:।]+$/g, "");
+        if (!tok) return;
+        if (/\d/.test(tok)) push(tok);
+        else if (i > 0 && /^[A-Z][a-z]{2,}$/.test(tok)) push(tok);
+      });
+    }
+  }
+  return out;
 }
 
 // ----------------------------------------------------------------
@@ -543,7 +589,7 @@ export function buildInterpreterPrompt(
   toName: string,
   contextBlock = "",
 ): string {
-  return `Live interpreter: translate spoken ${fromName} into ${toName}, meaning and tone, never word-for-word. The speaker may mix languages in one sentence (Hindi+English Hinglish in Roman/native script, English+Hindi/Telugu/Gujarati words) whatever pair was selected: understand the whole mixed utterance, render its exact meaning naturally in ${toName}, keep names/numbers, leave no fragment untranslated unless a name. Use context for pronouns/references. Translate ONLY the new input; output ONLY the translation. Non-speech: output empty.${contextBlock}`;
+  return `Live interpreter: translate spoken ${fromName} into ${toName}, meaning and tone, never word-for-word. The speaker may mix languages in one sentence (Hindi+English Hinglish in Roman/native script, English+Hindi/Telugu/Gujarati words) whatever pair was selected: understand the whole mixed utterance, render its exact meaning naturally in ${toName}, keep names/numbers exactly as heard and as spelled in the context, leave no fragment untranslated unless a name. Never drop negation, numbers, names, or the final verb (Telugu/Hindi/Gujarati verbs come last — the meaning completes there); idioms render by meaning, not literally. Use context for pronouns/references and consistent names. Translate ONLY the new input; output ONLY the translation. Non-speech: output empty.${contextBlock}`;
 }
 
 // ----------------------------------------------------------------

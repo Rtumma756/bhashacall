@@ -187,9 +187,12 @@ check("D6 freshness sequence beats length", () => {
   // Fresher interim replaces.
   turns = apply(turns, { translated: "हम कल शाम पाँच बजे जरूर मिलेंगे", translatedFinal: false, turnId: "v4-e-6", patchSeq: 13 }).turns;
   assert.equal(turns[0].translated, "हम कल शाम पाँच बजे जरूर मिलेंगे");
-  // Final is authoritative even if shorter / older seq.
+  // Dec 13 fine-tune pin change: a shorter-WORSE final (drops
+  // "evening five o'clock") no longer overwrites the shown
+  // meaning-complete line; the turn still closes. A comparably
+  // complete final still replaces (hold-finetune suite).
   turns = apply(turns, { translated: "हम कल मिलेंगे।", translatedFinal: true, turnId: "v4-e-6", patchSeq: 11 }).turns;
-  assert.equal(turns[0].translated, "हम कल मिलेंगे।");
+  assert.equal(turns[0].translated, "हम कल शाम पाँच बजे जरूर मिलेंगे");
   assert.equal(turns[0].final, true);
   // Engine captures speculative seq at request start, page syncs it.
   assert.match(v4, /freshness captured NOW, at request start/);

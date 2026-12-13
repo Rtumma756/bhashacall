@@ -155,7 +155,7 @@ check("remainder: suffix after spoken prefix; revised final voices opening (D4)"
 });
 
 // --- E. Context builder --------------------------------------------
-check("context: both sides, speaker-tagged, last 4, truncated", () => {
+check("context: both sides, speaker-tagged, last 6, head+tail clip, glossary (Dec 13 fine-tune)", () => {
   const turns = [
     { peerId: "me", heard: "Kal meeting hai", translated: "Meeting is tomorrow", final: true },
     { peerId: "peer", heard: "Theek hai, das baje", translated: "Okay, at ten", final: true },
@@ -165,12 +165,15 @@ check("context: both sides, speaker-tagged, last 4, truncated", () => {
     { peerId: "me", heard: "last one", translated: "last translated", final: true },
   ];
   const lines = latency.buildConversationContext(turns, "me");
-  assert.equal(lines.length, 4);
-  assert.ok(lines[0].startsWith("[Peer] Theek hai"));
-  assert.ok(lines[1].startsWith("[Me] " + "x".repeat(38)));
-  assert.ok(lines[1].length <= 90, `line compact: ${lines[1].length}`);
-  assert.equal(lines[2], "[Peer] same lang");
-  assert.equal(lines[3], "[Me] last one => last translated");
+  // Dec 13 fine-tune pin change: window 4 -> 6 turns (all 5
+  // final turns now ride), per-side 38 -> 80 head+tail clip
+  // (verb-final tail survives), glossary line appended.
+  assert.equal(lines.length, 5);
+  assert.ok(lines[0].startsWith("[Me] Kal meeting hai"));
+  assert.ok(lines[2].startsWith("[Me] " + "x".repeat(44) + "…"));
+  assert.ok(lines[2].endsWith("x".repeat(35) + " => " + "y".repeat(44) + "…" + "y".repeat(35)));
+  assert.equal(lines[3], "[Peer] same lang");
+  assert.equal(lines[4], "[Me] last one => last translated");
 });
 
 // --- B. Stream parsers ---------------------------------------------
