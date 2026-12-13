@@ -67,9 +67,12 @@ export async function POST(req: Request): Promise<NextResponse> {
   // the shape here (415, client cools the leg / sends WAV from
   // PCM) instead of burning an upstream call per turn.
   const inMime = (file.type || "").toLowerCase();
-  if (inMime.includes("mp4") || inMime.includes("m4a")) {
+  // Dec 13 parity QA D6: webm too — a stale client's headerless
+  // webm slice would otherwise burn one upstream 400 before
+  // cooling. Turn audio is WAV from PCM, full stop.
+  if (inMime.includes("mp4") || inMime.includes("m4a") || inMime.includes("webm")) {
     return NextResponse.json(
-      { error: "unsupported_audio_format", reason: "mp4_container_not_accepted_send_wav", upstreamStatus: 400 },
+      { error: "unsupported_audio_format", reason: "container_not_accepted_send_wav", upstreamStatus: 400 },
       { status: 415 },
     );
   }

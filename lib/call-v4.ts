@@ -121,7 +121,7 @@ import {
 } from "./v5-latency";
 import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
 import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
-import { appendFinalSegment, buildSttFormData, mergeInterimTranscript, TurnPcmBuffer, audioFilenameForMime, blobToWav16kBounded, captureWorkletSource, encodeWav16kMono, Pcm16kResampler } from "./stt-capture";
+import { appendTranscriptionDelta, buildSttFormData, mergeInterimTranscript, TurnPcmBuffer, audioFilenameForMime, blobToWav16kBounded, captureWorkletSource, encodeWav16kMono, Pcm16kResampler } from "./stt-capture";
 import { allLegsCooled, coolLeg, isDeterministicShapeRefusal, isLegCooled, legCoolUntilMs, DETERMINISTIC_LEG_COOLDOWN_MS } from "./leg-cooldown";
 // Dec 13 holding: WAV encode/decode+gain live in stt-capture
 // (shared with the Groq engine); re-exported for existing tests.
@@ -802,6 +802,30 @@ export class CallV4Session {
   private liveResumptionHandle: string | null = null;
   private liveConnectAttempts = 0;
   private liveOutputText = "";
+  /** Dec 13 parity QA D3: modelTurn token text accumulates
+   * separately from outputTranscription (preferring the
+   * latter as fallback) so the two never double-count. */
+  private liveModelText = "";
+  /** The fallback (output/model) text currently shown as the
+   * live partial, so a later output delta updates it and a
+   * real input partial/final replaces it. */
+  private liveFallbackPartial = "";
+  /** Dec 13 parity QA D4: per-attempt refusal tracking. A
+   * refused resumption handle / priming / output-transcription
+   * setup can surface as an async close/error AFTER connect
+   * resolves, not only as a connect throw. */
+  private liveAttemptSeq = 0;
+  private liveAttemptHadExtras = false;
+  private liveAttemptSetupComplete = false;
+  private liveAttemptSawContent = false;
+  private liveAttemptDropHandled = false;
+  private livePlainRetryDone = false;
+  private liveAttemptPresentedHandle = false;
+  /** Set when a setup with no handle presented was refused:
+   * outputAudioTranscription (or priming) is the suspect —
+   * stop offering it for this session instead of cycling
+   * refuse->plain->drop->refuse. */
+  private liveOutputTranscriptionRefused = false;
   /** Set by transcribeChunked when no leg could even be
    * attempted (all cooled / decode dead) — dead fallback. */
   private lastChunkedUnavailable = false;
@@ -1167,7 +1191,13 @@ export class CallV4Session {
    * minted from this VM. The Playwright V4 spec drives this
    * through __CALL_V4_TEST__.connect.
    */
-  private async connectLive(): Promise<void> {
+  /** Dec 13 parity QA D1: the one Live-healthy predicate every
+   * budget site must consult. */
+  private liveHealthy(): boolean {
+    return this.liveUp && !this.liveDegraded;
+  }
+
+  private async connectLive(plain = false): Promise<void> {
     if (this.ended || this.failed) return;
     const tokenResult = await this.fetchV4Token();
     if (this.ended || this.failed) return;
@@ -1191,13 +1221,27 @@ export class CallV4Session {
     // The client transcript store stays the source of truth —
     // Gemini holds model context, never the held rows.
     this.liveConnectAttempts++;
-    const primingContext = this.effectiveContext().slice(-4);
+    const attempt = ++this.liveAttemptSeq;
+    const primingContext = plain ? [] : this.effectiveContext().slice(-4);
+    const presentedHandle = plain ? null : this.liveResumptionHandle;
+    // Extras = anything a setup refusal could be about: the
+    // resumption handle, context priming, and (Dec 13 parity
+    // QA D3) outputAudioTranscription, without which
+    // outputTranscription deltas never arrive. A plain retry
+    // drops all three; sessionResumption:{} still asks the
+    // server for a fresh handle.
+    this.liveAttemptPresentedHandle = presentedHandle !== null;
+    this.liveAttemptHadExtras =
+      presentedHandle !== null ||
+      primingContext.length > 0 ||
+      (!plain && !this.liveOutputTranscriptionRefused);
+    this.liveAttemptSetupComplete = false;
+    this.liveAttemptSawContent = false;
+    this.liveAttemptDropHandled = false;
     const config: Record<string, unknown> = {
       responseModalities: ["TEXT"],
-      sessionResumption: this.liveResumptionHandle
-        ? { handle: this.liveResumptionHandle }
-        : {},
-      ...(primingContext.length > 0 && !this.liveResumptionHandle
+      sessionResumption: presentedHandle ? { handle: presentedHandle } : {},
+      ...(primingContext.length > 0 && !presentedHandle
         ? {
             systemInstruction:
               "Transcribe the speaker exactly as spoken, preserving code-mixed words. " +
@@ -1205,6 +1249,9 @@ export class CallV4Session {
           }
         : {}),
       inputAudioTranscription: { languageCodes: [] },
+      ...(plain || this.liveOutputTranscriptionRefused
+        ? {}
+        : { outputAudioTranscription: {} }),
       realtimeInputConfig: {
         automaticActivityDetection: {
           startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
@@ -1216,6 +1263,7 @@ export class CallV4Session {
     };
     const callbacks = {
       onopen: () => {
+        if (attempt !== this.liveAttemptSeq) return;
         this.liveUp = true;
         this.liveDegraded = false;
         this.liveReconnects = 0;
@@ -1249,19 +1297,22 @@ export class CallV4Session {
         this.flushPcmBuffer();
         this.callbacks.onDiagEvent?.("quiet-note", "v4 live session open");
       },
-      onmessage: (msg: unknown) => this.handleLiveMessage(msg),
+      onmessage: (msg: unknown) => {
+        if (attempt !== this.liveAttemptSeq) return;
+        this.handleLiveMessage(msg);
+      },
       onerror: () => {
-        if (this.ended || this.failed) return;
-        this.handleLiveDrop("error");
+        if (this.ended || this.failed || attempt !== this.liveAttemptSeq) return;
+        this.handleLiveSocketEnd("error");
       },
       onclose: (e: unknown) => {
-        if (this.ended || this.failed) return;
+        if (this.ended || this.failed || attempt !== this.liveAttemptSeq) return;
         const code = (e as { code?: unknown } | null)?.code;
         this.callbacks.onDiagEvent?.(
           "live-close",
           `v4 live close code=${typeof code === "number" ? code : "?"}`,
         );
-        this.handleLiveDrop("close");
+        this.handleLiveSocketEnd("close");
       },
     };
     try {
@@ -1294,36 +1345,105 @@ export class CallV4Session {
     } catch {
       if (this.ended || this.failed) return;
       // A dead resumption handle (1008 session-not-found) or a
-      // setup that refuses the priming instruction must not
-      // strand Live: drop the handle and retry ONCE plain.
-      if (this.liveResumptionHandle || primingContext.length > 0) {
+      // setup that refuses priming/output-transcription must
+      // not strand Live: drop the handle and retry ONCE plain
+      // (no handle, no priming, no outputAudioTranscription).
+      if (!plain && !this.livePlainRetryDone) {
+        this.livePlainRetryDone = true;
+        if (!this.liveAttemptPresentedHandle) {
+          this.liveOutputTranscriptionRefused = true;
+        }
         const hadHandle = this.liveResumptionHandle !== null;
         this.liveResumptionHandle = null;
         this.callbacks.onDiagEvent?.(
           "quiet-note",
           hadHandle
-            ? "v4 live resumption handle refused — retrying fresh with context priming"
-            : "v4 live primed setup refused — retrying plain",
+            ? "v4 live resumption handle refused on connect — retrying plain"
+            : "v4 live setup refused on connect — retrying plain",
         );
-        // Clear context priming for the retry by connecting
-        // with an empty context snapshot.
-        const saved = this.conversationContext;
-        this.conversationContext = [];
-        const savedRecent = this.recentContext;
-        this.recentContext = [];
-        try {
-          await this.connectLive();
-        } finally {
-          this.conversationContext = saved;
-          this.recentContext = savedRecent;
-        }
+        await this.connectLive(true);
         return;
       }
       this.handleLiveDrop("connect-failed");
     }
   }
 
+  /**
+   * Dec 13 parity QA D4: socket error/close routing. A setup
+   * refusal (dead handle / priming / output-transcription)
+   * often surfaces HERE, after connect resolved — the old code
+   * sent it to handleLiveDrop, which reconnected presenting
+   * the same dead handle until Live exhaustion. An early end
+   * (no setupComplete, or <5 s with no content) on an attempt
+   * that carried extras retries ONCE plain, handle cleared,
+   * without burning the exhaustion budget. Error+close both
+   * firing for one socket is handled once. Anything else is a
+   * genuine drop.
+   */
+  private handleLiveSocketEnd(reason: string): void {
+    if (this.liveAttemptDropHandled) return;
+    this.liveAttemptDropHandled = true;
+    const livedMs = this.liveOpenedAtMs !== null ? Date.now() - this.liveOpenedAtMs : 0;
+    const refusalSuspect =
+      this.liveAttemptHadExtras &&
+      !this.livePlainRetryDone &&
+      (!this.liveAttemptSetupComplete ||
+        (livedMs < 5000 && !this.liveAttemptSawContent));
+    if (!refusalSuspect) {
+      this.handleLiveDrop(reason);
+      return;
+    }
+    this.livePlainRetryDone = true;
+    if (!this.liveAttemptPresentedHandle) {
+      this.liveOutputTranscriptionRefused = true;
+    }
+    const hadHandle = this.liveResumptionHandle !== null;
+    this.liveResumptionHandle = null;
+    this.liveSession = null;
+    this.liveUp = false;
+    this.liveOpenedAtMs = null;
+    this.callbacks.onDiagEvent?.(
+      "quiet-note",
+      hadHandle
+        ? `v4 live resumption handle refused (${reason} before setup) — retrying plain, handle cleared`
+        : `v4 live setup refused (${reason} before setup) — retrying plain`,
+    );
+    void this.connectLive(true);
+  }
+
+  /**
+   * Dec 13 parity QA D4: goAway — the server is about to close
+   * this session (lifetime cap). Reconnect proactively
+   * presenting the resumption handle instead of waiting for
+   * the drop + backoff gap. The old socket's close is ignored
+   * via the attempt sequence. Not a failure: no exhaustion
+   * count, no reconnect-budget burn.
+   */
+  private handleLiveGoAway(): void {
+    if (this.ended || this.failed) return;
+    this.callbacks.onDiagEvent?.(
+      "quiet-note",
+      this.liveResumptionHandle
+        ? "v4 live goAway — resuming with handle before server close"
+        : "v4 live goAway — reconnecting fresh before server close",
+    );
+    this.liveAttemptSeq++; // stale-ify the old socket's callbacks
+    const old = this.liveSession;
+    this.liveSession = null;
+    this.liveUp = false;
+    this.liveOpenedAtMs = null;
+    try {
+      old?.close();
+    } catch {
+      /* already closing */
+    }
+    void this.connectLive();
+  }
+
   private handleLiveDrop(_reason: string): void {
+    // One drop per attempt: error+close, or stall-close +
+    // watchdog, must not double-count exhaustion.
+    this.liveAttemptDropHandled = true;
     this.liveSession = null;
     this.liveUp = false;
     if (this.liveStabilityTimer) {
@@ -1428,69 +1548,100 @@ export class CallV4Session {
     if (resumption && typeof resumption.newHandle === "string" && resumption.newHandle) {
       this.liveResumptionHandle = resumption.newHandle;
     }
-    if ("setupComplete" in m && !m.serverContent) return;
-    const sc = m.serverContent;
-    if (!sc || typeof sc !== "object") return;
-    const interimText =
-      sc.interimInputTranscription && typeof sc.interimInputTranscription.text === "string"
-        ? sc.interimInputTranscription.text
-        : "";
-    const inText =
-      sc.inputTranscription && typeof sc.inputTranscription.text === "string"
-        ? sc.inputTranscription.text
-        : "";
-    const outText =
-      sc.outputTranscription && typeof sc.outputTranscription.text === "string"
-        ? sc.outputTranscription.text
-        : "";
-    const turnText = Array.isArray(sc.modelTurn?.parts)
-      ? sc.modelTurn.parts
-          .map((p) => (typeof p.text === "string" ? p.text : ""))
-          .join("")
-          .trim()
-      : "";
-    // Dec 13 parity: accumulate transcription DELTAS into the
-    // held turn immediately. Input deltas may be fragments or
-    // cumulative restatements — appendFinalSegment handles
-    // both without doubling; interim merges after finals.
-    // Output deltas accumulate the same way (held, and the
-    // fallback final source when input produced nothing).
-    if (outText) {
-      this.liveOutputText = appendFinalSegment(this.liveOutputText, outText, "");
+    if ("setupComplete" in m) {
+      // Setup accepted (extras included) — a later early drop
+      // is a new refusal question, plain retry re-arms.
+      this.liveAttemptSetupComplete = true;
+      this.livePlainRetryDone = false;
+      if (!m.serverContent && !m.goAway) return;
     }
-    if (inText) {
-      const accumulated = appendFinalSegment(
-        this.liveFinals.map((f) => f.text).join(" "),
-        inText,
-        this.livePartial,
-      );
-      this.liveFinals = [{ text: accumulated, at: Date.now() }];
-      this.lastLiveFinalAt = Date.now();
-      this.livePartial = "";
-      this.turnHadSpeech = true;
-      this.emitHeardInterim();
-    } else if (interimText) {
-      this.livePartial = interimText;
-      this.turnHadSpeech = true;
-      this.emitHeardInterim();
-    } else {
-      const fallback = this.liveOutputText || turnText;
-      if (fallback) {
-        if (sc.turnComplete === true) {
+    const sc = m.serverContent;
+    if (sc && typeof sc === "object") {
+      this.liveAttemptSawContent = true;
+      const interimText =
+        sc.interimInputTranscription && typeof sc.interimInputTranscription.text === "string"
+          ? sc.interimInputTranscription.text
+          : "";
+      const inText =
+        sc.inputTranscription && typeof sc.inputTranscription.text === "string"
+          ? sc.inputTranscription.text
+          : "";
+      const outText =
+        sc.outputTranscription && typeof sc.outputTranscription.text === "string"
+          ? sc.outputTranscription.text
+          : "";
+      const turnText = Array.isArray(sc.modelTurn?.parts)
+        ? sc.modelTurn.parts
+            .map((p) => (typeof p.text === "string" ? p.text : ""))
+            .join("")
+        : "";
+      // Dec 13 parity QA D3: deltas accumulate into the held
+      // turn immediately, in every shape — fragment, cumulative
+      // restatement, overlapping fragment — without doubling
+      // (appendTranscriptionDelta). Output transcription and
+      // modelTurn token text accumulate separately; output is
+      // the preferred fallback, model text the second, input
+      // transcription always authoritative when present.
+      if (outText) {
+        this.liveOutputText = appendTranscriptionDelta(this.liveOutputText, outText);
+      }
+      if (turnText) {
+        this.liveModelText = appendTranscriptionDelta(this.liveModelText, turnText, "raw");
+      }
+      const fallback = (this.liveOutputText || this.liveModelText).trim();
+      if (inText) {
+        const accumulated = appendTranscriptionDelta(
+          this.liveFinals.map((f) => f.text).join(" "),
+          inText,
+        );
+        this.liveFinals = [{ text: accumulated, at: Date.now() }];
+        this.lastLiveFinalAt = Date.now();
+        this.livePartial = "";
+        this.liveFallbackPartial = "";
+        this.turnHadSpeech = true;
+        this.emitHeardInterim();
+      } else if (interimText) {
+        this.livePartial = interimText;
+        this.liveFallbackPartial = "";
+        this.turnHadSpeech = true;
+        this.emitHeardInterim();
+      } else if (fallback) {
+        // Output/model deltas are EMITTED as the held partial
+        // immediately when input has produced nothing — never
+        // silently held and cleared (QA D3). When input text
+        // exists it stays authoritative and the fallback is
+        // kept for the flush snapshot only.
+        if (this.liveFinals.length === 0) {
+          this.livePartial = fallback;
+          this.liveFallbackPartial = fallback;
+          this.turnHadSpeech = true;
+          this.emitHeardInterim();
+        }
+      }
+      if (sc.turnComplete === true) {
+        // Promote the fallback to a final only when input
+        // produced no final and it is at least as complete as
+        // the partial on screen; otherwise input stands. The
+        // accumulators clear at flush (snapshot), not here —
+        // clearing here lost output that arrived with input.
+        if (
+          fallback &&
+          this.liveFinals.length === 0 &&
+          fallback.length >= this.livePartial.trim().length
+        ) {
           this.liveFinals = [{ text: fallback, at: Date.now() }];
           this.lastLiveFinalAt = Date.now();
           this.livePartial = "";
+          this.liveFallbackPartial = "";
           this.turnHadSpeech = true;
-          this.emitHeardInterim();
-        } else {
-          this.livePartial = fallback;
           this.emitHeardInterim();
         }
       }
     }
-    if (sc.turnComplete === true) this.liveOutputText = "";
+    // goAway AFTER content: a frame can bundle both, and the
+    // content belongs to the held turn (call-live M1 lesson).
+    if (m.goAway) this.handleLiveGoAway();
   }
-
   /** Interim heard text (partials + finals so far) — shown fast,
    * non-final, so the feed moves while the turn is still spoken.
    * Dec 11 (G): the interim carries the pre-assigned turn id and
@@ -1896,7 +2047,11 @@ export class CallV4Session {
       const rms = this.currentRms();
       // Dec 13 parity: adaptive per-device gate (host speech
       // 0.001-0.002 over a ~0.0002 floor is speech here).
-      this.speechGate.observe(rms);
+      // QA D2: when Live is producing text, these samples ARE
+      // speech — they must never feed steady-noise adaptation.
+      const liveTextNow =
+        this.liveFinals.length > 0 || this.livePartial.trim() !== "";
+      this.speechGate.observe(rms, { speechLikely: liveTextNow });
       const speech = this.speechGate.isSpeech(rms);
       if (speech) {
         this.lastAudioFlowAt = Date.now();
@@ -2087,9 +2242,19 @@ export class CallV4Session {
     // discarded, never re-attached.
     const liveFinals = this.liveFinals;
     this.liveFinals = [];
-    const livePartial = this.livePartial;
+    // Dec 13 parity QA D3: output/model fallback text that
+    // never became a partial/final still belongs to this
+    // window — snapshot it as the partial instead of clearing
+    // it away at flush.
+    const fallbackText = (this.liveOutputText || this.liveModelText).trim();
+    const livePartial =
+      this.livePartial.trim() || liveFinals.length > 0
+        ? this.livePartial
+        : fallbackText;
     this.livePartial = "";
+    this.liveFallbackPartial = "";
     this.liveOutputText = "";
+    this.liveModelText = "";
     // Dec 13 parity: no speech evidence + no Live text = not a
     // turn (see tick). flushTurnForTest / max-age paths land
     // here too — mint nothing, consume no sequence.
@@ -2678,17 +2843,26 @@ export class CallV4Session {
     if (heard === null) {
       if (this.failed || this.ended) return; // session already failed — counted in fail()
       if (rec) {
-        const outcome = this.lastChunkedUnavailable
-          ? "dropped-fallback-dead"
-          : classifyNoHeard(
-              turnRms,
-              _livePartial,
-              this.speechGate.threshold,
-              V4_QUIET_SPEECH_MIN_RMS,
-            );
+        const classified = classifyNoHeard(
+          turnRms,
+          _livePartial,
+          this.speechGate.threshold,
+          V4_QUIET_SPEECH_MIN_RMS,
+        );
+        // Dec 13 parity QA D1: chunked legs attempted-and-failed
+        // (502/429/timeout) while Live is healthy is a dead
+        // FALLBACK, not an engine failure — same zero-weight
+        // outcome as the all-cooled path. The old shape accrued
+        // full engine weight here and maybeFailOnBudget below
+        // killed the healthy session on the third such turn.
+        const outcome =
+          this.lastChunkedUnavailable ||
+          (classified === "dropped-stt-all-legs-failed" && this.liveHealthy())
+            ? "dropped-fallback-dead"
+            : classified;
         const detail =
           outcome === "dropped-fallback-dead"
-            ? "chunked fallback legs cooled/dead — Live session stands"
+            ? "chunked fallback legs cooled/failed — Live session stands"
             : outcome === "dropped-stt-all-legs-failed"
               ? "speech present, all STT legs failed"
               : outcome === "dropped-quiet-speech"
@@ -3716,6 +3890,12 @@ export class CallV4Session {
    * branches that terminate directly in processTurn.
    */
   private maybeFailOnBudget(step: V4FailedStep): void {
+    // Dec 13 parity QA D1: a transcribe-step budget check
+    // while Live is healthy NEVER fails the session, whatever
+    // weight earlier turns accrued — the chunked fallback is
+    // not the engine, Live is. (Translate exhaustion still
+    // can: nothing can translate then.)
+    if (step === "transcribe" && this.liveHealthy()) return;
     // Dec 9 (P1): only the ENGINE budget fails the session —
     // quiet/no-speech drops accrue the total (diagnostic)
     // weight but never kill a healthy engine.
@@ -3730,14 +3910,20 @@ export class CallV4Session {
     decodeTimedOut = false,
     fallbackDead = false,
   ): null {
-    const outcome: V5TurnOutcome =
-      step === "transcribe" && fallbackDead
-        ? "dropped-fallback-dead"
-        : step === "transcribe"
-          ? decodeTimedOut
-            ? "dropped-decode-timeout"
-            : "dropped-stt-all-legs-failed"
-          : "dropped-translate-failed";
+    // Dec 13 parity QA D1: attempted-and-failed chunked legs
+    // while Live is healthy accrue ZERO weight (dead-fallback
+    // outcome), exactly like the all-cooled path — otherwise
+    // three such turns exhaust the engine budget and a later
+    // single translate failure inherits the kill.
+    const fallbackOnly =
+      step === "transcribe" && (fallbackDead || this.liveHealthy());
+    const outcome: V5TurnOutcome = fallbackOnly
+      ? "dropped-fallback-dead"
+      : step === "transcribe"
+        ? decodeTimedOut
+          ? "dropped-decode-timeout"
+          : "dropped-stt-all-legs-failed"
+        : "dropped-translate-failed";
     if (record) {
       this.terminateTurn(record, outcome, `v4 ${step} failed`);
     } else {
@@ -3753,8 +3939,16 @@ export class CallV4Session {
     // failures while Live is up and delivering (the fallback
     // is not the engine; Live is). Translate-chain exhaustion
     // still fails the session (nothing can translate).
-    if (fallbackDead) return null;
-    if (step === "transcribe" && this.liveUp && !this.liveDegraded) {
+    if (fallbackOnly) {
+      if (!fallbackDead) {
+        this.callbacks.onDiagEvent?.(
+          "quiet-note",
+          "v4 chunked fallback failed while Live healthy — session stands, zero budget weight",
+        );
+      }
+      return null;
+    }
+    if (step === "transcribe" && this.liveHealthy()) {
       this.callbacks.onDiagEvent?.(
         "quiet-note",
         "v4 chunked fallback failed while Live healthy — session stands",

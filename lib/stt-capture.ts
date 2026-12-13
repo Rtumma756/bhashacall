@@ -150,14 +150,47 @@ export async function enforceEchoCancellation(
   return micSettingsSnapshot(track);
 }
 
-/** Dec 13 holding: gain for a decoded turn before it is sent to
- * a chunked STT leg. Quiet iOS capture (rms ~0.005, peak ~0.03)
- * transcribes poorly / 400s on some legs; normalise peak
- * toward 0.7 with a 16x cap. Near-silence (rms < 0.0015) is
- * left alone — amplifying room noise invents speech. */
+/** Dec 13 holding + parity QA D6: gain for a decoded turn
+ * before it is sent to a chunked STT leg. Quiet iOS capture
+ * transcribes poorly; normalise peak toward 0.7 with a 16x
+ * cap. The old shape was a CLIFF: gain 1 below rms 0.0015,
+ * 16x at 0.0016 — host speech at rms ~0.0014 (peak 65/32767)
+ * left completely un-normalised. Now the gain RAMPS in
+ * between rms 0.0006 (near-silence, left alone — amplifying
+ * room noise invents speech) and 0.0015 (full gain), so
+ * 0.0014 and 0.0016 differ by a few percent, not 16x. */
 export function quietSpeechGain(peak: number, rms: number): number {
-  if (!(peak > 0) || rms < 0.0015) return 1;
-  return Math.min(16, Math.max(1, 0.7 / peak));
+  if (!(peak > 0) || rms <= 0.0006) return 1;
+  const full = Math.min(16, Math.max(1, 0.7 / peak));
+  const ramp = Math.min(1, (rms - 0.0006) / 0.0009);
+  return 1 + (full - 1) * ramp;
+}
+
+/** Speech energy of a sample buffer: RMS of the loudest 30%
+ * of 100 ms windows. The whole-window RMS dilutes a quiet
+ * sentence with the silence around it inside the turn window,
+ * which pushed genuine quiet speech under the gain floor. */
+export function speechWindowRms(
+  samples: ArrayLike<number>,
+  windowSamples: number,
+  scale = 1,
+): number {
+  if (samples.length === 0 || windowSamples <= 0) return 0;
+  const windows: number[] = [];
+  for (let start = 0; start < samples.length; start += windowSamples) {
+    const end = Math.min(samples.length, start + windowSamples);
+    let sum = 0;
+    for (let i = start; i < end; i++) {
+      const v = samples[i] / scale;
+      sum += v * v;
+    }
+    windows.push(Math.sqrt(sum / (end - start)));
+  }
+  windows.sort((a, b) => b - a);
+  const take = Math.max(1, Math.ceil(windows.length * 0.3));
+  let sum = 0;
+  for (let i = 0; i < take; i++) sum += windows[i] * windows[i];
+  return Math.sqrt(sum / take);
 }
 
 /** Encode 16 kHz mono Float32 PCM as a WAV blob (audio/wav —
@@ -201,7 +234,8 @@ export async function blobToWav16k(blob: Blob, audioCtx: AudioContext): Promise<
     if (a > peak) peak = a;
     sum += channel[i] * channel[i];
   }
-  const rms = channel.length ? Math.sqrt(sum / channel.length) : 0;
+  void sum;
+  const rms = speechWindowRms(channel, Math.max(1, Math.round(buf.sampleRate / 10)));
   const gain = quietSpeechGain(peak, rms);
   const pcm16 = resampleFloatToPcm16k(channel, buf.sampleRate);
   const pcm = new Float32Array(pcm16.length);
@@ -416,6 +450,66 @@ export function mergeInterimTranscript(finalsText: string, interimText: string):
  * that restates the whole turn: recognised when an interim was
  * streaming and the final extends the finals-so-far.
  */
+/**
+ * Accumulate one transcription DELTA into the held turn text
+ * (Dec 13 parity QA D3). Live deltas arrive in three shapes
+ * and the old append doubled two of them:
+ *  - cumulative restatement: delta restates the whole turn so
+ *    far and extends it ("మనం రేపు" then "మనం రేపు ఉదయం
+ *    వెళ్దాం") — the delta REPLACES, never appends whole.
+ *  - stale/shorter restatement: delta is a prefix of what is
+ *    held — held text stands.
+ *  - fragment: only the new words ("go tomorrow", possibly
+ *    with a leading space, possibly overlapping the held tail
+ *    by >=2 words: "will go to" + "go to office").
+ * Exact-equal delta is a restatement, not a repeated word (a
+ * genuine repeat arrives as a fragment or inside a cumulative
+ * delta). `raw` mode is for modelTurn token text: fragments
+ * concatenate with NO added space (documented Live pattern),
+ * cumulative/overlap rules still apply.
+ */
+export function appendTranscriptionDelta(
+  accumulated: string,
+  delta: string,
+  mode: "words" | "raw" = "words",
+): string {
+  if (!delta) return accumulated;
+  if (!accumulated.trim()) return mode === "raw" ? delta : delta.trim();
+  const acc = accumulated.trim();
+  const next = delta.trim();
+  if (!next) return accumulated;
+  if (next === acc) return accumulated;
+  // Cumulative restatement extending the held text.
+  if (next.startsWith(acc)) {
+    const boundary = next[acc.length] ?? "";
+    if (mode === "raw" || boundary === "" || /[\s.,!?;:]/.test(boundary)) {
+      return mode === "raw" ? delta : next;
+    }
+  }
+  // Stale restatement: held text already contains the delta
+  // as its opening (shorter cumulative) — never re-append.
+  if (acc.startsWith(next) && /[\s.,!?;:]/.test(acc[next.length] ?? " ")) {
+    return accumulated;
+  }
+  if (mode === "words") {
+    // Overlapping fragment: held tail words == delta head
+    // words (>=2 — a 1-word overlap is a genuine repeat).
+    const accWords = acc.split(/\s+/);
+    const nextWords = next.split(/\s+/);
+    const maxOverlap = Math.min(accWords.length, nextWords.length - 1);
+    for (let k = maxOverlap; k >= 2; k--) {
+      if (accWords.slice(-k).join(" ") === nextWords.slice(0, k).join(" ")) {
+        return `${acc} ${nextWords.slice(k).join(" ")}`;
+      }
+    }
+    if (/^[\s.,!?;:]/.test(delta) || /[\s(]$/.test(accumulated)) {
+      return `${acc}${/^[.,!?;:]/.test(next) ? "" : " "}${next}`;
+    }
+    return `${acc} ${next}`;
+  }
+  return accumulated + delta;
+}
+
 export function appendFinalSegment(
   finalsText: string,
   segmentText: string,
@@ -533,7 +627,8 @@ export class TurnPcmBuffer {
       if (a > peak) peak = a;
       sum += v * v;
     }
-    const rms = Math.sqrt(sum / pcm.length);
+    void sum;
+    const rms = speechWindowRms(pcm, STT_CAPTURE_RATE / 10, 0x8000);
     const gain = quietSpeechGain(peak, rms);
     const floats = new Float32Array(pcm.length);
     for (let i = 0; i < pcm.length; i++) {
@@ -564,15 +659,21 @@ export function sttLegPayload(
   audio: Blob,
   context?: string[],
 ): SttLegPayload {
+  // Dec 13 parity QA D6: the pin ENFORCES WAV. Deriving
+  // filename/mime from audio.type meant a future caller
+  // passing a webm/mp4 recorder blob silently reintroduced
+  // the deterministic-400 headerless-slice shape. Every leg
+  // call site is try-wrapped, so refusing here fails that leg
+  // fast (next leg / dead-fallback) with no upstream burn.
+  const type = (audio.type || "").toLowerCase();
+  if (!type.includes("wav") && !type.includes("wave")) {
+    throw new Error(`stt leg ${leg} requires WAV turn audio, got "${audio.type || "unknown"}"`);
+  }
   const fields: Record<string, string> = { language: "auto" };
   if (leg === "openrouter" && context && context.length > 0) {
     fields.context = JSON.stringify(context);
   }
-  return {
-    filename: audioFilenameForMime(audio.type),
-    mimeType: normalizeAudioMime(audio.type),
-    fields,
-  };
+  return { filename: "turn.wav", mimeType: "audio/wav", fields };
 }
 
 /** Build the multipart body from the pinned payload shape. */

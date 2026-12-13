@@ -90,9 +90,14 @@ export async function POST(req: Request): Promise<NextResponse> {
   // slices after turn 1 — input_audio 400s them deterministically
   // (x5/device in the 16:53 log). 415 here; client sends WAV.
   const inMime = normalizeAudioMime(file.type);
-  if (inMime === "audio/mp4" || inMime === "audio/x-m4a" || inMime === "audio/m4a") {
+  // Dec 13 parity QA D6: webm refused too (stale-client
+  // headerless slices burn an upstream 400 otherwise).
+  if (
+    inMime === "audio/mp4" || inMime === "audio/x-m4a" ||
+    inMime === "audio/m4a" || inMime === "audio/webm"
+  ) {
     return NextResponse.json(
-      { error: "unsupported_audio_format", reason: "mp4_container_not_accepted_send_wav", upstreamStatus: 400 },
+      { error: "unsupported_audio_format", reason: "container_not_accepted_send_wav", upstreamStatus: 400 },
       { status: 415 },
     );
   }

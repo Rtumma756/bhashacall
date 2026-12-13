@@ -31,7 +31,22 @@ export interface CooldownStorage {
 
 const moduleCoolUntil = new Map<string, number>();
 let storageOverride: CooldownStorage | null | undefined;
-let loadedFromStorage = false;
+
+/**
+ * Dec 13 parity QA D5(b): leg identity is DEVICE + LEG, not
+ * engine + leg. `v4:groq-whisper` and `groq:whisper` are the
+ * same upstream Whisper leg on the same phone — cooling one
+ * must cool the other, or a failover engine re-probes the
+ * deterministic 400 the first engine just learned. Engine
+ * prefixes are stripped and known aliases folded; stored keys
+ * from older builds canonicalise on load.
+ */
+export function canonicalLegName(name: string): string {
+  let n = name.trim().toLowerCase();
+  if (n.startsWith("v4:") || n.startsWith("groq:")) n = n.slice(n.indexOf(":") + 1);
+  if (n === "whisper") n = "groq-whisper";
+  return n;
+}
 
 function storage(): CooldownStorage | null {
   if (storageOverride !== undefined) return storageOverride;
@@ -45,9 +60,13 @@ function storage(): CooldownStorage | null {
   return null;
 }
 
-function loadFromStorage(nowMs: number): void {
-  if (loadedFromStorage) return;
-  loadedFromStorage = true;
+/** Merge whatever is in storage right now into module state
+ * (max expiry wins). Called on every read/write — Dec 13
+ * parity QA D5(a): the old load-once + persist-own-map shape
+ * let tab B's persist ERASE tab A's cooldown from
+ * localStorage, and tab B never saw cooldowns A armed after B
+ * loaded. Storage is tiny; re-reading it is free. */
+function refreshFromStorage(nowMs: number): void {
   const store = storage();
   if (!store) return;
   try {
@@ -57,8 +76,9 @@ function loadFromStorage(nowMs: number): void {
     if (!parsed || typeof parsed !== "object") return;
     for (const [name, until] of Object.entries(parsed as Record<string, unknown>)) {
       if (typeof until === "number" && until > nowMs) {
-        const existing = moduleCoolUntil.get(name) ?? 0;
-        if (until > existing) moduleCoolUntil.set(name, until);
+        const key = canonicalLegName(name);
+        const existing = moduleCoolUntil.get(key) ?? 0;
+        if (until > existing) moduleCoolUntil.set(key, until);
       }
     }
   } catch {
@@ -69,6 +89,9 @@ function loadFromStorage(nowMs: number): void {
 function persist(nowMs: number): void {
   const store = storage();
   if (!store) return;
+  // Read-modify-write: merge other tabs' entries first so this
+  // write can never erase a cooldown another tab just armed.
+  refreshFromStorage(nowMs);
   try {
     const live: Record<string, number> = {};
     for (const [name, until] of moduleCoolUntil) {
@@ -83,17 +106,18 @@ function persist(nowMs: number): void {
 /** Cool `name` until now+ms (never shortens an existing longer
  * cooldown). Persists across engine restarts and page reloads. */
 export function coolLeg(name: string, ms: number, nowMs = Date.now()): number {
-  loadFromStorage(nowMs);
+  refreshFromStorage(nowMs);
+  const key = canonicalLegName(name);
   const until = nowMs + ms;
-  const existing = moduleCoolUntil.get(name) ?? 0;
-  if (until > existing) moduleCoolUntil.set(name, until);
+  const existing = moduleCoolUntil.get(key) ?? 0;
+  if (until > existing) moduleCoolUntil.set(key, until);
   persist(nowMs);
-  return moduleCoolUntil.get(name) ?? until;
+  return moduleCoolUntil.get(key) ?? until;
 }
 
 export function legCoolUntilMs(name: string, nowMs = Date.now()): number {
-  loadFromStorage(nowMs);
-  return moduleCoolUntil.get(name) ?? 0;
+  refreshFromStorage(nowMs);
+  return moduleCoolUntil.get(canonicalLegName(name)) ?? 0;
 }
 
 export function isLegCooled(name: string, nowMs = Date.now()): boolean {
@@ -127,6 +151,5 @@ export function isDeterministicShapeRefusal(
  * page reload when storage is kept, a fresh device when not). */
 export function resetLegCooldownsForTest(store?: CooldownStorage | null): void {
   moduleCoolUntil.clear();
-  loadedFromStorage = false;
   storageOverride = store;
 }

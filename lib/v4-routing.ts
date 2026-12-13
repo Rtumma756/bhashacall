@@ -161,8 +161,23 @@ export function isBleedSegment(opts: {
  */
 export const ADAPTIVE_GATE_MIN_RMS = 0.0012;
 export const ADAPTIVE_GATE_MAX_RMS = V4_SILENCE_RMS;
+/** Dec 13 parity QA D2: sub-gate samples may pull the floor up
+ * only to here (threshold stays at the 0.0012 minimum). The old
+ * uncapped EMA let sustained quiet speech itself (rms 0.0011,
+ * just under the gate) poison the floor to 0.0011 and the
+ * threshold to 0.0033 — gating out the exact host profile
+ * (0.0015-0.002) after ~10 s, back toward the old 0.004 wall. */
+export const ADAPTIVE_GATE_FLOOR_CAP = ADAPTIVE_GATE_MIN_RMS / 3;
+/** Steady-noise adaptation: a level at/above the gate that is
+ * PERFECTLY steady for this many 100 ms samples (5 s) is room
+ * noise (fan/HVAC), not speech — speech RMS varies syllable to
+ * syllable. Only then may the floor rise above the cap, so a
+ * steady 0.0013 hum stops reading as speech forever. */
+export const ADAPTIVE_GATE_STEADY_SAMPLES = 50;
 export class AdaptiveSpeechGate {
   private floor = 0.0003;
+  private steadyLevel = 0;
+  private steadyRun = 0;
   /** Current speech threshold for this device. */
   get threshold(): number {
     return Math.min(
@@ -176,13 +191,61 @@ export class AdaptiveSpeechGate {
   isSpeech(rms: number): boolean {
     return rms >= this.threshold;
   }
-  /** Feed one 100 ms RMS sample. Sub-gate samples pull the
-   * floor toward the room level; speech samples never raise it
-   * (a loud speaker must not gate out the next quiet one). */
-  observe(rms: number): void {
+  /**
+   * Feed one 100 ms RMS sample.
+   * - Sub-gate samples pull the floor toward the room level but
+   *   NEVER above ADAPTIVE_GATE_FLOOR_CAP on the way up (quiet
+   *   speech just under the gate cannot poison it, D2). When the
+   *   floor sits above the cap (steady-noise adaptation) and
+   *   samples drop, it decays back down toward them — a quiet
+   *   speaker un-poisons the gate instead of being gated out.
+   * - At/above-gate samples never raise the floor unless the
+   *   level is perfectly steady for 5 s (steady room noise).
+   * - `speechLikely` (Live is producing text for this audio):
+   *   the samples ARE speech — steady adaptation is disabled
+   *   and only the decay path runs.
+   */
+  observe(rms: number, opts?: { speechLikely?: boolean }): void {
     if (!(rms >= 0)) return;
+    // Steady-noise hold: once a level is classified steady
+    // noise, the raised threshold makes it sub-gate — without
+    // this hold the decay path would pull the floor straight
+    // back down and the gate would oscillate speech/silence.
+    if (
+      !opts?.speechLikely &&
+      this.steadyRun >= ADAPTIVE_GATE_STEADY_SAMPLES &&
+      Math.abs(rms - this.steadyLevel) <= Math.max(0.0001, this.steadyLevel * 0.08)
+    ) {
+      this.steadyRun++;
+      this.steadyLevel = this.steadyLevel * 0.9 + rms * 0.1;
+      const cap = ADAPTIVE_GATE_MAX_RMS / 3;
+      this.floor = Math.min(cap, this.floor * 0.9 + this.steadyLevel * 0.1);
+      return;
+    }
     if (rms < this.threshold) {
-      this.floor = this.floor * 0.95 + rms * 0.05;
+      this.steadyRun = 0;
+      const target = Math.min(rms, ADAPTIVE_GATE_FLOOR_CAP);
+      // Decay faster than rise: recovering from a raised floor
+      // matters more than tracking a slowly rising room.
+      const rate = target < this.floor ? 0.1 : 0.05;
+      this.floor = this.floor * (1 - rate) + target * rate;
+      return;
+    }
+    if (opts?.speechLikely) {
+      this.steadyRun = 0;
+      return;
+    }
+    const tolerance = Math.max(0.0001, this.steadyLevel * 0.08);
+    if (this.steadyRun > 0 && Math.abs(rms - this.steadyLevel) <= tolerance) {
+      this.steadyRun++;
+      this.steadyLevel = this.steadyLevel * 0.9 + rms * 0.1;
+    } else {
+      this.steadyLevel = rms;
+      this.steadyRun = 1;
+    }
+    if (this.steadyRun >= ADAPTIVE_GATE_STEADY_SAMPLES) {
+      const cap = ADAPTIVE_GATE_MAX_RMS / 3;
+      this.floor = Math.min(cap, this.floor * 0.9 + this.steadyLevel * 0.1);
     }
   }
 }

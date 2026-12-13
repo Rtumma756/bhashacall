@@ -110,7 +110,11 @@ export const V5_DROP_WEIGHTS: Record<V5DropReason, number> = {
   "dropped-tab-killed": 1,
   "dropped-empty-stt": 1,
   "dropped-bleed": 0,
-  "dropped-fallback-dead": 1,
+  // Dec 13 parity QA D1: zero TOTAL weight too, not just zero
+  // engine weight — three dead-fallback turns on a healthy Live
+  // session read 3.00/3 in diag, indistinguishable from a dying
+  // engine. The drop is still counted (byReason/consecutiveDrops).
+  "dropped-fallback-dead": 0,
 };
 
 /** §7.2-D2: the V4 3-consecutive-failure session budget, kept as

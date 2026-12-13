@@ -260,7 +260,9 @@ check("wiring: PCM WAV legs, persistent cooldown, budget, resumption, webspeech 
   assert.doesNotMatch(v4, /form\.append\("file", audio,/);
   assert.match(v4, /coolLeg\(`v4:\$\{name\}`/);
   assert.match(v4, /dropped-fallback-dead/);
-  assert.match(v4, /sessionResumption: this\.liveResumptionHandle/);
+  // Intentional change (QA D4): handle presented via
+  // presentedHandle so a plain retry can withhold it.
+  assert.match(v4, /sessionResumption: presentedHandle \? \{ handle: presentedHandle \}/);
   assert.match(v4, /sessionResumptionUpdate/);
   assert.match(v4, /V4_CONFIRM_BUDGET_MS = 600/);
   assert.match(groq, /turnPcm\.wavFrom/);
@@ -277,6 +279,155 @@ check("wiring: PCM WAV legs, persistent cooldown, budget, resumption, webspeech 
     const src = readFileSync(route, "utf8");
     assert.match(src, /upstreamStatus=/, route);
     assert.match(src, /415|unsupported_audio_format/, route);
+  }
+});
+
+
+// 11. QA D1: chunked failures while Live healthy accrue ZERO
+// weight (engine + diagnostic); no inherited kill.
+check("QA D1 fallback-dead zero total weight; later translate failure starts clean", () => {
+  const ledger = new O.V5OutcomeLedger();
+  for (let i = 0; i < 5; i++) ledger.record(`t${i}`, "dropped-fallback-dead");
+  const snap = ledger.snapshot();
+  assert.equal(snap.consecutiveWeight, 0, "diag never reads 3.00/3 on healthy Live");
+  assert.equal(snap.consecutiveEngineWeight, 0);
+  assert.equal(snap.budgetExhausted, false);
+  assert.equal(snap.engineBudgetExhausted, false);
+  assert.equal(snap.byReason["dropped-fallback-dead"], 5, "still counted");
+  ledger.record("t9", "dropped-translate-failed");
+  assert.equal(ledger.snapshot().consecutiveEngineWeight, 1, "no inherited kill");
+  assert.equal(ledger.snapshot().engineBudgetExhausted, false);
+  // Wiring: every budget site consults the Live-healthy guard.
+  assert.match(v4, /private liveHealthy\(\)/);
+  assert.match(v4, /step === "transcribe" && this\.liveHealthy\(\)\) return;/);
+  assert.match(v4, /const fallbackOnly =/);
+  assert.match(v4, /classified === "dropped-stt-all-legs-failed" && this\.liveHealthy\(\)/);
+});
+
+// 12. QA D2: sustained quiet speech cannot poison the gate;
+// steady noise adapts; varying speech never does.
+check("QA D2 sustained-quiet probe: 10s at 0.0011 keeps 0.0015 speech; steady 0.0013 noise adapts", () => {
+  const gate = new R.AdaptiveSpeechGate();
+  for (let i = 0; i < 100; i++) gate.observe(0.0011); // 10 s quiet host, sub-gate
+  assert.ok(gate.threshold <= 0.00125, `threshold ${gate.threshold} not poisoned`);
+  assert.equal(gate.isSpeech(0.0015), true, "host quiet speech still speech");
+  assert.equal(gate.isSpeech(0.002), true);
+  // Steady room noise above the gate adapts up and stops
+  // reading as speech forever.
+  const noisy = new R.AdaptiveSpeechGate();
+  for (let i = 0; i < 200; i++) noisy.observe(0.0013);
+  assert.equal(noisy.isSpeech(0.0013), false, "steady noise gated after adaptation");
+  // ...and recovers when the room goes quiet.
+  for (let i = 0; i < 100; i++) noisy.observe(0.0002);
+  assert.equal(noisy.isSpeech(0.0015), true, "gate recovers for quiet speech");
+  // Varying speech at/above the gate never raises the floor.
+  const speech = new R.AdaptiveSpeechGate();
+  const levels = [0.0015, 0.0028, 0.0018, 0.0035, 0.0016, 0.0022];
+  for (let i = 0; i < 200; i++) speech.observe(levels[i % levels.length]);
+  assert.equal(speech.isSpeech(0.0015), true, "varying speech not gated out");
+  // Live-confirmed speech: even perfectly steady level is
+  // speech, never steady-noise adaptation.
+  const live = new R.AdaptiveSpeechGate();
+  for (let i = 0; i < 200; i++) live.observe(0.0015, { speechLikely: true });
+  assert.equal(live.isSpeech(0.0015), true);
+  assert.ok(live.threshold <= 0.00125);
+});
+
+// 13. QA D3: cumulative-delta probe (no interim supplied).
+check("QA D3 cumulative deltas replace, fragments append, overlap merges, raw tokens concat", () => {
+  let acc = "";
+  acc = S.appendTranscriptionDelta(acc, "మనం రేపు");
+  acc = S.appendTranscriptionDelta(acc, "మనం రేపు ఉదయం వెళ్దాం");
+  assert.equal(acc, "మనం రేపు ఉదయం వెళ్దాం", "TE cumulative not doubled");
+  let en = "";
+  en = S.appendTranscriptionDelta(en, "We will");
+  en = S.appendTranscriptionDelta(en, "We will go to the office");
+  assert.equal(en, "We will go to the office", "EN cumulative not doubled");
+  assert.equal(S.appendTranscriptionDelta("We will", "go tomorrow"), "We will go tomorrow");
+  assert.equal(S.appendTranscriptionDelta("We will", " go tomorrow"), "We will go tomorrow");
+  assert.equal(
+    S.appendTranscriptionDelta("We will go to", "go to the office"),
+    "We will go to the office",
+    "overlapping fragment merges",
+  );
+  assert.equal(S.appendTranscriptionDelta("We will go", "We will"), "We will go", "stale restatement stands");
+  assert.equal(S.appendTranscriptionDelta("yes", "yes"), "yes", "exact restatement");
+  assert.equal(S.appendTranscriptionDelta("thank you", "you"), "thank you you", "1-word repeat preserved");
+  let raw = "";
+  raw = S.appendTranscriptionDelta(raw, "Hel", "raw");
+  raw = S.appendTranscriptionDelta(raw, "lo", "raw");
+  raw = S.appendTranscriptionDelta(raw, " world", "raw");
+  assert.equal(raw, "Hello world", "modelTurn tokens concat raw");
+  assert.equal(S.appendTranscriptionDelta("Hello", "Hello world", "raw"), "Hello world");
+  // Wiring: output transcription requested, deltas emitted.
+  assert.match(v4, /outputAudioTranscription: \{\}/);
+  assert.match(v4, /appendTranscriptionDelta\(this\.liveOutputText, outText\)/);
+  assert.match(v4, /appendTranscriptionDelta\(this\.liveModelText, turnText, "raw"\)/);
+});
+
+// 14. QA D4: async refusal retry-plain + goAway (wiring pins;
+// live behaviour is phone-test proof, mocks only here).
+check("QA D4 socket-end refusal retries plain once, handle cleared; goAway resumes", () => {
+  assert.match(v4, /handleLiveSocketEnd/);
+  assert.match(v4, /liveAttemptSetupComplete/);
+  assert.match(v4, /connectLive\(true\)/);
+  assert.match(v4, /m\.goAway\) this\.handleLiveGoAway\(\)/);
+  assert.match(v4, /private handleLiveGoAway/);
+  // Plain attempt carries no extras to refuse.
+  assert.match(v4, /presentedHandle = plain \? null/);
+});
+
+// 15. QA D5: cross-tab merge + canonical leg identity.
+check("QA D5 cooldown cross-tab persist never erases; v4/groq leg identity unified", () => {
+  const store = {
+    data: new Map(),
+    getItem(k) { return this.data.get(k) ?? null; },
+    setItem(k, v) { this.data.set(k, v); },
+  };
+  const now = 3_000_000;
+  C.resetLegCooldownsForTest(store);
+  C.coolLeg("v4:groq-whisper", C.DETERMINISTIC_LEG_COOLDOWN_MS, now);
+  assert.equal(C.isLegCooled("groq:whisper", now + 1000), true, "same leg, other engine");
+  assert.equal(C.canonicalLegName("groq:whisper"), C.canonicalLegName("v4:groq-whisper"));
+  // Another tab arms openrouter directly in storage AFTER this
+  // tab loaded; this tab's next persist must not erase it.
+  const existing = JSON.parse(store.data.get(C.LEG_COOLDOWN_STORAGE_KEY));
+  existing["v4:openrouter"] = now + 600_000;
+  store.setItem(C.LEG_COOLDOWN_STORAGE_KEY, JSON.stringify(existing));
+  C.coolLeg("v4:live-chunk", C.DETERMINISTIC_LEG_COOLDOWN_MS, now);
+  assert.equal(C.isLegCooled("v4:openrouter", now + 1000), true, "cross-tab cooldown survives persist");
+  assert.equal(C.isLegCooled("groq:whisper", now + 1000), true);
+  assert.equal(C.isLegCooled("live-chunk", now + 1000), true);
+  // Reload: everything still there, canonical keys included.
+  C.resetLegCooldownsForTest(store);
+  assert.equal(C.isLegCooled("groq:whisper", now + 1000), true, "survives reload canonical");
+  assert.equal(C.isLegCooled("openrouter", now + 1000), true);
+  C.resetLegCooldownsForTest(null);
+});
+
+// 16. QA D6: gain ramp (no cliff), WAV pin enforced, webm 415.
+check("QA D6 gain ramps across 0.0014/0.0016; payload refuses webm; routes 415 webm", () => {
+  const g14 = S.quietSpeechGain(0.002, 0.0014);
+  const g16 = S.quietSpeechGain(0.002, 0.0016);
+  assert.ok(g14 > 10, `host rms 0.0014 normalised, gain ${g14}`);
+  assert.ok(g16 / g14 < 1.3, `no cliff: ${g14} -> ${g16}`);
+  assert.equal(S.quietSpeechGain(0.001, 0.0005), 1, "near-silence untouched");
+  assert.ok(S.quietSpeechGain(0.004, 0.001) > 1, "ramp region lifts");
+  // Speech-window RMS: quiet sentence inside silence padding.
+  const samples = new Float32Array(16000 * 4);
+  for (let i = 16000; i < 32000; i++) samples[i] = Math.sin(i / 8) * 0.002;
+  assert.ok(S.speechWindowRms(samples, 1600) > 0.0012, "speech window reads speech level");
+  const webm = new Blob(["x"], { type: "audio/webm" });
+  assert.throws(() => S.sttLegPayload("groq-whisper", webm), /requires WAV/);
+  assert.throws(() => S.buildSttFormData("openrouter", webm), /requires WAV/);
+  for (const route of [
+    "app/api/groq-transcribe/route.ts",
+    "app/api/v4/stt-openrouter/route.ts",
+    "app/api/gemini-transcribe/route.ts",
+  ]) {
+    const src = readFileSync(route, "utf8");
+    assert.match(src, /webm/, route);
+    assert.match(src, /container_not_accepted_send_wav/, route);
   }
 });
 

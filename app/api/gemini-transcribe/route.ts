@@ -75,9 +75,14 @@ export async function POST(req: Request): Promise<NextResponse> {
   // and fails fast instead of burning an upstream call per
   // turn; the client now sends WAV.
   const mime = normalizeAudioMime(file.type);
-  if (mime === "audio/mp4" || mime === "audio/x-m4a" || mime === "audio/m4a") {
+  // Dec 13 parity QA D6: webm refused too (stale-client
+  // headerless slices burn an upstream 400 otherwise).
+  if (
+    mime === "audio/mp4" || mime === "audio/x-m4a" ||
+    mime === "audio/m4a" || mime === "audio/webm"
+  ) {
     return NextResponse.json(
-      { error: "unsupported_audio_format", reason: "mp4_container_not_accepted_send_wav", upstreamStatus: 400 },
+      { error: "unsupported_audio_format", reason: "container_not_accepted_send_wav", upstreamStatus: 400 },
       { status: 415 },
     );
   }
