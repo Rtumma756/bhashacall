@@ -395,6 +395,11 @@ const NEGATION_TOKENS = new Set([
   "isn't", "aren't", "didn't", "doesn't", "without",
   "नहीं", "मत", "nahi", "nahin",
   "కాదు", "లేదు", "వద్దు", "kaadu", "ledu",
+  // Telugu negative verb forms (QA R1): affirmative వస్తాను
+  // also ends -ను, so curated stems, never a suffix rule.
+  "రాను", "రాదు", "రాలేను", "వెళ్ళను", "వెళ్లను", "వెళ్ళదు", "వెళ్లదు",
+  "చేయను", "చేయదు", "తెలియదు", "కుదరదు", "అవదు", "ఇవ్వను",
+  "తీసుకోను", "చూడను", "వినను", "అనను", "పెట్టను", "రాయను",
   "નહીં", "નથી", "nahi",
 ]);
 const NUMBER_WORDS = new Set([
@@ -406,7 +411,15 @@ const NUMBER_WORDS = new Set([
   "ek","do","teen","char","paanch","das","sau","hazaar",
 ]);
 function heldWords(text: string): string[] {
-  return text.trim().toLowerCase().replace(/[.,!?;:।"“”'‘’()]/g, " ").split(/\s+/).filter(Boolean);
+  // QA R1: strip apostrophes INSIDE words first so can't ->
+  // cant matches NEGATION_TOKENS (was "can t", never matched).
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[.,!?;:।"“”‘’()]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
 }
 function isMeaningComplete(text: string): boolean {
   const t = text.trim();
@@ -414,8 +427,26 @@ function isMeaningComplete(text: string): boolean {
 }
 function hasCorrectionSignal(shown: string, incoming: string): boolean {
   const shownWords = new Set(heldWords(shown));
-  return heldWords(incoming).some(
-    (w) => !shownWords.has(w) && (NEGATION_TOKENS.has(w) || /\d/.test(w)),
+  const incomingWords = heldWords(incoming);
+  if (
+    incomingWords.some(
+      (w) => !shownWords.has(w) && (NEGATION_TOKENS.has(w) || /\d/.test(w)),
+    )
+  ) {
+    return true;
+  }
+  // QA R2: number-WORD change (five -> six, ఐదు -> ఆరు) is a
+  // correction too. Homographs one/do excluded as signals.
+  const numTokens = (words: string[]) =>
+    words.filter(
+      (w) => (/\d/.test(w) || NUMBER_WORDS.has(w)) && w !== "one" && w !== "do",
+    );
+  const shownNums = numTokens(heldWords(shown));
+  const incomingNums = numTokens(incomingWords);
+  return (
+    shownNums.length > 0 &&
+    incomingNums.length > 0 &&
+    incomingNums.some((w) => !shownNums.includes(w))
   );
 }
 function dropsNumber(shown: string, incoming: string): boolean {
@@ -423,11 +454,14 @@ function dropsNumber(shown: string, incoming: string): boolean {
   // speculative "at 5" corrected by final "at 6" must win.
   // Only a final carrying no number at all dropped it.
   const incomingWords = heldWords(incoming);
-  const incomingHasNumber = incomingWords.some(
-    (w) => /\d/.test(w) || NUMBER_WORDS.has(w),
-  );
-  if (incomingHasNumber) return false;
-  return heldWords(shown).some((w) => /\d/.test(w) || NUMBER_WORDS.has(w));
+  const countNums = (words: string[]) =>
+    words.filter((w) => /\d/.test(w) || NUMBER_WORDS.has(w)).length;
+  const shownCount = countNums(heldWords(shown));
+  const incomingCount = countNums(incomingWords);
+  // QA R5: one changed number must not license dropping a
+  // second number ("Pay 2000 at 5" -> "Pay at 6").
+  if (shownCount > incomingCount) return true;
+  return false;
 }
 function negationFlip(shown: string, incoming: string): boolean {
   const has = (t: string) => heldWords(t).some((w) => NEGATION_TOKENS.has(w));
@@ -455,6 +489,10 @@ export function collapseDoubledOpening(text: string): string {
         // ("I love you I love you very much") it is speech,
         // not accumulation. Collapse only the revision shape:
         // second copy changes a word inside the first segment.
+        // QA R4: trailing repeat with nothing after the
+        // opening ("...tomorrow morning we will go") must not
+        // collapse the row to that fragment.
+        if (i + k >= words.length) return text.trim();
         const firstSeg = words.slice(0, i).map(norm).join(" ");
         const secondStart = words.slice(i, i + i).map(norm).join(" ");
         if (secondStart === firstSeg) return text.trim();

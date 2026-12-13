@@ -1607,10 +1607,12 @@ export class CallV4Session {
         // re-fire on the shorter text).
         const shownPartial = this.livePartial.trim();
         const nextPartial = interimText.trim();
+        const normPartial = (t: string) =>
+          t.toLowerCase().replace(/[.,!?;:।]/g, "").replace(/\s+/g, " ").trim();
         const stalePrefix =
           shownPartial &&
-          nextPartial.length < shownPartial.length &&
-          shownPartial.toLowerCase().startsWith(nextPartial.toLowerCase());
+          normPartial(nextPartial).length < normPartial(shownPartial).length &&
+          normPartial(shownPartial).startsWith(normPartial(nextPartial));
         if (!stalePrefix) {
           this.livePartial = interimText;
           // QA D4: only an ACCEPTED interim clears the
@@ -1653,10 +1655,11 @@ export class CallV4Session {
         if (
           fallback &&
           this.liveFinals.length === 0 &&
+          // QA R3: promote ONLY over empty/own fallback —
+          // word-count comparison let a cross-language output
+          // frame override a live input interim as heard final.
           (this.livePartial.trim() === "" ||
-            this.livePartial.trim() === this.liveFallbackPartial.trim() ||
-            fallback.split(/\s+/).filter(Boolean).length >=
-              this.livePartial.trim().split(/\s+/).filter(Boolean).length)
+            this.livePartial.trim() === this.liveFallbackPartial.trim())
         ) {
           this.liveFinals = [{ text: fallback, at: Date.now() }];
           this.lastLiveFinalAt = Date.now();

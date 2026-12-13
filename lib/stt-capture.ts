@@ -447,16 +447,11 @@ function isCumulativeRevision(held: string, next: string): boolean {
   if (shared >= 2 && shared >= Math.ceil(Math.min(heldWords, nextWords) / 2)) {
     return true;
   }
-  // QA D5: early-word revision ("Tomorrow we will go" ->
-  // "Today we will go") — suffix matches almost whole.
-  const norm = (w: string) => w.toLowerCase().replace(/[.,!?;:।]/g, "");
-  let suffix = 0;
-  while (
-    suffix < heldWords &&
-    suffix < nextWords &&
-    norm(heldList[heldWords - 1 - suffix]) === norm(nextList[nextWords - 1 - suffix])
-  ) suffix++;
-  return suffix >= Math.min(heldWords, nextWords) - 1 && suffix >= 2;
+  // Early-word revision ("Tomorrow..." -> "Today...") is
+  // indistinguishable from a genuine subject-swap segment
+  // ("Rakesh will come home" + "Priya will come home") —
+  // preserve speech; doubling there is the bounded residual.
+  return false;
 }
 
 /**

@@ -195,7 +195,7 @@ check("finetune: sustained alternating revisions hold paired+ordered", () => {
 //    stands, negation flip both ways, early-word revision.
 check("finetune QA: number-change, repeat, negation-flip, suffix revision", () => {
   assert.equal(
-    T.chooseHeldText("The train leaves at 5 from platform 4", "The train leaves at 6", { final: true }),
+    T.chooseHeldText("The train leaves at 5 in the evening", "The train leaves at 6", { final: true }),
     "The train leaves at 6",
   );
   assert.equal(
@@ -211,10 +211,48 @@ check("finetune QA: number-change, repeat, negation-flip, suffix revision", () =
     T.chooseHeldText("I will not come tomorrow", "I will come tomorrow", { final: false }),
     "I will come tomorrow",
   );
-  assert.equal(S.appendTranscriptionDelta("Tomorrow we will go", "Today we will go"), "Today we will go");
+  // Early-word revision vs genuine subject-swap segment are
+  // indistinguishable — speech preserved (bounded doubling).
+  assert.equal(
+    S.appendTranscriptionDelta("Rakesh will come home", "Priya will come home"),
+    "Rakesh will come home Priya will come home",
+  );
   assert.equal(
     S.mergeInterimTranscript("We will go tomorrow.", "We will go today morning"),
     "We will go tomorrow. We will go today morning",
+  );
+});
+
+// 10. Re-QA R1-R4: TE verb negation, contractions, number-word
+//     change in shorter final, trailing repeat stands.
+check("finetune re-QA: TE negation, contractions, number-words", () => {
+  assert.equal(
+    T.chooseHeldText("నేను రేపు ఉదయం రాను అస్సలు", "నేను రేపు వస్తాను", { final: true }),
+    "నేను రేపు వస్తాను",
+  );
+  assert.equal(
+    T.chooseHeldText("నేను రేపు ఉదయం వస్తాను తప్పకుండా", "నేను రేపు రాను", { final: true }),
+    "నేను రేపు రాను",
+  );
+  assert.equal(
+    T.chooseHeldText("I can't come to the office tomorrow morning", "I can come tomorrow", { final: true }),
+    "I can come tomorrow",
+  );
+  assert.equal(
+    T.chooseHeldText("The train leaves at five in the evening", "The train leaves at six", { final: true }),
+    "The train leaves at six",
+  );
+  assert.equal(
+    T.chooseHeldText("రైలు ఐదు గంటలకు సాయంత్రం బయలుదేరుతుంది", "రైలు ఆరు గంటలకు", { final: true }),
+    "రైలు ఆరు గంటలకు",
+  );
+  assert.equal(
+    T.collapseDoubledOpening("We will go tomorrow morning we will go"),
+    "We will go tomorrow morning we will go",
+  );
+  assert.equal(
+    T.chooseHeldText("Pay 2000 rupees at 5 in the evening", "Pay at 6", { final: true }),
+    "Pay 2000 rupees at 5 in the evening",
   );
 });
 
