@@ -4,7 +4,7 @@ This file is the permanent record of what is good about JusTalk and must
 never be lost to a new fix. The items are grouped the way the user gave
 them: call quality, session, translation. Every item is covered by the
 regression suite, and no fix or update ships unless the suite is green.
-Last updated: Dec 6, 2026.
+Last updated: Dec 13, 2026.
 
 ## Call quality (never drop)
 
@@ -204,6 +204,14 @@ Last updated: Dec 6, 2026.
     Covers Translated-only and Moderated. (Dec 4 feedback loop:
     the translated voice was picked up by the mic and translated
     again, then again on the other side.)
+    **SUPERSEDED Dec 13, 2026 by #58** — the mic hold deleted
+    host Telugu spoken during/overlapping the translated
+    voice-over (Dec 13 phone test: "not picking host talking in
+    Telugu"). Voice-over NEVER holds the local mic now; echo is
+    handled by mic echoCancellation, the receiver session's
+    input handling, bleed/dedup guards and
+    `echoTargetLanguage:false`. Kept here as history — where
+    #15 and #58 conflict, #58 governs.
 16. **The pill says wait while a translation is in flight** —
     "Translating — please wait…" outranks engine state, in the
     spoken modes and Text only: the speaker waits for the

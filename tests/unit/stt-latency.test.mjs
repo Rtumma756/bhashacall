@@ -102,8 +102,20 @@ check("mic constraints: EC on, NS off, AGC on, mono; page uses them", () => {
     autoGainControl: true,
     channelCount: 1,
   });
-  assert.equal((page.match(/audio: STT_MIC_CONSTRAINTS/g) ?? []).length, 2);
+  // Dec 13 echo audit: the grant fallback is a ladder that keeps
+  // an EC-ON rung before explicit-off; getMic + reacquireMic
+  // both walk it (host and guest share the same getMic).
+  assert.equal(S.MIC_CONSTRAINT_LADDER.length, 3);
+  assert.deepEqual(S.MIC_CONSTRAINT_LADDER[0], S.STT_MIC_CONSTRAINTS);
+  assert.equal(S.MIC_CONSTRAINT_LADDER[1].echoCancellation, true,
+    "intermediate rung keeps echo cancellation on");
+  assert.equal(S.MIC_CONSTRAINT_LADDER[2].echoCancellation, false,
+    "explicit-off is only the last resort");
+  assert.deepEqual(S.MIC_CONSTRAINTS_PROCESSING_OFF, S.MIC_CONSTRAINT_LADDER[2]);
+  assert.ok((page.match(/MIC_CONSTRAINT_LADDER/g) ?? []).length >= 2,
+    "getMic + reacquireMic walk the ladder");
   assert.ok(!page.includes("noiseSuppression: true"), "NS never requested on");
+  assert.match(page, /micSettings/, "applied mic settings exposed in diag snapshot");
 });
 
 check("interim merge: cumulative, segment-append, stale-repeat", () => {
@@ -148,7 +160,9 @@ check("gemini4 parser surfaces interim transcripts", () => {
 check("live engine: interims displayed, capture buffered, guard lifted for gemini4", () => {
   assert.match(live, /interimInputTranscription/);
   assert.match(live, /mergeInterimTranscript\(this\.heardTranscript, this\.heardInterim\)/);
-  assert.match(live, /this\.isGemini4 \|\| textMatchesSupportedScripts\(text\)/);
+  // Dec 13 QA D3: one shared guard rule — Gemini 4 heard text
+  // is never script-dropped in engine or page.
+  assert.match(live, /heardTextDroppedByScriptGuard\(text, \{ engine: this\.isGemini4 \? "gemini4" : "live" \}\)/);
   assert.match(live, /worklet\.port\.onmessage[\s\S]{0,400}if \(this\.ended\) return;/,
     "capture frames never dropped while connecting");
   assert.match(live, /export const TURN_SILENCE_MS = 350;/);

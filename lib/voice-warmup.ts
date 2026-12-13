@@ -99,3 +99,16 @@ export function pickVoiceForLang(bcp47: string): SpeechSynthesisVoice | null {
     return null;
   }
 }
+
+/** Distinct device-TTS pitch per speaker (Dec 13 preset-voice
+ * rule): conference fan-out voices through speechSynthesis,
+ * which has one voice per language — a small deterministic
+ * pitch offset per speaker lets listeners tell speakers apart
+ * without cloning anyone. 0.9 / 1.0 / 1.1 by speaker-id hash. */
+export function pitchForSpeaker(speakerKey: string): number {
+  let hash = 0;
+  for (let i = 0; i < speakerKey.length; i++) {
+    hash = (hash * 31 + speakerKey.charCodeAt(i)) >>> 0;
+  }
+  return [0.9, 1, 1.1][hash % 3];
+}

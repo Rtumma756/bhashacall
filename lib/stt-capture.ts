@@ -38,15 +38,39 @@ export const STT_CAPTURE_FRAME_SAMPLES = (STT_CAPTURE_RATE / 1000) * STT_CAPTURE
 
 /** Mic constraints for every getUserMedia grant (page getMic /
  * reacquireMic). See header: EC on, NS off, AGC on, mono. The
- * relaxed fallback (processing explicitly off, for the iOS HFP
- * grant failure) stays in the page — it is a grant-recovery
- * path, not the clarity default. */
+ * fallback ladder below is a grant-recovery path, not the
+ * clarity default. */
 export const STT_MIC_CONSTRAINTS: MediaTrackConstraints = {
   echoCancellation: true,
   noiseSuppression: false,
   autoGainControl: true,
   channelCount: 1,
 };
+
+/** Grant fallback ladder (Dec 13 echo audit): host and guest run
+ * the SAME getMic, so both ask echoCancellation:true first. The
+ * old fallback jumped straight to processing EXPLICITLY off
+ * (echoCancellation:false) when the processed grant failed —
+ * losing AEC entirely on exactly the iOS/HFP path where echo
+ * is worst, while the voice-over now plays with the mic open
+ * (overlap rule). The ladder keeps an EC-ON intermediate rung
+ * (AGC dropped, the constraint most likely to fight an HFP
+ * grant) before the explicit-off last resort. The silent-mic
+ * reacquire escape still goes straight to explicit-off: there
+ * AEC over-suppression IS the suspected fault (round 12). */
+export const MIC_CONSTRAINT_LADDER: MediaTrackConstraints[] = [
+  STT_MIC_CONSTRAINTS,
+  {
+    echoCancellation: true,
+    noiseSuppression: false,
+    autoGainControl: false,
+    channelCount: 1,
+  },
+  { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+];
+/** The explicit-off rung, named for the silent-mic escape. */
+export const MIC_CONSTRAINTS_PROCESSING_OFF: MediaTrackConstraints =
+  MIC_CONSTRAINT_LADDER[2];
 
 /**
  * Stateful windowed-sinc decimator to 16 kHz Int16 PCM.

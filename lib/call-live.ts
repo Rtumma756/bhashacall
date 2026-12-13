@@ -39,13 +39,15 @@ import {
   type LiveServerMessage,
   type Session,
 } from "@google/genai";
-import { textMatchesSupportedScripts, type Lang } from "./peer";
+import { heardTextDroppedByScriptGuard, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import {
   buildGemini4Config,
   classifyGemini4Error,
   GEMINI4_MODEL,
-  GEMINI4_SYSTEM_INSTRUCTION,
+  bargeInShouldCut,
+  buildGemini4SystemInstruction,
+  liveInputSendDecision,
   streamVoiceGateOpen,
 } from "./gemini4-live-translate";
 import {
@@ -125,10 +127,17 @@ export const VOICE_OVER_MAX_WAIT_ABSOLUTE_MS = 10000;
 export const PAUSE_GATE_MS = 900;
 /** How often the pause check runs while a translation is queued. */
 export const PAUSE_CHECK_MS = 250;
-/** RMS above this counts as the remote person speaking (pause gate).
- * Above the echo residue of the translation coming back through the
- * peer's mic, below normal close-mic speech. */
-export const SPEECH_RMS_THRESHOLD = 0.03;
+/** RMS above this counts as the remote person speaking (pause gate
+ * + speech-onset latency clock). 0.02 (was 0.03, Dec 13 VAD
+ * tuning): it was the outlier above every other speech threshold
+ * in the app (page meter / Groq / V4 silence all 0.02, the bleed
+ * band tops out at 0.019), and quiet Telugu — the FLEURS fixture
+ * reads 0.0157 whole-file RMS, speech pieces 0.008–0.02 — could
+ * speak a whole turn without ever registering as speech: the
+ * pause gate thought the peer was paused (voice-over started
+ * over them) and the onset clock never started. 0.02 stays above
+ * the measured bleed band, below normal close-mic speech. */
+export const SPEECH_RMS_THRESHOLD = 0.02;
 /** RMS above this counts as loud, clearly-real remote speech — the
  * interrupt threshold. Deliberately higher than the pause-gate
  * threshold so the echo of our own translation (attenuated twice
@@ -556,14 +565,22 @@ export interface CallLiveOptions {
    * target (see buildGemini4Config). Only read when
    * translationTargetLang is set. */
   translationTargetCodeOverride?: string;
+  /** Dec 13: compact glossary (participant names) folded into
+   * the Gemini 4 setup instruction — names kept exact across
+   * scripts. Sanitised/capped in buildGemini4SystemInstruction. */
+  glossaryTerms?: string[];
+  /** Preset voice for this speaker's session (Dec 13: preset
+   * only, no cloning; distinct per speaker). */
+  presetVoiceName?: string;
   /** Stream translated audio chunk-by-chunk once the H2 gate
    * opens (translated text displayed + pause/local-quiet gate,
    * with the legacy max-wait escapes) instead of holding the
    * whole turn for turnComplete. Chunks arriving before the
    * gate opens are buffered, never played blind and never
    * dropped; a turn that completes while still gated hands
-   * over to the legacy pause queue. The input gate still holds
-   * remote frames while playback sounds (echo guard). */
+   * over to the legacy pause queue. Input frames flow
+   * continuously on Gemini 4, playback included (Dec 13 —
+   * see liveInputSendDecision). */
   streamPlayback?: boolean;
   /** Another voice-over (conference fan-out TTS / repeat / a
    * fallback engine) is sounding on this phone right now — the
@@ -777,6 +794,12 @@ export class CallLiveSession {
   private pendingAudioSince = 0;
   /** First time of the current loud-speech burst (interrupt sustain). */
   private remoteSpeechBurstSince = 0;
+  /** Dec 13 barge-in gate: when heard ASR words last arrived,
+   * and when the current playback run started (wall clock).
+   * Raw VAD energy alone never cuts a voice-over — see
+   * bargeInShouldCut. */
+  private asrWordsAt = 0;
+  private playbackStartedAt = 0;
   /** Test-only override for the remote-speech signal (null = real
    * RMS signal). The VM's fake mic tone never stops, so a real pause
    * cannot be produced here. */
@@ -1150,53 +1173,70 @@ export class CallLiveSession {
     }
   }
 
-  /** May remote audio flow to the server right now? Closed ONLY
-   * while a voice-over is actually playing (echo guard), and for
-   * a short tail after playback drains. Also closed by the
-   * Moderated floor gate (remoteInputAllowed false — I hold
-   * the floor, so the incoming audio is the waiting side's) once
-   * its tail grace expires.
+  /** May remote audio flow to the server right now?
    *
-   * Dec 1 long-speech fix: the old check also closed the gate
-   * while `state === "speaking"` — but the state goes "speaking"
-   * the moment the model STARTS generating a turn, before any
-   * audio plays, and stays there while turns queue for a pause.
-   * In a group call the peer's ongoing speech buffered for the
-   * whole generation + queue drain; past 15 s the buffer dropped
-   * the oldest audio and the middle of a long speech never
-   * reached the model. The echo the gate prevents is the
-   * voice-over playing through the receiver's speaker — when
-   * nothing is playing there is no echo to prevent, so the
-   * peer's speech flows live even while the model generates. */
+   * Dec 13 continuous streaming (user-approved architecture):
+   * on Gemini 4 Live Translate, YES — continuously, silence
+   * included, even while a voice-over plays (see
+   * liveInputSendDecision: echoTargetLanguage:false + AEC +
+   * bleed/dedup carry echo; buffering overlapping speech until
+   * playback drained starved the overlapping turn's captions
+   * and burst-flushed it through an RMS floor). Legacy Live
+   * keeps the playback gate: closed ONLY while a voice-over is
+   * actually playing (echo guard), plus a short tail after
+   * playback drains — a dialogue model reads its own echoed
+   * voice as an interruption. Dec 1 long-speech fix stands for
+   * legacy: generation/queue state never closes the gate, only
+   * audible playback does.
+   *
+   * Both engines: the Moderated floor gate (remoteInputAllowed
+   * false — I hold the floor, so the incoming audio is the
+   * waiting side's) closes once its tail grace expires, and an
+   * ended session sends nothing. No live session is NOT
+   * "allowed" here — sendRemoteAudio buffers instead. */
   private inputSendAllowed(): boolean {
-    if (this.ended) return false;
-    if (!this.remoteInputAllowed && Date.now() >= this.remoteInputCloseAt) return false;
-    if (this.playSources.size > 0) return false;
-    return Date.now() >= this.gateUntil;
+    return (
+      liveInputSendDecision({
+        isGemini4: this.isGemini4,
+        ended: this.ended,
+        remoteInputAllowed: this.remoteInputAllowed,
+        moderatedGraceExpired: Date.now() >= this.remoteInputCloseAt,
+        voiceOverPlaying: this.playSources.size > 0,
+        gateTailActive: Date.now() < this.gateUntil,
+        sessionLive: this.session !== null,
+      }) === "send"
+    );
   }
 
   /** One send site for remote audio (worklet + ScriptProcessor paths):
    * the speech signal is read off every chunk BEFORE the gate, so
    * the pause gate and the mid-translation interrupt see the peer's
-   * speech even while the gate is closed for the server. Frames
-   * arriving while the gate is closed for PLAYBACK — or while no
-   * session is live (reconnecting) — are BUFFERED and flushed in
-   * order once the gate reopens, not dropped: the peer keeps
-   * talking while the translation plays, and dropping those frames
-   * deleted whole sentences from the translation (Dec 1
-   * missed-speech fix, drop point 1). Only the Moderated floor
-   * gate (past its tail grace) still drops — that audio is the
-   * waiting side's, and must not be translated, by design. */
+   * speech even while the gate is closed for the server. Gemini 4
+   * frames flow continuously (silence included — the server VAD
+   * endpoints on the real timeline, never on a compressed
+   * flush). Legacy frames arriving while the gate is closed for
+   * PLAYBACK — or any frames while no session is live
+   * (reconnecting) — are BUFFERED and flushed in order once the
+   * gate reopens, not dropped: the peer keeps talking while the
+   * translation plays, and dropping those frames deleted whole
+   * sentences from the translation (Dec 1 missed-speech fix,
+   * drop point 1). Only the Moderated floor gate (past its tail
+   * grace) still drops — that audio is the waiting side's, and
+   * must not be translated, by design. */
   private sendRemoteAudio(pcm: Int16Array) {
     if (!pcm.length) return;
     this.noteRemoteAudioActivity(pcm);
-    if (this.ended) return;
-    if (!this.remoteInputAllowed && Date.now() >= this.remoteInputCloseAt) return;
-    if (!this.session) {
-      this.bufferInput(pcm);
-      return;
-    }
-    if (!this.inputSendAllowed()) {
+    const decision = liveInputSendDecision({
+      isGemini4: this.isGemini4,
+      ended: this.ended,
+      remoteInputAllowed: this.remoteInputAllowed,
+      moderatedGraceExpired: Date.now() >= this.remoteInputCloseAt,
+      voiceOverPlaying: this.playSources.size > 0,
+      gateTailActive: Date.now() < this.gateUntil,
+      sessionLive: this.session !== null,
+    });
+    if (decision === "drop") return;
+    if (decision === "buffer") {
       this.bufferInput(pcm);
       return;
     }
@@ -1324,24 +1364,44 @@ export class CallLiveSession {
     this.noteRemoteSpeechBurst(rms >= INTERRUPT_RMS_THRESHOLD);
   }
 
-  /** Track a burst of loud remote speech; a sustained burst cuts a
-   * spoken translation off at once — unless the turn is
-   * uninterruptible (Translated-only / Moderated: the voice-over
-   * plays to completion, and the peer resuming speech never cuts
-   * it — that cut, firing ~150 ms into every resumed sentence,
-   * is what chopped the translation into bursts of gibberish). */
+  /** Track a burst of loud remote speech. Dec 13: loud RMS
+   * alone never cuts a spoken translation — barge-in is gated
+   * on real ASR words (bargeInShouldCut): a cough, a door, or
+   * the voice-over's own echo through the peer's mic all read
+   * as a loud burst. The burst arms here; the cut fires from
+   * here or from the heard-words arrival, whichever completes
+   * the evidence. Uninterruptible turns (Translated-only /
+   * Moderated) still play to completion — that cut, firing
+   * ~150 ms into every resumed sentence, is what chopped the
+   * translation into bursts of gibberish; overlap speech is
+   * retained in the transcript and voiced next in FIFO order. */
   private noteRemoteSpeechBurst(loud: boolean) {
     if (!loud) {
       this.remoteSpeechBurstSince = 0;
       return;
     }
-    if (this.uninterruptiblePlayback) return;
-    if (this.playSources.size === 0) return;
     if (!this.remoteSpeechBurstSince) this.remoteSpeechBurstSince = Date.now();
-    if (Date.now() - this.remoteSpeechBurstSince >= INTERRUPT_SUSTAIN_MS) {
-      this.remoteSpeechBurstSince = 0;
-      this.interruptForRemoteSpeech();
-    }
+    this.maybeBargeIn();
+  }
+
+  /** Cut stale TTS on a genuine cut-in: stopPlayback drops
+   * playing + buffered + queued audio at once, so nothing
+   * stale plays later out of order. */
+  private maybeBargeIn() {
+    const now = Date.now();
+    const cut = bargeInShouldCut({
+      uninterruptible: this.uninterruptiblePlayback,
+      playing: this.playSources.size > 0,
+      loudSustainedMs: this.remoteSpeechBurstSince
+        ? now - this.remoteSpeechBurstSince
+        : 0,
+      asrWordsAgeMs: this.asrWordsAt ? now - this.asrWordsAt : null,
+      asrWordsAfterPlaybackStart:
+        this.asrWordsAt > 0 && this.asrWordsAt >= this.playbackStartedAt,
+    });
+    if (!cut) return;
+    this.remoteSpeechBurstSince = 0;
+    this.interruptForRemoteSpeech();
   }
 
   /** The peer started talking over the spoken translation — stop it
@@ -1520,7 +1580,8 @@ export class CallLiveSession {
           sourceLanguageCodes: this.opts.sourceLanguageCodes,
           targetLanguageCode: this.opts.targetLanguageCode,
           resumptionHandle,
-          systemInstruction: GEMINI4_SYSTEM_INSTRUCTION,
+          systemInstruction: buildGemini4SystemInstruction(this.opts.glossaryTerms),
+          voiceName: this.opts.presetVoiceName,
         })
       : {
       // AUDIO is the only response modality gemini-3.8-live
@@ -1814,7 +1875,11 @@ export class CallLiveSession {
     // from) and merges after the finals so far.
     if (content?.interimInputTranscription?.text) {
       const interim = content.interimInputTranscription.text;
-      if (this.isGemini4 || textMatchesSupportedScripts(interim)) {
+      if (!heardTextDroppedByScriptGuard(interim, { engine: this.isGemini4 ? "gemini4" : "live" })) {
+        if (/\p{L}/u.test(interim)) {
+          this.asrWordsAt = Date.now();
+          this.maybeBargeIn();
+        }
         this.heardInterim = interim;
         this.opts.callbacks.onHeardText(
           mergeInterimTranscript(this.heardTranscript, this.heardInterim),
@@ -1834,13 +1899,19 @@ export class CallLiveSession {
       // Spanish from English — both Latin — so a "debería"-class
       // word can pass this guard now; the multi-language ASR pin
       // plus the rewritten instruction carry that protection.)
-      // Dec 12 hero: on Gemini 4 the peer may speak any of the
-      // 73 catalogue languages — the core-four script guard
-      // would drop every heard caption in Arabic/Cyrillic/CJK/
-      // etc. inside the engine, before the page's own non-core
-      // bypass ever sees it. The guard stays for the legacy
-      // dialogue session (core four only).
-      if (this.isGemini4 || textMatchesSupportedScripts(text)) {
+      // Dec 12 hero + Dec 13 QA D3: on Gemini 4 the peer may
+      // speak any of the 73 catalogue languages — the core-four
+      // script guard would drop heard captions in Arabic/
+      // Cyrillic/CJK/etc., and a wrong-script heard final
+      // vanishing leaves a translation-only row. ONE rule
+      // (heardTextDroppedByScriptGuard) governs engine + page:
+      // Gemini 4 heard text is never script-dropped; the guard
+      // stays for the legacy dialogue session (core four only).
+      if (!heardTextDroppedByScriptGuard(text, { engine: this.isGemini4 ? "gemini4" : "live" })) {
+        if (/\p{L}/u.test(text)) {
+          this.asrWordsAt = Date.now();
+          this.maybeBargeIn();
+        }
         // A final segment may repeat the interim whole (cumulative
         // final) or be just the new segment — merge, don't double.
         this.heardTranscript = appendFinalSegment(this.heardTranscript, text, this.heardInterim);
@@ -2801,6 +2872,7 @@ export class CallLiveSession {
       return;
     }
     this.playCursor = startAt + buffer.duration;
+    if (this.playSources.size === 0) this.playbackStartedAt = Date.now();
     this.playSources.add(src);
     this.playSourceWindows.set(src, { startAt, endAt: startAt + buffer.duration });
     this.debug();

@@ -33,6 +33,7 @@ import {
   GEMINI4_PAUSED_LABEL,
   Gemini4Instrumentation,
   gemini4RetryAction,
+  presetVoiceForSpeaker,
   GEMINI4_STAGE_LABELS,
   GEMINI4_TOKEN_ROUTE,
   readPrimaryEngine,
@@ -100,8 +101,18 @@ import {
   type ConfParticipant,
   type LatencyStage,
 } from "@/lib/conference";
-import { warmUpVoices, pickVoiceForLang } from "@/lib/voice-warmup";
-import { STT_MIC_CONSTRAINTS } from "@/lib/stt-capture";
+import { warmUpVoices, pickVoiceForLang, pitchForSpeaker } from "@/lib/voice-warmup";
+import {
+  MIC_CONSTRAINT_LADDER,
+  MIC_CONSTRAINTS_PROCESSING_OFF,
+} from "@/lib/stt-capture";
+import {
+  markFinalSyncDelivered,
+  pendingFinalSyncsForPeer,
+  queuePendingFinalSync,
+  retargetPendingFinalSyncs,
+  type PendingFinalSync,
+} from "@/lib/turn-sync-queue";
 import {
   LANGS,
   LANG_NAME,
@@ -138,7 +149,7 @@ import {
   makeRoomCode,
   MAX_PARTICIPANTS,
   asrLanguageCodes,
-  textMatchesSupportedScripts,
+  heardTextDroppedByScriptGuard,
   hasSpeechText,
   type DataConnection,
   type ClarifyMessage,
@@ -865,6 +876,10 @@ export default function Home() {
    * latency-clock start; without an onset (continuous speech)
    * the clock falls back to first heard interim. */
   const gemini4OnsetRef = useRef(new Map<string, number>());
+  /** Dec 13: turn ids whose first caption already recorded a
+   * latency sample (first heard interim per turn, once).
+   * Cleared on teardown with the other per-call sync state. */
+  const gemini4CaptionRecordedRef = useRef(new Set<string>());
   /** M2: retry timers re-enter through the routing dispatcher,
    * which is defined after startLiveFor — via this ref. */
   const maybeStartTranslatorForRef = useRef<(peerId: string) => void>(() => {});
@@ -2345,7 +2360,20 @@ export default function Home() {
   // channel down) queue here and replay on channel open/hello —
   // a final must never be lost to a channel flap, or the
   // speaker's phone keeps an orphaned half-turn forever.
-  const pendingFinalSyncsRef = useRef<TurnSyncMessage[]>([]);
+  // QA D1: delivery is tracked PER PEER (lib/turn-sync-queue):
+  // a final reaching 1 of 3 peers queues for the other two.
+  // Teardown clears the queue + trailing timers + throttle map
+  // so nothing from a dead call replays into the next room.
+  const pendingFinalSyncsRef = useRef<PendingFinalSync[]>([]);
+  // Per-peer final sender (declared below sendTurnSync, reached
+  // via ref like sendToAllDataConnsRef): returns the peer ids
+  // the message reached and the ones it still owes.
+  const sendFinalSyncToPeersRef = useRef<
+    (msg: TurnSyncMessage) => { delivered: string[]; undelivered: string[] }
+  >(() => ({ delivered: [], undelivered: [] }));
+  const sendFinalSyncToPeerRef = useRef<
+    (peerId: string, msg: TurnSyncMessage) => boolean
+  >(() => false);
   // Self-ref for the trailing-edge interim re-send (the
   // callback re-enters itself after the throttle window).
   const sendTurnSyncRef = useRef<
@@ -2974,6 +3002,23 @@ export default function Home() {
       micSwaps,
       micSession,
       micTrackId: localStreamRef.current?.getAudioTracks()[0]?.id ?? null,
+      // Dec 13 echo audit: the mic settings ACTUALLY applied
+      // (host and guest alike) — proves echoCancellation landed,
+      // or that the explicit-off rung was the one that granted.
+      micSettings: (() => {
+        try {
+          const t = localStreamRef.current?.getAudioTracks()[0];
+          if (!t) return null;
+          const st = t.getSettings();
+          return {
+            echoCancellation: st.echoCancellation ?? null,
+            noiseSuppression: st.noiseSuppression ?? null,
+            autoGainControl: st.autoGainControl ?? null,
+          };
+        } catch {
+          return null;
+        }
+      })(),
       senderTrackId:
         mediaPcRef.current
           ?.getSenders()
@@ -5003,16 +5048,25 @@ export default function Home() {
       // ref is assigned it at render. Recorded even when the
       // channel is down (see turnSyncSendsRef) — the harness
       // reads it to prove the message was built right.
-      const sent = sendToAllDataConnsRef.current(msg);
-      if (isFinal && !sent) {
-        // Queue for replay on channel open/hello (Dec 13).
-        // Latest final per (speaker, turn) wins; capped.
-        pendingFinalSyncsRef.current = [
-          ...pendingFinalSyncsRef.current.filter(
-            (m) => !(m.speaker === msg.speaker && m.turnId === msg.turnId),
-          ),
+      // QA D1: a FINAL is delivered per peer — reaching one
+      // open connection no longer counts as delivered to the
+      // room. Peers it did not reach stay queued for replay on
+      // their channel open/hello (latest final per turn wins,
+      // capped — lib/turn-sync-queue). Interims keep the
+      // broadcast path (a lost interim is superseded by the
+      // next partial / the final).
+      let sent: boolean;
+      if (isFinal) {
+        const { delivered, undelivered } =
+          sendFinalSyncToPeersRef.current(msg);
+        sent = delivered.length > 0;
+        pendingFinalSyncsRef.current = queuePendingFinalSync(
+          pendingFinalSyncsRef.current,
           msg,
-        ].slice(-50);
+          undelivered,
+        );
+      } else {
+        sent = sendToAllDataConnsRef.current(msg);
       }
       const sentList = [...turnSyncSendsRef.current.sent, msg].slice(-50);
       turnSyncSendsRef.current = {
@@ -5028,14 +5082,26 @@ export default function Home() {
 
   // Dec 13: replay queued final turn-syncs (data channel was
   // down when they finalised). Called on channel open and on
-  // hello; unsent ones stay queued for the next opening.
-  const replayPendingFinalSyncs = useCallback((): void => {
-    if (pendingFinalSyncsRef.current.length === 0) return;
-    const queued = pendingFinalSyncsRef.current;
-    pendingFinalSyncsRef.current = [];
-    for (const msg of queued) {
-      const sent = sendToAllDataConnsRef.current(msg);
-      if (!sent) pendingFinalSyncsRef.current.push(msg);
+  // hello (QA D1 — the report claimed hello replay; now it
+  // actually happens). Per peer: only finals still owed to
+  // that peer are sent, only to that peer, and a peer is
+  // struck off only when its own connection accepted the
+  // message. Unsent ones stay queued for the next opening.
+  const replayPendingFinalSyncs = useCallback((peerId?: string): void => {
+    for (const entry of pendingFinalSyncsForPeer(
+      pendingFinalSyncsRef.current,
+      peerId,
+    )) {
+      const targets = peerId ? [peerId] : [...entry.pendingTargets];
+      for (const target of targets) {
+        if (sendFinalSyncToPeerRef.current(target, entry.msg)) {
+          pendingFinalSyncsRef.current = markFinalSyncDelivered(
+            pendingFinalSyncsRef.current,
+            entry.msg,
+            target,
+          );
+        }
+      }
     }
   }, []);
 
@@ -5094,6 +5160,8 @@ export default function Home() {
         const queuedAt = item.at;
         try {
           await speakWithSpeechSynthesis(item.text, item.lang, {
+            // Distinct preset pitch per speaker on fan-out TTS.
+            pitch: pitchForSpeaker(item.speakerId),
             onStart: () => {
               confLatencyRef.current.record(item.speakerId, item.lang, "voice", Date.now() - queuedAt);
               voiceOverStartedTotalRef.current += 1;
@@ -6663,7 +6731,7 @@ export default function Home() {
         speakTranslation: voiceModeRef.current !== "text",
         callbacks: {
           onHeardText: (text, isFinal, meta) => {
-            if (text.trim() && from && !textMatchesSupportedScripts(text)) return;
+            if (from && heardTextDroppedByScriptGuard(text, { engine: "groq" })) return;
             // Dec 6 UAT: "." / "00" is no speech, not a turn —
             // drop it before the diag counts it or the transcript
             // shows it (the engine guards too; this is the
@@ -6826,7 +6894,7 @@ export default function Home() {
         v5Mode: engineFlag === "v5",
         callbacks: {
           onHeardText: (text, isFinal, meta) => {
-            if (text.trim() && from && !textMatchesSupportedScripts(text)) return;
+            if (from && heardTextDroppedByScriptGuard(text, { engine: "v4" })) return;
             // Dec 6 UAT: "." / "00" is no speech, not a turn —
             // drop it before the diag counts it or the transcript
             // shows it (the engine guards too; this is the
@@ -7287,6 +7355,14 @@ export default function Home() {
               ? {}
               : { translationTargetCodeOverride: myCode }),
             streamPlayback: true,
+            // Dec 13: compact glossary — participant names ride
+            // the setup instruction so they stay exact across
+            // scripts (sanitised/capped in the builder).
+            glossaryTerms: [myNameRef.current, rec.name ?? ""].filter(Boolean),
+            // Dec 13: preset voice per speaker (no cloning) —
+            // same speaker, same voice all call; different
+            // speakers/directions sound different.
+            presetVoiceName: presetVoiceForSpeaker(peerId),
           }
         : {}),
       // H2: streamed voice must not start over another
@@ -7454,13 +7530,25 @@ export default function Home() {
           // drop every heard caption. Voice is unaffected either
           // way; captions for non-core peers pass through.
           const peerNonCore = !!rec.langCode && !isCoreLanguageCode(rec.langCode);
-          // Second net behind the engine's chunk guard: never show
-          // text as the peer's words when it reads as no language
-          // the app supports (mixed speech: a Telugu sentence can
-          // hold English and Hindi words — the guard accepts any
-          // supported script). The previous caption stays until
-          // real words land.
-          if (text.trim() && fromLang && !peerNonCore && !textMatchesSupportedScripts(text)) return;
+          // QA D3: ONE script-guard rule (lib/peer.ts), shared
+          // with the engine. Gemini 4 heard text is NEVER
+          // dropped here — the old page guard re-imposed the
+          // core-four script check the engine had deliberately
+          // bypassed, so a wrong-script Gemini 4 heard final
+          // vanished before the store + sendTurnSync below,
+          // leaving a translation-only row enrichment could not
+          // repair. The original must show and sync as heard
+          // (73 languages; translation is audio-derived).
+          // Legacy Live keeps the second net: text in no
+          // supported script is not shown as the peer's words.
+          if (
+            fromLang &&
+            heardTextDroppedByScriptGuard(text, {
+              engine: variant === "gemini4" ? "gemini4" : "live",
+              peerNonCore,
+            })
+          )
+            return;
           // Dec 6 UAT: "." / "00" is no speech, not a turn —
           // drop it before the diag counts it or the transcript
           // shows it. The script guard above passes letter-less
@@ -7502,6 +7590,23 @@ export default function Home() {
             sendTurnSync(peerId, meta, { heard: text, heardFinal: isFinal === true });
             if (meta?.turnId && text.trim()) {
               const started = claimGemini4TurnStart(peerId, meta.turnId);
+              // Dec 13: caption latency measured separately from
+              // voice — first heard interim on screen per turn,
+              // once (target 400–700 ms; first-audio target
+              // 800 ms–1.5 s, both from speech onset).
+              if (!gemini4CaptionRecordedRef.current.has(meta.turnId)) {
+                gemini4CaptionRecordedRef.current.add(meta.turnId);
+                if (gemini4CaptionRecordedRef.current.size > 200) {
+                  gemini4CaptionRecordedRef.current = new Set(
+                    [...gemini4CaptionRecordedRef.current].slice(-100),
+                  );
+                }
+                gemini4InstrRef.current.record(
+                  `${from}->${to}`,
+                  "first-caption",
+                  Date.now() - started,
+                );
+              }
               if (isFinal === true) {
                 gemini4InstrRef.current.record(`${from}->${to}`, "heard-final", Date.now() - started);
               }
@@ -8481,6 +8586,46 @@ export default function Home() {
     return sent;
   }, []);
 
+  // QA D1: send one final turn-sync to ONE peer's data
+  // connection. True only when that peer's own connection was
+  // open and accepted it — delivery to a different peer never
+  // counts for this one. The primary's connection may live in
+  // dataConnRef before its record catches up (joiner wiring).
+  const sendFinalSyncToPeer = useCallback(
+    (peerId: string, msg: TurnSyncMessage): boolean => {
+      const rec = peersRef.current.get(peerId);
+      const conn =
+        rec?.dataConn ??
+        (peerId === primaryPeerIdRef.current ? dataConnRef.current : null);
+      if (!conn?.open) return false;
+      try {
+        conn.send(msg);
+        return true;
+      } catch {
+        return false; /* closed mid-send */
+      }
+    },
+    [],
+  );
+  sendFinalSyncToPeerRef.current = sendFinalSyncToPeer;
+
+  // QA D1: a final turn-sync goes to every peer in the room
+  // (1:1 the speaker; conference fan-out the whole room), and
+  // the caller queues exactly the peers it did not reach.
+  const sendFinalSyncToPeers = useCallback(
+    (msg: TurnSyncMessage): { delivered: string[]; undelivered: string[] } => {
+      const delivered: string[] = [];
+      const undelivered: string[] = [];
+      for (const peerId of peersRef.current.keys()) {
+        if (sendFinalSyncToPeer(peerId, msg)) delivered.push(peerId);
+        else undelivered.push(peerId);
+      }
+      return { delivered, undelivered };
+    },
+    [sendFinalSyncToPeer],
+  );
+  sendFinalSyncToPeersRef.current = sendFinalSyncToPeers;
+
   // Host only: push the roster to every peer — on the data
   // channel when it is open, and on the media path (a short
   // return call carrying it in metadata) when it is not. The
@@ -8946,6 +9091,13 @@ export default function Home() {
   const replacePeerId = useCallback((oldId: string, newId: string, lang?: Lang | null) => {
     const oldRec = peersRef.current.get(oldId);
     if (!oldRec) return;
+    // QA D1: finals owed to the old id are owed to the new one
+    // (same person, fresh PeerJS id) — retarget, never strand.
+    pendingFinalSyncsRef.current = retargetPendingFinalSyncs(
+      pendingFinalSyncsRef.current,
+      oldId,
+      newId,
+    );
     // Dec 5 round 3: tell the replaced peer FIRST — its tab is
     // still alive, and without this it recovers and re-dials,
     // swapping the slot back (the two tabs fight until the
@@ -10831,7 +10983,8 @@ export default function Home() {
         }
         // Dec 13: finals queued while the channel was down go
         // out now — the speaker's phone completes those turns.
-        replayPendingFinalSyncs();
+        // QA D1: only the finals still owed to THIS peer.
+        replayPendingFinalSyncs(id);
         // The host re-syncs a peer whose channel just opened (or
         // re-opened): the roster (which carries the room's mode)
         // and, in group Moderated mode, the floor state. A peer
@@ -10942,6 +11095,12 @@ export default function Home() {
             peerLangRef.current = data.lang;
           }
           maybeStartTranslatorFor(id);
+          // QA D1: a fresh hello proves this peer is back on an
+          // open channel — replay any finals still owed to them
+          // (the report claimed hello replay; the code only
+          // replayed on channel open, which a rejoin's hello can
+          // precede or replace).
+          replayPendingFinalSyncs(id);
           // P0-2: a joiner whose mic is blocked cannot place the
           // media call — the host dials them (after a short wait
           // for their own call, the normal path).
@@ -11216,6 +11375,20 @@ export default function Home() {
     for (const t of leavingTimersRef.current.values()) clearTimeout(t);
     leavingTimersRef.current.clear();
     leavingPeersRef.current.clear();
+    // QA D1: turn-sync state dies with the call. A queued final
+    // replaying into the NEXT call/room would land a dead
+    // call's words on a new peer's phone; a trailing interim
+    // timer firing after teardown would sync into whatever
+    // room came next; a stale throttle stamp would swallow the
+    // next call's first interim. Clear all three, plus the
+    // Gemini 4 latency-clock maps (same leak shape).
+    pendingFinalSyncsRef.current = [];
+    for (const t of turnSyncTrailingRef.current.values()) clearTimeout(t);
+    turnSyncTrailingRef.current.clear();
+    turnSyncThrottleRef.current.clear();
+    gemini4CaptionRecordedRef.current.clear();
+    gemini4OnsetRef.current.clear();
+    gemini4TurnStartedAtRef.current.clear();
     setJoinRetryBoth(0);
     setEchoSuggest(false);
     echoSuggestShownRef.current = false;
@@ -12069,36 +12242,43 @@ export default function Home() {
     // so there is no AirPods deviceId to select — the default
     // input follows the OS audio session, which is what the kick
     // influences (WebKit 211192).
-    // (b) constraint fallback — Safari iOS handles
-    // echoCancellation/noiseSuppression inconsistently with an
-    // HFP (Bluetooth hands-free) mic; if the processed grant
-    // fails, retry with processing EXPLICITLY off. Plain
+    // (b) constraint ladder (Dec 13 echo audit) — host and
+    // guest run this same getMic, so both ask
+    // echoCancellation:true first (STT_MIC_CONSTRAINTS). Safari
+    // iOS handles echoCancellation/noiseSuppression
+    // inconsistently with an HFP (Bluetooth hands-free) mic;
+    // if the processed grant fails, the ladder keeps an EC-ON
+    // rung (AGC dropped) before processing EXPLICITLY off —
+    // the old jump straight to echoCancellation:false lost AEC
+    // entirely on the path where echo is worst, with the mic
+    // now open during voice-over (overlap rule). Plain
     // {audio:true} does NOT turn the voice-processing unit off
     // on iOS Safari — only an explicit echoCancellation: false
     // disables the primary AEC filter (WebKit 179411) — so the
-    // fallback spells all three off.
+    // last rung spells all three off. The applied settings are
+    // exposed in the diag snapshot (micSettings) so a phone
+    // test can prove which rung actually landed.
     engageRecordAudioSession();
     let stream: MediaStream | null = null;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: STT_MIC_CONSTRAINTS,
-      });
-    } catch {
+    let lastError: unknown = null;
+    for (const audio of MIC_CONSTRAINT_LADDER) {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-        });
+        stream = await navigator.mediaDevices.getUserMedia({ audio });
+        break;
       } catch (e) {
-        if (!opts?.silent) {
-          const name = e instanceof Error ? e.name : "";
-          setError(
-            name === "NotAllowedError" || name === "SecurityError"
-              ? "Microphone blocked — allow the mic for this site in your browser settings, then try again."
-              : "Could not open the microphone on this device.",
-          );
-        }
-        return null;
+        lastError = e;
       }
+    }
+    if (!stream) {
+      if (!opts?.silent) {
+        const name = lastError instanceof Error ? lastError.name : "";
+        setError(
+          name === "NotAllowedError" || name === "SecurityError"
+            ? "Microphone blocked — allow the mic for this site in your browser settings, then try again."
+            : "Could not open the microphone on this device.",
+        );
+      }
+      return null;
     }
     localStreamRef.current = stream;
     // Post-grant kick — the documented re-route nudge.
@@ -12138,21 +12318,19 @@ export default function Home() {
         // same before-grant kick as getMic (see there).
         engageRecordAudioSession();
         let next: MediaStream | null = null;
-        try {
-          next = await navigator.mediaDevices.getUserMedia(
-            relaxed
-              ? { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } }
-              : { audio: STT_MIC_CONSTRAINTS },
-          );
-        } catch {
-          if (!relaxed) {
-            try {
-              next = await navigator.mediaDevices.getUserMedia({
-                audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-              });
-            } catch {
-              next = null;
-            }
+        // Relaxed (silent-mic escape) goes straight to
+        // processing-off — AEC over-suppression is the
+        // suspected fault there. Every other reacquire walks
+        // the EC-on ladder first (Dec 13 echo audit).
+        const ladder = relaxed
+          ? [MIC_CONSTRAINTS_PROCESSING_OFF]
+          : MIC_CONSTRAINT_LADDER;
+        for (const audio of ladder) {
+          try {
+            next = await navigator.mediaDevices.getUserMedia({ audio });
+            break;
+          } catch {
+            next = null;
           }
         }
         if (!next) return false;

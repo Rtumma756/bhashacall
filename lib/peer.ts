@@ -164,6 +164,22 @@ export function dominantScriptLang(text: string): Lang | null {
   return best;
 }
 
+/** Supported-script vs unsupported-script letter counts. */
+export function scriptLetterCounts(text: string): {
+  supported: number;
+  unsupported: number;
+} {
+  const allRanges = (Object.values(SCRIPT_RANGES) as Array<Array<[number, number]>>).flat();
+  let supported = 0;
+  let unsupported = 0;
+  for (const ch of text.match(/\p{L}/gu) ?? []) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (allRanges.some(([lo, hi]) => cp >= lo && cp <= hi)) supported++;
+    else unsupported++;
+  }
+  return { supported, unsupported };
+}
+
 /**
  * Is an STT leg's result usable as the speaker's words? Dec 13
  * (measured on Preview): Groq Whisper auto-detect on Telugu
@@ -173,9 +189,50 @@ export function dominantScriptLang(text: string): Lang | null {
  * translation leg ran on garbage. A result with letters but no
  * supported script is a failed leg: fall through to the next
  * transcriber instead of surfacing/dropping it downstream.
+ *
+ * Proportion rule (Dec 13 QA D2): ANY-supported-letter was too
+ * weak — Tamil garbage carrying one Latin letter ("…a") passed
+ * as usable and won its leg. Unsupported-script letters must
+ * not DOMINATE: usable only when supported letters exist and
+ * unsupported letters are not the majority. Genuine code-mix
+ * stays usable (te+en / hi+en are all supported scripts, and a
+ * borrowed unsupported-script word inside a supported sentence
+ * is a minority); a mostly-Tamil result with a Latin fragment
+ * is a failed leg and falls through.
  */
 export function sttResultUsable(text: string): boolean {
-  return hasSpeechText(text) && textMatchesSupportedScripts(text);
+  if (!hasSpeechText(text)) return false;
+  const { supported, unsupported } = scriptLetterCounts(text);
+  return supported > 0 && unsupported <= supported;
+}
+
+/**
+ * May the page/engine script guard DROP this heard text before
+ * it reaches the transcript store + turn-sync? (Dec 13 QA D3.)
+ *
+ * Gemini 4 Live Translate: NEVER. It is a streaming
+ * speech-to-speech session covering 73 languages — the engine
+ * already accepts its heard text in any script, and there is
+ * no fallthrough leg inside the turn to rescue a dropped
+ * heard side: the page re-imposing the core-four guard made a
+ * wrong-script heard final vanish, leaving a translation-only
+ * row that final-sync enrichment could not repair (the heard
+ * side was never in the store to enrich from). The original
+ * must show and sync exactly as heard; the translation is
+ * audio-derived either way. A non-core peer is the same case.
+ *
+ * Legacy Live / speculative legs keep the guard: their world
+ * is the core four, and a chunk in no supported script is a
+ * mis-transcription (their STT legs additionally fall through
+ * via sttResultUsable before text ever reaches the page).
+ */
+export function heardTextDroppedByScriptGuard(
+  text: string,
+  opts: { engine: "gemini4" | "live" | "groq" | "v4"; peerNonCore?: boolean },
+): boolean {
+  if (!text.trim()) return false;
+  if (opts.engine === "gemini4" || opts.peerNonCore) return false;
+  return !textMatchesSupportedScripts(text);
 }
 
 /**

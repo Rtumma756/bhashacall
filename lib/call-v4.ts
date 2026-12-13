@@ -78,7 +78,7 @@
  */
 
 import { GoogleGenAI } from "@google/genai";
-import { LANG_BCP47, hasSpeechText, isFillerOnly, type Lang } from "./peer";
+import { LANG_BCP47, hasSpeechText, isFillerOnly, sttResultUsable, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
 import type { CallLiveState } from "./call-live";
@@ -3151,7 +3151,15 @@ export class CallV4Session {
       );
       if (res === null || !res.ok) return null;
       const data = (await res.json()) as { text?: string };
-      return typeof data.text === "string" ? data.text : null;
+      const text = typeof data.text === "string" ? data.text : null;
+      // Dec 13 QA D3: a wrong-script confirmation (Whisper-class
+      // Tamil garbage on Telugu) must not override the Live
+      // text — unusable means the Live final stands.
+      if (text && text.trim() && !sttResultUsable(text)) {
+        this.callbacks.onDiagEvent?.("quiet-note", "v4 openrouter confirm dropped — unsupported-script transcript, Live text stands");
+        return null;
+      }
+      return text;
     } catch {
       return null;
     }
@@ -3224,6 +3232,13 @@ export class CallV4Session {
         if (res !== null && res.ok) {
           const data = (await res.json()) as { finalText?: string };
           if (typeof data.finalText === "string" && data.finalText.trim()) {
+            // Dec 13 QA D3: wrong-script text is a failed leg,
+            // never a race winner — fall through to the next leg
+            // instead of vanishing at the page script guard.
+            if (!sttResultUsable(data.finalText)) {
+              this.callbacks.onDiagEvent?.("quiet-note", "v4 live-chunk leg dropped — unsupported-script transcript");
+              return null;
+            }
             return { text: data.finalText, leg: "live-chunk" };
           }
         }
@@ -3266,6 +3281,10 @@ export class CallV4Session {
         if (res !== null && res.ok) {
           const data = (await res.json()) as { text?: string };
           if (typeof data.text === "string" && data.text.trim()) {
+            if (!sttResultUsable(data.text)) {
+              this.callbacks.onDiagEvent?.("quiet-note", "v4 openrouter leg dropped — unsupported-script transcript");
+              return null;
+            }
             return { text: data.text, leg: "openrouter" };
           }
         }
@@ -3295,6 +3314,16 @@ export class CallV4Session {
         if (res !== null && res.ok) {
           const data = (await res.json()) as { text?: string };
           if (typeof data.text === "string" && data.text.trim()) {
+            // Dec 13 QA D3: the hi/en race — Whisper auto-detect
+            // can return wrong-script garbage (Tamil on Telugu
+            // code-mix) FASTER than the live-chunk leg; without
+            // this check it wins the race, then vanishes at the
+            // page guard. Unusable = failed leg; the other racer
+            // / OpenRouter fallback serves the turn.
+            if (!sttResultUsable(data.text)) {
+              this.callbacks.onDiagEvent?.("quiet-note", "v4 groq-whisper leg dropped — unsupported-script transcript");
+              return null;
+            }
             return { text: data.text, leg: "groq-whisper" };
           }
         }

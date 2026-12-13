@@ -202,6 +202,31 @@ export function gemini4RetryAction(opts: {
   return "redispatch";
 }
 
+/** Prebuilt Gemini Live voices (preset only — voice cloning is
+ * parked, user-confirmed Dec 13). One preset per speaker,
+ * chosen deterministically from the speaker's peer id, so the
+ * same speaker keeps the same translated voice all call and
+ * different speakers sound different (1:1 directions differ
+ * because each direction's session is keyed by its speaker). */
+export const GEMINI4_PRESET_VOICES = [
+  "Puck",
+  "Charon",
+  "Kore",
+  "Fenrir",
+  "Aoede",
+  "Leda",
+  "Orus",
+  "Zephyr",
+] as const;
+
+export function presetVoiceForSpeaker(speakerKey: string): string {
+  let hash = 0;
+  for (let i = 0; i < speakerKey.length; i++) {
+    hash = (hash * 31 + speakerKey.charCodeAt(i)) >>> 0;
+  }
+  return GEMINI4_PRESET_VOICES[hash % GEMINI4_PRESET_VOICES.length];
+}
+
 /** LiveConnectConfig for one (speaker → target language) session.
  * One session per target language per speaker is the conference
  * dedup unit — the page's routing election already guarantees a
@@ -223,6 +248,12 @@ export function buildGemini4Config(opts: {
    * translate model is not a dialogue model — no persona, no
    * "only speak X" instruction (translationConfig owns that). */
   systemInstruction?: string;
+  /** Preset voice for this (speaker → target) session (user
+   * Dec 13: "Preset voice is ok" — NO voice cloning). Distinct
+   * per speaker so listeners can tell speakers apart; see
+   * presetVoiceForSpeaker. Invalid names are omitted (the
+   * model mirrors the speaker) rather than failing setup. */
+  voiceName?: string;
 }): Record<string, unknown> {
   return {
     responseModalities: ["AUDIO"],
@@ -232,6 +263,16 @@ export function buildGemini4Config(opts: {
     },
     ...(opts.systemInstruction
       ? { systemInstruction: opts.systemInstruction }
+      : {}),
+    ...(opts.voiceName &&
+    (GEMINI4_PRESET_VOICES as readonly string[]).includes(opts.voiceName)
+      ? {
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: opts.voiceName },
+            },
+          },
+        }
       : {}),
     sessionResumption: opts.resumptionHandle
       ? { handle: opts.resumptionHandle }
@@ -258,6 +299,62 @@ export const GEMINI4_SYSTEM_INSTRUCTION =
   "Translate meaning, tone and intent faithfully and naturally, " +
   "including mixed-language speech. Keep names, numbers and dates exact. " +
   "If speech is unclear, translate only what is clear — never invent words.";
+
+/**
+ * Compact glossary into the setup instruction (Dec 13): the
+ * participants' names (the words most often mangled across
+ * scripts) ride the session setup so the model keeps them
+ * exact. Sanitised + capped — names are user input and this
+ * string is a model instruction, so only short plain terms
+ * pass, never free-form text. Rolling conversation context
+ * itself lives in the speculative pipeline (both-sides last-4
+ * turns into V4/Groq translate); the streaming model carries
+ * its own session context, so names are the missing piece.
+ */
+export function buildGemini4SystemInstruction(
+  glossaryTerms?: string[],
+): string {
+  const terms = [
+    ...new Set(
+      (glossaryTerms ?? [])
+        .map((t) => t.replace(/[^\p{L}\p{M}\p{N} '\-]/gu, "").trim().slice(0, 40))
+        .filter((t) => t.length >= 2 && t.split(" ").length <= 3),
+    ),
+  ].slice(0, 8);
+  if (terms.length === 0) return GEMINI4_SYSTEM_INSTRUCTION;
+  return (
+    GEMINI4_SYSTEM_INSTRUCTION +
+    ` Names in this conversation, keep exact: ${terms.join(", ")}.`
+  );
+}
+
+/**
+ * Barge-in gate (Dec 13): cutting a playing voice-over needs
+ * REAL ASR words, not raw VAD energy — a cough, a door, or the
+ * voice-over's own echo through the peer's mic all read as loud
+ * RMS and used to cut the translation (the bursts shape).
+ * Cut only when: playback is interruptible (Hear/Take-turns
+ * turns complete by design — overlap rule, text already on
+ * screen), something is actually playing, loud speech has
+ * sustained, AND heard ASR words arrived after playback
+ * started (a new turn's words, not the playing turn's own
+ * heard side landing late). The cut itself cancels stale TTS:
+ * stopPlayback drops playing + buffered + queued audio.
+ */
+export function bargeInShouldCut(opts: {
+  uninterruptible: boolean;
+  playing: boolean;
+  loudSustainedMs: number;
+  /** Ms since the latest heard ASR words; null = none yet. */
+  asrWordsAgeMs: number | null;
+  /** Those words arrived after the current playback started. */
+  asrWordsAfterPlaybackStart: boolean;
+}): boolean {
+  if (opts.uninterruptible || !opts.playing) return false;
+  if (opts.loudSustainedMs < 150) return false;
+  if (opts.asrWordsAgeMs === null || opts.asrWordsAgeMs > 2500) return false;
+  return opts.asrWordsAfterPlaybackStart;
+}
 
 /* ------------------------------------------------------------------ */
 /* Failure classification + fallback decision                          */
@@ -431,17 +528,84 @@ export function parseGemini4Message(msg: unknown): Gemini4ServerEvent {
 /* Latency + quota instrumentation (measured only, honest labels)      */
 /* ------------------------------------------------------------------ */
 
-export type Gemini4Stage = "first-audio" | "heard-final" | "translated-final";
+export type Gemini4Stage =
+  | "first-caption"
+  | "first-audio"
+  | "heard-final"
+  | "translated-final";
 
 export const GEMINI4_STAGE_LABELS: Record<Gemini4Stage, string> = {
   // Clock starts at speech onset on this phone where the capture
   // RMS signal can see it (else first heard interim — see page
   // wiring); first-audio includes the playback lead and any
   // display-first/pause-gate wait, because the user hears it then.
+  // Dec 13: caption latency is measured SEPARATELY from voice —
+  // captions are the fast path (first heard interim on screen),
+  // voice follows display-first + pause gate, so one number for
+  // both hid which leg was slow.
+  "first-caption": "speech onset→first caption on screen (this phone)",
   "first-audio": "speech onset→first translated audio heard (this phone, incl. gate + playback lead)",
   "heard-final": "speech onset→heard final (this phone)",
   "translated-final": "speech onset→translated final (this phone)",
 };
+
+/** Latency targets (user-approved Dec 13): captions land in
+ * 400–700 ms, translated voice in 800 ms–1.5 s, both from
+ * speech onset on the receiving phone. Targets, not claims —
+ * the instrumentation above reports measured samples against
+ * them; nothing here asserts the targets are met. */
+export const GEMINI4_LATENCY_TARGETS_MS = {
+  firstCaption: { min: 400, max: 700 },
+  firstAudio: { min: 800, max: 1500 },
+} as const;
+
+/**
+ * Continuous streaming decision (Dec 13, user-approved
+ * architecture): may this remote-audio frame flow to the model
+ * NOW, must it buffer, or is it dropped?
+ *
+ * Gemini 4 Live Translate is a streaming speech-to-speech
+ * session: frames flow continuously, silence included, even
+ * while a translated voice-over is playing on this phone.
+ * Buffering overlapping speech until playback drained (the
+ * legacy gate) delayed the overlapping turn's captions by the
+ * whole voice-over and burst-flushed it through an RMS floor
+ * that could shave quiet words — the host-Telugu overlap
+ * failure shape. Echo defence for the continuous path is mic
+ * echoCancellation + `echoTargetLanguage:false` (the voice-over
+ * is target-language; its echo produces no parrot audio) +
+ * bleed/dedup guards — not deleting the speaker's speech.
+ *
+ * Legacy Live keeps the playback gate (buffer, flush after):
+ * a dialogue model reads its own echoed voice as an
+ * interruption and cuts its reply.
+ *
+ * Both: the Moderated floor gate drops (explicit take-turns —
+ * the waiting side's audio must not be translated), an ended
+ * session drops, and no live session buffers (reconnect gap —
+ * speech is held, never dropped, up to the buffer cap).
+ */
+export type LiveInputSendDecision = "send" | "buffer" | "drop";
+export function liveInputSendDecision(opts: {
+  isGemini4: boolean;
+  ended: boolean;
+  /** Moderated floor: false = I hold the floor. */
+  remoteInputAllowed: boolean;
+  /** Moderated close grace has expired (tail no longer admitted). */
+  moderatedGraceExpired: boolean;
+  /** A voice-over is actually playing on this phone. */
+  voiceOverPlaying: boolean;
+  /** Echo tail after playback drain is still running. */
+  gateTailActive: boolean;
+  sessionLive: boolean;
+}): LiveInputSendDecision {
+  if (opts.ended) return "drop";
+  if (!opts.remoteInputAllowed && opts.moderatedGraceExpired) return "drop";
+  if (!opts.sessionLive) return "buffer";
+  if (opts.isGemini4) return "send";
+  if (opts.voiceOverPlaying || opts.gateTailActive) return "buffer";
+  return "send";
+}
 
 /** Minimum observation span before tokens/min is reported: a
  * 1 s delta extrapolated ×60 wildly overstates burn (QA M5 probe:

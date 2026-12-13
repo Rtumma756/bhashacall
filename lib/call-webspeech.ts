@@ -146,7 +146,7 @@ function recognitionCtor(): SpeechRecognitionCtor | null {
 export function speakWithSpeechSynthesis(
   text: string,
   lang: Lang,
-  hooks?: { onStart?: () => void; onEnd?: () => void },
+  hooks?: { onStart?: () => void; onEnd?: () => void; pitch?: number },
 ): Promise<void> {
   return new Promise<void>((resolve) => {
     let done = false;
@@ -173,7 +173,9 @@ export function speakWithSpeechSynthesis(
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = LANG_BCP47[lang];
       utterance.rate = 1;
-      utterance.pitch = 1;
+      // Per-speaker preset pitch variant (conference fan-out);
+      // default 1 everywhere else.
+      utterance.pitch = hooks?.pitch ?? 1;
       // Full volume, pinned (both sides reported translation very
       // low; volume caps at 1, ducking touches only raw audio).
       utterance.volume = TRANSLATION_TTS_VOLUME;
