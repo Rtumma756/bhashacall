@@ -149,3 +149,92 @@ Host Telugu, guest English, Hear translation. No login.
    delay, quiet-speech misses, echo rows, session drops.
 
 Not fixed until the phone verdict passes.
+
+## QA fix round (NO-SHIP D1-D6) — Dec 13, 2026 evening
+
+Independent QA (`QA-REPORT-2026-12-13-PARITY.md`) returned
+NO-SHIP. Fixes in commit bd6d808, Preview
+https://bhashacall-2hqoseebm-rtumma756.vercel.app
+(dpl_7zE1QeoKCiDZETZLXNhJepf4naw8, target null = Preview,
+READY, page loads; production still c43e0b7, untouched).
+Mocks only, no provider burn. Independent re-QA follows
+separately; phone test after re-QA passes.
+
+- **D1 HIGH budget:** chunked legs attempted-and-failed while
+  Live healthy now terminate as zero-weight
+  `dropped-fallback-dead` (engine AND diagnostic weight 0) in
+  both `processTurn` and `countTurnFailure`;
+  `maybeFailOnBudget("transcribe")` returns early while
+  `liveHealthy()`. A later translate failure starts clean —
+  no inherited kill, diag never reads 3.00/3 on healthy Live.
+- **D2 HIGH gate:** sub-gate samples can raise the floor only
+  to 0.0004 (threshold stays 0.0012) — sustained quiet speech
+  at rms 0.0011 for 10 s no longer poisons the threshold to
+  0.0033; host 0.0015 stays speech. Steady room noise
+  (perfectly steady >=5 s at/above gate, e.g. 0.0013) adapts
+  the floor up and stops reading as speech, then decays back
+  when the room quiets. Varying speech never adapts; samples
+  while Live produces text are marked speechLikely and never
+  feed steady adaptation. Honest limit: a perfectly constant
+  >=gate level with no Live text for >5 s is classified as
+  steady noise — indistinguishable from a fan without text.
+- **D3 MEDIUM deltas:** new `appendTranscriptionDelta` —
+  cumulative restatements replace (TE/EN probe, no interim
+  needed), stale prefixes stand, fragments append, >=2-word
+  overlaps merge, 1-word repeats preserved, modelTurn tokens
+  concat raw. V4 config now sets `outputAudioTranscription`;
+  output/model accumulators are separate (output preferred),
+  emitted as the held partial immediately when input is
+  empty, promoted at turnComplete, and snapshotted at flush
+  instead of cleared.
+- **D4 MEDIUM resumption:** socket error/close before
+  setupComplete (or <5 s with no content) on an attempt with
+  extras (handle/priming/output-transcription) retries ONCE
+  plain with the handle cleared, no exhaustion burn; a
+  no-handle refusal disables outputAudioTranscription for
+  the session. `goAway` reconnects proactively presenting
+  the handle, content processed first, old socket's close
+  ignored via attempt sequence. Error+close / stall+close
+  double-drop guarded.
+- **D5 MEDIUM cooldown:** persist is read-modify-write merge
+  (cross-tab erase fixed), storage re-read on every check,
+  leg identity canonicalised device+leg (`v4:groq-whisper`
+  == `groq:whisper`), old stored keys canonicalise on load.
+- **D6 LOW:** gain cliff replaced with a ramp (rms 0.0006 ->
+  0.0015; host 0.0014 now gains >10x, 0.0014 vs 0.0016
+  differ <30%) over speech-window RMS; `sttLegPayload`
+  enforces WAV (throws on webm/mp4, legs fail fast, no
+  upstream burn); groq/openrouter/gemini routes 415 webm as
+  well as mp4/m4a.
+- D7/D8 not changed (evidence-shape / bounded edges, as QA
+  ranked them low).
+
+Verification: `npm run test:unit` exit 0, 239 ok lines
+(parity 16/16 incl. new sustained-quiet + cumulative-delta
+probes and D1/D4/D5/D6 checks; one intentional pin updated:
+sessionResumption presented via presentedHandle so a plain
+retry can withhold it). `npx tsc --noEmit` clean;
+`npm run build` exit 0.
+
+## Phone test (after re-QA, final proof)
+
+Open https://bhashacall-2hqoseebm-rtumma756.vercel.app in
+**real Safari on both phones** (long-press -> Open in
+Safari; never the in-app webview). Host Telugu, guest
+English, Hear translation. No login.
+
+1. Host 3 Telugu sentences normal, then 3 quiet; guest 3
+   English normal, then 3 quiet. Pass: original +
+   translation on both phones, rows hold, comparable delay.
+2. Keep alternating quietly for several minutes (D2 shape:
+   quiet host late in the call). Pass: quiet turns still
+   complete late; no session death/reopen churn (D1 shape).
+3. Code-mix each way; overlap over the voice-over; both
+   speak at once. Pass: both complete, correct attribution,
+   no doubled opening words in any row (D3 shape).
+4. Same-room speakerphone echo, 2 turns each way. Pass: no
+   echo row/loop.
+5. Report back: any vanished/doubled row, quiet misses,
+   host-vs-guest delay, echo rows, session drops.
+
+Not fixed until re-QA and the phone verdict pass.
