@@ -50,6 +50,7 @@ import {
   liveInputSendDecision,
   streamVoiceGateOpen,
 } from "./gemini4-live-translate";
+import { echoSimilarity, echoShouldSuppress } from "./echo-guard";
 import {
   captureWorkletSource,
   appendFinalSegment,
@@ -800,6 +801,11 @@ export class CallLiveSession {
    * bargeInShouldCut. */
   private asrWordsAt = 0;
   private playbackStartedAt = 0;
+  /** Dec 13 echo-hardening: the latest heard ASR words, so
+   * barge-in can tell genuine cut-in speech from the
+   * voice-over's own echo returning through the peer's mic
+   * (echo words never cut playback — see bargeInShouldCut). */
+  private lastHeardAsrText = "";
   /** Test-only override for the remote-speech signal (null = real
    * RMS signal). The VM's fake mic tone never stops, so a real pause
    * cannot be produced here. */
@@ -1389,7 +1395,21 @@ export class CallLiveSession {
    * stale plays later out of order. */
   private maybeBargeIn() {
     const now = Date.now();
+    // Echo words: heard text matching the translation being
+    // played (current turn's text, else the last played turn).
+    const playingText =
+      this.translatedTranscript.trim() ||
+      this.playedTexts[this.playedTexts.length - 1] ||
+      "";
+    const asrWordsAreEcho =
+      playingText.length > 0 &&
+      this.lastHeardAsrText.trim().length > 0 &&
+      echoShouldSuppress(echoSimilarity(this.lastHeardAsrText, playingText), {
+        isFinal: true,
+        strongWindow: true,
+      });
     const cut = bargeInShouldCut({
+      asrWordsAreEcho,
       uninterruptible: this.uninterruptiblePlayback,
       playing: this.playSources.size > 0,
       loudSustainedMs: this.remoteSpeechBurstSince
@@ -1878,6 +1898,7 @@ export class CallLiveSession {
       if (!heardTextDroppedByScriptGuard(interim, { engine: this.isGemini4 ? "gemini4" : "live" })) {
         if (/\p{L}/u.test(interim)) {
           this.asrWordsAt = Date.now();
+          this.lastHeardAsrText = mergeInterimTranscript(this.heardTranscript, interim);
           this.maybeBargeIn();
         }
         this.heardInterim = interim;
@@ -1910,6 +1931,7 @@ export class CallLiveSession {
       if (!heardTextDroppedByScriptGuard(text, { engine: this.isGemini4 ? "gemini4" : "live" })) {
         if (/\p{L}/u.test(text)) {
           this.asrWordsAt = Date.now();
+          this.lastHeardAsrText = text;
           this.maybeBargeIn();
         }
         // A final segment may repeat the interim whole (cumulative

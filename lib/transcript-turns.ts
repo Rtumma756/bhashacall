@@ -421,7 +421,10 @@ export function applyTranscriptTurnPatch(
   // an existing turn terminally guard-dropped and closes it —
   // hidden with no shown translation, complete-holding with one,
   // never rescuable. Unknown id: dropped, never a phantom turn.
-  if (patch.guardDropped === true) {
+  // Dec 13 echo-hardening: a patch carrying BOTH remove and
+  // guardDropped is a removal (echo row) — the remove branch
+  // below owns it, force included.
+  if (patch.guardDropped === true && patch.remove !== true) {
     const gidx = patch.turnId
       ? next.findIndex((t) => t.peerId === peerId && t.id === patch.turnId)
       : -1;
@@ -444,7 +447,12 @@ export function applyTranscriptTurnPatch(
     const ridx = patch.turnId
       ? next.findIndex((t) => t.peerId === peerId && t.id === patch.turnId)
       : -1;
-    if (ridx < 0 || next[ridx].final) {
+    // Dec 13 echo-hardening: removeForce deletes even a FINAL
+    // row — an echo turn whose heard-final lands after its
+    // translated-final (row already closed) is still not the
+    // speaker's turn and must not hold. Plain remove keeps the
+    // hold semantics below (a read genuine row never deletes).
+    if (ridx < 0 || (next[ridx].final && patch.removeForce !== true)) {
       const last = next[next.length - 1];
       return {
         turns: next,

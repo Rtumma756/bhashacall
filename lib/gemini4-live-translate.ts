@@ -349,7 +349,15 @@ export function bargeInShouldCut(opts: {
   asrWordsAgeMs: number | null;
   /** Those words arrived after the current playback started. */
   asrWordsAfterPlaybackStart: boolean;
+  /** Dec 13 echo-hardening: those words match the text being
+   * played (lib/echo-guard) — the voice-over hearing itself
+   * through the peer's mic. Echo words never cut playback;
+   * genuine overlapping speech (words that are NOT the played
+   * text) still does, and its transcript is retained either
+   * way (overlap rule). */
+  asrWordsAreEcho?: boolean;
 }): boolean {
+  if (opts.asrWordsAreEcho) return false;
   if (opts.uninterruptible || !opts.playing) return false;
   if (opts.loudSustainedMs < 150) return false;
   if (opts.asrWordsAgeMs === null || opts.asrWordsAgeMs > 2500) return false;

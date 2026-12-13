@@ -97,7 +97,9 @@ check("resampler: stateful across chunks, 44.1k + 8k upsample sane", () => {
 
 check("mic constraints: EC on, NS off, AGC on, mono; page uses them", () => {
   assert.deepEqual(S.STT_MIC_CONSTRAINTS, {
-    echoCancellation: true,
+    // Dec 13 echo-hardening: exact AEC on rung 1 (bare true is
+    // only an ideal — a grant could land AEC silently off).
+    echoCancellation: { exact: true },
     noiseSuppression: false,
     autoGainControl: true,
     channelCount: 1,

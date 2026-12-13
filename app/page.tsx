@@ -103,9 +103,16 @@ import {
 } from "@/lib/conference";
 import { warmUpVoices, pickVoiceForLang, pitchForSpeaker } from "@/lib/voice-warmup";
 import {
+  enforceEchoCancellation,
   MIC_CONSTRAINT_LADDER,
   MIC_CONSTRAINTS_PROCESSING_OFF,
+  micSettingsSnapshot,
 } from "@/lib/stt-capture";
+import {
+  EchoGuardRegistry,
+  localSpeechRmsThreshold,
+  type EchoPlayedSource,
+} from "@/lib/echo-guard";
 import {
   markFinalSyncDelivered,
   pendingFinalSyncsForPeer,
@@ -2403,6 +2410,25 @@ export default function Home() {
   // (overlap speech must complete; see micTrackEnabled).
   const voiceOverSourcesRef = useRef(new Set<string>());
   const voiceOverUnmuteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Dec 13 echo-hardening: registry of recently played
+  // translated text (this phone's voice-overs + my turns'
+  // translations played on the peer phone). Heard transcripts
+  // matching it are echo coming back through a mic, not the
+  // mic owner's speech — suppressed before they become a turn
+  // or re-translate (lib/echo-guard). The mic is NEVER held
+  // for this (overlap rule); counts surface in the diag
+  // snapshot for the phone test.
+  const echoGuardRef = useRef(new EchoGuardRegistry());
+  const echoSuppressedRef = useRef<{
+    count: number;
+    interimCount: number;
+    last: string | null;
+  }>({ count: 0, interimCount: 0, last: null });
+  const echoSuppressedTurnKeysRef = useRef(new Set<string>());
+  const echoInterimCountedKeysRef = useRef(new Set<string>());
+  // Which MIC_CONSTRAINT_LADDER rung granted the live mic
+  // (diag: proves the AEC rung that landed, host + guest).
+  const micConstraintRungRef = useRef<number | null>(null);
   // Remote-sound analyser (level meter on the remote stream).
   const analyserRef = useRef<AnalyserNode | null>(null);
   const analyserSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
@@ -3006,19 +3032,24 @@ export default function Home() {
       // (host and guest alike) — proves echoCancellation landed,
       // or that the explicit-off rung was the one that granted.
       micSettings: (() => {
-        try {
-          const t = localStreamRef.current?.getAudioTracks()[0];
-          if (!t) return null;
-          const st = t.getSettings();
-          return {
-            echoCancellation: st.echoCancellation ?? null,
-            noiseSuppression: st.noiseSuppression ?? null,
-            autoGainControl: st.autoGainControl ?? null,
-          };
-        } catch {
-          return null;
-        }
+        const snap = micSettingsSnapshot(
+          localStreamRef.current?.getAudioTracks()[0],
+        );
+        return snap
+          ? { ...snap, constraintRung: micConstraintRungRef.current }
+          : null;
       })(),
+      // Dec 13 echo-hardening: echo rows suppressed this call
+      // (final + interim), voice-overs registered, and the
+      // last suppression detail — the phone-test numbers for
+      // the same-room speakerphone check.
+      echo: {
+        suppressed: echoSuppressedRef.current.count,
+        interimSuppressed: echoSuppressedRef.current.interimCount,
+        registeredPlayed: echoGuardRef.current.registeredTotal,
+        activePlayed: echoGuardRef.current.activeCount,
+        lastSuppressed: echoSuppressedRef.current.last,
+      },
       senderTrackId:
         mediaPcRef.current
           ?.getSenders()
@@ -3557,7 +3588,17 @@ export default function Home() {
     an.getFloatTimeDomainData(arr);
     let sum = 0;
     for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
-    return Math.sqrt(sum / arr.length) > 0.02;
+    // Dec 13 echo-hardening (layer 3): while a voice-over
+    // sounds on this phone, my mic hears my speaker — raise
+    // the local-speech bar so that echo does not read as me
+    // speaking and stall the pause gate. Signal only: the mic
+    // track stays enabled and capture/STT are untouched, so
+    // genuine overlapping speech still transcribes (overlap
+    // rule). Playback stops -> bar back at 0.02 instantly.
+    return (
+      Math.sqrt(sum / arr.length) >
+      localSpeechRmsThreshold(voiceOverSourcesRef.current.size > 0)
+    );
   }, []);
 
   /**
@@ -5105,6 +5146,97 @@ export default function Home() {
     }
   }, []);
 
+  // Dec 13 echo-hardening (user: "Have [a fix] for echo"):
+  // the text layer. Every translated voice-over that sounds —
+  // on this phone (engine onTurnPlayed, conference drain,
+  // Repeat, Web Speech synth) or on the peer phone for MY
+  // turns (synced translated final) — registers its text.
+  // A heard transcript that is that played text coming back
+  // through a mic (same-room speakerphone) is suppressed
+  // BEFORE it becomes a turn, syncs, or re-translates; its
+  // translated side is dropped with it and any interim row
+  // already shown is force-removed on both phones. Genuine
+  // speech — overlapping, code-mixed, quoting a few words —
+  // sits below the proportion thresholds and is retained
+  // whole (lib/echo-guard; overlap rule QUALITY-BAR #58).
+  // The mic is never held for echo.
+  const registerPlayedEchoText = useCallback(
+    (text: string, source: EchoPlayedSource) => {
+      echoGuardRef.current.recordPlayed(text, source);
+    },
+    [],
+  );
+  const heardIsEcho = useCallback(
+    (
+      peerId: string,
+      text: string,
+      isFinal: boolean,
+      meta: EngineTurnMeta | undefined,
+      opts?: { syncRemove?: boolean },
+    ): boolean => {
+      if (!text.trim()) return false;
+      const turnKey = meta?.turnId ? `${peerId}|${meta.turnId}` : null;
+      if (turnKey && echoSuppressedTurnKeysRef.current.has(turnKey)) return true;
+      const verdict = echoGuardRef.current.check(text, { isFinal });
+      if (!verdict.suppress) return false;
+      const detail =
+        `echo suppressed (${verdict.source ?? "played"}, ` +
+        `containment ${verdict.containment.toFixed(2)}, ` +
+        `coverage ${verdict.coverage.toFixed(2)}, ` +
+        `${verdict.matchedTokens}/${verdict.candidateTokens} tokens` +
+        `${isFinal ? "" : ", interim"}) — "${text.trim().slice(0, 60)}"`;
+      if (!isFinal) {
+        // Interim: caption withheld only; the final is judged
+        // again on full text (a genuine reply that grows past
+        // the quote still lands whole).
+        if (!turnKey || !echoInterimCountedKeysRef.current.has(turnKey)) {
+          if (turnKey) echoInterimCountedKeysRef.current.add(turnKey);
+          echoSuppressedRef.current.interimCount += 1;
+          diagRef.current?.noteEngineEvent("quiet-note", detail, shortPeerId(peerId));
+        }
+        return true;
+      }
+      echoSuppressedRef.current.count += 1;
+      echoSuppressedRef.current.last = detail;
+      diagRef.current?.noteEngineEvent("quiet-note", detail, shortPeerId(peerId));
+      if (turnKey && meta?.turnId) {
+        echoSuppressedTurnKeysRef.current.add(turnKey);
+        if (echoSuppressedTurnKeysRef.current.size > 200) {
+          echoSuppressedTurnKeysRef.current = new Set(
+            [...echoSuppressedTurnKeysRef.current].slice(-100),
+          );
+        }
+        guardDroppedTurnIdsRef.current.add(meta.turnId);
+        // Remove any interim row already shown, here and on
+        // the speaker's phone (force: even a closed echo row
+        // must not hold — it was never their turn).
+        updateTranscriptTurn(peerId, null, {
+          remove: true,
+          removeForce: true,
+          guardDropped: true,
+          turnId: meta.turnId,
+        });
+        if (opts?.syncRemove !== false) {
+          sendTurnSync(peerId, meta, {
+            remove: true,
+            removeForce: true,
+            guardDropped: true,
+          });
+        }
+      }
+      return true;
+    },
+    [sendTurnSync, updateTranscriptTurn],
+  );
+  /** The translated side of a turn whose heard side was echo:
+   * dropped with it, never shown, synced or voiced as a turn. */
+  const translatedIsEchoTurn = useCallback(
+    (peerId: string, meta: EngineTurnMeta | undefined): boolean =>
+      !!meta?.turnId &&
+      echoSuppressedTurnKeysRef.current.has(`${peerId}|${meta.turnId}`),
+    [],
+  );
+
   // Dec 9 (P2, turn sync): apply a synced turn from the other
   // phone. The speaker is the peer whose speech it is — when it
   // is me, the turn renders on MY side (peer id = my own id, so
@@ -5165,6 +5297,7 @@ export default function Home() {
             onStart: () => {
               confLatencyRef.current.record(item.speakerId, item.lang, "voice", Date.now() - queuedAt);
               voiceOverStartedTotalRef.current += 1;
+              registerPlayedEchoText(item.text, "conference-tts");
             },
           });
         } finally {
@@ -5175,7 +5308,7 @@ export default function Home() {
     } finally {
       confVoiceDrainingRef.current = false;
     }
-  }, [setVoiceOverSource, syncRemoteAudioDuck]);
+  }, [registerPlayedEchoText, setVoiceOverSource, syncRemoteAudioDuck]);
 
   const applyTurnSync = useCallback(
     (msg: TurnSyncMessage, connectionSenderId?: string): void => {
@@ -5259,6 +5392,14 @@ export default function Home() {
           if (msg.removeForce === true || msg.guardDropped === true) {
             guardDroppedTurnIdsRef.current.add(syncId);
           }
+          // Dec 13 echo-hardening: an echo row fanned out by
+          // the designated translator never renders here.
+          if (
+            msg.heard?.trim() &&
+            heardIsEcho(msg.speaker, msg.heard, msg.heardFinal === true, { turnId: syncId }, { syncRemove: false })
+          ) {
+            return;
+          }
           updateTranscriptTurn(msg.speaker, sourceLang, {
             heard: msg.heard,
             heardFinal: msg.heardFinal,
@@ -5285,6 +5426,12 @@ export default function Home() {
         if (msg.removeForce === true || msg.guardDropped === true) {
           guardDroppedTurnIdsRef.current.add(syncId);
         }
+        if (
+          msg.heard?.trim() &&
+          heardIsEcho(msg.speaker, msg.heard, msg.heardFinal === true, { turnId: syncId }, { syncRemove: false })
+        ) {
+          return;
+        }
         updateTranscriptTurn(msg.speaker, sourceLang, {
           heard: msg.heard,
           heardFinal: msg.heardFinal,
@@ -5306,6 +5453,7 @@ export default function Home() {
           msg.sameLanguage !== true &&
           (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated")
         ) {
+          registerPlayedEchoText(msg.translated.trim(), "conference-tts");
           confVoiceQueueRef.current.enqueue({
             turnId: syncId,
             speakerId: msg.speaker,
@@ -5337,6 +5485,30 @@ export default function Home() {
       if (msg.removeForce === true || msg.guardDropped === true) {
         guardDroppedTurnIdsRef.current.add(syncId);
       }
+      // Dec 13 echo-hardening, defence in depth: an echo row
+      // the other phone generated (my voice-over picked up by
+      // their mic, attributed to them; or their voice-over
+      // picked up by mine, attributed to me) never renders
+      // here. Checked BEFORE registering this message's
+      // translation, so a turn never matches itself.
+      if (
+        msg.heard?.trim() &&
+        msg.remove !== true &&
+        heardIsEcho(localPeerId, msg.heard, msg.heardFinal === true, { turnId: syncId }, { syncRemove: false })
+      ) {
+        return;
+      }
+      // My turn's translation is played on the PEER phone —
+      // register it so its echo back through either mic is
+      // recognised here (the peer registers its own playback
+      // locally via onTurnPlayed).
+      if (
+        msg.speaker === myPeerIdRef.current &&
+        msg.translatedFinal === true &&
+        msg.translated?.trim()
+      ) {
+        registerPlayedEchoText(msg.translated.trim(), "peer-tts");
+      }
       updateTranscriptTurn(localPeerId, fromLang, {
         heard: msg.heard,
         heardFinal: msg.heardFinal,
@@ -5357,7 +5529,7 @@ export default function Home() {
         removeForce: msg.removeForce,
       });
     },
-    [updateTranscriptTurn, confParticipants, drainConfVoiceQueue],
+    [updateTranscriptTurn, confParticipants, drainConfVoiceQueue, heardIsEcho, registerPlayedEchoText],
   );
 
   // Missed-turn rescue (Dec 3 catch-up, Dec 4 lag watchdog): an
@@ -5936,7 +6108,10 @@ export default function Home() {
         // Dec 4: the repeat is a voice-over on this phone too —
         // mute the mic while it plays, so it is never picked up
         // and translated again.
-        u.onstart = () => setVoiceOverSource("synth", true);
+        u.onstart = () => {
+          setVoiceOverSource("synth", true);
+          registerPlayedEchoText(text, "repeat");
+        };
         u.onend = () => setVoiceOverSource("synth", false);
         u.onerror = () => setVoiceOverSource("synth", false);
         synth.speak(u);
@@ -5945,7 +6120,7 @@ export default function Home() {
       }
       diagRef.current?.noteRepair("repeat", shortPeerId(turn.peerId));
     },
-    [liveState, myLang, setVoiceOverSource, translationQueued],
+    [liveState, myLang, registerPlayedEchoText, setVoiceOverSource, translationQueued],
   );
 
   const toggleOriginal = useCallback(
@@ -6553,7 +6728,10 @@ export default function Home() {
           // and Groq (the app's own TTS must never re-enter the
           // pipeline).
           void speakWithSpeechSynthesis(msg.text, myLangRef.current, {
-            onStart: () => setVoiceOverSource("synth", true),
+            onStart: () => {
+              setVoiceOverSource("synth", true);
+              registerPlayedEchoText(msg.text, "ws-tts");
+            },
             onEnd: () => setVoiceOverSource("synth", false),
           });
         }
@@ -6563,12 +6741,15 @@ export default function Home() {
         // transcript shows it (the engine guards too; this is
         // the second net for peer-sent Web Speech text).
         if (msg.text.trim() && !hasSpeechText(msg.text)) return;
+        // Dec 13 echo-hardening: peer Web Speech transcribing
+        // my played translation back is echo, not their turn.
+        if (heardIsEcho(fromId, msg.text, true, undefined, { syncRemove: false })) return;
         diagRef.current?.noteHeard(msg.text, true, shortPeerId(fromId));
         updateTranscriptTurn(fromId, fromLang, { heard: msg.text, heardFinal: true });
       }
       if (rec) rec.lastTurnActivityAt = Date.now();
     },
-    [setVoiceOverSource, updateTranscriptTurn],
+    [heardIsEcho, registerPlayedEchoText, setVoiceOverSource, updateTranscriptTurn],
   );
 
   const endWebSpeech = useCallback(() => {
@@ -6738,6 +6919,9 @@ export default function Home() {
             // second net). The script guard above passes
             // letter-less text by design, so this check is separate.
             if (text.trim() && !hasSpeechText(text)) return;
+            // Dec 13 echo-hardening: played translation coming
+            // back through a mic is not the peer's speech.
+            if (heardIsEcho(peerId, text, isFinal === true, meta)) return;
             diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId), meta?.turnId);
             if (text.trim() && isFinal === true) {
               setHeardAny(true);
@@ -6761,6 +6945,7 @@ export default function Home() {
             sendTurnSync(peerId, meta, { heard: text, heardFinal: isFinal === true });
           },
           onTranslatedText: (text, isFinal, meta) => {
+            if (translatedIsEchoTurn(peerId, meta)) return;
             if (text.trim() && isFinal === true) setSpokeAny(true);
             if (text.trim()) {
               lastSpokeAtRef.current = Date.now();
@@ -6830,6 +7015,7 @@ export default function Home() {
               /* ignore */
             }
             playedTurnsTotalRef.current += 1;
+            registerPlayedEchoText(text, "local-tts");
             playedTurnTextsRef.current.push(text);
             while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
           },
@@ -6852,7 +7038,7 @@ export default function Home() {
       aggregateLiveStateRef.current();
       void session.start();
     },
-    [advanceFallbackFor, setPeerTranslationState, setVoiceOverSource, showLegNotice, updateTranscriptTurn, sendTurnSync],
+    [advanceFallbackFor, heardIsEcho, registerPlayedEchoText, setPeerTranslationState, setVoiceOverSource, showLegNotice, translatedIsEchoTurn, updateTranscriptTurn, sendTurnSync],
   );
 
   // V4 engine (Dec 8, 2026) — one CallV4Session per remote peer:
@@ -6901,6 +7087,9 @@ export default function Home() {
             // second net). The script guard above passes
             // letter-less text by design, so this check is separate.
             if (text.trim() && !hasSpeechText(text)) return;
+            // Dec 13 echo-hardening: played translation coming
+            // back through a mic is not the peer's speech.
+            if (heardIsEcho(peerId, text, isFinal === true, meta)) return;
             diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId), meta?.turnId);
             if (text.trim() && isFinal === true) {
               setHeardAny(true);
@@ -6924,6 +7113,7 @@ export default function Home() {
             sendTurnSync(peerId, meta, { heard: text, heardFinal: isFinal === true });
           },
           onTranslatedText: (text, isFinal, meta) => {
+            if (translatedIsEchoTurn(peerId, meta)) return;
             if (text.trim() && isFinal === true) setSpokeAny(true);
             if (text.trim()) {
               lastSpokeAtRef.current = Date.now();
@@ -7066,6 +7256,7 @@ export default function Home() {
               /* ignore */
             }
             playedTurnsTotalRef.current += 1;
+            registerPlayedEchoText(text, "local-tts");
             playedTurnTextsRef.current.push(text);
             while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
             diagRef.current?.noteTurnPlayed(
@@ -7279,6 +7470,9 @@ export default function Home() {
     [
       advanceFallbackFor,
       catchUpPendingTurns,
+      heardIsEcho,
+      registerPlayedEchoText,
+      translatedIsEchoTurn,
       endGroqFor,
       engineFlag,
       sendTurnSync,
@@ -7554,6 +7748,9 @@ export default function Home() {
           // shows it. The script guard above passes letter-less
           // text by design, so this check is separate.
           if (text.trim() && !hasSpeechText(text)) return;
+          // Dec 13 echo-hardening: played translation coming
+          // back through a mic is not the peer's speech.
+          if (heardIsEcho(peerId, text, isFinal === true, meta)) return;
           // Silent diagnostics: final heard turns only (interim
           // updates are cumulative repeats of the same turn) —
           // attributed to this peer, so a group call's log can
@@ -7614,6 +7811,7 @@ export default function Home() {
           }
         },
         onTranslatedText: (text, isFinal, meta) => {
+          if (translatedIsEchoTurn(peerId, meta)) return;
           // Dec 2 round 3: "Translation spoke" flips ONLY on a
           // FINAL translated turn, in every mode. Interim text
           // (a fragment, or the model's "<no speech detected>"
@@ -7878,6 +8076,7 @@ export default function Home() {
             /* ignore */
           }
           playedTurnsTotalRef.current += 1;
+          registerPlayedEchoText(text, "local-tts");
           playedTurnTextsRef.current.push(text);
           while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
           // Silent diagnostics: voice-over delay = translated-final
@@ -7929,7 +8128,7 @@ export default function Home() {
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, [catchUpPendingTurns, claimGemini4TurnStart, endGroqFor, localSpeechActive, setPeerTranslationState, startGroqFor, startV4For, sendTurnSync, updateTranscriptTurn, updateWebSpeechSession]);
+  }, [catchUpPendingTurns, claimGemini4TurnStart, endGroqFor, heardIsEcho, localSpeechActive, registerPlayedEchoText, setPeerTranslationState, startGroqFor, startV4For, sendTurnSync, translatedIsEchoTurn, updateTranscriptTurn, updateWebSpeechSession]);
 
   // Dec 12: primary dispatch — Gemini 4 Live Translate first
   // (one session per speaker→my-language; conference routing
@@ -11389,6 +11588,13 @@ export default function Home() {
     gemini4CaptionRecordedRef.current.clear();
     gemini4OnsetRef.current.clear();
     gemini4TurnStartedAtRef.current.clear();
+    // Dec 13 echo-hardening: played-text registry + suppression
+    // state die with the call — a stale registry must never
+    // suppress the NEXT call's genuine speech.
+    echoGuardRef.current.clear();
+    echoSuppressedRef.current = { count: 0, interimCount: 0, last: null };
+    echoSuppressedTurnKeysRef.current.clear();
+    echoInterimCountedKeysRef.current.clear();
     setJoinRetryBoth(0);
     setEchoSuggest(false);
     echoSuggestShownRef.current = false;
@@ -12261,13 +12467,23 @@ export default function Home() {
     engageRecordAudioSession();
     let stream: MediaStream | null = null;
     let lastError: unknown = null;
-    for (const audio of MIC_CONSTRAINT_LADDER) {
+    for (let rung = 0; rung < MIC_CONSTRAINT_LADDER.length; rung++) {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio });
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: MIC_CONSTRAINT_LADDER[rung],
+        });
+        micConstraintRungRef.current = rung;
         break;
       } catch (e) {
         lastError = e;
       }
+    }
+    // Dec 13 echo-hardening: verify AEC actually landed (iOS
+    // Safari can grant with it silently off) and switch it on
+    // in place if not — except on the explicit-off last rung,
+    // where processing-off is the deliberate landing spot.
+    if (stream && (micConstraintRungRef.current ?? 0) < MIC_CONSTRAINT_LADDER.length - 1) {
+      await enforceEchoCancellation(stream.getAudioTracks()[0]);
     }
     if (!stream) {
       if (!opts?.silent) {
@@ -12325,13 +12541,19 @@ export default function Home() {
         const ladder = relaxed
           ? [MIC_CONSTRAINTS_PROCESSING_OFF]
           : MIC_CONSTRAINT_LADDER;
-        for (const audio of ladder) {
+        for (let rung = 0; rung < ladder.length; rung++) {
           try {
-            next = await navigator.mediaDevices.getUserMedia({ audio });
+            next = await navigator.mediaDevices.getUserMedia({ audio: ladder[rung] });
+            micConstraintRungRef.current = relaxed
+              ? MIC_CONSTRAINT_LADDER.length - 1
+              : rung;
             break;
           } catch {
             next = null;
           }
+        }
+        if (next && !relaxed && (micConstraintRungRef.current ?? 0) < MIC_CONSTRAINT_LADDER.length - 1) {
+          await enforceEchoCancellation(next.getAudioTracks()[0]);
         }
         if (!next) return false;
         const newTrack = next.getAudioTracks()[0];

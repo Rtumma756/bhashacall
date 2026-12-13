@@ -702,6 +702,20 @@ Last updated: Dec 13, 2026.
     turn-sync replay; a heard-final landing after the
     translated-final still shows the original. (Proven by unit
     host-telugu-overlap; phone test is final proof.)
+59. **Echo never becomes a turn (Dec 13)** — with the mic open
+    during voice-over (#58), the played translation coming
+    back through a same-room speakerphone mic is recognised
+    against the recently played text (both phones' playback)
+    and suppressed before it becomes a row or re-translates;
+    genuine speech quoting words, code-mix, and overlapping
+    speech are retained whole (proportion thresholds, never
+    shared-word matching). Layered with exact-first AEC
+    ladder + applied-settings verification,
+    `echoTargetLanguage:false`, bleed/dedup guards, and a
+    playback-aware local-speech bar that never disables the
+    mic. Echo-suppressed counts ride the diag snapshot.
+    (Proven by unit echo-guard; same-room phone test is
+    final proof.)
 
 ## Process rule (user, Dec 3)
 

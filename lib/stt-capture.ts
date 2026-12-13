@@ -41,23 +41,37 @@ export const STT_CAPTURE_FRAME_SAMPLES = (STT_CAPTURE_RATE / 1000) * STT_CAPTURE
  * fallback ladder below is a grant-recovery path, not the
  * clarity default. */
 export const STT_MIC_CONSTRAINTS: MediaTrackConstraints = {
-  echoCancellation: true,
+  // Dec 13 echo-hardening: echoCancellation as an EXACT
+  // requirement on the first rung. A bare `true` is only an
+  // ideal in MediaTrackConstraints — a browser may grant the
+  // mic with AEC silently off, and with the mic now open
+  // during voice-over (overlap rule, QUALITY-BAR #58) that
+  // silent-off is exactly how speakerphone echo re-enters.
+  // Exact makes the grant FAIL where AEC cannot be applied,
+  // and the ladder below then tries the ideal form before
+  // ever giving up on AEC. iOS Safari specifics: Safari
+  // honours echoCancellation inconsistently with HFP
+  // (Bluetooth hands-free) mics and may reject the exact rung
+  // there — the ideal rung is the iOS landing spot, and the
+  // applied settings are verified after grant either way
+  // (enforceEchoCancellation + micSettings diag).
+  echoCancellation: { exact: true },
   noiseSuppression: false,
   autoGainControl: true,
   channelCount: 1,
 };
 
-/** Grant fallback ladder (Dec 13 echo audit): host and guest run
- * the SAME getMic, so both ask echoCancellation:true first. The
- * old fallback jumped straight to processing EXPLICITLY off
- * (echoCancellation:false) when the processed grant failed —
- * losing AEC entirely on exactly the iOS/HFP path where echo
- * is worst, while the voice-over now plays with the mic open
- * (overlap rule). The ladder keeps an EC-ON intermediate rung
- * (AGC dropped, the constraint most likely to fight an HFP
- * grant) before the explicit-off last resort. The silent-mic
- * reacquire escape still goes straight to explicit-off: there
- * AEC over-suppression IS the suspected fault (round 12). */
+/** Grant fallback ladder (Dec 13 echo audit + hardening): host
+ * and guest run the SAME getMic, so both ask for AEC first —
+ * exact, then ideal (AGC dropped, the constraint most likely
+ * to fight an iOS/HFP grant), and only then processing
+ * EXPLICITLY off. The old fallback jumped straight to
+ * echoCancellation:false when the processed grant failed,
+ * losing AEC entirely on exactly the path where echo is
+ * worst, while the voice-over now plays with the mic open
+ * (overlap rule). The silent-mic reacquire escape still goes
+ * straight to explicit-off: there AEC over-suppression IS the
+ * suspected fault (round 12). */
 export const MIC_CONSTRAINT_LADDER: MediaTrackConstraints[] = [
   STT_MIC_CONSTRAINTS,
   {
@@ -71,6 +85,63 @@ export const MIC_CONSTRAINT_LADDER: MediaTrackConstraints[] = [
 /** The explicit-off rung, named for the silent-mic escape. */
 export const MIC_CONSTRAINTS_PROCESSING_OFF: MediaTrackConstraints =
   MIC_CONSTRAINT_LADDER[2];
+
+/** Applied mic settings, as reported by the track itself —
+ * the phone-test proof of which ladder rung landed and
+ * whether AEC is actually on (requested != applied on iOS). */
+export interface MicSettingsSnapshot {
+  echoCancellation: boolean | null;
+  noiseSuppression: boolean | null;
+  autoGainControl: boolean | null;
+  sampleRate: number | null;
+  channelCount: number | null;
+  /** Chrome exposes the AEC kind ("system" / "browser"). */
+  echoCancellationType: string | null;
+}
+
+export function micSettingsSnapshot(
+  track: MediaStreamTrack | null | undefined,
+): MicSettingsSnapshot | null {
+  if (!track) return null;
+  try {
+    const st = track.getSettings() as MediaTrackSettings & {
+      echoCancellationType?: string;
+    };
+    return {
+      echoCancellation: st.echoCancellation ?? null,
+      noiseSuppression: st.noiseSuppression ?? null,
+      autoGainControl: st.autoGainControl ?? null,
+      sampleRate: st.sampleRate ?? null,
+      channelCount: st.channelCount ?? null,
+      echoCancellationType: st.echoCancellationType ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Post-grant AEC enforcement: if the grant landed with AEC
+ * off even though an EC-on rung was asked for (iOS Safari can
+ * silently ignore the constraint), try once to switch it on
+ * in place via applyConstraints. Best-effort — a refusal
+ * leaves the track exactly as granted (never worse, mic never
+ * held), and the returned snapshot says honestly what landed.
+ * Never called for the explicit-off rung (silent-mic escape:
+ * AEC over-suppression is the suspected fault there).
+ */
+export async function enforceEchoCancellation(
+  track: MediaStreamTrack | null | undefined,
+): Promise<MicSettingsSnapshot | null> {
+  const before = micSettingsSnapshot(track);
+  if (!track || !before || before.echoCancellation !== false) return before;
+  try {
+    await track.applyConstraints({ echoCancellation: true });
+  } catch {
+    /* refused — the granted track stands */
+  }
+  return micSettingsSnapshot(track);
+}
 
 /**
  * Stateful windowed-sinc decimator to 16 kHz Int16 PCM.
