@@ -1,7 +1,9 @@
 # Just Talk echo-hardening — Dec 13, 2026 (user 15:26 EST: "Have prefix for echo")
 
-Preview: PENDING
-Commit: PENDING (branch `justalk-hero-deploy`)
+Preview: https://bhashacall-dywivzljq-rtumma756.vercel.app
+(deployment dpl_sbgzToVRMe83tzpWCih9TU1FSt8B, READY,
+target null = Preview, githubCommitSha a179fd2)
+Commit: a179fd2 (branch `justalk-hero-deploy`)
 Production https://bhashacall-one.vercel.app UNTOUCHED — not promoted.
 
 ## Why
@@ -139,7 +141,8 @@ QUALITY-BAR #59 added (echo never becomes a turn).
 
 ## Phone test (final proof — real Safari, two phones)
 
-Open the Preview link above in real Safari on both phones
+Open https://bhashacall-dywivzljq-rtumma756.vercel.app in
+real Safari on both phones
 (long-press → Open in Safari; never the in-app webview).
 Host Telugu, guest English, Hear translation.
 
@@ -189,4 +192,12 @@ Host Telugu, guest English, Hear translation.
 
 ## Live checks
 
-PENDING_LIVE
+HTTP checks only (no live browser available to this
+builder — stated limit; phone test above is the real UAT):
+Preview GET / 200 (20,143 B, "Just Talk"); served page chunk
+`0ec2buruz004x.js` contains the "echo suppressed" marker —
+the new code is what the Preview serves. Production GET /
+200 with a different page hash and NO echo marker in its
+chunks — production untouched, not promoted. Deployment
+metadata verified via Vercel: READY, target null (Preview),
+commit a179fd2 on justalk-hero-deploy.
