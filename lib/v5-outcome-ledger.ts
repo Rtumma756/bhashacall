@@ -54,6 +54,13 @@ export type V5TurnOutcome =
   // the other peer's language. Filtered, never shown, 0 weight:
   // it is an input condition, not an engine failure.
   "dropped-bleed",
+  // Dec 13 parity: every chunked fallback leg is cooled/dead
+  // (deterministic 400s) while the Live primary is healthy.
+  // The turn drops, but it is a dead-FALLBACK condition, not
+  // an engine failure — it must never exhaust the budget and
+  // kill the healthy Live session (16:53 log: budget killed
+  // the session 4x/device, each restart re-probed the 400s).
+  "dropped-fallback-dead",
 ] as const;
 export type V5DropReason = (typeof V5_DROP_REASONS)[number];
 
@@ -80,6 +87,7 @@ export type V5DropReason = (typeof V5_DROP_REASONS)[number];
  * Queue sheds and stale drops are queue/session conditions,
  * not engine failures, so they stay out of the engine budget
  * too. */
+// dropped-fallback-dead is deliberately NOT an engine reason.
 export const V5_ENGINE_DROP_REASONS: ReadonlySet<V5DropReason> = new Set([
   "dropped-stt-all-legs-failed",
   "dropped-decode-timeout",
@@ -102,6 +110,7 @@ export const V5_DROP_WEIGHTS: Record<V5DropReason, number> = {
   "dropped-tab-killed": 1,
   "dropped-empty-stt": 1,
   "dropped-bleed": 0,
+  "dropped-fallback-dead": 1,
 };
 
 /** §7.2-D2: the V4 3-consecutive-failure session budget, kept as

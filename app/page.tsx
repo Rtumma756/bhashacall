@@ -43,6 +43,7 @@ import {
 } from "@/lib/gemini4-live-translate";
 import {
   CallWebSpeechSession,
+  webSpeechSupported,
   speakWithSpeechSynthesis,
   type WebSpeechFailureKind,
 } from "@/lib/call-webspeech";
@@ -6902,12 +6903,25 @@ export default function Home() {
       if (rec.live) return; // Live is back — no fallback needed
       if (rec.v4) return; // V4 is back — no fallback needed
       if (rec.translatorKind === "webspeech") return;
+      // Dec 13 parity: WebSpeech disabled where unsupported
+      // (iOS in-call / persisted refusal) — honest failed-open
+      // at once, no session mint + not-allowed churn x4.
+      if (!webSpeechSupported()) {
+        rec.translatorKind = null;
+        setPeerTranslationState(peerId, "failed-open", "unsupported", "webspeech", "transcribe");
+        diagRef.current?.noteEngineEvent(
+          "quiet-note",
+          "webspeech disabled on this device — translation failed-open (original audio)",
+          shortPeerId(peerId),
+        );
+        return;
+      }
       rec.translatorKind = "webspeech";
       engineAttemptsRef.current.push("webspeech");
       while (engineAttemptsRef.current.length > 20) engineAttemptsRef.current.shift();
       startWebSpeechFor();
     },
-    [startWebSpeechFor],
+    [startWebSpeechFor, setPeerTranslationState],
   );
 
   const startGroqFor = useCallback(

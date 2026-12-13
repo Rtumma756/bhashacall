@@ -53,6 +53,9 @@ export type V4TranslateResult =
       error: "rate_limited" | "unavailable";
       status: number;
       rateLimitedLeg?: V4TranslateVia;
+      /** Dec 13 parity: per-leg upstream status/detail so a
+       * rescue 502/429 is diagnosable (quota vs shape). */
+      detail?: string;
     };
 
 export interface V4TranslateOpts {
@@ -104,6 +107,7 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
   const timeoutMs = opts.legTimeoutMs ?? V4_LEG_TIMEOUT_MS;
   let sawRateLimit = false;
   let rateLimitedLeg: V4TranslateVia | undefined;
+  const legDetails: string[] = [];
 
   if (opts.groqKey) {
     const b = await runWithTimeout(
@@ -126,6 +130,7 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
     } else if (b !== null && !b.ok) {
       sawRateLimit = b.rateLimited;
       if (b.rateLimited) rateLimitedLeg = "groq-b";
+      legDetails.push(`groq-b:${b.status ?? "thrown"}${b.errorDetail ? ` ${b.errorDetail}` : ""}`);
     }
     // b === null is a timeout: plain failure, fall through to D.
   }
@@ -148,6 +153,7 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
     if (d !== null && !d.ok) {
       sawRateLimit = sawRateLimit || d.rateLimited;
       if (d.rateLimited) rateLimitedLeg = "openrouter-d";
+      legDetails.push(`openrouter-d:${d.status ?? "thrown"}${d.errorDetail ? ` ${d.errorDetail}` : ""}`);
     }
     // Empty D answer: starvation — a failure, never a translation.
   }
@@ -157,6 +163,7 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
     error: sawRateLimit ? "rate_limited" : "unavailable",
     status: sawRateLimit ? 429 : 502,
     ...(rateLimitedLeg ? { rateLimitedLeg } : {}),
+    ...(legDetails.length ? { detail: legDetails.join("; ").slice(0, 300) } : {}),
   };
 }
 
@@ -181,6 +188,7 @@ export async function translateV4Stream(
   let sawRateLimit = false;
   let rateLimitedLeg: V4TranslateVia | undefined;
   let deltasOut = 0;
+  const legDetails: string[] = [];
 
   if (opts.groqKey) {
     const b = await runWithTimeout(
@@ -229,6 +237,7 @@ export async function translateV4Stream(
     if (d !== null && !d.ok) {
       sawRateLimit = sawRateLimit || d.rateLimited;
       if (d.rateLimited) rateLimitedLeg = "openrouter-d";
+      legDetails.push(`openrouter-d:${d.status ?? "thrown"}${d.errorDetail ? ` ${d.errorDetail}` : ""}`);
     }
   }
 
@@ -237,5 +246,6 @@ export async function translateV4Stream(
     error: sawRateLimit ? "rate_limited" : "unavailable",
     status: sawRateLimit ? 429 : 502,
     ...(rateLimitedLeg ? { rateLimitedLeg } : {}),
+    ...(legDetails.length ? { detail: legDetails.join("; ").slice(0, 300) } : {}),
   };
 }

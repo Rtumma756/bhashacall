@@ -54,9 +54,9 @@ async function checkAsync(name, fn) {
 }
 
 // --- A. Speculative gate -------------------------------------------
-check("speculative: needs >=3 words or clause punctuation (Dec 12 STT fix)", () => {
+check("speculative: first of turn at 2 words, then >=3 or clause (Dec 13 parity)", () => {
   const st = latency.newSpeculativeGateState();
-  assert.equal(latency.shouldSpeculate("kal meeting", st, 1000), false);
+  assert.equal(latency.shouldSpeculate("kal meeting", st, 1000), true);
   assert.equal(latency.shouldSpeculate("kal meeting hai", st, 1000), true);
   assert.equal(latency.shouldSpeculate("kal meeting hai subah", st, 1000), true);
   assert.equal(latency.shouldSpeculate("theek hai.", st, 1000), true);
@@ -65,10 +65,10 @@ check("speculative: needs >=3 words or clause punctuation (Dec 12 STT fix)", () 
 check("speculative: throttle gap + new-words rule + same text", () => {
   const st = latency.newSpeculativeGateState();
   latency.recordSpeculativeCall(st, "kal meeting hai subah das", 1000);
-  // Too soon.
-  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje", st, 1500), false);
-  // Gap ok but only 1 new word and no clause end.
-  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje", st, 3000), false);
+  // Too soon (gap 450ms, Dec 13 parity).
+  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje", st, 1400), false);
+  // 1 new word re-arms (Dec 13 parity).
+  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje", st, 3000), true);
   // 2 new words.
   assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje office", st, 3000), true);
   // Clause closed re-arms even with 1 new word.
@@ -267,9 +267,9 @@ check("STT legs send language auto (code-mix capture), Live auto-detect", () => 
   const v4 = readFileSync(join(ROOT, "lib/call-v4.ts"), "utf8");
   assert.ok(v4.includes("inputAudioTranscription: { languageCodes: [] }"), "live auto");
   assert.ok(!v4.includes('form.append("language", this.sourceLang)'), "no pinned chunked leg");
-  assert.ok((v4.match(/form\.append\("language", "auto"\)/g) ?? []).length >= 3);
+  assert.ok((v4.match(/buildSttFormData\(/g) ?? []).length >= 3); // Dec 13 parity: pinned payload builder (language=auto inside)
   const groq = readFileSync(join(ROOT, "lib/call-groq.ts"), "utf8");
-  assert.ok(groq.includes('form.append("language", "auto")'));
+  assert.ok(groq.includes('buildSttFormData("groq-whisper", wav)')); // pinned builder sends language=auto
   const orClient = readFileSync(join(ROOT, "lib/openrouter-client.ts"), "utf8");
   assert.match(orClient, /preserve code-mixed words as heard/);
 });

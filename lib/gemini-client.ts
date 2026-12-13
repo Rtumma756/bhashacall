@@ -63,7 +63,19 @@ export type GeminiResult =
   // in the 502 reason instead of collapsing every upstream
   // failure into one opaque "upstream_error". Never any key
   // material, never a body — status only.
-  | { ok: false; rateLimited: boolean; status?: number };
+  | { ok: false; rateLimited: boolean; status?: number; errorDetail?: string };
+
+function geminiErrorDetail(data: unknown): string | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const err = (data as { error?: unknown }).error;
+  if (err && typeof err === "object") {
+    const m = (err as { message?: unknown }).message;
+    const st = (err as { status?: unknown }).status;
+    const parts = [typeof st === "string" ? st : "", typeof m === "string" ? m : ""].filter(Boolean);
+    return parts.length ? parts.join(": ").slice(0, 300) : undefined;
+  }
+  return undefined;
+}
 
 function parseGeminiText(data: unknown): string | null {
   if (!data || typeof data !== "object" || !("candidates" in data)) return null;
@@ -132,7 +144,7 @@ export async function geminiTranslateText(opts: {
     opts.signal,
   );
   if ("thrown" in r) return { ok: false, rateLimited: false };
-  if (r.status !== 200) return { ok: false, rateLimited: r.status === 429 };
+  if (r.status !== 200) return { ok: false, rateLimited: r.status === 429, status: r.status, errorDetail: geminiErrorDetail(r.data) };
   const text = parseGeminiText(r.data);
   if (!text) return { ok: false, rateLimited: false };
   return { ok: true, text };
@@ -195,7 +207,7 @@ export async function geminiTranscribeAudio(opts: {
   // swallowed — the route logs it and returns it in the 502
   // reason (a 400/403/500/503/overloaded/model-not-found all
   // used to become the same opaque 502).
-  if (r.status !== 200) return { ok: false, rateLimited: r.status === 429, status: r.status };
+  if (r.status !== 200) return { ok: false, rateLimited: r.status === 429, status: r.status, errorDetail: geminiErrorDetail(r.data) };
   const text = parseGeminiText(r.data);
   // Empty = no speech in the clip (the prompt's contract) —
   // returned as an empty success, exactly like Whisper's "".

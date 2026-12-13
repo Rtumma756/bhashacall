@@ -198,7 +198,7 @@ assert.match(page, /replayPendingFinalSyncs/, "queued final syncs replay on chan
 assert.match(page, /turnBadgeLang\(/, "feed badge uses script-aware helper");
 const groq = readFileSync("lib/call-groq.ts", "utf8");
 assert.match(groq, /sttResultUsable\(/, "Groq leg checks script usability before accepting Whisper text");
-assert.match(groq, /append\("language", "auto"\)/, "Whisper stays auto-detect, never pinned (quality-bar #8)");
+assert.match(groq, /buildSttFormData\("groq-whisper", wav\)/, "Whisper stays auto-detect via pinned builder, never pinned (quality-bar #8)");
 const live = readFileSync("lib/call-live.ts", "utf8");
 const flushRms = Number(/INPUT_BUFFER_FLUSH_RMS = ([\d.]+)/.exec(live)?.[1]);
 assert.ok(flushRms > 0 && flushRms <= 0.01,

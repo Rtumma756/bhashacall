@@ -202,7 +202,11 @@ export function turnFeedState(t: TranscriptTurn): TurnFeedState {
   // with a shown translation it holds as complete (D8).
   if (t.guardDropped) return t.translated.trim() ? "complete" : "hidden";
   if (t.failed) return "failed";
-  if (t.sameLanguage) return "heard-only";
+  // Dec 13 parity D1: a same-language FINAL must not hide a
+  // speculative translation already shown — the user read that
+  // line; heard-only applies only when no translation exists.
+  if (t.sameLanguage && !t.translated.trim()) return "heard-only";
+  if (t.sameLanguage && t.translated.trim()) return "complete";
   if (t.final && t.translated.trim()) return "complete";
   // Dec 11 hold round: a final turn with heard text but no
   // translation is FAILED (visible + retry), never hidden — the

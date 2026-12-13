@@ -28,7 +28,7 @@
  * Dec 12 STT fix: 1100 -> 700 ms so the rolling translation
  * keeps pace with the rolling partials (the per-minute cap
  * below is the real rate guard; the gap only de-dupes bursts). */
-export const SPEC_MIN_GAP_MS = 700;
+export const SPEC_MIN_GAP_MS = 450; // Dec 13 parity: 700 -> 450 (caption target 400-700 ms; cap below is the quota guard)
 /** Rolling cap on speculative calls per minute (one engine).
  * Rate math (Dec 11 fix round, D6 — tightened from 8): Groq
  * gpt-oss free tier is 30 req/min for the whole key (both
@@ -52,7 +52,7 @@ export const SPEC_MIN_WORDS = 3;
 /** …and at least this many NEW words since the last speculative
  * call (a clause boundary also re-arms it), so we never pay a
  * request to re-translate nearly the same text. */
-export const SPEC_MIN_NEW_WORDS = 2;
+export const SPEC_MIN_NEW_WORDS = 1; // Dec 13 parity (was 2)
 
 export function countWords(text: string): number {
   return text.trim().split(/\s+/).filter(Boolean).length;
@@ -91,7 +91,12 @@ export function shouldSpeculate(
   if (trimmed === state.lastText.trim()) return false;
   const words = countWords(trimmed);
   const clauseEnded = CLAUSE_END_RE.test(trimmed);
-  if (words < SPEC_MIN_WORDS && !clauseEnded) return false;
+  // Dec 13 parity: the FIRST speculative of a turn fires at 2
+  // words (host te partials arrive slower/shorter than guest
+  // en — 9 vs 17 speculative in the 16:53 log); later ones
+  // keep the 3-word bar so rolling re-translation stays cheap.
+  const minWords = state.lastText ? SPEC_MIN_WORDS : 2;
+  if (words < minWords && !clauseEnded) return false;
   if (state.lastAtMs > 0 && nowMs - state.lastAtMs < SPEC_MIN_GAP_MS) return false;
   const recent = state.callTimesMs.filter((t) => nowMs - t < 60_000);
   if (recent.length >= SPEC_MAX_PER_MIN) return false;
@@ -148,13 +153,19 @@ export function speculativeBlockedReason(opts: {
   targetLang: string;
   codeSwitch: boolean;
   romanTeGuMarkers: boolean;
+  /** Dec 13 parity: the partial carries non-Latin source script
+   * (Telugu/Hindi/Gujarati glyphs) — LID calling it the target
+   * language is a mis-tag, not same-language speech, and must
+   * not strip the host's speculative translation. */
+  hasSourceScript?: boolean;
 }): string | null {
   if (opts.fillerOnly) return "filler-only";
   if (
     opts.detectedLang !== null &&
     opts.detectedLang === opts.targetLang &&
     !opts.codeSwitch &&
-    !opts.romanTeGuMarkers
+    !opts.romanTeGuMarkers &&
+    !opts.hasSourceScript
   ) {
     return "same-language";
   }

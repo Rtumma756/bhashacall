@@ -172,7 +172,7 @@ check("live engine: interims displayed, capture buffered, guard lifted for gemin
 });
 
 check("v4 backup: confirm budget, grace, timeout, te/gu order", () => {
-  assert.match(v4, /export const V4_CONFIRM_BUDGET_MS = 2000;/);
+  assert.match(v4, /export const V4_CONFIRM_BUDGET_MS = 600;/); // Dec 13 parity
   assert.match(v4, /export const V4_LATE_FINAL_GRACE_MS = 400;/);
   assert.match(v4, /export const V4_LATE_FINAL_GRACE_NO_PARTIAL_MS = 150;/);
   assert.match(v4, /export const V4_TRANSCRIBE_TIMEOUT_MS = 4500;/);
@@ -198,7 +198,7 @@ check("groq fallback: 5s leg timeout, 250ms backoff, peak RMS", () => {
 });
 
 check("speculative gate + interim sync keep pace with partials", () => {
-  assert.equal(L.SPEC_MIN_GAP_MS, 700);
+  assert.equal(L.SPEC_MIN_GAP_MS, 450); // Dec 13 parity
   assert.equal(L.SPEC_MIN_WORDS, 3);
   assert.equal(L.SPEC_MAX_PER_MIN, 6);
   assert.ok(15 + 2 * L.SPEC_MAX_PER_MIN < 30, "under Groq 30/min key cap");

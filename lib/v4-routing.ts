@@ -132,10 +132,59 @@ export function isBleedSegment(opts: {
   detectedLang: Lang | null;
   otherLang: Lang;
   turnRms: number;
+  /** Dec 13 parity: this device's adaptive speech gate. Speech
+   * AT/ABOVE the device's own speech level is genuine however
+   * quiet in absolute terms (host Telugu 0.001-0.002 on a phone
+   * whose noise floor is ~0.0002) — the fixed bleed band
+   * classified it as the other speaker bleeding through. */
+  speechGate?: number;
 }): boolean {
   if (!opts.detectedLang) return false;
   if (opts.detectedLang !== opts.otherLang) return false;
+  if (opts.speechGate !== undefined && opts.turnRms >= opts.speechGate) return false;
   return opts.turnRms >= V4_BLEED_RMS_MIN && opts.turnRms <= V4_BLEED_RMS_MAX;
+}
+
+/**
+ * Dec 13 parity: per-device adaptive speech gate. The fixed
+ * 0.004 gate still sat above the host phone's genuine speech
+ * (turn RMS 0.000-0.002 in the 16:53 log; te/gu silence gate
+ * blocked the OpenRouter confirm 13x host, 0x guest — the
+ * host/guest asymmetry in one number). Absolute RMS is a
+ * property of the phone + mic path, not of speech: what
+ * separates speech from silence on THIS device is energy
+ * relative to its own noise floor. The gate tracks the floor
+ * (EMA of sub-gate samples) and sits at max(0.0012, 3x floor),
+ * capped at the old fixed 0.004 so a loud room never raises it
+ * above the proven value. Host speech at 0.0015 over a 0.0002
+ * floor passes; digital silence (0) and room floor never do.
+ */
+export const ADAPTIVE_GATE_MIN_RMS = 0.0012;
+export const ADAPTIVE_GATE_MAX_RMS = V4_SILENCE_RMS;
+export class AdaptiveSpeechGate {
+  private floor = 0.0003;
+  /** Current speech threshold for this device. */
+  get threshold(): number {
+    return Math.min(
+      ADAPTIVE_GATE_MAX_RMS,
+      Math.max(ADAPTIVE_GATE_MIN_RMS, this.floor * 3),
+    );
+  }
+  get noiseFloor(): number {
+    return this.floor;
+  }
+  isSpeech(rms: number): boolean {
+    return rms >= this.threshold;
+  }
+  /** Feed one 100 ms RMS sample. Sub-gate samples pull the
+   * floor toward the room level; speech samples never raise it
+   * (a loud speaker must not gate out the next quiet one). */
+  observe(rms: number): void {
+    if (!(rms >= 0)) return;
+    if (rms < this.threshold) {
+      this.floor = this.floor * 0.95 + rms * 0.05;
+    }
+  }
 }
 
 /**
@@ -205,8 +254,20 @@ export function turnSpeechRms(samples: ArrayLike<number>): number {
  * only, never to Live. A turn that is silent AND produced no
  * Live final is no speech at all (dropped by the caller).
  */
-export function shouldSendToOpenRouter(rms: number): boolean {
-  return rms >= V4_SILENCE_RMS;
+export function shouldSendToOpenRouter(
+  rms: number,
+  gateThreshold: number = V4_SILENCE_RMS,
+  hasLiveText = false,
+): boolean {
+  // Dec 13 parity: a Live partial/final for this turn is proof
+  // of speech from the PCM path (different gain than the
+  // analyser) — the confirm leg must not be stripped by an
+  // analyser-scale gate when the model already heard words.
+  // OpenRouter on a genuinely silent clip answers empty and
+  // the Live text stands, so the hallucination risk the gate
+  // exists for does not apply when Live heard speech.
+  if (hasLiveText) return rms > 0; // exact digital silence still never sent (V4-3)
+  return rms >= gateThreshold;
 }
 
 /**

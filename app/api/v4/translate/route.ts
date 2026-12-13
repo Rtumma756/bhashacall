@@ -196,11 +196,15 @@ export async function POST(req: Request): Promise<NextResponse> {
     );
   }
   if (!result.ok) {
+    console.log(
+      `[v4-translate] status=${result.status} speculative=${speculative} detail=${result.detail ?? "-"}`,
+    );
     return NextResponse.json(
       {
         error: result.error,
         ms: Date.now() - started,
         ...(result.rateLimitedLeg ? { rateLimitedLeg: result.rateLimitedLeg } : {}),
+        ...(result.detail ? { detail: result.detail } : {}),
       },
       { status: result.status },
     );

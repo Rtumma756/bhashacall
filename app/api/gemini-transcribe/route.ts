@@ -110,7 +110,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   if (!result.ok) {
     if (result.rateLimited) {
       return NextResponse.json(
-        { error: "rate_limited", reason: "gemini_free_tier_unavailable" },
+        { error: "rate_limited", reason: "gemini_free_tier_unavailable", upstreamStatus: 429 },
         { status: 429 },
       );
     }
@@ -120,13 +120,14 @@ export async function POST(req: Request): Promise<NextResponse> {
     // timeout it did not observe.
     const upstreamStatus = result.status ?? null;
     console.log(
-      `[gemini-transcribe] upstream failure status=${upstreamStatus ?? "thrown"}`,
+      `[gemini-transcribe] upstreamStatus=${upstreamStatus ?? "thrown"} fileType=${file.type || "?"} bytes=${file.size} detail=${result.errorDetail ?? "-"}`,
     );
     return NextResponse.json(
       {
         error: "gemini_unavailable",
         reason: upstreamStatus === null ? "upstream_timeout_or_unreachable" : "upstream_error",
         ...(upstreamStatus !== null ? { upstreamStatus } : {}),
+        ...(result.errorDetail ? { detail: result.errorDetail } : {}),
       },
       { status: 502 },
     );

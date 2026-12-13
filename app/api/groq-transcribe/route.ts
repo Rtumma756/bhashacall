@@ -8,6 +8,7 @@ import {
   groqUnreachable,
   groqUpstreamError,
 } from "@/lib/groq-server";
+import { sanitizedUpstreamDetail } from "@/lib/stt-capture";
 
 /**
  * POST /api/groq-transcribe — Groq fallback STT (Dec 3, 2026).
@@ -60,6 +61,18 @@ export async function POST(req: Request): Promise<NextResponse> {
     return NextResponse.json({ error: "bad_request", reason: "language_required" }, { status: 400 });
   }
   const autoDetect = language === "auto";
+  // Dec 13 parity: iOS mp4/m4a turn bytes are headerless
+  // mid-stream recorder slices after the first turn — Whisper
+  // 400s them deterministically (x5 in the 16:53 log). Refuse
+  // the shape here (415, client cools the leg / sends WAV from
+  // PCM) instead of burning an upstream call per turn.
+  const inMime = (file.type || "").toLowerCase();
+  if (inMime.includes("mp4") || inMime.includes("m4a")) {
+    return NextResponse.json(
+      { error: "unsupported_audio_format", reason: "mp4_container_not_accepted_send_wav", upstreamStatus: 400 },
+      { status: 415 },
+    );
+  }
 
   const upstreamForm = new FormData();
   // Dec 13 holding: filename must match container (iOS mp4
@@ -94,7 +107,22 @@ export async function POST(req: Request): Promise<NextResponse> {
   } catch {
     return groqUnreachable();
   }
-  if (!upstream.ok) return groqUpstreamError(upstream.status);
+  if (!upstream.ok) {
+    // Dec 13 parity: log the sanitised upstream cause — a bare
+    // 502/upstream-400 hid the request-shape fault for rounds.
+    let detail: string | undefined;
+    try {
+      detail = sanitizedUpstreamDetail(await upstream.clone().json());
+    } catch {
+      try {
+        detail = sanitizedUpstreamDetail(await upstream.text());
+      } catch { /* no body */ }
+    }
+    console.log(
+      `[groq-transcribe] upstreamStatus=${upstream.status} fileType=${file.type || "?"} filename=${filename} bytes=${file.size} detail=${detail ?? "-"}`,
+    );
+    return groqUpstreamError(upstream.status, detail);
+  }
   let data: unknown;
   try {
     data = await upstream.json();

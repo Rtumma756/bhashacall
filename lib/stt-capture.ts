@@ -465,3 +465,155 @@ export function audioFilenameForMime(mimeType: string): string {
   if (m.includes("mpeg") || m.includes("mp3")) return "turn.mp3";
   return "turn.webm";
 }
+
+/**
+ * Dec 13 parity round — THE deterministic-400 root cause.
+ *
+ * The engines sliced ONE continuous MediaRecorder with a
+ * 250 ms timeslice and concatenated the chunks since the last
+ * flush into the turn blob. Only the FIRST turn's blob carries
+ * the container header (webm EBML / mp4 ftyp+moov); every later
+ * turn is headerless mid-stream bytes named turn.webm/turn.m4a.
+ * Whisper, OpenRouter input_audio and Gemini inlineData all
+ * reject that shape deterministically (phone log 16:53-16:56:
+ * OpenRouter 400 x5/device, Groq Whisper 400 x5, Gemini
+ * transcribe 400 x4/device — every chunked leg, both phones,
+ * while the first turn of a session could succeed). The holding
+ * round fixed the FILENAME; the bytes were still not a file.
+ * decodeAudioData on headerless bytes fails too, which is why
+ * the Gemini WAV conversion fell back to raw mp4 and 415/400'd.
+ *
+ * Fix: turn audio for EVERY chunked leg is sliced from the
+ * captured 16 kHz PCM (the same frames streamed to Live) and
+ * encoded as a self-contained gain-normalised WAV. No recorder
+ * container ever reaches an upstream again.
+ */
+export class TurnPcmBuffer {
+  private chunks: Array<{ atMs: number; pcm: Int16Array }> = [];
+  private totalSamples = 0;
+  /** Keep at most this much audio (a max turn is 15 s; 25 s
+   * covers the window plus flush/queue lag). */
+  private readonly maxSamples = STT_CAPTURE_RATE * 25;
+
+  push(pcm: Int16Array, atMs = Date.now()): void {
+    if (pcm.length === 0) return;
+    this.chunks.push({ atMs, pcm });
+    this.totalSamples += pcm.length;
+    while (this.totalSamples > this.maxSamples && this.chunks.length > 1) {
+      this.totalSamples -= this.chunks.shift()!.pcm.length;
+    }
+  }
+
+  /** Samples captured at/after `startMs` (chunk granularity
+   * 20 ms — a chunk straddling the boundary is included whole,
+   * ≤20 ms of pre-window audio, never a cut word onset). */
+  sliceFrom(startMs: number): Int16Array {
+    const parts = this.chunks.filter((c) => c.atMs + 20 >= startMs);
+    const total = parts.reduce((n, c) => n + c.pcm.length, 0);
+    const out = new Int16Array(total);
+    let off = 0;
+    for (const part of parts) {
+      out.set(part.pcm, off);
+      off += part.pcm.length;
+    }
+    return out;
+  }
+
+  /** Gain-normalised WAV for the turn window, or null when no
+   * PCM was captured (capture node dead) — the caller must NOT
+   * substitute a headerless recorder blob. */
+  wavFrom(startMs: number): Blob | null {
+    const pcm = this.sliceFrom(startMs);
+    if (pcm.length < STT_CAPTURE_RATE / 10) return null; // <100 ms: no audio
+    let peak = 0;
+    let sum = 0;
+    for (let i = 0; i < pcm.length; i++) {
+      const v = pcm[i] / 0x8000;
+      const a = Math.abs(v);
+      if (a > peak) peak = a;
+      sum += v * v;
+    }
+    const rms = Math.sqrt(sum / pcm.length);
+    const gain = quietSpeechGain(peak, rms);
+    const floats = new Float32Array(pcm.length);
+    for (let i = 0; i < pcm.length; i++) {
+      floats[i] = Math.max(-1, Math.min(1, (pcm[i] / 0x8000) * gain));
+    }
+    return encodeWav16kMono(floats);
+  }
+
+  clear(): void {
+    this.chunks = [];
+    this.totalSamples = 0;
+  }
+}
+
+/** The one payload shape every chunked STT leg sends (Dec 13
+ * parity): WAV bytes, turn.wav filename, audio/wav mime,
+ * language "auto" (code-mix — never pin the declared language).
+ * Pure descriptor so unit tests pin filename/mime/fields per
+ * leg without a network. */
+export interface SttLegPayload {
+  filename: string;
+  mimeType: string;
+  fields: Record<string, string>;
+}
+
+export function sttLegPayload(
+  leg: "openrouter" | "groq-whisper" | "gemini-transcribe" | "live-chunk",
+  audio: Blob,
+  context?: string[],
+): SttLegPayload {
+  const fields: Record<string, string> = { language: "auto" };
+  if (leg === "openrouter" && context && context.length > 0) {
+    fields.context = JSON.stringify(context);
+  }
+  return {
+    filename: audioFilenameForMime(audio.type),
+    mimeType: normalizeAudioMime(audio.type),
+    fields,
+  };
+}
+
+/** Build the multipart body from the pinned payload shape. */
+export function buildSttFormData(
+  leg: "openrouter" | "groq-whisper" | "gemini-transcribe" | "live-chunk",
+  audio: Blob,
+  context?: string[],
+): FormData {
+  const payload = sttLegPayload(leg, audio, context);
+  const form = new FormData();
+  form.append("file", audio, payload.filename);
+  for (const [k, v] of Object.entries(payload.fields)) form.append(k, v);
+  return form;
+}
+
+/** Sanitised upstream error detail for server logs/responses:
+ * provider message only, truncated, key-shaped strings and
+ * bearer tokens stripped. Never returns audio or key material. */
+export function sanitizedUpstreamDetail(raw: unknown): string | undefined {
+  let text = "";
+  if (typeof raw === "string") text = raw;
+  else if (raw && typeof raw === "object") {
+    const err = (raw as { error?: unknown }).error;
+    if (typeof err === "string") text = err;
+    else if (err && typeof err === "object") {
+      const m = (err as { message?: unknown }).message;
+      const c = (err as { code?: unknown }).code;
+      const t = (err as { type?: unknown }).type;
+      text = [c, t, m]
+        .filter((v): v is string | number => typeof v === "string" || typeof v === "number")
+        .join(": ");
+    } else {
+      const m = (raw as { message?: unknown }).message;
+      if (typeof m === "string") text = m;
+    }
+  }
+  text = text
+    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [redacted]")
+    .replace(/\b(sk|gsk|AIza)[A-Za-z0-9._\-]{8,}\b/g, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 300);
+  return text || undefined;
+}

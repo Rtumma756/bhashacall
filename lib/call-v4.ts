@@ -93,6 +93,7 @@ import {
   routeSttLegs,
   shouldSendToOpenRouter,
   turnSpeechRms,
+  AdaptiveSpeechGate,
   type V4SttLeg,
 } from "./v4-routing";
 import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from "./v5-lid";
@@ -120,7 +121,8 @@ import {
 } from "./v5-latency";
 import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
 import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
-import { audioFilenameForMime, blobToWav16kBounded, captureWorkletSource, encodeWav16kMono, Pcm16kResampler } from "./stt-capture";
+import { appendFinalSegment, buildSttFormData, mergeInterimTranscript, TurnPcmBuffer, audioFilenameForMime, blobToWav16kBounded, captureWorkletSource, encodeWav16kMono, Pcm16kResampler } from "./stt-capture";
+import { allLegsCooled, coolLeg, isDeterministicShapeRefusal, isLegCooled, legCoolUntilMs, DETERMINISTIC_LEG_COOLDOWN_MS } from "./leg-cooldown";
 // Dec 13 holding: WAV encode/decode+gain live in stt-capture
 // (shared with the Groq engine); re-exported for existing tests.
 export { audioFilenameForMime, blobToWav16k, blobToWav16kBounded, encodeWav16kMono } from "./stt-capture";
@@ -330,7 +332,7 @@ export const V4_TRANSCRIBE_TIMEOUT_MS = 4500;
  * budget still wins (quality authority preserved when fast);
  * past it, display-first wins and the late correction is
  * discarded rather than re-opening a delivered turn. */
-export const V4_CONFIRM_BUDGET_MS = 2000;
+export const V4_CONFIRM_BUDGET_MS = 600; // Dec 13 parity: was 2000 — a host-only latency tax (guest en has no confirm leg); OpenRouter median >2s so it almost never won, it only delayed host finals
 /** V5 Phase 3 (S1, §7.3): every decode/transcode await is
  * bounded — design value 5 s. A hung decode falls through to
  * the next STT leg with cause `dropped-decode-timeout`; the
@@ -791,7 +793,18 @@ export class CallV4Session {
   /** Dec 13 holding: chunked legs that answered a deterministic
    * upstream 400 (request shape) — cooled per-leg so the same
    * shape is not re-burned every turn; other legs still run. */
-  private deterministicLegCoolUntilMs = new Map<string, number>();
+  /** Dec 13 parity: cooldowns persist in lib/leg-cooldown
+   * (module + localStorage) — an engine restart must not
+   * re-probe a deterministic-400 leg. Names: v4:<leg>. */
+  private speechGate = new AdaptiveSpeechGate();
+  private turnPcm = new TurnPcmBuffer();
+  private turnHadSpeech = false;
+  private liveResumptionHandle: string | null = null;
+  private liveConnectAttempts = 0;
+  private liveOutputText = "";
+  /** Set by transcribeChunked when no leg could even be
+   * attempted (all cooled / decode dead) — dead fallback. */
+  private lastChunkedUnavailable = false;
   /** Dec 11 fix round (D7): turns whose FINAL translation has
    * STARTED (streaming interim may already be on screen). A
    * stale speculative result for one of these is dropped —
@@ -985,7 +998,7 @@ export class CallV4Session {
   /** Dec 9: whether the chunked STT legs are cooling down after
    * an all-502 turn (no provider calls until the window ends). */
   isChunkedCoolingDown(nowMs = Date.now()): boolean {
-    return !chunkedProbeAllowed(this.chunked502CoolUntilMs, nowMs);
+    return isLegCooled("v4:chunked-all", nowMs) || !chunkedProbeAllowed(this.chunked502CoolUntilMs, nowMs);
   }
 
   getTurnRecord(turnId: string): V5TurnRecord | undefined {
@@ -1100,6 +1113,9 @@ export class CallV4Session {
       remoteInputAllowed: this.remoteInputAllowed,
       uninterruptiblePlayback: this.uninterruptiblePlayback,
       chunked502CoolingDown: this.isChunkedCoolingDown(),
+      speechGateThreshold: this.speechGate.threshold,
+      speechGateNoiseFloor: this.speechGate.noiseFloor,
+      liveResumptionHandle: this.liveResumptionHandle !== null,
       chunked502CoolUntilMs: this.chunked502CoolUntilMs,
       allLegs502Turns: this.allLegs502Turns,
       lastFailureAll502: this.lastFailureAll502,
@@ -1167,8 +1183,27 @@ export class CallV4Session {
       this.fail("unavailable", "v4 live token unavailable", "transcribe");
       return;
     }
+    // Dec 13 parity (Gemini hold): keep the session-resumption
+    // handle and present it on reconnect so the server-side
+    // context survives a socket drop; when no handle exists
+    // (first connect / expired), prime the fresh session with
+    // the recent both-sides context in the setup instruction.
+    // The client transcript store stays the source of truth —
+    // Gemini holds model context, never the held rows.
+    this.liveConnectAttempts++;
+    const primingContext = this.effectiveContext().slice(-4);
     const config: Record<string, unknown> = {
       responseModalities: ["TEXT"],
+      sessionResumption: this.liveResumptionHandle
+        ? { handle: this.liveResumptionHandle }
+        : {},
+      ...(primingContext.length > 0 && !this.liveResumptionHandle
+        ? {
+            systemInstruction:
+              "Transcribe the speaker exactly as spoken, preserving code-mixed words. " +
+              `Recent conversation for context only (do not transcribe or repeat it): ${primingContext.join(" | ").slice(0, 600)}`,
+          }
+        : {}),
       inputAudioTranscription: { languageCodes: [] },
       realtimeInputConfig: {
         automaticActivityDetection: {
@@ -1258,6 +1293,32 @@ export class CallV4Session {
       this.flushPcmBuffer();
     } catch {
       if (this.ended || this.failed) return;
+      // A dead resumption handle (1008 session-not-found) or a
+      // setup that refuses the priming instruction must not
+      // strand Live: drop the handle and retry ONCE plain.
+      if (this.liveResumptionHandle || primingContext.length > 0) {
+        const hadHandle = this.liveResumptionHandle !== null;
+        this.liveResumptionHandle = null;
+        this.callbacks.onDiagEvent?.(
+          "quiet-note",
+          hadHandle
+            ? "v4 live resumption handle refused — retrying fresh with context priming"
+            : "v4 live primed setup refused — retrying plain",
+        );
+        // Clear context priming for the retry by connecting
+        // with an empty context snapshot.
+        const saved = this.conversationContext;
+        this.conversationContext = [];
+        const savedRecent = this.recentContext;
+        this.recentContext = [];
+        try {
+          await this.connectLive();
+        } finally {
+          this.conversationContext = saved;
+          this.recentContext = savedRecent;
+        }
+        return;
+      }
       this.handleLiveDrop("connect-failed");
     }
   }
@@ -1362,7 +1423,12 @@ export class CallV4Session {
       [k: string]: unknown;
     };
     if (!m || typeof m !== "object") return;
-    if ("setupComplete" in m) return;
+    const resumption = (m as { sessionResumptionUpdate?: { newHandle?: unknown } })
+      .sessionResumptionUpdate;
+    if (resumption && typeof resumption.newHandle === "string" && resumption.newHandle) {
+      this.liveResumptionHandle = resumption.newHandle;
+    }
+    if ("setupComplete" in m && !m.serverContent) return;
     const sc = m.serverContent;
     if (!sc || typeof sc !== "object") return;
     const interimText =
@@ -1383,24 +1449,38 @@ export class CallV4Session {
           .join("")
           .trim()
       : "";
-    // A final is a final whether or not turnComplete is set
-    // (the trial route's fix — §12.3). Partials show fast; the
-    // final is what the turn resolves from.
+    // Dec 13 parity: accumulate transcription DELTAS into the
+    // held turn immediately. Input deltas may be fragments or
+    // cumulative restatements — appendFinalSegment handles
+    // both without doubling; interim merges after finals.
+    // Output deltas accumulate the same way (held, and the
+    // fallback final source when input produced nothing).
+    if (outText) {
+      this.liveOutputText = appendFinalSegment(this.liveOutputText, outText, "");
+    }
     if (inText) {
-      this.liveFinals.push({ text: inText, at: Date.now() });
+      const accumulated = appendFinalSegment(
+        this.liveFinals.map((f) => f.text).join(" "),
+        inText,
+        this.livePartial,
+      );
+      this.liveFinals = [{ text: accumulated, at: Date.now() }];
       this.lastLiveFinalAt = Date.now();
       this.livePartial = "";
+      this.turnHadSpeech = true;
       this.emitHeardInterim();
     } else if (interimText) {
       this.livePartial = interimText;
+      this.turnHadSpeech = true;
       this.emitHeardInterim();
     } else {
-      const fallback = outText || turnText;
+      const fallback = this.liveOutputText || turnText;
       if (fallback) {
         if (sc.turnComplete === true) {
-          this.liveFinals.push({ text: fallback, at: Date.now() });
+          this.liveFinals = [{ text: fallback, at: Date.now() }];
           this.lastLiveFinalAt = Date.now();
           this.livePartial = "";
+          this.turnHadSpeech = true;
           this.emitHeardInterim();
         } else {
           this.livePartial = fallback;
@@ -1408,6 +1488,7 @@ export class CallV4Session {
         }
       }
     }
+    if (sc.turnComplete === true) this.liveOutputText = "";
   }
 
   /** Interim heard text (partials + finals so far) — shown fast,
@@ -1421,7 +1502,7 @@ export class CallV4Session {
    * translation, so the translation rolls in WHILE speaking. */
   private emitHeardInterim(): void {
     const finals = this.liveFinals.map((f) => f.text).join(" ");
-    const text = [finals, this.livePartial].filter(Boolean).join(" ").trim();
+    const text = mergeInterimTranscript(finals, this.livePartial);
     if (!text) return;
     if (this.pendingTurnId === null) this.pendingTurnId = this.turnIdForSeq(this.turnSeq + 1);
     const turnId = this.pendingTurnId;
@@ -1488,6 +1569,7 @@ export class CallV4Session {
         targetLang: this.targetLang,
         codeSwitch,
         romanTeGuMarkers: hasRomanTeGuMarkers(text, this.targetLang),
+        hasSourceScript: /[\u0900-\u097F\u0A80-\u0AFF\u0C00-\u0C7F]/.test(text),
       }) !== null
     ) {
       return;
@@ -1502,6 +1584,7 @@ export class CallV4Session {
         detectedLang,
         otherLang: this.targetLang,
         turnRms: turnSpeechRms(this.turnRmsSamples),
+        speechGate: this.speechGate.threshold,
       })
     ) {
       return;
@@ -1811,14 +1894,32 @@ export class CallV4Session {
     this.tickTimer = setInterval(() => {
       if (this.ended || this.failed) return;
       const rms = this.currentRms();
-      if (rms >= V4_SILENCE_RMS) this.lastAudioFlowAt = Date.now();
+      // Dec 13 parity: adaptive per-device gate (host speech
+      // 0.001-0.002 over a ~0.0002 floor is speech here).
+      this.speechGate.observe(rms);
+      const speech = this.speechGate.isSpeech(rms);
+      if (speech) {
+        this.lastAudioFlowAt = Date.now();
+        this.turnHadSpeech = true;
+      }
       this.turnRmsSamples.push(rms);
-      const silent = rms < V4_SILENCE_RMS;
-      this.silentMs = silent ? this.silentMs + 100 : 0;
+      this.silentMs = speech ? 0 : this.silentMs + 100;
       const turnAgeMs = Date.now() - this.turnStartedAt;
       if (turnAgeMs < minTurnMs) return;
-      if ((this.silentMs >= silenceMs && this.turnBlobs.length > 0) || turnAgeMs >= maxTurnMs) {
+      const hasLiveText = this.liveFinals.length > 0 || this.livePartial.trim() !== "";
+      if ((this.silentMs >= silenceMs && (this.turnHadSpeech || hasLiveText)) || (turnAgeMs >= maxTurnMs && (this.turnHadSpeech || hasLiveText))) {
         this.flushTurn();
+      } else if (this.silentMs >= silenceMs || turnAgeMs >= maxTurnMs) {
+        // Dec 13 parity: a silent window is NOT a turn. The old
+        // code minted ~1 dropped-no-speech record/sec (214 in
+        // the 3-min log) — churn that consumed sequence numbers,
+        // queue slots and budget weight. Roll the window
+        // silently; no record, no seq, no leg calls.
+        this.turnBlobs = [];
+        this.turnRmsSamples = [];
+        this.turnStartedAt = Date.now();
+        this.silentMs = 0;
+        this.turnHadSpeech = false;
       }
     }, 100);
   }
@@ -1879,6 +1980,10 @@ export class CallV4Session {
   }
 
   private sendPcm(pcm: Int16Array): void {
+    // Dec 13 parity: every captured frame also lands in the
+    // turn PCM buffer — chunked legs slice WAV from here,
+    // never headerless recorder slices.
+    this.turnPcm.push(pcm);
     if (!this.liveSession) {
       // Buffer while connecting (bounded — 8 s of audio); the
       // flush on open sends it into the fresh session.
@@ -1956,7 +2061,7 @@ export class CallV4Session {
   /** RMS of the remote stream right now (isSilentNow for the
    * voice-over pause gate). */
   private isSilentNow(): boolean {
-    return this.currentRms() < V4_SILENCE_RMS;
+    return !this.speechGate.isSpeech(this.currentRms());
   }
 
   private flushTurn(): void {
@@ -1964,6 +2069,9 @@ export class CallV4Session {
     this.turnBlobs = [];
     const turnRms = turnSpeechRms(this.turnRmsSamples);
     this.turnRmsSamples = [];
+    const windowStartedAt = this.turnStartedAt;
+    const hadSpeech = this.turnHadSpeech;
+    this.turnHadSpeech = false;
     this.turnStartedAt = Date.now();
     this.silentMs = 0;
     // V5 Phase 3 (S2): finals are snapshotted on EVERY flush,
@@ -1981,6 +2089,14 @@ export class CallV4Session {
     this.liveFinals = [];
     const livePartial = this.livePartial;
     this.livePartial = "";
+    this.liveOutputText = "";
+    // Dec 13 parity: no speech evidence + no Live text = not a
+    // turn (see tick). flushTurnForTest / max-age paths land
+    // here too — mint nothing, consume no sequence.
+    if (!hadSpeech && liveFinals.length === 0 && !livePartial.trim()) {
+      this.pendingTurnId = null;
+      return;
+    }
     // Dec 11 (A/G): consume the pre-assigned interim turn id so
     // the final lands on the same page turn the partials and
     // speculative translation already opened.
@@ -1989,7 +2105,8 @@ export class CallV4Session {
     this.pendingTurnId = null;
     this.interimLid = null;
     resetSpeculativeTurn(this.specGate);
-    if (blobs.length === 0 && liveFinals.length === 0) {
+    const pcmWav = this.turnPcm.wavFrom(windowStartedAt);
+    if (!pcmWav && blobs.length === 0 && liveFinals.length === 0) {
       // Nothing to process — but the turn still exists as a
       // record (D2): a truly silent window is a counted
       // `dropped-no-speech-detected` (1/3 weight), while audio
@@ -2019,10 +2136,16 @@ export class CallV4Session {
     // Snapshot the Live finals for this window; finals arriving
     // later belong to the next turn (the late-final grace inside
     // processTurn polls for stragglers up to 1.5 s).
+    // Dec 13 parity: turn audio is PCM-sliced WAV (self-
+    // contained, gain-normalised). Recorder blobs are ONLY a
+    // capture-dead fallback and are decoded to WAV before any
+    // leg sees them (transcribeChunked) — headerless slices
+    // never reach an upstream.
     const audio =
-      blobs.length > 0
+      pcmWav ??
+      (blobs.length > 0
         ? new Blob(blobs, { type: this.recorderMime || "audio/webm" })
-        : encodeWav16kMono(new Float32Array(16000));
+        : encodeWav16kMono(new Float32Array(16000)));
     const record = createV5TurnRecord({
       turnId,
       sequenceNumber: this.turnSeq,
@@ -2371,9 +2494,12 @@ export class CallV4Session {
       if (this.ended || this.failed || record.outcome !== null) return;
       record.stageWaits.sttMs = Date.now() - sttStarted;
       if (!chunked) {
-        // All legs failed at rescue time — counted, same as the
-        // pump would have counted it (see countTurnFailure).
-        this.countTurnFailure("transcribe", record, decodeState.decodeTimedOut);
+        this.countTurnFailure(
+          "transcribe",
+          record,
+          decodeState.decodeTimedOut,
+          this.lastChunkedUnavailable,
+        );
         return;
       }
       await this.deliverHeardTurn(turnId, chunked, turnRms, audio, record);
@@ -2519,7 +2645,7 @@ export class CallV4Session {
     // unlikely and the 1.5 s mostly burns before the chunked
     // legs run. With a partial (the model IS transcribing this
     // turn) the full grace stands: the final is imminent.
-    if (!liveText && turnRms >= V4_SILENCE_RMS && this.liveUp && !this.liveDegraded) {
+    if (!liveText && turnRms >= this.speechGate.threshold && this.liveUp && !this.liveDegraded) {
       const baseGraceMs = v4TestOverrides().lateFinalGraceMs ?? V4_LATE_FINAL_GRACE_MS;
       const graceMs = _livePartial.trim()
         ? baseGraceMs
@@ -2552,18 +2678,22 @@ export class CallV4Session {
     if (heard === null) {
       if (this.failed || this.ended) return; // session already failed — counted in fail()
       if (rec) {
-        const outcome = classifyNoHeard(
-          turnRms,
-          _livePartial,
-          V4_SILENCE_RMS,
-          V4_QUIET_SPEECH_MIN_RMS,
-        );
+        const outcome = this.lastChunkedUnavailable
+          ? "dropped-fallback-dead"
+          : classifyNoHeard(
+              turnRms,
+              _livePartial,
+              this.speechGate.threshold,
+              V4_QUIET_SPEECH_MIN_RMS,
+            );
         const detail =
-          outcome === "dropped-stt-all-legs-failed"
-            ? "speech present, all STT legs failed"
-            : outcome === "dropped-quiet-speech"
-              ? `rms ${turnRms.toFixed(3)} < ${V4_SILENCE_RMS} with audio energy present, no Live final`
-              : `quiet: rms ${turnRms.toFixed(3)} < ${V4_SILENCE_RMS}, no final`;
+          outcome === "dropped-fallback-dead"
+            ? "chunked fallback legs cooled/dead — Live session stands"
+            : outcome === "dropped-stt-all-legs-failed"
+              ? "speech present, all STT legs failed"
+              : outcome === "dropped-quiet-speech"
+                ? `rms ${turnRms.toFixed(3)} < gate ${this.speechGate.threshold.toFixed(4)} with audio energy present, no Live final`
+                : `quiet: rms ${turnRms.toFixed(3)} < gate ${this.speechGate.threshold.toFixed(4)}, no final`;
         this.terminateTurn(rec, outcome, detail);
         // Engine-side failure: the budget check lives here as
         // well as in countTurnFailure (which normally counts
@@ -2693,7 +2823,7 @@ export class CallV4Session {
       !lid.codeSwitch &&
       // D5: Roman te/gu markers mean real mixed speech, not bleed.
       !hasRomanTeGuMarkers(heard.text, this.targetLang) &&
-      isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms })
+      isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms, speechGate: this.speechGate.threshold })
     ) {
       this.callbacks.onDiagEvent?.(
         "quiet-note",
@@ -2717,28 +2847,37 @@ export class CallV4Session {
     // V5-S2: recorder-dead finals snapshot as a turn). The
     // guard must never send a digital-silence turn to the
     // chunked legs for confirmation — that is the gate's job.
-    if (turnRms > 0 && turnRms < V4_SILENCE_RMS && heard.leg === "live" && !this.speculativeShownIds.has(turnId)) {
+    if (turnRms > 0 && turnRms < this.speechGate.threshold && heard.leg === "live" && !this.speculativeShownIds.has(turnId)) {
       // Dec 9 QA DEFECT 2: the confirmation probe must respect
       // the all-502 cooldown. While cooling down, drop the
       // quiet final as unconfirmed WITHOUT probing — probing
       // would re-arm the 60 s window on every quiet final and
       // the backoff would leak indefinitely.
-      if (this.isChunkedCoolingDown()) {
+      if (this.isChunkedCoolingDown() || allLegsCooled(["v4:live-chunk", "v4:openrouter", "v4:groq-whisper"])) {
+        // Dec 13 parity: confirm legs dead/cooled — dropping a
+        // genuine quiet final because the BACKUP is dead is the
+        // host-parity bug (5 guard drops/device). The Live
+        // final stands; hallucination risk is bounded by the
+        // speech-text + dedup + echo guards already passed.
         this.callbacks.onDiagEvent?.(
           "quiet-note",
-          `v4 hallucination guard — quiet single-leg final dropped unconfirmed during 502 cooldown: "${heard.text.slice(0, 60)}" (rms ${turnRms.toFixed(3)})`,
+          `v4 hallucination guard — confirm legs unavailable, quiet Live final stands: "${heard.text.slice(0, 60)}" (rms ${turnRms.toFixed(3)})`,
         );
-        if (rec) this.terminateTurn(rec, "dropped-quiet-speech", `unconfirmed quiet final during 502 cooldown (rms ${turnRms.toFixed(3)})`);
-        return;
-      }
+      } else {
       const confirmed = await this.transcribeChunked(audio, turnRms, { confirmOnly: true });
-      if (!confirmed || !sameTurnText(confirmed.text, heard.text, this.sourceLang)) {
+      if (!confirmed && this.lastChunkedUnavailable) {
+        this.callbacks.onDiagEvent?.(
+          "quiet-note",
+          `v4 hallucination guard — confirm probe unavailable, quiet Live final stands (rms ${turnRms.toFixed(3)})`,
+        );
+      } else if (!confirmed || !sameTurnText(confirmed.text, heard.text, this.sourceLang)) {
         this.callbacks.onDiagEvent?.(
           "quiet-note",
           `v4 hallucination guard — quiet single-leg final dropped: "${heard.text.slice(0, 60)}" (rms ${turnRms.toFixed(3)})`,
         );
         if (rec) this.terminateTurn(rec, "dropped-quiet-speech", `unconfirmed quiet final (rms ${turnRms.toFixed(3)})`);
         return;
+      }
       }
     }
 
@@ -3048,7 +3187,7 @@ export class CallV4Session {
     }
 
     // No Live final for this turn.
-    if (turnRms < V4_SILENCE_RMS) {
+    if (turnRms < this.speechGate.threshold) {
       // Silent turn + no Live final = no speech. Live returns ""
       // honestly on silence — never send it to OpenRouter (the
       // gate) and never record it as a turn.
@@ -3065,9 +3204,9 @@ export class CallV4Session {
     if (this.isChunkedCoolingDown()) {
       this.callbacks.onDiagEvent?.(
         "quiet-note",
-        "v4 chunked legs cooling down after 502s — turn counted, no re-probe",
+        "v4 chunked legs cooling down — dead fallback, Live session stands, no re-probe",
       );
-      return this.countTurnFailure("transcribe", record);
+      return this.countTurnFailure("transcribe", record, false, true);
     }
     // Dec 9 (P1): the decode-timeout flag is per-turn state,
     // not an instance field — the bounded-wait rescue runs
@@ -3076,27 +3215,30 @@ export class CallV4Session {
     const decodeState = { decodeTimedOut: false };
     const chunked = await this.transcribeChunked(audio, turnRms, { decodeState });
     if (chunked) return chunked;
-    return this.countTurnFailure("transcribe", record, decodeState.decodeTimedOut);
+    return this.countTurnFailure(
+      "transcribe",
+      record,
+      decodeState.decodeTimedOut,
+      this.lastChunkedUnavailable,
+    );
   }
 
   /** te/gu confirmation: the turn blob through OpenRouter, behind
    * the silence gate. Returns the transcript, or null when the
    * gate blocks it / the leg fails (the Live text stands). */
   private async confirmWithOpenRouter(audio: Blob, turnRms: number, signal?: AbortSignal): Promise<string | null> {
-    if (!shouldSendToOpenRouter(turnRms)) {
+    // Dec 13 parity: Live already heard this turn (confirm runs
+    // only on a Live final) — the analyser-scale gate must not
+    // strip the host confirm (13x host, 0x guest in the log).
+    if (!shouldSendToOpenRouter(turnRms, this.speechGate.threshold, true)) {
       this.callbacks.onDiagEvent?.("quiet-note", "v4 silence gate: te/gu turn not sent to OpenRouter");
       return null;
     }
+    if (isLegCooled("v4:openrouter")) return null;
     try {
-      const form = new FormData();
-      form.append("file", audio, audioFilenameForMime(audio.type));
-      // Dec 11 code-mix: "auto", never the declared language —
-      // the speaker may mix languages whatever pair was selected.
-      form.append("language", "auto");
-      const ctx = this.effectiveContext();
-      if (ctx.length > 0) {
-        form.append("context", JSON.stringify(ctx));
-      }
+      const wav = await this.wavForLegs(audio);
+      if (!wav) return null;
+      const form = buildSttFormData("openrouter", wav, this.effectiveContext());
       const res = await fetchWithTimeoutAndSignal(
         this.fetchFn,
         "/api/v4/stt-openrouter",
@@ -3104,7 +3246,10 @@ export class CallV4Session {
         V4_TRANSCRIBE_TIMEOUT_MS,
         signal,
       );
-      if (res === null || !res.ok) return null;
+      if (res === null || !res.ok) {
+        if (res) await this.noteLegResponse("openrouter", res);
+        return null;
+      }
       const data = (await res.json()) as { text?: string };
       const text = typeof data.text === "string" ? data.text : null;
       // Dec 13 QA D3: a wrong-script confirmation (Whisper-class
@@ -3153,6 +3298,44 @@ export class CallV4Session {
    * falls through; its late completion is discarded. If no leg
    * produces text after a decode timeout, the terminal outcome
    * is `dropped-decode-timeout`. */
+  /** Dec 13 parity: the ONLY audio a chunked leg may send is
+   * self-contained WAV. PCM-sliced turn audio already is;
+   * a capture-dead recorder blob is decoded once — and if the
+   * decode fails (headerless slice) the leg is unavailable,
+   * never sent raw to 400 upstream. */
+  private async wavForLegs(audio: Blob): Promise<Blob | null> {
+    if ((audio.type || "").toLowerCase().includes("wav")) return audio;
+    try {
+      return await blobToWav16kBounded(audio, this.audioCtx, V4_DECODE_TIMEOUT_MS);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Record a leg response: deterministic shape refusal cools
+   * the leg persistently (10 min, survives restart); 429 cools
+   * 60 s. Returns nothing — callers fail fast to the next leg. */
+  private async noteLegResponse(name: string, res: Response | null): Promise<void> {
+    if (!res || res.ok) return;
+    let upstreamStatus: number | null = null;
+    let detail = "";
+    try {
+      const data = (await res.clone().json()) as { upstreamStatus?: unknown; detail?: unknown };
+      if (typeof data.upstreamStatus === "number") upstreamStatus = data.upstreamStatus;
+      if (typeof data.detail === "string") detail = data.detail.slice(0, 160);
+    } catch { /* non-JSON error body */ }
+    if (isDeterministicShapeRefusal(res.status, upstreamStatus)) {
+      coolLeg(`v4:${name}`, DETERMINISTIC_LEG_COOLDOWN_MS);
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `v4 ${name} leg deterministic ${upstreamStatus ?? res.status} — leg cooled 10 min (persistent), failing fast${detail ? ` — ${detail}` : ""}`,
+      );
+    } else if (res.status === 429 || upstreamStatus === 429) {
+      coolLeg(`v4:${name}`, 60_000);
+      this.callbacks.onDiagEvent?.("quiet-note", `v4 ${name} leg 429 — cooled 60s`);
+    }
+  }
+
   private async transcribeChunked(
     audio: Blob,
     turnRms: number,
@@ -3169,23 +3352,22 @@ export class CallV4Session {
     // shape — e.g. mp4 bytes named .webm) will fail identically
     // every turn. Cool THAT leg for 10 min and fail fast to the
     // next leg instead of burning the retry budget re-asking.
-    const legCooled = (name: string): boolean =>
-      Date.now() < (this.deterministicLegCoolUntilMs.get(name) ?? 0);
-    const noteLegResponse = async (name: string, res: Response | null): Promise<void> => {
-      if (!res || res.ok) return;
-      let upstreamStatus: number | null = null;
-      try {
-        const data = (await res.clone().json()) as { upstreamStatus?: unknown };
-        if (typeof data.upstreamStatus === "number") upstreamStatus = data.upstreamStatus;
-      } catch { /* non-JSON error body */ }
-      if (res.status === 400 || res.status === 415 || upstreamStatus === 400) {
-        this.deterministicLegCoolUntilMs.set(name, Date.now() + 600_000);
-        this.callbacks.onDiagEvent?.(
-          "quiet-note",
-          `v4 ${name} leg deterministic ${upstreamStatus ?? res.status} — leg cooled 10 min, failing fast to next leg`,
-        );
-      }
-    };
+    const legCooled = (name: string): boolean => isLegCooled(`v4:${name}`);
+    const noteLegResponse = (name: string, res: Response | null): Promise<void> =>
+      this.noteLegResponse(name, res);
+    // Dec 13 parity: decode ONCE to WAV for every leg; a dead
+    // decode = dead fallback (budget-safe), never raw slices.
+    this.lastChunkedUnavailable = false;
+    const wav = await this.wavForLegs(audio);
+    if (!wav) {
+      this.lastChunkedUnavailable = true;
+      if (opts?.decodeState) opts.decodeState.decodeTimedOut = true;
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        "v4 chunked legs unavailable — turn audio not decodable to WAV, raw container never sent",
+      );
+      return null;
+    }
     const confirmOnly = opts?.confirmOnly === true;
     const decodeTimeoutMs = v4TestOverrides().decodeTimeoutMs ?? V4_DECODE_TIMEOUT_MS;
 
@@ -3194,10 +3376,7 @@ export class CallV4Session {
     ): Promise<{ text: string; leg: V4SttLeg } | null> => {
       if (legCooled("live-chunk")) return null;
       try {
-        const wav = await blobToWav16kBounded(audio, this.audioCtx, decodeTimeoutMs);
-        const form = new FormData();
-        form.append("file", wav, "turn.wav");
-        form.append("language", "auto");
+        const form = buildSttFormData("live-chunk", wav);
         const res = await fetchWithTimeoutAndSignal(
           this.fetchFn,
           "/api/v4/stt-live",
@@ -3239,16 +3418,10 @@ export class CallV4Session {
       // Behind the silence gate (it hallucinates on pure
       // silence; the gate already passed here — turnRms >=
       // threshold — but re-check, the gate is the rule).
-      if (!shouldSendToOpenRouter(turnRms)) return null;
+      if (!shouldSendToOpenRouter(turnRms, this.speechGate.threshold)) return null;
       if (legCooled("openrouter")) return null;
       try {
-        const form = new FormData();
-        form.append("file", audio, audioFilenameForMime(audio.type));
-        form.append("language", "auto");
-        const ctx = this.effectiveContext();
-        if (ctx.length > 0) {
-          form.append("context", JSON.stringify(ctx));
-        }
+        const form = buildSttFormData("openrouter", wav, this.effectiveContext());
         const res = await fetchWithTimeoutAndSignal(
           this.fetchFn,
           "/api/v4/stt-openrouter",
@@ -3281,9 +3454,7 @@ export class CallV4Session {
       if (this.sourceLang !== "hi" && this.sourceLang !== "en") return null;
       if (legCooled("groq-whisper")) return null;
       try {
-        const form = new FormData();
-        form.append("file", audio, audioFilenameForMime(audio.type));
-        form.append("language", "auto");
+        const form = buildSttFormData("groq-whisper", wav);
         const res = await fetchWithTimeoutAndSignal(
           this.fetchFn,
           "/api/groq-transcribe",
@@ -3366,9 +3537,12 @@ export class CallV4Session {
     // cooldown so the next turns do not re-probe a dead upstream
     // (and the failure loop cannot mint on every retry). The
     // turn itself is still counted by the caller.
+    // No leg was even attempted (all cooled/gated): dead
+    // fallback — the caller must not budget-kill Live for it.
+    if (legStatuses.length === 0) this.lastChunkedUnavailable = true;
     if (allLegs502(legStatuses)) {
       const cooldownMs = v4TestOverrides().allLegs502CooldownMs ?? V4_ALL_LEGS_502_COOLDOWN_MS;
-      this.chunked502CoolUntilMs = Date.now() + cooldownMs;
+      this.chunked502CoolUntilMs = coolLeg("v4:chunked-all", cooldownMs);
       this.allLegs502Turns++;
       this.callbacks.onDiagEvent?.(
         "quiet-note",
@@ -3550,13 +3724,20 @@ export class CallV4Session {
     }
   }
 
-  private countTurnFailure(step: V4FailedStep, record?: V5TurnRecord, decodeTimedOut = false): null {
+  private countTurnFailure(
+    step: V4FailedStep,
+    record?: V5TurnRecord,
+    decodeTimedOut = false,
+    fallbackDead = false,
+  ): null {
     const outcome: V5TurnOutcome =
-      step === "transcribe"
-        ? decodeTimedOut
-          ? "dropped-decode-timeout"
-          : "dropped-stt-all-legs-failed"
-        : "dropped-translate-failed";
+      step === "transcribe" && fallbackDead
+        ? "dropped-fallback-dead"
+        : step === "transcribe"
+          ? decodeTimedOut
+            ? "dropped-decode-timeout"
+            : "dropped-stt-all-legs-failed"
+          : "dropped-translate-failed";
     if (record) {
       this.terminateTurn(record, outcome, `v4 ${step} failed`);
     } else {
@@ -3567,6 +3748,19 @@ export class CallV4Session {
       "quiet-note",
       `v4 ${step} failed — consecutive weight ${this.ledger.snapshot().consecutiveWeight.toFixed(2)}/3`,
     );
+    // Dec 13 parity: dead-fallback failures never kill a
+    // healthy Live session — and neither do chunked-leg
+    // failures while Live is up and delivering (the fallback
+    // is not the engine; Live is). Translate-chain exhaustion
+    // still fails the session (nothing can translate).
+    if (fallbackDead) return null;
+    if (step === "transcribe" && this.liveUp && !this.liveDegraded) {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        "v4 chunked fallback failed while Live healthy — session stands",
+      );
+      return null;
+    }
     if (this.ledger.snapshot().engineBudgetExhausted) {
       this.fail("unavailable", `v4 ${step} failed — budget exhausted`, step);
     }
@@ -3590,19 +3784,23 @@ export class CallV4Session {
 
   private async runWhisperConfirm(audio: Blob, deliveredText: string): Promise<void> {
     if (this.ended || this.failed) return;
+    if (isLegCooled("v4:groq-whisper")) return;
     if (Date.now() - this.lastConfirmAt < V4_CONFIRM_MIN_GAP_MS) return;
     this.lastConfirmAt = Date.now();
     try {
-      const form = new FormData();
-      form.append("file", audio, audioFilenameForMime(audio.type));
-      form.append("language", "auto");
+      const wav = await this.wavForLegs(audio);
+      if (!wav) return;
+      const form = buildSttFormData("groq-whisper", wav);
       const res = await fetchWithTimeout(
         this.fetchFn,
         "/api/groq-transcribe",
         { method: "POST", body: form },
         V4_TRANSCRIBE_TIMEOUT_MS,
       );
-      if (res === null || !res.ok) return;
+      if (res === null || !res.ok) {
+        if (res) await this.noteLegResponse("groq-whisper", res);
+        return;
+      }
       const data = (await res.json()) as { text?: string };
       const whisper = typeof data.text === "string" ? data.text.trim() : "";
       if (!whisper || !hasSpeechText(whisper)) return;

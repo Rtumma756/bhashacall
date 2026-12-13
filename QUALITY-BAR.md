@@ -737,6 +737,20 @@ Last updated: Dec 13, 2026.
     leg cooled per-leg — fail fast, never burn the budget
     re-asking. (Proven by unit holding; phone test final proof.)
 
+61. **Host parity + legs never drop the session (Dec 13 parity
+    round)** — chunked legs send only self-contained PCM-sliced
+    WAV (headerless mid-stream recorder slices were the
+    deterministic 400 on every leg after turn 1); deterministic
+    leg cooldown persists across engine restart and page reload;
+    dead-fallback failures never kill a healthy Live session;
+    speech gate is adaptive per device (host rms 0.0015 passes,
+    silence never mints a turn); speculative coverage/timing and
+    confirm legs are host=guest; a same-language final never
+    hides a shown translation; Gemini reconnect uses resumption
+    handle + context priming with the client store authoritative;
+    WebSpeech is disabled where unsupported. (Proven by unit
+    parity; phone test final proof.)
+
 ## Process rule (user, Dec 3)
 
 New fixes must never compromise the basics. Regression test cases run

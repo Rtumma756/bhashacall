@@ -246,7 +246,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
       return { ok: false, status: 500, json: async () => ({}) };
     },
   });
-  session.injectTestTurn(sinePcm(0.004), "నమస్తే");
+  session.injectTestTurn(sinePcm(0.001), "నమస్తే");
   for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
   assert.equal(heard.length, 0, "unconfirmed quiet final is never surfaced");
   assert.equal(translated.length, 0);
@@ -360,7 +360,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
       return { ok: false, status: 500, json: async () => ({}) };
     },
   });
-  session.injectTestTurn(sinePcm(0.004), "Okay. Main us par ja raha hun.");
+  session.injectTestTurn(sinePcm(0.001), "Okay. Main us par ja raha hun.");
   for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
   assert.equal(heard.length, 0, "unconfirmed quiet final is never surfaced");
   assert.equal(translateCalls, 0);
@@ -408,7 +408,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
     fetchFn: async (url) => {
       if (String(url) === "/api/v4/translate") {
         translateCalls++;
-        return { ok: true, json: async () => ({ translated: "SHOULD NOT RUN" }) };
+        return { ok: true, json: async () => ({ translated: "Okay. I am going on it." }) };
       }
       sttCalls++;
       return { ok: false, status: 502, json: async () => ({}) };
@@ -417,23 +417,22 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   // Turn 1: quiet final, every chunked leg 502 → confirmation
   // fails, cooldown arms (Live-chunk + Groq Whisper = 2 probes;
   // OpenRouter is skipped below the silence floor).
-  session.injectTestTurn(sinePcm(0.004), "Okay. Main us par ja raha hun.");
+  session.injectTestTurn(sinePcm(0.001), "Okay. Main us par ja raha hun.");
   for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
   assert.equal(sttCalls, 2, "turn 1 probed both attempted chunked legs");
   assert.equal(session.debug().chunked502CoolingDown, true, "all-502 confirmation armed the cooldown");
   assert.deepEqual(outcomes, [{ turnId: outcomes[0].turnId, outcome: "dropped-quiet-speech" }]);
-  // Turn 2: same quiet shape inside the window — must drop
-  // WITHOUT probing, so the STT count does not move.
-  session.injectTestTurn(sinePcm(0.004), "Okay. Main us par ja raha hun.");
+  // Turn 2: same quiet shape inside the window — Dec 13
+  // parity: confirm legs dead, so the Live final STANDS
+  // (holding) WITHOUT probing; STT count does not move.
+  session.injectTestTurn(sinePcm(0.001), "Okay. Main us par ja raha hun.");
   for (let i = 0; i < 100 && outcomes.length < 2; i++) await sleep(20);
   assert.equal(sttCalls, 2, "turn 2 probed nothing while cooling down");
   assert.equal(session.debug().chunked502CoolingDown, true, "the drop did not re-arm or clear the window");
-  assert.deepEqual(outcomes, [
-    { turnId: outcomes[0].turnId, outcome: "dropped-quiet-speech" },
-    { turnId: outcomes[1].turnId, outcome: "dropped-quiet-speech" },
-  ]);
-  assert.equal(heard.length, 0, "neither unconfirmed quiet final surfaced");
-  assert.equal(translateCalls, 0, "no dropped turn reached translate");
+  assert.equal(outcomes[0].outcome, "dropped-quiet-speech");
+  assert.equal(outcomes[1].outcome, "delivered", "dead confirm legs: Live final stands");
+  assert.equal(heard.length, 1, "turn 2 surfaced, turn 1 did not");
+  assert.equal(translateCalls, 1, "only the standing turn reached translate");
 }
 
 console.log("v5-seamless: 10 scenarios pass (Groq/V4 voice-policy setters, V4 turn-id pairing end to end, same-language heard-only, hallucination-guard digital-silence exemption, hallucination-guard near-silence drop, DEFECT 1 romanised-Hindi LID x2 + bleed-guard negative, DEFECT 2 502-cooldown confirmation gate)");

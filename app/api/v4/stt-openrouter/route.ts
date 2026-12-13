@@ -86,6 +86,16 @@ export async function POST(req: Request): Promise<NextResponse> {
   } catch {
     return NextResponse.json({ error: "bad_request", reason: "file_unreadable" }, { status: 400 });
   }
+  // Dec 13 parity: mp4/m4a turn bytes are headerless recorder
+  // slices after turn 1 — input_audio 400s them deterministically
+  // (x5/device in the 16:53 log). 415 here; client sends WAV.
+  const inMime = normalizeAudioMime(file.type);
+  if (inMime === "audio/mp4" || inMime === "audio/x-m4a" || inMime === "audio/m4a") {
+    return NextResponse.json(
+      { error: "unsupported_audio_format", reason: "mp4_container_not_accepted_send_wav", upstreamStatus: 400 },
+      { status: 415 },
+    );
+  }
   const started = Date.now();
   const result = await openRouterTranscribeAudio({
     apiKey,
@@ -95,6 +105,9 @@ export async function POST(req: Request): Promise<NextResponse> {
   });
   const ms = Date.now() - started;
   if (!result.ok) {
+    console.log(
+      `[stt-openrouter] upstreamStatus=${result.status ?? "thrown"} fileType=${file.type || "?"} bytes=${file.size} detail=${result.errorDetail ?? "-"}`,
+    );
     if (result.rateLimited) {
       return NextResponse.json(
         {

@@ -301,7 +301,7 @@ function openRouterJson(translated) {
     systemPrompt: SYSTEM, userText: TEXT,
     groqKey: "groq-test-key", openRouterKey: "or-test-key", fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: false, error: "unavailable", status: 502 });
+  assert.deepEqual(r, { ok: false, error: "unavailable", status: 502, detail: "groq-b:502; openrouter-d:502" }); // Dec 13 parity leg detail
   assert.equal(calls.length, 2);
   for (const c of calls) {
     assert.ok(!c.url.includes("generativelanguage.googleapis.com"), `direct Gemini must never be called (got ${c.url})`);
@@ -352,7 +352,7 @@ function openRouterJson(translated) {
     systemPrompt: SYSTEM, userText: TEXT,
     groqKey: "groq-test-key", openRouterKey: "or-test-key", fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429, rateLimitedLeg: "openrouter-d" });
+  assert.deepEqual(r, { ok: false, error: "rate_limited", status: 429, rateLimitedLeg: "openrouter-d", detail: "groq-b:429; openrouter-d:429" });
   assert.equal(calls.length, 2);
   checks++;
 }

@@ -39,15 +39,20 @@ export function groqNotConfigured(): NextResponse {
   );
 }
 
-export function groqUpstreamError(status: number): NextResponse {
+export function groqUpstreamError(status: number, detail?: string): NextResponse {
   if (status === 429) {
     return NextResponse.json(
-      { error: "rate_limited", reason: "groq_free_tier_unavailable" },
+      { error: "rate_limited", reason: "groq_free_tier_unavailable", upstreamStatus: status },
       { status: 429 },
     );
   }
   return NextResponse.json(
-    { error: "groq_unavailable", reason: "upstream_error", upstreamStatus: status },
+    {
+      error: "groq_unavailable",
+      reason: "upstream_error",
+      upstreamStatus: status,
+      ...(detail ? { detail } : {}),
+    },
     { status: 502 },
   );
 }

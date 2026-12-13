@@ -97,7 +97,7 @@ function geminiJson(text) {
   const r = await geminiTranslateText({
     apiKey: "gem-test-key", systemPrompt: SYSTEM, userText: TEXT, fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: false, rateLimited: true });
+  assert.deepEqual(r, { ok: false, rateLimited: true, status: 429, errorDetail: undefined }); // Dec 13 parity
 }
 
 // 3. Translate: 500 — a failure, not rate-limited.
@@ -106,7 +106,7 @@ function geminiJson(text) {
   const r = await geminiTranslateText({
     apiKey: "gem-test-key", systemPrompt: SYSTEM, userText: TEXT, fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: false, rateLimited: false });
+  assert.deepEqual(r, { ok: false, rateLimited: false, status: 500, errorDetail: undefined });
 }
 
 // 4. Translate: network throw — a failure, not rate-limited.
@@ -171,7 +171,7 @@ function geminiJson(text) {
   const r = await geminiTranscribeAudio({
     apiKey: "gem-test-key", audioBase64: "aGVsbG8=", mimeType: "audio/webm", fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: false, rateLimited: true, status: 429 });
+  assert.deepEqual(r, { ok: false, rateLimited: true, status: 429, errorDetail: undefined });
 }
 
 // 9b. Transcribe: 500 — the upstream status rides the
@@ -182,7 +182,7 @@ function geminiJson(text) {
   const r = await geminiTranscribeAudio({
     apiKey: "gem-test-key", audioBase64: "aGVsbG8=", mimeType: "audio/webm", fetchFn: fn,
   });
-  assert.deepEqual(r, { ok: false, rateLimited: false, status: 500 });
+  assert.deepEqual(r, { ok: false, rateLimited: false, status: 500, errorDetail: undefined });
 }
 
 // 9c. Transcribe: an aborted fetch (the route's 4 s timeout)

@@ -45,9 +45,10 @@ import { LANG_BCP47, hasSpeechText, isFillerOnly, sttResultUsable, type Lang } f
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
 import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from "./v5-lid";
-import { isBleedSegment } from "./v4-routing";
+import { AdaptiveSpeechGate, isBleedSegment } from "./v4-routing";
 import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
-import { audioFilenameForMime, blobToWav16kBounded } from "./stt-capture";
+import { buildSttFormData, captureWorkletSource, Pcm16kResampler, TurnPcmBuffer, blobToWav16kBounded } from "./stt-capture";
+import { coolLeg, isDeterministicShapeRefusal, isLegCooled, DETERMINISTIC_LEG_COOLDOWN_MS } from "./leg-cooldown";
 
 export type GroqState = "connecting" | "listening" | "failed" | "ended";
 
@@ -248,6 +249,14 @@ export class CallGroqSession {
    * skipped until this time (ms epoch) instead of re-429ing on
    * every turn. */
   private geminiCoolUntilMs = 0;
+  /** Dec 13 parity: PCM turn buffer + adaptive gate — turn
+   * audio is PCM-sliced WAV, never headerless recorder slices
+   * (the deterministic 400 on every leg after turn 1). */
+  private turnPcm = new TurnPcmBuffer();
+  private speechGate = new AdaptiveSpeechGate();
+  private turnHadSpeech = false;
+  private captureNode: AudioWorkletNode | ScriptProcessorNode | null = null;
+  private captureSource: MediaStreamAudioSourceNode | null = null;
   /** Last completed turns ("heard => translated") — sent with
    * each translate call so a fragment translates with the
    * sentence and conversation behind it, not in isolation
@@ -450,6 +459,8 @@ export class CallGroqSession {
     };
     recorder.start(250);
     this.recorder = recorder;
+    // PCM capture for turn WAV slicing (same worklet as V4).
+    void this.attachPcmCapture(stream);
 
     const overrides = groqTestOverrides();
     const silenceMs = overrides.silenceMs ?? GROQ_SILENCE_MS;
@@ -459,14 +470,58 @@ export class CallGroqSession {
       if (this.ended || this.failed) return;
       const rmsNow = this.currentRms();
       if (rmsNow > this.turnRmsPeak) this.turnRmsPeak = rmsNow;
-      const silent = rmsNow < GROQ_SILENCE_RMS;
-      this.silentMs = silent ? this.silentMs + 100 : 0;
+      this.speechGate.observe(rmsNow);
+      const speech = this.speechGate.isSpeech(rmsNow);
+      if (speech) this.turnHadSpeech = true;
+      this.silentMs = speech ? 0 : this.silentMs + 100;
       const turnAgeMs = Date.now() - this.turnStartedAt;
       if (turnAgeMs < minTurnMs) return;
-      if ((this.silentMs >= silenceMs && this.turnBlobs.length > 0) || turnAgeMs >= maxTurnMs) {
+      if ((this.silentMs >= silenceMs || turnAgeMs >= maxTurnMs) && this.turnHadSpeech) {
         this.flushTurn();
+      } else if (this.silentMs >= silenceMs || turnAgeMs >= maxTurnMs) {
+        // Silent window is not a turn — roll it, burn no leg
+        // calls on silence (214 no-speech segments in 3 min).
+        this.turnBlobs = [];
+        this.turnRmsPeak = 0;
+        this.turnStartedAt = Date.now();
+        this.silentMs = 0;
+        this.turnHadSpeech = false;
       }
     }, 100);
+  }
+
+  private async attachPcmCapture(stream: MediaStream): Promise<void> {
+    try {
+      const source = this.audioCtx.createMediaStreamSource(stream);
+      this.captureSource = source;
+      try {
+        await this.audioCtx.audioWorklet.addModule(
+          URL.createObjectURL(
+            new Blob([captureWorkletSource("groq-capture")], { type: "application/javascript" }),
+          ),
+        );
+        const node = new AudioWorkletNode(this.audioCtx, "groq-capture");
+        node.port.onmessage = (e: MessageEvent) => {
+          if (this.ended || this.failed) return;
+          this.turnPcm.push(new Int16Array(e.data as ArrayBuffer));
+        };
+        source.connect(node);
+        this.captureNode = node;
+      } catch {
+        const node = this.audioCtx.createScriptProcessor(4096, 1, 1);
+        const resampler = new Pcm16kResampler(this.audioCtx.sampleRate);
+        node.onaudioprocess = (e: AudioProcessingEvent) => {
+          if (this.ended || this.failed) return;
+          const pcm = resampler.push(e.inputBuffer.getChannelData(0));
+          if (pcm.length) this.turnPcm.push(pcm);
+        };
+        source.connect(node);
+        node.connect(this.audioCtx.destination);
+        this.captureNode = node;
+      }
+    } catch {
+      /* PCM capture unavailable — recorder decode fallback */
+    }
   }
 
   private stopCapture(): void {
@@ -483,6 +538,9 @@ export class CallGroqSession {
     }
     this.recorder = null;
     this.turnBlobs = [];
+    try { this.captureSource?.disconnect(); } catch { /* already */ }
+    this.captureSource = null;
+    this.captureNode = null;
     try {
       this.analyserSource?.disconnect();
     } catch {
@@ -503,19 +561,22 @@ export class CallGroqSession {
       const v = this.analyserData[i];
       sum += v * v;
     }
-    return Math.sqrt(sum / this.analyserData.length) < GROQ_SILENCE_RMS;
+    return !this.speechGate.isSpeech(Math.sqrt(sum / this.analyserData.length));
   }
 
   private flushTurn(): void {
     const blobs = this.turnBlobs;
     this.turnBlobs = [];
+    const windowStartedAt = this.turnStartedAt;
     this.turnStartedAt = Date.now();
     this.silentMs = 0;
-    if (blobs.length === 0) {
+    this.turnHadSpeech = false;
+    const pcmWav = this.turnPcm.wavFrom(windowStartedAt);
+    if (!pcmWav && blobs.length === 0) {
       this.turnRmsPeak = 0;
       return;
     }
-    const audio = new Blob(blobs, { type: this.recorderMime || "audio/webm" });
+    const audio = pcmWav ?? new Blob(blobs, { type: this.recorderMime || "audio/webm" });
     // Dec 9: every turn carries its engine id + RMS so the page
     // attaches by id and the bleed guard can judge the energy.
     const turnId = engineTurnId("groq", this.turnEpoch, ++this.turnSeq);
@@ -584,7 +645,7 @@ export class CallGroqSession {
     const meta: EngineTurnMeta = { turnId, detectedLang, turnRms, sameLanguage: false, patchSeq: ++this.patchSeqCounter };
     // Dec 9 bleed guard: the other peer's voice at bleed-level
     // RMS, detected in the other peer's language — filtered.
-    if (detectedLang !== null && !lid.codeSwitch && !hasRomanTeGuMarkers(heard, this.targetLang) && isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms })) {
+    if (detectedLang !== null && !lid.codeSwitch && !hasRomanTeGuMarkers(heard, this.targetLang) && isBleedSegment({ detectedLang, otherLang: this.targetLang, turnRms, speechGate: this.speechGate.threshold })) {
       this.callbacks.onDiagEvent?.(
         "quiet-note",
         `groq bleed dropped — "${heard.slice(0, 60)}" detected ${detectedLang} at rms ${turnRms.toFixed(3)}`,
@@ -637,16 +698,29 @@ export class CallGroqSession {
     const overrides = groqTestOverrides();
     const timeoutMs = overrides.transcribeTimeoutMs ?? GROQ_TRANSCRIBE_TIMEOUT_MS;
     const backoffMs = overrides.geminiBackoffMs ?? GEMINI_TRANSCRIBE_BACKOFF_MS;
-    let groqStatus: number | "network" | "timeout" | "unusable-script" | null = null;
-    try {
-      const form = new FormData();
-      form.append("file", audio, audioFilenameForMime(audio.type));
-      // "auto" (Dec 3): never pin the peer's DECLARED language —
-      // the peer may speak a different language than declared, and
-      // Whisper's `language` is a lock, not a hint: a pinned wrong
-      // language transcribes garbage and the turn comes back empty.
-      // Whisper detects the spoken language itself.
-      form.append("language", "auto");
+    // Dec 13 parity: decode ONCE to WAV; every leg sends
+    // turn.wav. Decode dead = dead fallback (no budget burn,
+    // raw headerless container never sent upstream).
+    let wav: Blob | null = (audio.type || "").toLowerCase().includes("wav") ? audio : null;
+    if (!wav) {
+      try {
+        wav = await blobToWav16kBounded(audio, this.audioCtx, 3000);
+      } catch {
+        wav = null;
+      }
+    }
+    if (!wav) {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        "groq transcribe unavailable — turn audio not decodable to WAV, raw container never sent",
+      );
+      return this.handleTranscribeBothFailed("cooling-down", "cooling-down");
+    }
+    let groqStatus: number | "network" | "timeout" | "unusable-script" | "cooling-down" | null = null;
+    if (isLegCooled("groq:whisper")) {
+      groqStatus = "cooling-down";
+    } else try {
+      const form = buildSttFormData("groq-whisper", wav);
       const res = await fetchWithTimeout(this.fetchFn, "/api/groq-transcribe", { method: "POST", body: form }, timeoutMs);
       if (res === null) {
         groqStatus = "timeout";
@@ -669,6 +743,7 @@ export class CallGroqSession {
         }
       } else {
         groqStatus = res.status;
+        await this.noteLegResponse("groq:whisper", res);
       }
     } catch {
       groqStatus = "network";
@@ -682,23 +757,13 @@ export class CallGroqSession {
     // serial chain + sleep was part of the 20 s stall shape).
     if (groqStatus !== 502) await sleep(backoffMs);
     if (this.ended || this.failed) return null;
-    if (Date.now() < this.geminiCoolUntilMs) {
-      this.callbacks.onDiagEvent?.("quiet-note", "gemini transcribe cooling down after 429");
+    if (Date.now() < this.geminiCoolUntilMs || isLegCooled("groq:gemini-transcribe")) {
+      this.callbacks.onDiagEvent?.("quiet-note", "gemini transcribe cooling down");
       return this.handleTranscribeBothFailed(groqStatus, "cooling-down");
     }
     let geminiStatus: number | "network" | "timeout" | "cooling-down" | "unusable-script" | null = null;
     try {
-      // Dec 13 holding: Gemini inlineData rejects the iOS mp4
-      // container (deterministic upstream 400 x10 in the phone
-      // log) — send gain-normalised 16 kHz WAV, which every leg
-      // accepts. Decode failure falls back to the raw blob.
-      let geminiAudio: Blob = audio;
-      try {
-        geminiAudio = await blobToWav16kBounded(audio, this.audioCtx, 3000);
-      } catch { /* raw blob stands */ }
-      const form2 = new FormData();
-      form2.append("file", geminiAudio, audioFilenameForMime(geminiAudio.type));
-      form2.append("language", "auto");
+      const form2 = buildSttFormData("gemini-transcribe", wav);
       const res = await fetchWithTimeout(this.fetchFn, "/api/gemini-transcribe", { method: "POST", body: form2 }, timeoutMs);
       if (res === null) {
         geminiStatus = "timeout";
@@ -714,7 +779,7 @@ export class CallGroqSession {
         }
       } else {
         geminiStatus = res.status;
-        if (res.status === 429) this.geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;
+        if (res.status === 429) this.geminiCoolUntilMs = coolLeg("groq:gemini-transcribe", GEMINI_COOLDOWN_MS);
         // Deterministic shape refusal (400/415, or route 502
         // carrying upstreamStatus 400): cool the leg 10 min —
         // re-asking the identical shape burns budget per turn.
@@ -723,9 +788,9 @@ export class CallGroqSession {
           const data = (await res.clone().json()) as { upstreamStatus?: unknown };
           if (typeof data.upstreamStatus === "number") upstreamStatus = data.upstreamStatus;
         } catch { /* non-JSON */ }
-        if (res.status === 400 || res.status === 415 || upstreamStatus === 400) {
-          this.geminiCoolUntilMs = Date.now() + 600_000;
-          this.callbacks.onDiagEvent?.("quiet-note", `gemini transcribe deterministic ${upstreamStatus ?? res.status} — leg cooled 10 min`);
+        if (isDeterministicShapeRefusal(res.status, upstreamStatus)) {
+          this.geminiCoolUntilMs = coolLeg("groq:gemini-transcribe", DETERMINISTIC_LEG_COOLDOWN_MS);
+          this.callbacks.onDiagEvent?.("quiet-note", `gemini transcribe deterministic ${upstreamStatus ?? res.status} — leg cooled 10 min (persistent)`);
         }
       }
     } catch {
@@ -739,8 +804,25 @@ export class CallGroqSession {
    * which provider failed). No-key only when both are
    * unconfigured; rate-limited when any leg was throttled;
    * anything else counts once toward the 3-failure budget. */
+  private async noteLegResponse(name: string, res: Response): Promise<void> {
+    let upstreamStatus: number | null = null;
+    try {
+      const data = (await res.clone().json()) as { upstreamStatus?: unknown };
+      if (typeof data.upstreamStatus === "number") upstreamStatus = data.upstreamStatus;
+    } catch { /* non-JSON */ }
+    if (isDeterministicShapeRefusal(res.status, upstreamStatus)) {
+      coolLeg(name, DETERMINISTIC_LEG_COOLDOWN_MS);
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `${name} deterministic ${upstreamStatus ?? res.status} — leg cooled 10 min (persistent)`,
+      );
+    } else if (res.status === 429 || upstreamStatus === 429) {
+      coolLeg(name, 60_000);
+    }
+  }
+
   private handleTranscribeBothFailed(
-    groq: number | "network" | "timeout" | "unusable-script" | null,
+    groq: number | "network" | "timeout" | "unusable-script" | "cooling-down" | null,
     gemini: number | "network" | "timeout" | "cooling-down" | "unusable-script" | null,
   ): null {
     const label = (s: number | "network" | "timeout" | "cooling-down" | "unusable-script" | null): string =>
@@ -754,6 +836,14 @@ export class CallGroqSession {
               ? "unsupported-script transcript (dropped leg)"
               : `HTTP ${s}`;
     const detail = `groq transcribe ${label(groq)}; gemini transcribe ${label(gemini)}`;
+    // Dec 13 parity: both legs cooled/dead = dead fallback.
+    // Do not burn the session budget (killing this engine
+    // advances to WebSpeech, unsupported on iOS — a dead end);
+    // legs re-probe when their persistent cooldown expires.
+    if (groq === "cooling-down" && gemini === "cooling-down") {
+      this.callbacks.onDiagEvent?.("quiet-note", `${detail} — dead fallback, session stands`);
+      return null;
+    }
     if (groq === 503 && gemini === 503) {
       this.fail("no-key", detail, "transcribe");
       return null;

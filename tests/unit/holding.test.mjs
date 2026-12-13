@@ -174,13 +174,13 @@ check("deterministic 400 shape fixed and leg cooled", () => {
   assert.equal(S.audioFilenameForMime("audio/wav"), "turn.wav");
   assert.equal(S.normalizeAudioMime("audio/x-wav"), "audio/wav");
   // Gemini leg sends WAV; route refuses mp4 shape with 415.
-  assert.match(groq, /blobToWav16kBounded\(audio, this\.audioCtx/);
+  assert.match(groq, /turnPcm\.wavFrom/); // Dec 13 parity PCM WAV
   assert.match(geminiRoute, /unsupported_audio_format/);
   assert.match(geminiRoute, /status: 415/);
   // Deterministic refusal cools the leg (both engines).
   assert.match(groq, /deterministic \$\{upstreamStatus/);
-  assert.match(v4, /deterministicLegCoolUntilMs/);
-  assert.match(v4, /leg cooled 10 min, failing fast/);
+  assert.match(v4, /coolLeg\(`v4:\$\{name\}`/); // Dec 13 parity persistent cooldown
+  assert.match(v4, /leg cooled 10 min \(persistent\), failing fast/);
   // Groq 502 fails fast (no backoff sleep); upstream bounded.
   assert.match(groq, /if \(groqStatus !== 502\) await sleep/);
   assert.match(groqRoute, /AbortSignal\.timeout\(4000\)/);

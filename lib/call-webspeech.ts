@@ -43,6 +43,7 @@
  * quality differ per device.
  */
 
+import { coolLeg, isLegCooled } from "./leg-cooldown";
 import { LANG_BCP47, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { pickVoiceForLang } from "./voice-warmup";
@@ -115,6 +116,19 @@ const MAX_CONSECUTIVE_RECOGNITION_ERRORS = 3;
 function isIOS(): boolean {
   if (typeof navigator === "undefined") return false;
   return /iPad|iPhone|iPod/.test(navigator.userAgent);
+}
+
+/** Dec 13 parity: WebSpeech is DISABLED where it cannot work
+ * in-call — no ctor, iOS (start() needs a gesture per
+ * utterance; the 16:53 log shows not-allowed x4 on the guest
+ * phone, each restart re-probing), or a persisted refusal
+ * cooldown from a previous session on this device. The page
+ * checks this BEFORE minting a session and goes straight to
+ * the honest failed-open state instead of churn. */
+export function webSpeechSupported(): boolean {
+  if (isIOS()) return false;
+  if (isLegCooled("webspeech:unsupported")) return false;
+  return recognitionCtor() !== null;
 }
 
 function recognitionCtor(): SpeechRecognitionCtor | null {
@@ -245,11 +259,12 @@ export class CallWebSpeechSession {
 
   start(): void {
     if (this.ended || this.failed) return;
-    const Ctor = recognitionCtor();
-    if (!Ctor) {
-      this.fail("unsupported", "SpeechRecognition unavailable in this browser");
+    if (!webSpeechSupported()) {
+      coolLeg("webspeech:unsupported", 600_000);
+      this.fail("unsupported", "SpeechRecognition unavailable in this browser (disabled)");
       return;
     }
+    const Ctor = recognitionCtor()!;
     this.setState("connecting");
     try {
       const recognition = new Ctor();
@@ -367,8 +382,15 @@ export class CallWebSpeechSession {
     // stop. Neither is a failure.
     if (error === "no-speech" || error === "aborted") return;
     if (error === "not-allowed") {
-      // Mic blocked OR (iOS) start outside a gesture — the
-      // gesture retry is the correct response, not a failure.
+      // Mic blocked OR start outside a gesture. One gesture
+      // retry; a second refusal with no result is deterministic
+      // on this device — disable + fail once, never re-probe x4.
+      this.consecutiveRecognitionErrors++;
+      if (this.consecutiveRecognitionErrors >= 2) {
+        coolLeg("webspeech:unsupported", 600_000);
+        this.fail("unsupported", "recognition not allowed on this device (disabled)");
+        return;
+      }
       this.armGestureRetry();
       return;
     }
@@ -380,6 +402,7 @@ export class CallWebSpeechSession {
       // fail at once with a distinct kind so the page can say
       // so in plain words, instead of burning the 3-error
       // budget on a refusal that will not clear.
+      coolLeg("webspeech:unsupported", 600_000);
       this.fail("service-unavailable", "recognition service not allowed in this browser");
       return;
     }
