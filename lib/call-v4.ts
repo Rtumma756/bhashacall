@@ -3059,13 +3059,22 @@ export class CallV4Session {
       // full roundtrip. Past the budget the Live final stands
       // and delivers now; the late correction is discarded.
       if (route.confirmatory === "openrouter") {
+        let confirmSettled = false;
         const confirmed = await Promise.race([
-          this.confirmWithOpenRouter(audio, turnRms),
+          this.confirmWithOpenRouter(audio, turnRms).then((v) => {
+            confirmSettled = true;
+            return v;
+          }),
           sleep(V4_CONFIRM_BUDGET_MS).then(() => {
-            this.callbacks.onDiagEvent?.(
-              "quiet-note",
-              `v4 confirm budget ${V4_CONFIRM_BUDGET_MS}ms spent — Live final stands`,
-            );
+            // Only report when the budget actually expired first
+            // (QA Dec 12: the uncancelled sleep fired the note on
+            // every te/gu turn, even when correction won fast).
+            if (!confirmSettled) {
+              this.callbacks.onDiagEvent?.(
+                "quiet-note",
+                `v4 confirm budget ${V4_CONFIRM_BUDGET_MS}ms spent — Live final stands`,
+              );
+            }
             return null;
           }),
         ]);

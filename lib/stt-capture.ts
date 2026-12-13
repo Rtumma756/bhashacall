@@ -215,7 +215,39 @@ export function mergeInterimTranscript(finalsText: string, interimText: string):
   if (!finals) return interim;
   if (interim.startsWith(finals)) return interim;
   if (finals.endsWith(interim)) return finals;
+  // Stale interim that is only a prefix of the finals (QA Dec 12):
+  // appending it would duplicate the opening words.
+  if (finals.startsWith(interim + " ")) return finals;
   return `${finals} ${interim}`;
+}
+
+/**
+ * Append a FINAL segment (QA Dec 12): finals always append — a
+ * repeated segment ("yes" + "yes", "thank you" + "you") is real
+ * speech, not a stale interim, and must not be dropped by the
+ * interim merge rule. The one exception is a cumulative final
+ * that restates the whole turn: recognised when an interim was
+ * streaming and the final extends the finals-so-far.
+ */
+export function appendFinalSegment(
+  finalsText: string,
+  segmentText: string,
+  interimText = "",
+): string {
+  const finals = finalsText.trim();
+  const segment = segmentText.trim();
+  if (!segment) return finals;
+  if (!finals) return segment;
+  const interim = interimText.trim();
+  if (
+    interim &&
+    segment.length > finals.length &&
+    segment.startsWith(finals) &&
+    /[\s.,!?;:]/.test(segment[finals.length] ?? " ")
+  ) {
+    return segment;
+  }
+  return `${finals} ${segment}`;
 }
 
 /**

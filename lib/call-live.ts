@@ -50,6 +50,7 @@ import {
 } from "./gemini4-live-translate";
 import {
   captureWorkletSource,
+  appendFinalSegment,
   mergeInterimTranscript,
   Pcm16kResampler,
 } from "./stt-capture";
@@ -1839,7 +1840,7 @@ export class CallLiveSession {
       if (this.isGemini4 || textMatchesSupportedScripts(text)) {
         // A final segment may repeat the interim whole (cumulative
         // final) or be just the new segment — merge, don't double.
-        this.heardTranscript = mergeInterimTranscript(this.heardTranscript, text);
+        this.heardTranscript = appendFinalSegment(this.heardTranscript, text, this.heardInterim);
         this.heardInterim = "";
         if (content.inputTranscription.finished) this.heardTextFinal = true;
         this.opts.callbacks.onHeardText(this.heardTranscript, !!content.inputTranscription.finished, this.turnMeta());
@@ -1862,7 +1863,7 @@ export class CallLiveSession {
     }
     if (content?.outputTranscription?.text) {
       const text = content.outputTranscription.text;
-      this.translatedTranscript = mergeInterimTranscript(this.translatedTranscript, text);
+      this.translatedTranscript = appendFinalSegment(this.translatedTranscript, text, this.translatedInterim);
       this.translatedInterim = "";
       // Complete turns only (the bursts fix): this turn's text is
       // final when the server marks its last chunk finished. The

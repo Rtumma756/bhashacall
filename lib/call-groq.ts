@@ -503,7 +503,10 @@ export class CallGroqSession {
     this.turnBlobs = [];
     this.turnStartedAt = Date.now();
     this.silentMs = 0;
-    if (blobs.length === 0) return;
+    if (blobs.length === 0) {
+      this.turnRmsPeak = 0;
+      return;
+    }
     const audio = new Blob(blobs, { type: this.recorderMime || "audio/webm" });
     // Dec 9: every turn carries its engine id + RMS so the page
     // attaches by id and the bleed guard can judge the energy.

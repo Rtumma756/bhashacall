@@ -118,6 +118,19 @@ check("interim merge: cumulative, segment-append, stale-repeat", () => {
     S.mergeInterimTranscript("pehli baat.", "dusri baat"),
     "pehli baat. dusri baat",
   );
+  // Stale interim prefix must not duplicate opening words (QA).
+  assert.equal(S.mergeInterimTranscript("hello world", "hello"), "hello world");
+});
+
+check("final segments append repeats; cumulative final replaces (QA)", () => {
+  assert.equal(S.appendFinalSegment("yes", "yes"), "yes yes");
+  assert.equal(S.appendFinalSegment("thank you", "you"), "thank you you");
+  assert.equal(S.appendFinalSegment("I am fine", "fine"), "I am fine fine");
+  assert.equal(
+    S.appendFinalSegment("namaste", "namaste aap kaise", "namaste aap"),
+    "namaste aap kaise",
+  );
+  assert.equal(S.appendFinalSegment("", "hello"), "hello");
 });
 
 check("gemini4 parser surfaces interim transcripts", () => {
