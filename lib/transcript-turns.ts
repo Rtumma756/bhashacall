@@ -400,7 +400,9 @@ const NEGATION_TOKENS = new Set([
 const NUMBER_WORDS = new Set([
   "one","two","three","four","five","six","seven","eight","nine","ten",
   "eleven","twelve","twenty","thirty","forty","fifty","hundred","thousand",
-  "lakh","crore","ఒకటి","రెండు","మూడు","నాలుగు","ఐదు","పది","వంద","వెయ్యి",
+  "lakh","crore","ఒకటి","రెండు","మూడు","నాలుగు","ఐదు","ఆరు","ఏడు","ఎనిమిది","తొమ్మిది","పది","ఇరవై","ముప్పై","వంద","వెయ్యి","లక్ష",
+  "एक","दो","तीन","चार","पाँच","छह","सात","आठ","नौ","दस","बीस","सौ","हज़ार",
+  "એક","બે","ત્રણ","ચાર","પાંચ","છ","સાત","આઠ","નવ","દસ","સો","હજાર",
   "ek","do","teen","char","paanch","das","sau","hazaar",
 ]);
 function heldWords(text: string): string[] {
@@ -417,10 +419,19 @@ function hasCorrectionSignal(shown: string, incoming: string): boolean {
   );
 }
 function dropsNumber(shown: string, incoming: string): boolean {
-  const incomingWords = new Set(heldWords(incoming));
-  return heldWords(shown).some(
-    (w) => (/\d/.test(w) || NUMBER_WORDS.has(w)) && !incomingWords.has(w),
+  // QA D1: a CHANGED number is a correction, not a drop —
+  // speculative "at 5" corrected by final "at 6" must win.
+  // Only a final carrying no number at all dropped it.
+  const incomingWords = heldWords(incoming);
+  const incomingHasNumber = incomingWords.some(
+    (w) => /\d/.test(w) || NUMBER_WORDS.has(w),
   );
+  if (incomingHasNumber) return false;
+  return heldWords(shown).some((w) => /\d/.test(w) || NUMBER_WORDS.has(w));
+}
+function negationFlip(shown: string, incoming: string): boolean {
+  const has = (t: string) => heldWords(t).some((w) => NEGATION_TOKENS.has(w));
+  return has(shown) !== has(incoming);
 }
 /** Collapse a doubled opening produced by cumulative-delta
  * accumulation ("We will go tomorrow We will go today
@@ -439,6 +450,14 @@ export function collapseDoubledOpening(text: string): string {
         // complete sentence of its own (terminal punctuation
         // before the recurrence = genuine repetition).
         if (/[.!?।]$/.test(words[i - 1])) return text.trim();
+        // QA D2: genuine repeat/extension stands — if the
+        // second copy starts with the ENTIRE first segment
+        // ("I love you I love you very much") it is speech,
+        // not accumulation. Collapse only the revision shape:
+        // second copy changes a word inside the first segment.
+        const firstSeg = words.slice(0, i).map(norm).join(" ");
+        const secondStart = words.slice(i, i + i).map(norm).join(" ");
+        if (secondStart === firstSeg) return text.trim();
         return words.slice(i).join(" ");
       }
     }
@@ -464,6 +483,13 @@ export function chooseHeldText(
     return shown;
   }
   if (!opts.final) {
+    // QA D3: interim negation correction lands even when
+    // shorter ("I will not come" -> "I will come"), given
+    // high overlap — it is a correction, not a shrink.
+    if (negationFlip(shown, incoming)) {
+      const shared = incomingWords.filter((w) => shownWords.includes(w)).length;
+      if (shared >= Math.ceil(incomingWords.length * 0.6)) return incoming;
+    }
     if (incomingWords.length > shownWords.length) return incoming;
     if (incomingWords.length === shownWords.length) {
       const shared = incomingWords.filter((w) => shownWords.includes(w)).length;
@@ -479,6 +505,12 @@ export function chooseHeldText(
   }
   if (incomingWords.length >= Math.ceil(shownWords.length * 0.7)) return incoming;
   if (hasCorrectionSignal(shown, incoming)) return incoming;
+  // QA D3: negation REMOVAL is also a correction — a final
+  // flipping negation with high overlap wins over shown.
+  if (negationFlip(shown, incoming)) {
+    const shared = incomingWords.filter((w) => shownWords.includes(w)).length;
+    if (shared >= Math.ceil(incomingWords.length * 0.5)) return incoming;
+  }
   if (!isMeaningComplete(shown)) return incoming;
   return shown;
 }

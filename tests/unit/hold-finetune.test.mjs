@@ -191,4 +191,31 @@ check("finetune: sustained alternating revisions hold paired+ordered", () => {
   assert.equal(turns[2].translated, "I will come at ten in the morning.");
 });
 
+// 9. QA D1-D3/D5 probes: number change wins, genuine repeat
+//    stands, negation flip both ways, early-word revision.
+check("finetune QA: number-change, repeat, negation-flip, suffix revision", () => {
+  assert.equal(
+    T.chooseHeldText("The train leaves at 5 from platform 4", "The train leaves at 6", { final: true }),
+    "The train leaves at 6",
+  );
+  assert.equal(
+    T.chooseHeldText("రైలు ఐదు గంటలకు బయలుదేరుతుంది", "రైలు ఆరు గంటలకు బయలుదేరుతుంది", { final: true }),
+    "రైలు ఆరు గంటలకు బయలుదేరుతుంది",
+  );
+  assert.equal(T.collapseDoubledOpening("I love you I love you very much"), "I love you I love you very much");
+  assert.equal(
+    T.chooseHeldText("I will not come to the office tomorrow morning", "I will come tomorrow.", { final: true }),
+    "I will come tomorrow.",
+  );
+  assert.equal(
+    T.chooseHeldText("I will not come tomorrow", "I will come tomorrow", { final: false }),
+    "I will come tomorrow",
+  );
+  assert.equal(S.appendTranscriptionDelta("Tomorrow we will go", "Today we will go"), "Today we will go");
+  assert.equal(
+    S.mergeInterimTranscript("We will go tomorrow.", "We will go today morning"),
+    "We will go tomorrow. We will go today morning",
+  );
+});
+
 console.log(`hold-finetune: ${checks} checks passed`);

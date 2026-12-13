@@ -434,11 +434,29 @@ function sharedOpeningWords(a: string, b: string): number {
  * doubled-opening row). A short fragment that merely starts
  * with the same words is not a restatement. */
 function isCumulativeRevision(held: string, next: string): boolean {
-  const heldWords = held.trim().split(/\s+/).filter(Boolean).length;
-  const nextWords = next.trim().split(/\s+/).filter(Boolean).length;
+  const heldList = held.trim().split(/\s+/).filter(Boolean);
+  const nextList = next.trim().split(/\s+/).filter(Boolean);
+  const heldWords = heldList.length;
+  const nextWords = nextList.length;
   if (heldWords < 3 || nextWords < heldWords - 1) return false;
+  // QA D2: a completed sentence (terminal punctuation) is
+  // never revised away by the next segment restating its
+  // opening — that is new speech, append it.
+  if (/[.!?।]$/.test(held.trim())) return false;
   const shared = sharedOpeningWords(held, next);
-  return shared >= 2 && shared >= Math.ceil(Math.min(heldWords, nextWords) / 2);
+  if (shared >= 2 && shared >= Math.ceil(Math.min(heldWords, nextWords) / 2)) {
+    return true;
+  }
+  // QA D5: early-word revision ("Tomorrow we will go" ->
+  // "Today we will go") — suffix matches almost whole.
+  const norm = (w: string) => w.toLowerCase().replace(/[.,!?;:।]/g, "");
+  let suffix = 0;
+  while (
+    suffix < heldWords &&
+    suffix < nextWords &&
+    norm(heldList[heldWords - 1 - suffix]) === norm(nextList[nextWords - 1 - suffix])
+  ) suffix++;
+  return suffix >= Math.min(heldWords, nextWords) - 1 && suffix >= 2;
 }
 
 /**

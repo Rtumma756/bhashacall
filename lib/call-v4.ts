@@ -1607,16 +1607,17 @@ export class CallV4Session {
         // re-fire on the shorter text).
         const shownPartial = this.livePartial.trim();
         const nextPartial = interimText.trim();
-        if (
-          !(
-            shownPartial &&
-            nextPartial.length < shownPartial.length &&
-            shownPartial.startsWith(nextPartial)
-          )
-        ) {
+        const stalePrefix =
+          shownPartial &&
+          nextPartial.length < shownPartial.length &&
+          shownPartial.toLowerCase().startsWith(nextPartial.toLowerCase());
+        if (!stalePrefix) {
           this.livePartial = interimText;
+          // QA D4: only an ACCEPTED interim clears the
+          // fallback marker; a stale prefix must not freeze
+          // fallback growth.
+          this.liveFallbackPartial = "";
         }
-        this.liveFallbackPartial = "";
         this.turnHadSpeech = true;
         this.emitHeardInterim();
       } else if (fallback) {
@@ -1652,7 +1653,10 @@ export class CallV4Session {
         if (
           fallback &&
           this.liveFinals.length === 0 &&
-          fallback.length >= this.livePartial.trim().length
+          (this.livePartial.trim() === "" ||
+            this.livePartial.trim() === this.liveFallbackPartial.trim() ||
+            fallback.split(/\s+/).filter(Boolean).length >=
+              this.livePartial.trim().split(/\s+/).filter(Boolean).length)
         ) {
           this.liveFinals = [{ text: fallback, at: Date.now() }];
           this.lastLiveFinalAt = Date.now();
