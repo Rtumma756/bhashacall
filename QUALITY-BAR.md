@@ -708,12 +708,18 @@ Last updated: Dec 13, 2026.
     against the recently played text (both phones' playback)
     and suppressed before it becomes a row or re-translates;
     genuine speech quoting words, code-mix, and overlapping
-    speech are retained whole (proportion thresholds, never
-    shared-word matching). Layered with exact-first AEC
+    speech are retained whole (proportion thresholds that
+    scale with length + in-order contiguity, never shared-word
+    matching; QA Dec 13: 3-of-5 and 4-of-5 quoting survive,
+    meet/meeting + office/officer never fuzz-match). Played
+    text registers at first audio / translated-final /
+    play-start on every path (streamed Live, V4 clauses,
+    Groq chunks, peer interim sync), idempotently. Layered
+    with exact-first AEC
     ladder + applied-settings verification,
     `echoTargetLanguage:false`, bleed/dedup guards, and a
-    playback-aware local-speech bar that never disables the
-    mic. Echo-suppressed counts ride the diag snapshot.
+    playback-aware local-speech bar keyed to AUDIBLE playback
+    (not generation/queue) that never disables the mic. Echo-suppressed counts ride the diag snapshot.
     (Proven by unit echo-guard; same-room phone test is
     final proof.)
 

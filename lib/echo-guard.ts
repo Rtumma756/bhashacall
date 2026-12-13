@@ -28,13 +28,19 @@
  * needs a high PROPORTION of the candidate to match the played
  * text (containment), not mere shared words:
  *
- *  - final: suppress when >=4 tokens match and >=80% of the
- *    candidate is played text (partial echo: only the tail was
- *    picked up), or >=3 tokens match with >=85% containment
- *    AND >=60% coverage of the played text (candidate is most
- *    of what played), or a 2-token exact match of a short
- *    played phrase inside the strong playback window.
- *  - interim: stricter (>=4 matched, >=90% containment, strong
+ *  - final, evidence scales with length (QA Dec 13 D2: a
+ *    3-word subset of a 5-word played text and a 4-of-5-word
+ *    quoting reply were suppressed — beyond the stated trade):
+ *    >=6 matched at >=80% containment (or >=7 at >=75% with a
+ *    >=6-token contiguous run — long echo with ASR insertions);
+ *    4-5 matched needs >=90% containment (4/5 quoting survives,
+ *    a 4-5 token verbatim fragment does not); 3 matched needs
+ *    100% containment, >=75% coverage, contiguity AND the
+ *    strong window (3-of-5 quoting survives); a 2-token exact
+ *    contiguous match of a short played phrase in the strong
+ *    window. Matched tokens must also arrive in played order
+ *    (contiguous run) — word order is evidence, not noise.
+ *  - interim: stricter (>=5 matched, >=90% containment, strong
  *    window only) — an interim is still growing; a genuine
  *    reply that starts by quoting must not lose its caption.
  *    A suppressed interim is not a dropped turn: the final is
@@ -130,75 +136,129 @@ function editDistanceCapped(a: string, b: string, cap: number): number {
 }
 
 /**
- * Token match: exact, a truncation (ASR cut the word), or a
- * near-miss spelling on a long-enough token. Short tokens must
- * match exactly — "to"/"too"-class fuzz on function words
- * would inflate containment for genuine speech.
+ * Token match: exact, an inflectional variant, or a near-miss
+ * spelling on a long-enough token. Short tokens must match
+ * exactly — "to"/"too"-class fuzz on function words would
+ * inflate containment for genuine speech.
+ *
+ * QA Dec 13 D2 (prefix-fuzz inflation): a bare prefix rule
+ * matched meet/meeting and office/officer, inflating genuine
+ * replies toward suppression. A prefix relation now matches
+ * ONLY when the extra suffix is inflectional (s/es/ed/ing/d/
+ * ly/er/est) on a >=5-char stem — meeting (meet is 4) and
+ * officer (suffix "r" is not inflectional) no longer match,
+ * while offices/confirmed-style variants still do. Indic
+ * scripts suffix agglutinatively, so a non-Latin prefix with
+ * a short suffix still matches. The edit-distance path is
+ * closed to prefix pairs for the same reason (office/officer
+ * is edit-1) — prefix pairs live or die by the suffix rule.
  */
+const INFLECTIONAL_SUFFIXES = new Set(["s", "es", "ed", "ing", "d", "ly", "er", "est"]);
 export function echoTokenMatch(a: string, b: string): boolean {
   if (a === b) return true;
   const [short, long] = a.length <= b.length ? [a, b] : [b, a];
-  if (short.length >= 4 && long.startsWith(short)) return true;
+  if (long.startsWith(short)) {
+    const suffix = long.slice(short.length);
+    if (short.length >= 5 && INFLECTIONAL_SUFFIXES.has(suffix)) return true;
+    // Non-Latin (Indic etc.): agglutinative suffixing is the
+    // norm and ASR truncation drops a short tail.
+    if (short.length >= 4 && suffix.length <= 3 && /[^\u0000-\u007f]/.test(short)) return true;
+    return false;
+  }
   if (short.length >= 9) return editDistanceCapped(a, b, 2) <= 2;
   if (short.length >= 5) return editDistanceCapped(a, b, 1) <= 1;
   return false;
 }
 
+export interface EchoSimilarity {
+  containment: number;
+  coverage: number;
+  matchedTokens: number;
+  candidateTokens: number;
+  /** Longest run of candidate tokens matching a contiguous,
+   * in-order span of the played text (QA D2: word order is
+   * evidence — a scrambled genuine reply sharing the same
+   * words is not echo; echo arrives in played order). */
+  longestRun: number;
+}
+
 /**
  * Similarity of a candidate transcript to one played text:
  * multiset containment (exact matches first, then fuzzy, so a
- * fuzzy claim never steals an exact token). Order is ignored —
- * echo ASR reorders and drops words; genuine-reply protection
- * comes from the proportion thresholds, not word order.
+ * fuzzy claim never steals an exact token) plus the longest
+ * contiguous in-order run. Genuine-reply protection comes
+ * from the proportion thresholds AND the run requirement.
  */
-export function echoSimilarity(
-  candidate: string,
-  reference: string,
-): { containment: number; coverage: number; matchedTokens: number; candidateTokens: number } {
+export function echoSimilarity(candidate: string, reference: string): EchoSimilarity {
   const cand = normalizeEchoTokens(candidate);
   const ref = normalizeEchoTokens(reference);
   if (cand.length === 0 || ref.length === 0) {
-    return { containment: 0, coverage: 0, matchedTokens: 0, candidateTokens: cand.length };
+    return { containment: 0, coverage: 0, matchedTokens: 0, candidateTokens: cand.length, longestRun: 0 };
   }
-  const refPool = [...ref];
-  const unmatched: string[] = [];
-  let matched = 0;
-  for (const tok of cand) {
-    const idx = refPool.indexOf(tok);
-    if (idx >= 0) {
-      refPool.splice(idx, 1);
-      matched++;
-    } else {
-      unmatched.push(tok);
+  // Assign each candidate token a reference position (exact
+  // first, then fuzzy), or -1. Positions drive the run.
+  const refPool = ref.map((tok, i) => ({ tok, i }));
+  const positions: number[] = new Array(cand.length).fill(-1);
+  cand.forEach((tok, ci) => {
+    const k = refPool.findIndex((r) => r.tok === tok);
+    if (k >= 0) positions[ci] = refPool.splice(k, 1)[0].i;
+  });
+  cand.forEach((tok, ci) => {
+    if (positions[ci] >= 0) return;
+    const k = refPool.findIndex((r) => echoTokenMatch(tok, r.tok));
+    if (k >= 0) positions[ci] = refPool.splice(k, 1)[0].i;
+  });
+  const matched = positions.filter((p) => p >= 0).length;
+  // Longest contiguous run: longest common contiguous span
+  // (candidate substring == played substring, token-wise with
+  // fuzzy match). DP, not the greedy assignment above — a
+  // repeated word ("the ... the") must not break the run by
+  // claiming the first occurrence. One unmatched candidate
+  // token (ASR insertion) breaks a span; a later span can
+  // still be long.
+  let longestRun = 0;
+  let prevRow = new Array(ref.length + 1).fill(0);
+  for (let i = 1; i <= cand.length; i++) {
+    const row = new Array(ref.length + 1).fill(0);
+    for (let j = 1; j <= ref.length; j++) {
+      if (echoTokenMatch(cand[i - 1], ref[j - 1])) {
+        row[j] = prevRow[j - 1] + 1;
+        if (row[j] > longestRun) longestRun = row[j];
+      }
     }
-  }
-  for (const tok of unmatched) {
-    const idx = refPool.findIndex((r) => echoTokenMatch(tok, r));
-    if (idx >= 0) {
-      refPool.splice(idx, 1);
-      matched++;
-    }
+    prevRow = row;
   }
   return {
     containment: matched / cand.length,
     coverage: matched / ref.length,
     matchedTokens: matched,
     candidateTokens: cand.length,
+    longestRun,
   };
 }
 
 /** Thresholds — see header. Exported so tests + report pin them. */
-export const ECHO_FINAL_MIN_MATCHED = 4;
-export const ECHO_FINAL_CONTAINMENT = 0.8;
+export const ECHO_FINAL_LONG_MIN_MATCHED = 6;
+export const ECHO_FINAL_LONG_CONTAINMENT = 0.8;
+/** Long echo with ASR-inserted words (QA D3): more matched
+ * tokens buys a little containment slack, contiguity required. */
+export const ECHO_FINAL_XLONG_MIN_MATCHED = 7;
+export const ECHO_FINAL_XLONG_CONTAINMENT = 0.75;
+export const ECHO_FINAL_XLONG_MIN_RUN = 6;
+/** 4-5 matched: near-total containment or it is quoting (D2). */
+export const ECHO_FINAL_MID_MIN_MATCHED = 4;
+export const ECHO_FINAL_MID_CONTAINMENT = 0.9;
+/** 3 matched: whole candidate, most of the played text,
+ * contiguous, strong window — or it is quoting (D2). */
 export const ECHO_FINAL_SHORT_MIN_MATCHED = 3;
-export const ECHO_FINAL_SHORT_CONTAINMENT = 0.85;
-export const ECHO_FINAL_SHORT_COVERAGE = 0.6;
-export const ECHO_INTERIM_MIN_MATCHED = 4;
+export const ECHO_FINAL_SHORT_CONTAINMENT = 1;
+export const ECHO_FINAL_SHORT_COVERAGE = 0.75;
+export const ECHO_INTERIM_MIN_MATCHED = 5;
 export const ECHO_INTERIM_CONTAINMENT = 0.9;
 
 /** Does this similarity clear the suppression bar? */
 export function echoShouldSuppress(
-  sim: { containment: number; coverage: number; matchedTokens: number; candidateTokens: number },
+  sim: EchoSimilarity,
   opts: { isFinal: boolean; strongWindow: boolean },
 ): boolean {
   if (sim.candidateTokens === 0) return false;
@@ -206,29 +266,57 @@ export function echoShouldSuppress(
     return (
       opts.strongWindow &&
       sim.matchedTokens >= ECHO_INTERIM_MIN_MATCHED &&
-      sim.containment >= ECHO_INTERIM_CONTAINMENT
+      sim.containment >= ECHO_INTERIM_CONTAINMENT &&
+      sim.longestRun >= 4
     );
   }
-  if (sim.matchedTokens >= ECHO_FINAL_MIN_MATCHED && sim.containment >= ECHO_FINAL_CONTAINMENT) {
+  // Long: verbatim / near-verbatim / long partial tail.
+  if (
+    sim.matchedTokens >= ECHO_FINAL_LONG_MIN_MATCHED &&
+    sim.containment >= ECHO_FINAL_LONG_CONTAINMENT &&
+    sim.longestRun >= 4
+  ) {
     return true;
   }
   if (
-    sim.matchedTokens >= ECHO_FINAL_SHORT_MIN_MATCHED &&
+    sim.matchedTokens >= ECHO_FINAL_XLONG_MIN_MATCHED &&
+    sim.containment >= ECHO_FINAL_XLONG_CONTAINMENT &&
+    sim.longestRun >= ECHO_FINAL_XLONG_MIN_RUN
+  ) {
+    return true;
+  }
+  // Mid (4-5 matched): a verbatim fragment suppresses; the
+  // same words plus a new word (4/5, 5/6 quoting) survives.
+  if (
+    sim.matchedTokens >= ECHO_FINAL_MID_MIN_MATCHED &&
+    sim.containment >= ECHO_FINAL_MID_CONTAINMENT &&
+    sim.longestRun >= sim.matchedTokens - 1
+  ) {
+    return true;
+  }
+  // Short (3 matched): only most-of-a-short-phrase, contiguous,
+  // while playback sounds or just ended. A 3-word quote from a
+  // 5-word translation (coverage 0.6) is genuine speech.
+  if (
+    opts.strongWindow &&
+    sim.matchedTokens === ECHO_FINAL_SHORT_MIN_MATCHED &&
     sim.containment >= ECHO_FINAL_SHORT_CONTAINMENT &&
-    sim.coverage >= ECHO_FINAL_SHORT_COVERAGE
+    sim.coverage >= ECHO_FINAL_SHORT_COVERAGE &&
+    sim.longestRun === 3
   ) {
     return true;
   }
   // A short played phrase ("thank you") echoed whole: only
-  // inside the strong window, and only when the candidate IS
-  // (nearly) the whole played text — a genuine 2-word reply
-  // that merely shares words with a longer translation has
-  // low coverage and survives.
+  // inside the strong window, contiguous, and only when the
+  // candidate IS (nearly) the whole played text — a genuine
+  // 2-word reply that merely shares words with a longer
+  // translation has low coverage and survives.
   if (
     opts.strongWindow &&
     sim.candidateTokens === 2 &&
     sim.matchedTokens === 2 &&
-    sim.coverage >= 0.8
+    sim.coverage >= 0.8 &&
+    sim.longestRun === 2
   ) {
     return true;
   }
@@ -276,22 +364,52 @@ export class EchoGuardRegistry {
   /** Voice-overs registered this call (diag). */
   registeredTotal = 0;
 
+  /**
+   * Register played text. Idempotent (QA Dec 13 D1): the same
+   * text re-registered (enqueue + play-start + utterance-end,
+   * conference drain, Repeat) refreshes the window without
+   * stacking entries or inflating the diag count; a growing
+   * streamed translation (each registration extends the last)
+   * extends its entry in place, keeping the original start —
+   * so echo is recognised from first audio, not finishTurn.
+   * A genuinely new playback after the window expired counts
+   * again (prune runs first).
+   */
   recordPlayed(text: string, source: EchoPlayedSource, atMs = Date.now()): void {
     const clean = (text ?? "").trim();
     const tokens = normalizeEchoTokens(clean).length;
     if (tokens === 0) return;
-    const endsAt = atMs + estimatePlayedDurationMs(clean);
-    // Re-registering the same text (enqueue + actual start, or
-    // a repeat) refreshes the window instead of stacking.
-    const existing = this.entries.find((e) => e.text === clean && e.source === source);
-    if (existing) {
-      existing.startedAt = Math.min(existing.startedAt, atMs);
-      existing.endsAt = Math.max(existing.endsAt, endsAt);
-    } else {
-      this.entries.push({ text: clean, tokens, source, startedAt: atMs, endsAt });
-    }
-    this.registeredTotal++;
     this.prune(atMs);
+    const endsAt = atMs + estimatePlayedDurationMs(clean);
+    const cleanTokens = normalizeEchoTokens(clean).join(" ");
+    for (const e of this.entries) {
+      if (e.source !== source) continue;
+      const entryTokens = normalizeEchoTokens(e.text).join(" ");
+      if (entryTokens === cleanTokens) {
+        e.startedAt = Math.min(e.startedAt, atMs);
+        e.endsAt = Math.max(e.endsAt, endsAt);
+        return;
+      }
+      // Growing streamed text: new registration extends the
+      // entry (token-prefix), or is an earlier/shorter form of
+      // it (clause part of a registered full text) — either
+      // way one entry, window refreshed, count unchanged.
+      if (cleanTokens.startsWith(entryTokens + " ")) {
+        e.text = clean;
+        e.tokens = tokens;
+        e.startedAt = Math.min(e.startedAt, atMs);
+        e.endsAt = Math.max(e.endsAt, endsAt);
+        return;
+      }
+      if (entryTokens.startsWith(cleanTokens + " ")) {
+        e.startedAt = Math.min(e.startedAt, atMs);
+        e.endsAt = Math.max(e.endsAt, endsAt);
+        return;
+      }
+    }
+    this.entries.push({ text: clean, tokens, source, startedAt: atMs, endsAt });
+    this.registeredTotal++;
+    while (this.entries.length > 24) this.entries.shift();
   }
 
   private prune(nowMs: number): void {
@@ -301,8 +419,11 @@ export class EchoGuardRegistry {
     while (this.entries.length > 24) this.entries.shift();
   }
 
-  /** Entries still inside their match window (diag). */
+  /** Entries still inside their match window (diag). Prunes
+   * first — an expired entry must not inflate the count
+   * (QA Dec 13 D5). */
   get activeCount(): number {
+    this.prune(Date.now());
     return this.entries.length;
   }
 

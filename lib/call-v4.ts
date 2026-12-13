@@ -159,6 +159,15 @@ export interface V4SessionCallbacks {
   onStateChange(state: V4State): void;
   onInterrupted?(): void;
   onTurnPlayed?(text: string): void;
+  /** QA Dec 13 D1: played text for echo registration at
+   * translated-final / clause audible start — onTurnPlayed
+   * fires only when the utterance ENDS, too late for an echo
+   * final during a long voice-over. Idempotent page-side. */
+  onVoiceOverText?(text: string): void;
+  /** QA Dec 13 D4: audible utterance sounding (synth onStart /
+   * utterance end), narrower than onVoiceOverPlaying (which
+   * brackets queue + pause-gate hold + drain). */
+  onAudiblePlayback?(playing: boolean): void;
   onVoiceOverPlaying?(playing: boolean): void;
   onDiagEvent?(kind: DiagEngineEventKind, detail: string): void;
   /** Which provider served a turn's step — the page says a
@@ -2988,6 +2997,12 @@ export class CallV4Session {
       // voices its whole text incl. the opening clause; queued
       // abandoned clause parts are cleared first so the opening
       // is not spoken twice in two wordings.
+      // QA D1: register the full played text at translated-
+      // final, before the utterance sounds (clause onStarts
+      // refresh it; registration is idempotent page-side).
+      try {
+        this.callbacks.onVoiceOverText?.(translated);
+      } catch { /* echo registration only */ }
       if (finalRevisesSpokenPrefix(translated, spokenPrefix)) {
         this.clearQueuedVoiceClauses(seq);
       }
@@ -3686,6 +3701,9 @@ export class CallV4Session {
       // outcome: onVoiceOverPlaying(false) + chain release.
       await Promise.race([this.voiceOverGated(text, turnId, skipGate), this.endPromise, recoveryPromise]);
     } finally {
+      try {
+        this.callbacks.onAudiblePlayback?.(false);
+      } catch { /* signal only */ }
       if (this.voiceInFlight?.token === flightToken) this.voiceInFlight = null;
       if (this.voiceRecoveryResolve === recoveryResolve) this.voiceRecoveryResolve = null;
       this.callbacks.onVoiceOverPlaying?.(false);
@@ -3727,6 +3745,12 @@ export class CallV4Session {
     await speakWithSpeechSynthesis(text, this.targetLang, {
       onStart: () => {
         this.callbacks.onDiagEvent?.("voice-over-started", `v4 voice-over started${turnId ? ` — turn ${turnId}` : ""}`);
+        // QA D1/D4: this clause is sounding NOW — register its
+        // text for echo and raise the audible-playback signal.
+        try {
+          this.callbacks.onVoiceOverText?.(text);
+          this.callbacks.onAudiblePlayback?.(true);
+        } catch { /* signal only */ }
       },
     });
   }

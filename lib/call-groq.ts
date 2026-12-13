@@ -70,6 +70,13 @@ export interface GroqSessionCallbacks {
   onStateChange(state: GroqState): void;
   onInterrupted?(): void;
   onTurnPlayed?(text: string): void;
+  /** QA Dec 13 D1: played text for echo registration at
+   * voice-over start / chunk audible start — onTurnPlayed
+   * fires only after the utterance ends. Idempotent. */
+  onVoiceOverText?(text: string): void;
+  /** QA Dec 13 D4: audible playback sounding, narrower than
+   * onVoiceOverPlaying (generation + gate + drain). */
+  onAudiblePlayback?(playing: boolean): void;
   /** A voice-over started / finished playing on this phone
    * (Dec 4): the page mutes the local mic while it plays, so the
    * app's own TTS is never picked up and translated again. */
@@ -803,6 +810,12 @@ export class CallGroqSession {
   // -- voice-over ---------------------------------------------------
 
   private async voiceOver(text: string, turnId?: string): Promise<void> {
+    // QA D1: register before generation/gate wait, not after
+    // the utterance ends (onTurnPlayed). Chunk audible starts
+    // refresh it; registration is idempotent page-side.
+    try {
+      this.callbacks.onVoiceOverText?.(text);
+    } catch { /* echo registration only */ }
     // Dec 4: the page mutes the mic while a voice-over plays —
     // the signal brackets the actual audio. Orpheus awaits its
     // buffer end. The speechSynthesis path stays non-blocking
@@ -826,6 +839,10 @@ export class CallGroqSession {
         speakWithSpeechSynthesis(text, this.targetLang, {
           onStart: () => {
             this.callbacks.onDiagEvent?.("voice-over-started", `groq voice-over started${turnId ? ` — turn ${turnId}` : ""}`);
+            try {
+              this.callbacks.onVoiceOverText?.(text);
+              this.callbacks.onAudiblePlayback?.(true);
+            } catch { /* signal only */ }
           },
         }).then(
           () => {
@@ -881,7 +898,7 @@ export class CallGroqSession {
       if (!wav || wav.byteLength === 0) continue;
       try {
         const buffer = await this.audioCtx.decodeAudioData(wav.slice(0));
-        await this.playGated(buffer, turnId);
+        await this.playGated(buffer, turnId, chunk);
       } catch {
         /* un-decodable chunk — skip it, keep the next one */
       }
@@ -892,7 +909,7 @@ export class CallGroqSession {
    * or the hold cap expires, then play it through the call's
    * AudioContext. Dec 9: the `voice-over-started` diag event
    * fires when the buffer actually starts playing. */
-  private async playGated(buffer: AudioBuffer, turnId?: string): Promise<void> {
+  private async playGated(buffer: AudioBuffer, turnId?: string, chunkText?: string): Promise<void> {
     const overrides = groqTestOverrides();
     const maxHoldMs = overrides.ttsMaxHoldMs ?? GROQ_TTS_MAX_HOLD_MS;
     if (!this.uninterruptiblePlayback) {
@@ -922,8 +939,18 @@ export class CallGroqSession {
     src.connect(this.audioCtx.destination);
     src.start();
     this.callbacks.onDiagEvent?.("voice-over-started", `groq voice-over started${turnId ? ` — turn ${turnId}` : ""}`);
+    // QA D1/D4: chunk sounding now — register + audible signal.
+    try {
+      if (chunkText) this.callbacks.onVoiceOverText?.(chunkText);
+      this.callbacks.onAudiblePlayback?.(true);
+    } catch { /* signal only */ }
     await new Promise<void>((resolve) => {
-      src.onended = () => resolve();
+      src.onended = () => {
+        try {
+          this.callbacks.onAudiblePlayback?.(false);
+        } catch { /* signal only */ }
+        resolve();
+      };
       // A buffer that never fires onended (detached context)
       // must not stall the turn chain.
       setTimeout(resolve, Math.ceil(buffer.duration * 1000) + 500);

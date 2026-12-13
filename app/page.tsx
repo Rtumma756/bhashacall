@@ -2409,6 +2409,13 @@ export default function Home() {
   // remote-audio ducking only — they NEVER hold the local mic
   // (overlap speech must complete; see micTrackEnabled).
   const voiceOverSourcesRef = useRef(new Set<string>());
+  // QA Dec 13 D4: sources AUDIBLY sounding right now (first
+  // audio to drain), narrower than voiceOverSourcesRef (which
+  // brackets generation + queue + gate + drain for ducking).
+  // Only the playback-aware local-speech bar keys off this —
+  // genuine speech during generation/queue wait is judged at
+  // the normal bar. Signal only; the mic is never held.
+  const audibleVoiceOverSourcesRef = useRef(new Set<string>());
   const voiceOverUnmuteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Dec 13 echo-hardening: registry of recently played
   // translated text (this phone's voice-overs + my turns'
@@ -3597,7 +3604,7 @@ export default function Home() {
     // rule). Playback stops -> bar back at 0.02 instantly.
     return (
       Math.sqrt(sum / arr.length) >
-      localSpeechRmsThreshold(voiceOverSourcesRef.current.size > 0)
+      localSpeechRmsThreshold(audibleVoiceOverSourcesRef.current.size > 0)
     );
   }, []);
 
@@ -4757,6 +4764,11 @@ export default function Home() {
   // rule); the 150 ms tail re-syncs gates/ducking after the
   // last source stops so back-to-back voice-overs don't flap
   // the duck.
+  const setAudibleVoiceOverSource = useCallback((source: string, playing: boolean) => {
+    if (playing) audibleVoiceOverSourcesRef.current.add(source);
+    else audibleVoiceOverSourcesRef.current.delete(source);
+  }, []);
+
   const setVoiceOverSource = useCallback((source: string, playing: boolean) => {
     if (voiceOverUnmuteTimerRef.current) {
       clearTimeout(voiceOverUnmuteTimerRef.current);
@@ -4771,6 +4783,8 @@ export default function Home() {
       return;
     }
     voiceOverSourcesRef.current.delete(source);
+    // Safety: a source that stopped brackets no audible audio.
+    audibleVoiceOverSourcesRef.current.delete(source);
     syncRemoteAudioDuck();
     if (voiceOverSourcesRef.current.size > 0) return;
     voiceOverUnmuteTimerRef.current = setTimeout(() => {
@@ -4805,6 +4819,7 @@ export default function Home() {
       voiceOverUnmuteTimerRef.current = null;
     }
     voiceOverSourcesRef.current.clear();
+    audibleVoiceOverSourcesRef.current.clear();
     try {
       window.speechSynthesis?.cancel();
     } catch {
@@ -5298,6 +5313,7 @@ export default function Home() {
               confLatencyRef.current.record(item.speakerId, item.lang, "voice", Date.now() - queuedAt);
               voiceOverStartedTotalRef.current += 1;
               registerPlayedEchoText(item.text, "conference-tts");
+              setAudibleVoiceOverSource("conference", true);
             },
           });
         } finally {
@@ -5308,7 +5324,7 @@ export default function Home() {
     } finally {
       confVoiceDrainingRef.current = false;
     }
-  }, [registerPlayedEchoText, setVoiceOverSource, syncRemoteAudioDuck]);
+  }, [registerPlayedEchoText, setAudibleVoiceOverSource, setVoiceOverSource, syncRemoteAudioDuck]);
 
   const applyTurnSync = useCallback(
     (msg: TurnSyncMessage, connectionSenderId?: string): void => {
@@ -5501,11 +5517,18 @@ export default function Home() {
       // My turn's translation is played on the PEER phone —
       // register it so its echo back through either mic is
       // recognised here (the peer registers its own playback
-      // locally via onTurnPlayed).
+      // locally). QA Dec 13 D1: register on the translated
+      // INTERIM syncs too, not only the final — streamed
+      // playback on the peer starts before the final exists,
+      // and an echo final during that voice-over escaped.
+      // Growing registrations dedupe idempotently. Only in a
+      // voice mode: in Text/Call mode nothing sounds on the
+      // peer, so registering would only risk genuine quoting.
       if (
         msg.speaker === myPeerIdRef.current &&
-        msg.translatedFinal === true &&
-        msg.translated?.trim()
+        msg.translated?.trim() &&
+        (voiceModeRef.current === "translated" ||
+          voiceModeRef.current === "moderated")
       ) {
         registerPlayedEchoText(msg.translated.trim(), "peer-tts");
       }
@@ -6110,6 +6133,7 @@ export default function Home() {
         // and translated again.
         u.onstart = () => {
           setVoiceOverSource("synth", true);
+          setAudibleVoiceOverSource("synth", true);
           registerPlayedEchoText(text, "repeat");
         };
         u.onend = () => setVoiceOverSource("synth", false);
@@ -6120,7 +6144,7 @@ export default function Home() {
       }
       diagRef.current?.noteRepair("repeat", shortPeerId(turn.peerId));
     },
-    [liveState, myLang, registerPlayedEchoText, setVoiceOverSource, translationQueued],
+    [liveState, myLang, registerPlayedEchoText, setAudibleVoiceOverSource, setVoiceOverSource, translationQueued],
   );
 
   const toggleOriginal = useCallback(
@@ -6730,6 +6754,7 @@ export default function Home() {
           void speakWithSpeechSynthesis(msg.text, myLangRef.current, {
             onStart: () => {
               setVoiceOverSource("synth", true);
+              setAudibleVoiceOverSource("synth", true);
               registerPlayedEchoText(msg.text, "ws-tts");
             },
             onEnd: () => setVoiceOverSource("synth", false),
@@ -6749,7 +6774,7 @@ export default function Home() {
       }
       if (rec) rec.lastTurnActivityAt = Date.now();
     },
-    [heardIsEcho, registerPlayedEchoText, setVoiceOverSource, updateTranscriptTurn],
+    [heardIsEcho, registerPlayedEchoText, setAudibleVoiceOverSource, setVoiceOverSource, updateTranscriptTurn],
   );
 
   const endWebSpeech = useCallback(() => {
@@ -7023,6 +7048,9 @@ export default function Home() {
           // mutes the local mic while it plays — the app's own
           // TTS must never re-enter the pipeline.
           onVoiceOverPlaying: (playing) => setVoiceOverSource("groq", playing),
+          // QA D1/D4: early echo registration + audible signal.
+          onVoiceOverText: (text) => registerPlayedEchoText(text, "local-tts"),
+          onAudiblePlayback: (playing) => setAudibleVoiceOverSource("groq", playing),
         },
       });
       rec.groq = session;
@@ -7038,7 +7066,7 @@ export default function Home() {
       aggregateLiveStateRef.current();
       void session.start();
     },
-    [advanceFallbackFor, heardIsEcho, registerPlayedEchoText, setPeerTranslationState, setVoiceOverSource, showLegNotice, translatedIsEchoTurn, updateTranscriptTurn, sendTurnSync],
+    [advanceFallbackFor, heardIsEcho, registerPlayedEchoText, setAudibleVoiceOverSource, setPeerTranslationState, setVoiceOverSource, showLegNotice, translatedIsEchoTurn, updateTranscriptTurn, sendTurnSync],
   );
 
   // V4 engine (Dec 8, 2026) — one CallV4Session per remote peer:
@@ -7270,6 +7298,9 @@ export default function Home() {
           // local mic while it plays — the app's own TTS must
           // never re-enter the pipeline.
           onVoiceOverPlaying: (playing) => setVoiceOverSource("v4", playing),
+          // QA D1/D4: early echo registration + audible signal.
+          onVoiceOverText: (text) => registerPlayedEchoText(text, "local-tts"),
+          onAudiblePlayback: (playing) => setAudibleVoiceOverSource("v4", playing),
           // V5 Phase 3 (D2/D3): turn records at segmentation +
           // terminal outcomes through the ledger, and the
           // per-peer translation state through the single setter.
@@ -7472,6 +7503,7 @@ export default function Home() {
       catchUpPendingTurns,
       heardIsEcho,
       registerPlayedEchoText,
+      setAudibleVoiceOverSource,
       translatedIsEchoTurn,
       endGroqFor,
       engineFlag,
@@ -8089,6 +8121,10 @@ export default function Home() {
               : undefined,
           );
         },
+        // QA D1/D4: streamed first-audio echo registration +
+        // audible-playback signal for the local-speech bar.
+        onVoiceOverText: (text) => registerPlayedEchoText(text, "local-tts"),
+        onAudiblePlayback: (playing) => setAudibleVoiceOverSource("live", playing),
         // Item 5 — the pill reads the primary session's queued
         // state ("Translation queued — speaks at the next pause").
         onQueuedChange: (queued) => {
@@ -8128,7 +8164,7 @@ export default function Home() {
     void session.start(remote).catch(() => {
       /* onFailure handles it */
     });
-  }, [catchUpPendingTurns, claimGemini4TurnStart, endGroqFor, heardIsEcho, localSpeechActive, registerPlayedEchoText, setPeerTranslationState, startGroqFor, startV4For, sendTurnSync, translatedIsEchoTurn, updateTranscriptTurn, updateWebSpeechSession]);
+  }, [catchUpPendingTurns, claimGemini4TurnStart, endGroqFor, heardIsEcho, localSpeechActive, registerPlayedEchoText, setAudibleVoiceOverSource, setPeerTranslationState, startGroqFor, startV4For, sendTurnSync, translatedIsEchoTurn, updateTranscriptTurn, updateWebSpeechSession]);
 
   // Dec 12: primary dispatch — Gemini 4 Live Translate first
   // (one session per speaker→my-language; conference routing
@@ -12467,6 +12503,10 @@ export default function Home() {
     engageRecordAudioSession();
     let stream: MediaStream | null = null;
     let lastError: unknown = null;
+    // QA D5: a failed acquisition must not leave a stale rung
+    // paired with the previous track's settings in diag.
+    const prevRung = micConstraintRungRef.current;
+    micConstraintRungRef.current = null;
     for (let rung = 0; rung < MIC_CONSTRAINT_LADDER.length; rung++) {
       try {
         stream = await navigator.mediaDevices.getUserMedia({
@@ -12486,6 +12526,7 @@ export default function Home() {
       await enforceEchoCancellation(stream.getAudioTracks()[0]);
     }
     if (!stream) {
+      micConstraintRungRef.current = prevRung;
       if (!opts?.silent) {
         const name = lastError instanceof Error ? lastError.name : "";
         setError(
@@ -12528,6 +12569,7 @@ export default function Home() {
       const oldTrack = oldStream?.getAudioTracks()[0];
       if (!oldStream || !oldTrack) return false;
       micSwapInFlightRef.current = true;
+      const prevRung = micConstraintRungRef.current;
       try {
         const relaxed = reason === "silent" && silentSwapCountRef.current >= 1;
         // Round 11: route the new grant to the current input —
@@ -12555,9 +12597,14 @@ export default function Home() {
         if (next && !relaxed && (micConstraintRungRef.current ?? 0) < MIC_CONSTRAINT_LADDER.length - 1) {
           await enforceEchoCancellation(next.getAudioTracks()[0]);
         }
-        if (!next) return false;
+        if (!next) {
+          // QA D5: old track still live — its rung is the truth.
+          micConstraintRungRef.current = prevRung;
+          return false;
+        }
         const newTrack = next.getAudioTracks()[0];
         if (!newTrack) {
+          micConstraintRungRef.current = prevRung;
           for (const t of next.getTracks()) {
             try {
               t.stop();
@@ -12596,6 +12643,7 @@ export default function Home() {
           }
         }
         if (attempted > 0 && replaced === 0) {
+          micConstraintRungRef.current = prevRung;
           for (const t of next.getTracks()) {
             try {
               t.stop();

@@ -57,6 +57,8 @@ const g4 = await import(join(outDir, "gemini4-live-translate.js"));
 const turns_ = await import(join(outDir, "transcript-turns.js"));
 const page = readFileSync("app/page.tsx", "utf8");
 const live = readFileSync("lib/call-live.ts", "utf8");
+const v4 = readFileSync("lib/call-v4.ts", "utf8");
+const groq = readFileSync("lib/call-groq.ts", "utf8");
 
 let n = 0;
 const check = (name, fn) => { fn(); n++; console.log(`ok ${n} - ${name}`); };
@@ -193,7 +195,7 @@ check("registry: peer-tts + local-tts both recognised; clear() empties", () => {
 check("playback-aware local-speech bar: raised only during playback, instant resume", () => {
   assert.equal(E.localSpeechRmsThreshold(false), 0.02);
   assert.equal(E.localSpeechRmsThreshold(true), 0.05);
-  assert.match(page, /localSpeechRmsThreshold\(voiceOverSourcesRef\.current\.size > 0\)/);
+  assert.match(page, /localSpeechRmsThreshold\(audibleVoiceOverSourcesRef\.current\.size > 0\)/, "bar keys off AUDIBLE playback, not generation/queue (QA D4)");
 });
 
 check("AEC ladder: exact first, ideal second, explicit-off last; enforcement + diag", () => {
@@ -247,6 +249,129 @@ check("page wiring: register all playback, check all engines + sync, diag counts
   assert.match(page, /echo: \{/, "echo counts in diag snapshot");
   assert.match(page, /echoGuardRef\.current\.clear\(\)/, "teardown clears registry");
   // Forbidden regression guard: no voice-over mic hold anywhere.
+  assert.ok(!/track\.enabled = .*voiceOver/.test(page), "mic never held by voice-over");
+});
+
+
+// ---- QA Dec 13 fix round (SHIP WITH NOTES defects D1-D5) ----
+
+check("QA D2: 3-word subset of 5-word played is genuine quoting, retained", () => {
+  const r = registryWith("we will meet tomorrow morning");
+  // Strong window too — coverage 3/5 is not enough evidence.
+  assert.equal(r.check("meet tomorrow morning", { isFinal: true, nowMs: T0 + 1000 }).suppress, false);
+  assert.equal(r.check("will meet tomorrow", { isFinal: true, nowMs: T0 + 1000 }).suppress, false);
+});
+
+check("QA D2: 4-of-5 quoting reply retained; verbatim 4-5 fragment suppressed", () => {
+  const r = registryWith("we meet office tomorrow morning");
+  assert.equal(
+    r.check("meet office tomorrow morning yes", { isFinal: true, nowMs: T0 + 1500 }).suppress,
+    false, "4 matched + 1 new word is a quoting reply");
+  assert.equal(
+    r.check("meet office tomorrow morning", { isFinal: true, nowMs: T0 + 1500 }).suppress,
+    true, "4-token verbatim fragment is echo");
+  const r5 = registryWith("please bring documents office tomorrow morning");
+  assert.equal(
+    r5.check("bring documents office tomorrow morning yes", { isFinal: true, nowMs: T0 + 1500 }).suppress,
+    false, "5 matched + 1 new word (5/6) retained");
+});
+
+check("QA D2: prefix fuzz no longer inflates (meet/meeting, office/officer)", () => {
+  assert.equal(E.echoTokenMatch("meet", "meeting"), false);
+  assert.equal(E.echoTokenMatch("office", "officer"), false);
+  assert.equal(E.echoTokenMatch("office", "offices"), true, "inflectional still matches");
+  assert.equal(E.echoTokenMatch("confirm", "confirmed"), true);
+  const r = registryWith("the office opens tomorrow morning");
+  assert.equal(
+    r.check("officer opens tomorrow morning", { isFinal: true, nowMs: T0 + 1500 }).suppress,
+    false, "officer is a different word, not echo evidence");
+  const r2 = registryWith("we will meet tomorrow morning early");
+  assert.equal(
+    r2.check("meeting tomorrow morning early", { isFinal: true, nowMs: T0 + 1500 }).suppress,
+    false);
+});
+
+check("QA D2: word order is evidence — scrambled sharing retained, verbatim suppressed", () => {
+  const r = registryWith("we will meet at the office tomorrow morning");
+  assert.equal(
+    r.check("morning tomorrow office the at meet will we", { isFinal: true, nowMs: T0 + 2000 }).suppress,
+    false, "same words, scrambled order: not echo");
+  assert.equal(
+    r.check("we will meet at the office tomorrow morning", { isFinal: true, nowMs: T0 + 2000 }).suppress,
+    true);
+  const sim = E.echoSimilarity("morning tomorrow office", "we will meet at the office tomorrow morning");
+  assert.equal(sim.longestRun, 1);
+});
+
+check("QA D3: long partial tail + near-verbatim + inserted-word echo suppressed", () => {
+  const r = registryWith("please bring all the documents to the office tomorrow morning");
+  assert.equal(
+    r.check("documents to the office tomorrow morning", { isFinal: true, nowMs: T0 + 4000 }).suppress,
+    true, "6-token tail fragment");
+  // 7 matched / 9 candidate with ASR insertions, run intact.
+  assert.equal(
+    r.check("bring all the documents to the office tomorrow uh morning", { isFinal: true, nowMs: T0 + 4000 }).suppress,
+    true, "long echo with inserted words");
+  // Genuine: 6 quoted + 3 new words survives.
+  assert.equal(
+    r.check("documents to the office tomorrow morning works for me", { isFinal: true, nowMs: T0 + 4000 }).suppress,
+    false, "quoting + reply retained");
+});
+
+check("QA D3: short phrase echo needs strong window (documented trade)", () => {
+  const r = registryWith("see you tomorrow morning"); // 4 tokens
+  assert.equal(r.check("you tomorrow morning", { isFinal: true, nowMs: T0 + 1000 }).suppress, true,
+    "3-of-4 contiguous in strong window");
+  const weak = T0 + E.estimatePlayedDurationMs("see you tomorrow morning") + E.ECHO_STRONG_TAIL_MS + 2000;
+  assert.equal(r.check("you tomorrow morning", { isFinal: true, nowMs: weak }).suppress, false,
+    "same fragment after strong window: retained (trade, D3)");
+});
+
+check("QA D1: registration idempotent — dedupe, prefix growth, recount after expiry", () => {
+  const r = new E.EchoGuardRegistry();
+  r.recordPlayed("we will meet tomorrow", "local-tts", T0);
+  r.recordPlayed("we will meet tomorrow", "local-tts", T0 + 500); // play-start refresh
+  r.recordPlayed("we will meet tomorrow morning", "local-tts", T0 + 900); // streamed growth
+  r.recordPlayed("we will meet tomorrow", "local-tts", T0 + 1200); // clause part
+  assert.equal(r.registeredTotal, 1, "one turn, one registration");
+  assert.equal(
+    r.check("we will meet tomorrow morning", { isFinal: true, nowMs: T0 + 2000 }).suppress, true,
+    "grown text is what matches");
+  // After the window expires, the same text playing again counts anew.
+  const later = T0 + 60_000;
+  r.recordPlayed("we will meet tomorrow morning", "local-tts", later);
+  assert.equal(r.registeredTotal, 2);
+});
+
+check("QA D5: activeCount prunes expired entries", () => {
+  const r = new E.EchoGuardRegistry();
+  r.recordPlayed("we will meet tomorrow morning", "local-tts", Date.now());
+  assert.equal(r.activeCount, 1);
+  const stale = new E.EchoGuardRegistry();
+  stale.recordPlayed("we will meet tomorrow morning", "local-tts", Date.now() - 120_000);
+  assert.equal(stale.activeCount, 0, "expired entry not counted");
+});
+
+check("QA D1/D4/D5 wiring: early registration, audible bar, stale-evidence clears", () => {
+  // Live streamed: register at gate release + text growth.
+  assert.match(live, /noteStreamedVoiceText\(true\)/, "streamed release registers");
+  assert.ok((live.match(/noteStreamedVoiceText\(\)/g) ?? []).length >= 2, "growth registers");
+  assert.match(live, /onAudiblePlayback\?\.\(true\)/);
+  assert.match(live, /asrFresh/, "stale barge-in ASR ignored");
+  // V4: translated-final + clause onStart; Groq: voice-over start + chunk start.
+  assert.ok((v4.match(/onVoiceOverText\?\.\(/g) ?? []).length >= 2, "v4 early registration");
+  assert.ok((groq.match(/onVoiceOverText\?\.\(/g) ?? []).length >= 2, "groq early registration");
+  assert.match(v4, /onAudiblePlayback\?\.\(true\)/);
+  assert.match(groq, /onAudiblePlayback\?\.\(true\)/);
+  // Page: all three engines wired; peer-tts on interim sync too.
+  assert.ok((page.match(/onVoiceOverText: \(text\) => registerPlayedEchoText\(text, "local-tts"\)/g) ?? []).length >= 3);
+  assert.ok((page.match(/onAudiblePlayback: \(playing\) => setAudibleVoiceOverSource/g) ?? []).length >= 3);
+  assert.ok(!/msg\.translatedFinal === true &&\s*msg\.translated\?\.trim\(\) &&\s*\(voiceModeRef/.test(page),
+    "peer-tts no longer final-only");
+  assert.match(page, /audibleVoiceOverSourcesRef\.current\.clear\(\)/);
+  // Stale rung restore on failed acquisition.
+  assert.match(page, /micConstraintRungRef\.current = prevRung/);
+  // Forbidden regression guard, re-pinned.
   assert.ok(!/track\.enabled = .*voiceOver/.test(page), "mic never held by voice-over");
 });
 

@@ -285,6 +285,19 @@ export interface CallLiveCallbacks {
    * counts these across session restarts — a per-session counter
    * resets when the session does, this one does not. */
   onTurnPlayed?: (text: string) => void;
+  /** QA Dec 13 D1: played text for echo registration, fired at
+   * FIRST AUDIO (streamed gate release) and as the streamed
+   * text grows while sounding — not only at finishTurn, when
+   * an echo final during a long voice-over has already escaped.
+   * May fire repeatedly for one turn; page registration is
+   * idempotent. No counting side effects (onTurnPlayed owns
+   * the count). */
+  onVoiceOverText?: (text: string) => void;
+  /** QA Dec 13 D4: audible playback actually sounding (first
+   * scheduled buffer / last buffer drained), narrower than
+   * state "speaking" (generation + queue + drain). The page's
+   * playback-aware local-speech bar keys off this. */
+  onAudiblePlayback?: (playing: boolean) => void;
   /** The peer started talking over the spoken translation — the
    * voice stopped at once (the text is already on screen). The page
    * uses this to snap the raw voice back to full volume immediately
@@ -1401,7 +1414,11 @@ export class CallLiveSession {
       this.translatedTranscript.trim() ||
       this.playedTexts[this.playedTexts.length - 1] ||
       "";
+    // QA D5: stale ASR words (older than the barge-in age bar)
+    // are not evidence either way — never judge echo on them.
+    const asrFresh = this.asrWordsAt > 0 && now - this.asrWordsAt <= 2500;
     const asrWordsAreEcho =
+      asrFresh &&
       playingText.length > 0 &&
       this.lastHeardAsrText.trim().length > 0 &&
       echoShouldSuppress(echoSimilarity(this.lastHeardAsrText, playingText), {
@@ -1956,6 +1973,7 @@ export class CallLiveSession {
         this.turnMeta(),
       );
       this.maybeReleaseStreamedVoice();
+      this.noteStreamedVoiceText();
     }
     if (content?.outputTranscription?.text) {
       const text = content.outputTranscription.text;
@@ -1982,6 +2000,7 @@ export class CallLiveSession {
       // buffered streamed voice may start if the pause gate is
       // also open (display first, then speak).
       this.maybeReleaseStreamedVoice();
+      this.noteStreamedVoiceText();
     }
     const parts = content?.modelTurn?.parts ?? [];
     for (const part of parts) {
@@ -2184,8 +2203,31 @@ export class CallLiveSession {
         );
       } catch { /* instrumentation */ }
     }
+    // QA D1: register the played text NOW, at first audio —
+    // finishTurn registration left the whole streamed
+    // voice-over unregistered while it sounded.
+    this.noteStreamedVoiceText(true);
     for (const data of chunks) this.playAudio(data);
     this.debug();
+  }
+
+  /** Echo registration for a streamed turn whose voice has
+   * been released: the text known so far (final-so-far merged
+   * with the rolling interim). Fires at release and on every
+   * text growth while sounding; page-side registration dedupes
+   * prefix extensions idempotently. */
+  private noteStreamedVoiceText(force = false) {
+    if (!this.streamReleased && !force) return;
+    const text = mergeInterimTranscript(
+      this.translatedTranscript,
+      this.translatedInterim,
+    ).trim();
+    if (!text) return;
+    try {
+      this.opts.callbacks.onVoiceOverText?.(text);
+    } catch {
+      /* echo registration only — never break playback */
+    }
   }
 
   private armStreamGateCheck() {
@@ -2207,6 +2249,10 @@ export class CallLiveSession {
   }
 
   private finishTurn() {
+    // QA D5: heard-ASR evidence belongs to its turn — clear it
+    // so a later loud burst is never judged on stale words.
+    this.lastHeardAsrText = "";
+    this.asrWordsAt = 0;
     // Streamed turn: count it played once, with its final text
     // (at first chunk the text may not have arrived yet).
     if (this.streamedTurnPlayed) this.notePlayedText(this.translatedTranscript);
@@ -2894,7 +2940,12 @@ export class CallLiveSession {
       return;
     }
     this.playCursor = startAt + buffer.duration;
-    if (this.playSources.size === 0) this.playbackStartedAt = Date.now();
+    if (this.playSources.size === 0) {
+      this.playbackStartedAt = Date.now();
+      try {
+        this.opts.callbacks.onAudiblePlayback?.(true);
+      } catch { /* signal only */ }
+    }
     this.playSources.add(src);
     this.playSourceWindows.set(src, { startAt, endAt: startAt + buffer.duration });
     this.debug();
@@ -2902,6 +2953,9 @@ export class CallLiveSession {
       this.playSources.delete(src);
       this.playSourceWindows.delete(src);
       if (this.playSources.size === 0) {
+        try {
+          this.opts.callbacks.onAudiblePlayback?.(false);
+        } catch { /* signal only */ }
         // Last model buffer drained: hold the input gate a short tail
         // so the speaker echo dies before frames flow again. No tail
         // after an interruption stop — the peer is speaking now.
@@ -2963,6 +3017,13 @@ export class CallLiveSession {
     }
     this.playSources.clear();
     this.playSourceWindows.clear();
+    try {
+      this.opts.callbacks.onAudiblePlayback?.(false);
+    } catch { /* signal only */ }
+    // QA D5: playback stopped — stale barge-in ASR evidence
+    // must not judge the next burst.
+    this.lastHeardAsrText = "";
+    this.asrWordsAt = 0;
     if (this.audioCtx) this.playCursor = this.audioCtx.currentTime;
     // Playback stopped — the gate is open again, so held input is
     // flushed shortly (an interrupt means the peer is speaking
