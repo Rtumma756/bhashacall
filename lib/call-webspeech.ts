@@ -480,7 +480,7 @@ export class CallWebSpeechSession {
         // "auto" (Dec 3): the speaker may slip into another
         // language mid-sentence — the route detects what was
         // actually said instead of trusting the declared language.
-        body: JSON.stringify({ text, from: "auto", to: target }),
+        body: JSON.stringify({ text, from: "auto", speakerLang: this.myLang, to: target }),
       });
       if (res.ok) {
         const data = (await res.json()) as { translated?: unknown; via?: string };

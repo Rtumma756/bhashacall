@@ -268,11 +268,14 @@ check("routes use the shared prompt builder (no drift)", () => {
 });
 check("STT legs send language auto (code-mix capture), Live auto-detect", () => {
   const v4 = readFileSync(join(ROOT, "lib/call-v4.ts"), "utf8");
-  assert.ok(v4.includes("inputAudioTranscription: { languageCodes: [] }"), "live auto");
+  // Dec 13 accent round: bare [] auto-detect misheard accented
+  // HI/GU as other languages; selected-first candidates, all
+  // four kept so code-mix still transcribes (hint, never a pin).
+  assert.ok(v4.includes("inputAudioTranscription: { languageCodes: asrLanguageCodes(this.sourceLang) }"), "live selected-first candidates");
   assert.ok(!v4.includes('form.append("language", this.sourceLang)'), "no pinned chunked leg");
   assert.ok((v4.match(/buildSttFormData\(/g) ?? []).length >= 3); // Dec 13 parity: pinned payload builder (language=auto inside)
   const groq = readFileSync(join(ROOT, "lib/call-groq.ts"), "utf8");
-  assert.ok(groq.includes('buildSttFormData("groq-whisper", wav)')); // pinned builder sends language=auto
+  assert.ok(groq.includes('buildSttFormData("groq-whisper", wav, undefined, this.sourceLang)')); // pinned builder sends language=auto + speakerLang hint (Dec 13 accent)
   const orClient = readFileSync(join(ROOT, "lib/openrouter-client.ts"), "utf8");
   assert.match(orClient, /preserve code-mixed words as heard/);
 });
@@ -493,8 +496,11 @@ check("D2 rescue eligibility: declared-language match never blocks rescue", () =
   assert.equal(latency.isRescuableHeardFinal({ ...turn, final: true }, "peer", 8000), false);
   const page = readFileSync(join(ROOT, "app/page.tsx"), "utf8");
   assert.ok(!page.includes("if (!from || from === to) return;"), "D2a early-return deleted");
-  assert.ok(page.includes('body: JSON.stringify({ text: turn.heard, from: "auto", to, context })'),
-    "rescue runs from auto");
+  // Dec 13 translation-quality: rescue still detects from
+  // "auto" (code-mix), now anchored by the speaker's selected
+  // language so the pair never flips on a mixed opening.
+  assert.ok(page.includes('body: JSON.stringify({ text: turn.heard, from: "auto", speakerLang: turn.fromLang ?? undefined, to, context })'),
+    "rescue runs from auto + speakerLang anchor");
   // (b) watchdog sweep is engine-independent: no live/v4 gate
   // on the rescue call, parked rescue re-fires after fail-over.
   assert.ok(!page.includes("continue;\n      }\n      void rescuePendingTurns(rec.id"),

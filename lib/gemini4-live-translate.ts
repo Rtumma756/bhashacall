@@ -288,8 +288,8 @@ export function buildGemini4Config(opts: {
       automaticActivityDetection: {
         startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
         endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-        prefixPaddingMs: 100,
-        silenceDurationMs: 350,
+        prefixPaddingMs: 300,
+        silenceDurationMs: 500,
       },
     },
   };
@@ -297,8 +297,12 @@ export function buildGemini4Config(opts: {
 
 export const GEMINI4_SYSTEM_INSTRUCTION =
   "Translate meaning, tone and intent faithfully and naturally, " +
-  "including mixed-language speech. Keep names, numbers and dates exact. " +
-  "If speech is unclear, translate only what is clear — never invent words.";
+  "including mixed-language speech, rendering the whole utterance " +
+  "in only the target language and script. Keep names, numbers, " +
+  "negation and dates exact. Preserve the speaker's gender and " +
+  "person exactly as marked, never default masculine. " +
+  "If speech is unclear, translate only what is clear — never " +
+  "invent words or names, and add nothing at the end.";
 
 /**
  * Compact glossary into the setup instruction (Dec 13): the

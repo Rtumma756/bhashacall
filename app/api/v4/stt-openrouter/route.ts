@@ -102,11 +102,13 @@ export async function POST(req: Request): Promise<NextResponse> {
     );
   }
   const started = Date.now();
+  const speakerLangRaw = form.get("speakerLang");
   const result = await openRouterTranscribeAudio({
     apiKey,
     audioBase64,
     mimeType: normalizeAudioMime(file.type),
     context,
+    speakerLang: typeof speakerLangRaw === "string" ? speakerLangRaw : undefined,
   });
   const ms = Date.now() - started;
   if (!result.ok) {

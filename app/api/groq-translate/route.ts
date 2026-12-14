@@ -9,6 +9,8 @@ import {
 } from "@/lib/groq-server";
 import { translateWithFallback } from "@/lib/translate-chain";
 import { buildInterpreterPrompt } from "@/lib/v5-latency";
+import { guardTranslation, stripStrayTrailingToken } from "@/lib/translation-quality";
+import type { Lang } from "@/lib/peer";
 
 /**
  * POST /api/groq-translate — JusTalk text translation (Dec 3, 2026).
@@ -137,7 +139,23 @@ export async function POST(req: Request): Promise<NextResponse> {
   // caller gets its own text back, exactly as before.
   if (from === to) return NextResponse.json({ translated: text });
 
-  const fromName = from === "auto" ? "whatever language was spoken (it may mix languages)" : GROQ_LANG_NAME[from];
+  // Dec 13 translation-quality: speaker's selected language
+  // anchors the prompt under "auto" detection; stray-token
+  // guard on the input, output guard on every leg (see
+  // lib/translation-quality.ts).
+  const speakerLang =
+    body && typeof body === "object" && "speakerLang" in body
+      ? (body as { speakerLang?: unknown }).speakerLang
+      : undefined;
+  const speakerName =
+    typeof speakerLang === "string" && GROQ_LANGS.has(speakerLang)
+      ? GROQ_LANG_NAME[speakerLang]
+      : null;
+  const cleanText = stripStrayTrailingToken(text);
+  const fromName =
+    from === "auto"
+      ? (speakerName ?? "whatever language was spoken (it may mix languages)")
+      : GROQ_LANG_NAME[from];
   const toName = GROQ_LANG_NAME[to];
   // Dec 11: same compact code-mix interpreter prompt as the V4
   // route (one shared builder — the routes cannot drift).
@@ -147,7 +165,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   try {
     result = await translateWithFallback({
       systemPrompt,
-      userText: text,
+      userText: cleanText,
       groqKey: apiKey,
       openRouterKey,
       geminiKey,
@@ -166,5 +184,8 @@ export async function POST(req: Request): Promise<NextResponse> {
     }
     return groqUpstreamError(502);
   }
-  return NextResponse.json({ translated: result.translated, via: result.via });
+  return NextResponse.json({
+    translated: guardTranslation(result.translated, cleanText, to as Lang),
+    via: result.via,
+  });
 }

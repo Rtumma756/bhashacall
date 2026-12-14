@@ -134,7 +134,7 @@ export async function runTranscribeLiveChunk(opts: {
         automaticActivityDetection: {
           startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
           endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-          prefixPaddingMs: 100,
+          prefixPaddingMs: 300,
           silenceDurationMs: 500,
         },
       },

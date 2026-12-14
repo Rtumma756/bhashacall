@@ -96,6 +96,22 @@ export async function POST(req: Request): Promise<NextResponse> {
   // was actually spoken (it must not assume the declared language).
   upstreamForm.append("response_format", autoDetect ? "verbose_json" : "json");
   upstreamForm.append("temperature", "0");
+  // Dec 13 accent round: Whisper prompt priming — the speaker's
+  // selected language as a hint (language field stays omitted/
+  // auto for code-mix), natural fast accented speech expected.
+  // The prompt biases decoding toward the right language/script
+  // instead of mis-detecting accented Hindi/Gujarati.
+  const speakerLang = form.get("speakerLang");
+  const speakerName =
+    typeof speakerLang === "string" && GROQ_LANGS.has(speakerLang)
+      ? { hi: "Hindi", te: "Telugu", gu: "Gujarati", en: "English" }[speakerLang as "hi" | "te" | "gu" | "en"]
+      : null;
+  if (speakerName) {
+    upstreamForm.append(
+      "prompt",
+      `The speaker selected ${speakerName} and speaks it naturally at conversational speed with an Indian accent, often mixing Hindi, Gujarati, Telugu and English words in one sentence. Transcribe every word exactly as spoken, in its own language and script.`,
+    );
+  }
 
   let upstream: Response;
   try {

@@ -751,6 +751,30 @@ Last updated: Dec 13, 2026.
     WebSpeech is disabled where unsupported. (Proven by unit
     parity; phone test final proof.)
 
+62. **Translation quality: selected-language badge, pure
+    target, gender held (Dec 13 Hindi/Gujarati phone test)** —
+    a turn's badge is the speaker's SELECTED language, never
+    the detected language of a code-mixed opening and never
+    the target (Gujarati guest opening in Hindi badged HI);
+    top language cards show selection/status only, never a
+    duplicate of transcript text; translation renders the
+    whole code-mixed utterance in ONLY the target language/
+    script; speaker gender/person is preserved from the
+    utterance/context, never defaulted masculine (બોલી ->
+    बोलती हूँ, not बोलता हूँ); no invented words/names or stray
+    trailing tokens (इंदू class stripped deterministically,
+    same-script vocatives stand). Source/target per
+    participant: speaker selected -> listener selected, with
+    "auto" detection anchored by speakerLang. Accent/fast
+    speech (Dec 13 7:06 p.m.): every STT leg gets the
+    speaker's selected language as a hint (Live candidate
+    list selected-first, chunked legs prompt-primed, never
+    pinned — code-mix stands), 300 ms onset prefix padding,
+    500 ms end-of-turn silence so natural clause pauses do
+    not split fast sentences; NS stays off, anti-aliased
+    16 kHz capture unchanged. (Proven by unit
+    translation-quality; phone test final proof.)
+
 ## Process rule (user, Dec 3)
 
 New fixes must never compromise the basics. Regression test cases run

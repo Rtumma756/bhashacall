@@ -29,6 +29,7 @@
  */
 import type { Lang } from "./peer";
 import { dominantScriptLang, hasSpeechText } from "./peer";
+import { stripStrayTrailingToken } from "./translation-quality";
 
 export interface TranscriptTurn {
   id: string;
@@ -220,21 +221,22 @@ export function turnFeedState(t: TranscriptTurn): TurnFeedState {
 }
 
 /**
- * Dec 13: the language badge for a turn. A non-Latin heard
- * script is unambiguous — Telugu heard text badges TE even when
- * LID stamped EN (the Dec 13 empty-card screenshot's EN badge on
- * the Telugu host's row). Latin heard text keeps the detected
- * language (English words in a Telugu speaker's turn are
- * English); with no heard text the speaker's declared language
- * badges, never a stray detected stamp.
+ * Dec 13 translation-quality round: the language badge is the
+ * SPEAKER'S SELECTED language (fromLang), never the detected
+ * language of a code-mixed utterance and never the target.
+ * The Gujarati guest who opened in Hindi ("तुम क्यों हिंदी में
+ * बात कर रहे हो? ના હું તો ગુજરાતીમાં બોલી") badged HI because
+ * detection/script won over her selection — the user read that
+ * as the app translating the wrong way. Detected/script is
+ * only a fallback when the speaker's selection is unknown.
  */
 export function turnBadgeLang(
   t: Pick<TranscriptTurn, "heard" | "detectedLang" | "fromLang">,
 ): Lang | null {
+  if (t.fromLang) return t.fromLang;
   const script = dominantScriptLang(t.heard);
   if (script && script !== "en") return script;
-  if (t.heard.trim()) return t.detectedLang ?? script ?? t.fromLang;
-  return t.fromLang ?? t.detectedLang ?? null;
+  return t.detectedLang ?? script ?? null;
 }
 
 /**
@@ -618,7 +620,21 @@ export function applyTranscriptTurnPatch(
   // never counts it as heard or missed.) An empty heard ("")
   // still applies — it clears a caption. A translated patch
   // riding along keeps its half; only the heard half is dropped.
-  let patch = origPatch;
+  // Dec 13 translation-quality: a stray hallucinated token
+  // tacked after a complete sentence (guest heard "...બોલી.
+  // इंदू") never enters the store — heard or translated,
+  // interim or final, local or synced — so it can neither
+  // render nor be carried into the other side. Same-script
+  // trailing words stand (vocatives are real speech).
+  let patch: TranscriptTurnPatch = {
+    ...origPatch,
+    ...(origPatch.heard !== undefined
+      ? { heard: stripStrayTrailingToken(origPatch.heard) }
+      : {}),
+    ...(origPatch.translated !== undefined
+      ? { translated: stripStrayTrailingToken(origPatch.translated) }
+      : {}),
+  };
   if (patch.heard !== undefined && patch.heard.trim() !== "" && !hasSpeechText(patch.heard)) {
     if (patch.translated === undefined) {
       const last = next[next.length - 1];

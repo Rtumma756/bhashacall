@@ -703,6 +703,7 @@ export function sttLegPayload(
   leg: "openrouter" | "groq-whisper" | "gemini-transcribe" | "live-chunk",
   audio: Blob,
   context?: string[],
+  speakerLang?: string,
 ): SttLegPayload {
   // Dec 13 parity QA D6: the pin ENFORCES WAV. Deriving
   // filename/mime from audio.type meant a future caller
@@ -715,6 +716,13 @@ export function sttLegPayload(
     throw new Error(`stt leg ${leg} requires WAV turn audio, got "${audio.type || "unknown"}"`);
   }
   const fields: Record<string, string> = { language: "auto" };
+  // Dec 13 accent round: the speaker's SELECTED language rides
+  // as a hint (never a pin — language stays "auto" for
+  // code-mix) so accented/fast speech primes the leg toward
+  // the right language instead of mis-detecting it.
+  if (speakerLang && ["hi", "te", "gu", "en"].includes(speakerLang)) {
+    fields.speakerLang = speakerLang;
+  }
   if (leg === "openrouter" && context && context.length > 0) {
     fields.context = JSON.stringify(context);
   }
@@ -726,8 +734,9 @@ export function buildSttFormData(
   leg: "openrouter" | "groq-whisper" | "gemini-transcribe" | "live-chunk",
   audio: Blob,
   context?: string[],
+  speakerLang?: string,
 ): FormData {
-  const payload = sttLegPayload(leg, audio, context);
+  const payload = sttLegPayload(leg, audio, context, speakerLang);
   const form = new FormData();
   form.append("file", audio, payload.filename);
   for (const [k, v] of Object.entries(payload.fields)) form.append(k, v);

@@ -167,7 +167,7 @@ check("live engine: interims displayed, capture buffered, guard lifted for gemin
   assert.match(live, /heardTextDroppedByScriptGuard\(text, \{ engine: this\.isGemini4 \? "gemini4" : "live" \}\)/);
   assert.match(live, /worklet\.port\.onmessage[\s\S]{0,400}if \(this\.ended\) return;/,
     "capture frames never dropped while connecting");
-  assert.match(live, /export const TURN_SILENCE_MS = 350;/);
+  assert.match(live, /export const TURN_SILENCE_MS = 500;/);
   assert.match(live, /captureWorkletSource\("bhasha-capture"\)/);
 });
 
@@ -176,7 +176,7 @@ check("v4 backup: confirm budget, grace, timeout, te/gu order", () => {
   assert.match(v4, /export const V4_LATE_FINAL_GRACE_MS = 400;/);
   assert.match(v4, /export const V4_LATE_FINAL_GRACE_NO_PARTIAL_MS = 150;/);
   assert.match(v4, /export const V4_TRANSCRIBE_TIMEOUT_MS = 4500;/);
-  assert.match(v4, /export const V4_SILENCE_MS = 350;/);
+  assert.match(v4, /export const V4_SILENCE_MS = 500;/);
   assert.match(v4, /Promise\.race\(\[\s*this\.confirmWithOpenRouter/);
   assert.match(v4, /const openRouterFirst = await openRouterLeg\(\);/);
   assert.match(v4, /captureWorkletSource\("v4-capture"\)/);
@@ -193,7 +193,7 @@ check("chunk leg pacing 4x + same-clock wait", () => {
 check("groq fallback: 5s leg timeout, 250ms backoff, peak RMS", () => {
   assert.match(groq, /export const GROQ_TRANSCRIBE_TIMEOUT_MS = 4000;/);
   assert.match(groq, /export const GEMINI_TRANSCRIBE_BACKOFF_MS = 250;/);
-  assert.match(groq, /export const GROQ_SILENCE_MS = 350;/);
+  assert.match(groq, /export const GROQ_SILENCE_MS = 500;/);
   assert.match(groq, /const turnRms = this\.turnRmsPeak;/);
 });
 

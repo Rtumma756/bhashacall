@@ -1,0 +1,220 @@
+# Just Talk translation-quality fix — Dec 13, 2026 (Hindi host / Gujarati guest)
+
+User Dec 13, 6:55 p.m. EST phone test: "It's not translating
+well." Screenshot: Guest 1 badged HI, original code-mixed
+Hindi+Gujarati, translation gender-flipped (બોલી feminine ->
+बोलता हूँ masculine) with stray इंदू; top language cards
+duplicated the transcript text.
+
+Preview: PENDING-DEPLOY (branch justalk-hero-deploy).
+Production https://bhashacall-one.vercel.app UNTOUCHED, not
+promoted. Not fixed until independent QA + phone verdict pass.
+Builder did not self-QA.
+
+## Log evidence (Vercel runtime/diag, Preview dpl_8W4b4yJhPS4tL8bHzZF1TXwF6PTg, commit 2945129)
+
+507 unique entries 6:48-6:58 p.m. EST Dec 13 (two calls;
+screenshot call 6:53:48-6:58:48 p.m. EST, host peer bc-z6p5g,
+guest peer bc-j-547). Two diag bursts (6:53:20-25, 6:58:50-55
+p.m. EST) exceeded the 100-entry log cap in 5 s and are
+truncated; the screenshot minute (6:55 p.m.) is complete.
+
+- 6:55:19 p.m. EST host turn delivered: heard "तुम क्यों हिंदी
+  में बात कर रही हो?" -> translated "તમે હિન્દીમાં કેમ વાત કરી
+  રહી છો?" (HI->GU, रही preserved as રહી).
+- 6:55:33 p.m. EST guest turn v4-0mxmi3qo4004-5 delivered:
+  heard "तुम क्यों हिंदी में बात कर रहे हो? ના હું તો
+  ગુજરાતીમાં બોલી. इंदू" -> translated "तुम हिंदी में बात
+  क्यों कर रहे हो? नहीं, मैं तो गुजराती में बोलता हूँ। इंदू".
+  Speculative translation at 6:55:18 p.m. (417 ms, 4 words);
+  confirm budget spent, Live final stood.
+- Engine per turn: V4 (Gemini Live STT + speculative/final
+  text translate) on both phones; v4-live-token mints
+  throughout; no /api/v4/translate route log lines for these
+  turns (route logs failures only), no groq-translate,
+  gemini4 tokens only in the earlier 6:52-6:53 p.m. call.
+- Direction config was CORRECT: host turns HI->GU, guest
+  turns GU->HI throughout (e.g. 6:56:52 p.m. guest pure
+  Gujarati -> Hindi, बोल रही हूँ correct when source marked
+  રહી છું; 6:57:55 p.m. code-mixed guest -> Hindi). Source =
+  speaker's selected language, target = listener's, per
+  participant (startV4For: sourceLang=peer pick,
+  targetLang=my pick). The badge lied, not the routing.
+- Why guest badge HI: `turnBadgeLang` preferred detected/
+  script language over the speaker's selection; the guest
+  opened in Hindi, LID/script said HI. Code-mix handling
+  itself translated the whole utterance; the failures were
+  badge, gender default, and the stray token.
+- Stray इंदू entered in the STT heard text (diag heard already
+  ends "બોલી. इंदू"), then the translate leg faithfully
+  carried it. Gender flip entered in the translate leg:
+  source બોલી (feminine) -> बोलता हूँ (masculine default);
+  later neutral બોલું છું also rendered बोलता हूँ twice
+  (6:57:09, 6:57:26 p.m. EST), while explicit રહી છું
+  rendered रही हूँ correctly.
+- Also in log: guest Hindi-only turns delivered-original-only
+  (same-language, 6:55:07-6:55:39 p.m.), host STT garbage on
+  echo/quiet ("I'll be declaring you may be wrong", "cancel
+  and cancel and") — noted, not this round's scope.
+
+## Root causes
+
+1. Badge = detected language, not speaker's selected.
+2. Interpreter prompt had no pure-target-script rule, no
+   speaker-gender rule (only Telugu person), no
+   never-invent/trailing-token rule; translate calls sent
+   from="auto" with no anchor to the speaker's selection, so
+   a code-mixed opening could reframe the pair.
+3. No deterministic net: STT stray trailing token flowed
+   heard -> store -> translate -> both phones; mixed-script
+   leakage and gender flips had no guard.
+4. Conference tiles rendered each speaker's latest heard +
+   translated lines, duplicating the feed at the top.
+
+## Fixes
+
+- `lib/transcript-turns.ts`: `turnBadgeLang` = speaker's
+  selected language (fromLang) first; detected/script only
+  when selection unknown. Store strips stray trailing tokens
+  from heard/translated patches (local + synced, interim +
+  final) so they never render or propagate.
+- `lib/translation-quality.ts` (new, pure): 
+  `stripStrayTrailingToken` (lone cross-script token after a
+  complete sentence, absent earlier — इंदू class; same-script
+  vocatives stand), `enforceTargetScript` (pure target
+  script; Latin names/numbers stand; never blanks a turn),
+  `fixSpeakerGender` (source-marked feminine/masculine flips
+  a disagreeing Hindi/Gujarati first-person verb; addressee
+  forms untouched; no marker = hands off), `guardTranslation`.
+- Both translate routes (`/api/v4/translate`,
+  `/api/groq-translate`): stray-strip input before any leg,
+  guard every leg's output (JSON + stream done carries the
+  guarded final; client replaces streamed assembly),
+  `speakerLang` anchors the prompt under from="auto".
+- Clients send speakerLang (call-v4 speculative+final,
+  call-groq, call-webspeech, page rescue); call-v4 heard
+  display stray-stripped; diag live-open now logs
+  `src=<selected> tgt=<listener>` per engine.
+- Prompt (`buildInterpreterPrompt`, still <900 chars): ONLY
+  target language/script for the whole code-mixed utterance;
+  preserve speaker gender/person from utterance/context,
+  never default masculine (બોલી/રહી છું = feminine: बोलती/रही
+  हूँ not बोलता/रहा हूँ; Telugu person kept); never invent
+  words/names or add trailing words. Same rules added to the
+  Live `buildInstruction` and Gemini 4 system instruction.
+- Top cards (`ConferenceStage` + page): selection/status
+  only (name, language chip, Host/Muted/Away, Speaking…/
+  Translating…); transcript text renders once, in the feed.
+- QUALITY-BAR #62 added. Prior holding/parity/echo/overlap/
+  mic/adaptive-gate/WAV behaviour untouched (regression
+  suites green below).
+
+## Accent / fast speech (Dec 13, 7:06-7:07 p.m. EST)
+
+User: "It's not picking the accent as well that much" /
+"Words have to be spoken slow for it to understand."
+
+Capture-chain audit (evidence):
+- Already sound, unchanged: noiseSuppression OFF (consonants
+  intact), AEC exact-first ladder, AGC on, mono; windowed-sinc
+  anti-aliased decimation to 16 kHz/16-bit WAV (Dec 12 STT
+  round, unit-tested ~100x alias attenuation); 20 ms frames;
+  chunked-leg WAV window starts at the previous flush/silence
+  roll, i.e. BEFORE speech onset, with gain normalisation —
+  no onset clipping in the chunked path, and no pre-roll
+  added (it would reach into the previous turn's tail and
+  risk duplicate/echo words for no evidenced gain).
+- Loss 1 — no language hint on the primary STT: V4 Live
+  inputTranscription sent languageCodes: [] (bare
+  auto-detect). Accented Hindi/Gujarati mis-detected as other
+  languages in the same log (host heard as English/Czech
+  garbage). Fix: selected-first candidate list
+  (asrLanguageCodes(sourceLang): speaker's pick first, all
+  four candidates so code-mix still transcribes).
+- Loss 2 — onset clipping: Live VAD prefixPaddingMs was
+  100 ms in all four Live configs. Fix: 300 ms (call-v4,
+  call-live, gemini4, live-chunk).
+- Loss 3 — fast-speech sentence splitting: end-of-turn
+  silence was 350 ms (Dec 11 latency cut) in every engine;
+  natural clause pauses at conversational speed split
+  verb-final sentences into fragments that translate badly.
+  Fix: 500 ms everywhere (V4/Groq/Live/Gemini4 VAD + tick).
+  Speculative captions still show while speaking; final
+  delay +150 ms. Echo/overlap: padding is VAD-side only,
+  echo text guard and mic-open overlap unchanged.
+- Loss 4 — chunked legs unprimed: Whisper/OpenRouter/Gemini
+  transcribe got language=auto with no speaker hint. Fix:
+  speakerLang field on every STT leg payload; Whisper prompt
+  priming + OpenRouter/Gemini prompt lines ("speaker selected
+  X, natural conversational speed, Indian accent, code-mix
+  exact"). Language stays auto — a hint, never a pin
+  (quality-bar #8).
+- Not done, named: WebRTC Opus SDP tuning (bitrate/FEC/DTX)
+  across 15+ PeerJS call/answer sites — unproven on iOS
+  Safari, could break call setup; needs its own round with
+  phone proof. AGC pumping is browser-side and not
+  controllable beyond the existing ladder.
+
+Honest limit: accent robustness cannot be proven without
+his voice on his phone. Unit battery pins the wiring
+(hint/padding/silence/NS-off); the phone test below is the
+proof — speak at natural speed, do not slow down.
+
+## Meaning battery
+
+Mock-scored fixed phrases in
+`tests/unit/translation-quality.test.mjs` (7 checks):
+HI<->GU code-mix+gender (screenshot shape -> बोलती हूँ),
+negation+number+name both ways, TE->EN idiom by meaning +
+leakage strip, EN->TE negation/name/number, TE person
+(నేను=I). All pass.
+
+Live battery vs Preview route: PENDING-DEPLOY.
+
+## Verification (builder)
+
+- `npm run test:unit` exit 0, 257 ok lines (new
+  translation-quality 8/8; one intentional pin updated:
+  rescue body carries speakerLang).
+- `npx tsc --noEmit` clean. `npm run build` exit 0.
+- Playwright local translation-local + conference:
+  PENDING.
+- Independent QA follows separately; phone test after QA.
+
+## Residuals (honest)
+
+- Gender from context only (neutral બોલું છું after an
+  established feminine speaker) is prompt-owned, not
+  deterministic — the guard needs a marker in the utterance.
+- Same-script stray trailing names are prompt-owned (a
+  deterministic strip would eat vocatives).
+- Streamed interim deltas are unguarded until the guarded
+  final lands (held row, replaced whole).
+- Host STT garbage on echo/quiet in the same log is a
+  separate class, not addressed here.
+
+## Phone test (final proof, after independent QA)
+
+Open PENDING-DEPLOY in **real Safari on both phones**
+(long-press -> Open in Safari, never in-app), host Hindi,
+guest Gujarati, Hear translation, no login:
+
+0. Both: speak at NATURAL speed with your normal accent —
+   do not slow down. Pass: words picked up whole, sentences
+   not split into fragments, no wrong-language garbage rows.
+1. Guest: open in Hindi then switch to Gujarati mid-sentence
+   ("तुम क्यों हिंदी में बात कर रहे हो? ના હું તો ગુજરાતીમાં
+   બોલી"). Pass: guest badge GU, original faithful,
+   translation pure Hindi, बोलती हूँ (feminine), no stray
+   word at the end.
+2. Host: Hindi sentence with रही हो + a name + time. Pass:
+   badge HI, Gujarati translation pure Gujarati script,
+   રહી preserved, name/time exact.
+3. Each side: negation + number ("मैं कल 5 बजे नहीं आऊँगी" /
+   "હું કાલે ૫ વાગ્યે નહીં આવું"). Pass: negation and 5 exact.
+4. Top cards: language/status only, no transcript text
+   duplicated above the feed.
+5. Overlap + echo spot-check, 2 turns each way. Pass: both
+   hold, no echo row.
+6. Report: badge wrong, mixed script in translation, gender
+   flip, invented trailing word, duplicated top-card text.

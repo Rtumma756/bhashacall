@@ -414,7 +414,7 @@ export function createSseDeltaParser(): {
 export type TranslateStreamEvent =
   | { t: "delta"; text: string }
   | { t: "reset" }
-  | { t: "done"; via: string }
+  | { t: "done"; via: string; translated?: string }
   | { t: "error"; error: string; status?: number };
 
 /**
@@ -589,7 +589,16 @@ export function buildInterpreterPrompt(
   toName: string,
   contextBlock = "",
 ): string {
-  return `Live interpreter: translate spoken ${fromName} into ${toName}, meaning/tone, never word-for-word. Speaker may mix languages in one sentence (Hinglish Roman/native, English+Hindi/Telugu/Gujarati words) whatever pair was selected: understand the whole utterance, render exact meaning naturally in ${toName}, keep names/numbers exactly as heard/in context, leave no fragment untranslated unless a name. Never drop negation, numbers, names, or the final verb (Telugu/Hindi/Gujarati verbs come last); idioms render by meaning, never their literal image; keep speaker person exactly (Telugu నేను=I takes రాను/వస్తాను, never రాదు). Idioms: కడుపులో ఎలుకలు=very hungry, raining cats and dogs=heavy rain, under the weather=unwell. Use context for pronouns/references and consistent names. Translate ONLY the new input; output ONLY the translation. Non-speech: output empty.${contextBlock}`;
+  // Dec 13 translation-quality round (Hindi host / Gujarati
+  // guest phone test): output in ONLY the target language and
+  // script even when the input code-mixes; speaker gender and
+  // person preserved from the utterance/context, never
+  // defaulted masculine (guest બોલી feminine rendered
+  // "बोलता हूँ"); never invent words/names or tack on trailing
+  // words (the stray इंदू). Deterministic net for the same
+  // classes: lib/translation-quality.ts, applied by both
+  // translate routes to every leg's output.
+  return `Live interpreter: translate spoken ${fromName} into ${toName}, meaning/tone, never word-for-word. Speaker may mix languages in one sentence (Hinglish Roman/native, English+Hindi/Telugu/Gujarati) or switch: understand the whole utterance, render exact meaning naturally in ONLY ${toName} language/script, keep names/numbers exactly, leave no fragment untranslated unless a name. Never drop negation, numbers, names, or the final verb (Telugu/Hindi/Gujarati verbs last); idioms render by meaning, never literal image (కడుపులో ఎలుకలు=very hungry); preserve speaker gender/person from utterance/context, never default masculine (Gujarati બોલી/રહી છું=feminine: Hindi बोलती/रही हूँ not बोलता/रहा हूँ; Telugu నేను=I takes రాను/వస్తాను); never invent words/names or add trailing words. Use context for pronouns/references. Translate ONLY the new input; output ONLY the translation. Non-speech: output empty.${contextBlock}`;
 }
 
 // ----------------------------------------------------------------

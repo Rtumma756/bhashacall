@@ -140,7 +140,9 @@ test("conference: fan-out receive, mute, language change, host mute, leave/rejoi
 
   // Fan-out final for the Hindi listener who is NOT designated
   // (the designated one runs the engine; this one receives):
-  // heard + translated render once, bubble on Ben's tile.
+  // heard + translated render once in the feed; Ben's top card
+  // shows selection/status only, never duplicate transcript
+  // text (Dec 13 translation-quality round).
   const anaAction = (await hook(ana)).conference.routing[benId]?.action;
   const receiver = anaAction === "receive-fanout" ? ana : host;
   const senderId = anaAction === "receive-fanout" ? hostId : anaId;
@@ -167,8 +169,8 @@ test("conference: fan-out receive, mute, language change, host mute, leave/rejoi
     timeout: 10_000,
   });
   await expect(
-    receiver.locator(`[data-testid="conference-tile"][data-participant-id="${benId}"] [data-testid="conference-tile-bubble"]`),
-  ).toContainText("हम कल दस बजे मिलेंगे", { timeout: 10_000 });
+    receiver.locator(`[data-testid="conference-tile"][data-participant-id="${benId}"]`),
+  ).not.toContainText("हम कल दस बजे मिलेंगे", { timeout: 10_000 });
   expect((await hook(receiver)).conference.fanout.received).toBeGreaterThanOrEqual(1);
 
   // D5: more patches of the SAME turn do not inflate received.

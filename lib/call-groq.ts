@@ -110,7 +110,7 @@ export interface CallGroqSessionOpts {
  * lib/call-v4.ts V4_SILENCE_MS for the splitting-risk note).
  * This engine is chunked-only — no partials, so no speculative
  * translation here; the earlier flush is its latency win. */
-export const GROQ_SILENCE_MS = 350;
+export const GROQ_SILENCE_MS = 500;
 /** Minimum audio in a turn — shorter blips are noise, not speech.
  * Dec 11: 1000 -> 600 ms, matching V4. */
 export const GROQ_MIN_TURN_MS = 600;
@@ -720,7 +720,7 @@ export class CallGroqSession {
     if (isLegCooled("groq:whisper")) {
       groqStatus = "cooling-down";
     } else try {
-      const form = buildSttFormData("groq-whisper", wav);
+      const form = buildSttFormData("groq-whisper", wav, undefined, this.sourceLang);
       const res = await fetchWithTimeout(this.fetchFn, "/api/groq-transcribe", { method: "POST", body: form }, timeoutMs);
       if (res === null) {
         groqStatus = "timeout";
@@ -763,7 +763,7 @@ export class CallGroqSession {
     }
     let geminiStatus: number | "network" | "timeout" | "cooling-down" | "unusable-script" | null = null;
     try {
-      const form2 = buildSttFormData("gemini-transcribe", wav);
+      const form2 = buildSttFormData("gemini-transcribe", wav, undefined, this.sourceLang);
       const res = await fetchWithTimeout(this.fetchFn, "/api/gemini-transcribe", { method: "POST", body: form2 }, timeoutMs);
       if (res === null) {
         geminiStatus = "timeout";
@@ -869,7 +869,7 @@ export class CallGroqSession {
         // (or mixed) — the route detects it instead of trusting
         // the peer's declared language. Context is the last two
         // turns, so a fragment resolves against the conversation.
-        body: JSON.stringify({ text, from: "auto", to: this.targetLang, context: this.effectiveContext() }),
+        body: JSON.stringify({ text, from: "auto", speakerLang: this.sourceLang, to: this.targetLang, context: this.effectiveContext() }),
       });
       if (!res.ok) {
         return this.handleTurnHttpError(res.status, "translate");

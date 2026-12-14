@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { translateV4, translateV4Stream } from "@/lib/v4-translate";
 import { guardExpensiveRoute } from "@/lib/rate-limit";
 import { buildInterpreterPrompt } from "@/lib/v5-latency";
+import { guardTranslation, stripStrayTrailingToken } from "@/lib/translation-quality";
+import type { Lang } from "@/lib/peer";
 
 /**
  * POST /api/v4/translate — JusTalk V4 translation (Dec 8, 2026).
@@ -107,7 +109,25 @@ export async function POST(req: Request): Promise<NextResponse> {
       : "";
   if (from === to) return NextResponse.json({ translated: text, via: "echo", ms: 0 });
 
-  const fromName = from === "auto" ? "whatever language was spoken (it may mix languages)" : LANG_NAME[from];
+  // Dec 13 translation-quality: the speaker's SELECTED language
+  // anchors the prompt even when detection runs "auto" for
+  // code-mixed speech (guest selected Gujarati, opened in
+  // Hindi — the pair is still Gujarati -> Hindi). The stray
+  // trailing-token guard cleans the STT input before any leg
+  // sees it; guardTranslation cleans every leg's output.
+  const speakerLang =
+    body && typeof body === "object" && "speakerLang" in body
+      ? (body as { speakerLang?: unknown }).speakerLang
+      : undefined;
+  const speakerName =
+    typeof speakerLang === "string" && LANGS.has(speakerLang)
+      ? LANG_NAME[speakerLang]
+      : null;
+  const cleanText = stripStrayTrailingToken(text);
+  const fromName =
+    from === "auto"
+      ? (speakerName ?? "whatever language was spoken (it may mix languages)")
+      : LANG_NAME[from];
   const toName = LANG_NAME[to];
   // Dec 11 latency-first: compact interpreter prompt. Meaning +
   // tone, pronouns/names/code-mix resolved from the both-sides
@@ -145,7 +165,7 @@ export async function POST(req: Request): Promise<NextResponse> {
         try {
           const result = await translateV4Stream({
             systemPrompt,
-            userText: text,
+            userText: cleanText,
             groqKey,
             openRouterKey,
             fetchFn: fetch,
@@ -154,7 +174,15 @@ export async function POST(req: Request): Promise<NextResponse> {
             onReset: () => send({ t: "reset" }),
           });
           if (result.ok) {
-            send({ t: "done", via: result.via, ms: Date.now() - started });
+            send({
+              t: "done",
+              via: result.via,
+              ms: Date.now() - started,
+              // Dec 13: guarded final (pure target script,
+              // gender, no stray token) — the client replaces
+              // the streamed interim assembly with this.
+              translated: guardTranslation(result.translated, cleanText, to as Lang),
+            });
           } else {
             send({
               t: "error",
@@ -183,7 +211,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   try {
     result = await translateV4({
       systemPrompt,
-      userText: text,
+      userText: cleanText,
       groqKey,
       openRouterKey,
       fetchFn: fetch,
@@ -210,7 +238,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     );
   }
   return NextResponse.json({
-    translated: result.translated,
+    translated: guardTranslation(result.translated, cleanText, to as Lang),
     via: result.via,
     ms: Date.now() - started,
   });

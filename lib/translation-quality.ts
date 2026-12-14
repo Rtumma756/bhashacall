@@ -1,0 +1,214 @@
+/**
+ * translation-quality.ts — deterministic post-translation guards
+ * (Dec 13, 2026 phone test, Hindi host / Gujarati guest).
+ *
+ * The screenshot turn: guest (selected Gujarati) code-mixed
+ * "तुम क्यों हिंदी में बात कर रहे हो? ના હું તો ગુજરાતીમાં બોલી. इंदू"
+ * and the Hindi translation flipped her gender
+ * (બોલી feminine -> "बोलता हूँ" masculine) and carried the stray
+ * trailing token इंदू, which entered in the STT heard text
+ * (Vercel diag 18:55:33 EST: heard already ends "બોલી. इंदू").
+ *
+ * The interpreter prompt is the primary fix (pure target
+ * language/script, gender/person preserved, never invent).
+ * These pure guards are the deterministic net for the exact
+ * failure classes, applied by both translate routes to every
+ * leg's output (speculative, final, rescue, fallback) and to
+ * the heard text the engines display / send for translation:
+ *
+ * 1. stripStrayTrailingToken — a lone token after sentence-final
+ *    punctuation, in a different script from the sentence before
+ *    it, that appears nowhere earlier in the utterance (the
+ *    इंदू class: STT hallucination tacked onto a complete
+ *    sentence). Same-script trailing words are NEVER stripped
+ *    (a vocative name is real speech; the prompt covers those).
+ * 2. enforceTargetScript — the translation is pure target
+ *    language/script: tokens written entirely in another Indic
+ *    script (or Indic script in an English target) are leakage
+ *    from code-mixed input and are removed. If removal would
+ *    empty the line, the original stands (never blank a turn).
+ * 3. fixSpeakerGender — when the source utterance itself marks
+ *    the speaker feminine/masculine (Gujarati બોલી/રહી છું,
+ *    Hindi बोलती/रही हूँ, and masculine counterparts) and the
+ *    Hindi/Gujarati translation's first-person verb disagrees,
+ *    flip only that first-person form. No marker in the source
+ *    = no change (the prompt's context rule owns those).
+ */
+import type { Lang } from "./peer";
+
+type Script = "devanagari" | "gujarati" | "telugu" | "latin" | "other";
+
+function scriptOfChar(ch: string): Script {
+  const c = ch.codePointAt(0) ?? 0;
+  if (c >= 0x0900 && c <= 0x097f) return "devanagari";
+  if (c >= 0x0a80 && c <= 0x0aff) return "gujarati";
+  if (c >= 0x0c00 && c <= 0x0c7f) return "telugu";
+  if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a)) return "latin";
+  return "other";
+}
+
+function dominantScript(text: string): Script | null {
+  const counts = new Map<Script, number>();
+  for (const ch of text) {
+    const s = scriptOfChar(ch);
+    if (s === "other") continue;
+    counts.set(s, (counts.get(s) ?? 0) + 1);
+  }
+  let best: Script | null = null;
+  let bestN = 0;
+  for (const [s, n] of counts) {
+    if (n > bestN) {
+      best = s;
+      bestN = n;
+    }
+  }
+  return best;
+}
+
+const SENTENCE_END = /[.!?।॥…]/;
+
+/**
+ * Strip a stray hallucinated token tacked after a complete
+ * sentence: "...બોલી. इंदू" -> "...બોલી." Fires only when the
+ * trailing fragment is a single word, follows sentence-final
+ * punctuation, is written in a different script than the text
+ * before it, and the word appears nowhere earlier. A trailing
+ * fragment that is a real sentence (2+ words), same-script, or
+ * a repeated name stands untouched.
+ */
+export function stripStrayTrailingToken(text: string): string {
+  const t = (text ?? "").trim();
+  if (!t) return text;
+  // Last sentence-final punctuation that is not at the very end.
+  let cut = -1;
+  for (let i = t.length - 2; i >= 0; i--) {
+    if (SENTENCE_END.test(t[i])) {
+      cut = i;
+      break;
+    }
+  }
+  if (cut < 0) return text;
+  const head = t.slice(0, cut + 1);
+  const tail = t.slice(cut + 1).trim();
+  if (!tail || /\s/.test(tail)) return text;
+  const tailWord = tail.replace(/[.!?।॥…,;:]+$/u, "");
+  if (!tailWord || tailWord.length < 2) return text;
+  // The head must be a real sentence, not a fragment.
+  if (head.replace(SENTENCE_END, " ").trim().split(/\s+/).filter(Boolean).length < 3) {
+    return text;
+  }
+  const headScript = dominantScript(head);
+  const tailScript = dominantScript(tailWord);
+  if (!headScript || !tailScript || headScript === tailScript) return text;
+  // A name already mentioned earlier is a vocative, not a stray.
+  if (head.includes(tailWord)) return text;
+  return head;
+}
+
+const TARGET_SCRIPT: Record<Lang, Script> = {
+  hi: "devanagari",
+  gu: "gujarati",
+  te: "telugu",
+  en: "latin",
+};
+
+/**
+ * Pure target script: drop tokens written entirely in a foreign
+ * Indic script (for an English target, any Indic token). Latin
+ * words inside Hindi/Gujarati/Telugu (names, "pause", numbers)
+ * stand — they are normal code-mix rendering, not leakage.
+ * Never returns empty when the input was not.
+ */
+export function enforceTargetScript(text: string, target: Lang): string {
+  const t = (text ?? "").trim();
+  if (!t) return text;
+  const want = TARGET_SCRIPT[target];
+  const foreign: Script[] =
+    want === "latin"
+      ? ["devanagari", "gujarati", "telugu"]
+      : (["devanagari", "gujarati", "telugu"] as Script[]).filter((s) => s !== want);
+  const kept = t.split(/(\s+)/).filter((tok) => {
+    if (!tok.trim()) return true;
+    const s = dominantScript(tok);
+    return !(s !== null && foreign.includes(s));
+  });
+  const out = kept
+    .join("")
+    .replace(/\s+([.!?।॥,;:])/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return out || text;
+}
+
+// Speaker-gender markers in the SOURCE utterance. First-person
+// anchored where the form is ambiguous; Gujarati/Hindi feminine
+// past participles (બોલી/बोली "I spoke") count when a first-person
+// pronoun is present in the utterance.
+const FEM_MARKERS: RegExp[] = [
+  /રહી\s+છું/, /બોલતી/, /કરતી/, /જતી/, /આવતી/,
+  /(?:હું|મેં)[^.!?।]{0,40}(?:બોલી|ગઈ|આવી|કરી|હતી)(?![\u0A80-\u0AFF])/,
+  /रही\s+हूँ/, /बोलती/, /करती/, /जाती/, /आती/,
+  /(?:मैं|मैने|मैंने)[^.!?।]{0,40}(?:बोली|गई|आई|थी)(?![\u0900-\u097F])/,
+];
+const MASC_MARKERS: RegExp[] = [
+  /રહ્યો\s+છું/, /બોલતો/, /કરતો/, /જતો/, /આવતો/,
+  /(?:હું|મેં)[^.!?।]{0,40}(?:બોલ્યો|ગયો|આવ્યો|કર્યો|હતો)(?![\u0A80-\u0AFF])/,
+  /रहा\s+हूँ/, /बोलता/, /करता/, /जाता/, /आता/,
+  /(?:मैं|मैने|मैंने)[^.!?।]{0,40}(?:बोला|गया|आया|था)(?![\u0900-\u097F])/,
+];
+
+export function speakerGender(sourceText: string): "f" | "m" | null {
+  const t = sourceText ?? "";
+  const fem = FEM_MARKERS.some((re) => re.test(t));
+  const masc = MASC_MARKERS.some((re) => re.test(t));
+  if (fem === masc) return null; // both or neither: ambiguous, hands off
+  return fem ? "f" : "m";
+}
+
+/**
+ * Flip a disagreeing first-person verb in a Hindi/Gujarati
+ * translation to the gender the source utterance marks.
+ * Hindi: "बोलता हूँ" <-> "बोलती हूँ", "रहा हूँ" <-> "रही हूँ"
+ * (any -ता/-ती habitual + हूँ). Gujarati: "રહ્યો છું" <-> "રહી છું".
+ * Addressee forms (रही हो / રહી છો) are never touched.
+ */
+export function fixSpeakerGender(
+  translated: string,
+  sourceText: string,
+  target: Lang,
+): string {
+  const gender = speakerGender(sourceText);
+  if (!gender || !translated) return translated;
+  if (target === "hi") {
+    if (gender === "f") {
+      return translated
+        .replace(/रहा\s+हूँ/g, "रही हूँ")
+        .replace(/([\u0900-\u097F]+?)ता\s+हूँ/g, "$1ती हूँ");
+    }
+    return translated
+      .replace(/रही\s+हूँ/g, "रहा हूँ")
+      .replace(/([\u0900-\u097F]+?)ती\s+हूँ/g, "$1ता हूँ");
+  }
+  if (target === "gu") {
+    if (gender === "f") return translated.replace(/રહ્યો\s+છું/g, "રહી છું");
+    return translated.replace(/રહી\s+છું/g, "રહ્યો છું");
+  }
+  return translated;
+}
+
+/**
+ * The full output guard both translate routes apply to every
+ * leg's result: stray trailing token out, pure target script,
+ * speaker gender preserved.
+ */
+export function guardTranslation(
+  translated: string,
+  sourceText: string,
+  target: Lang,
+): string {
+  if (!translated?.trim()) return translated;
+  let out = stripStrayTrailingToken(translated);
+  out = enforceTargetScript(out, target);
+  out = fixSpeakerGender(out, sourceText, target);
+  return out.trim() ? out : translated;
+}

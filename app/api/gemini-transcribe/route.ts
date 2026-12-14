@@ -103,11 +103,13 @@ export async function POST(req: Request): Promise<NextResponse> {
   const timeout = setTimeout(() => controller.abort(), GEMINI_TRANSCRIBE_TIMEOUT_MS);
   let result: Awaited<ReturnType<typeof geminiTranscribeAudio>>;
   try {
+    const speakerLangRaw = form.get("speakerLang");
     result = await geminiTranscribeAudio({
       apiKey,
       audioBase64,
       mimeType: mime,
       signal: controller.signal,
+      speakerLang: typeof speakerLangRaw === "string" ? speakerLangRaw : undefined,
     });
   } finally {
     clearTimeout(timeout);

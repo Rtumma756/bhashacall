@@ -1,0 +1,224 @@
+/**
+ * Translation-quality round (Dec 13, 2026, Hindi host /
+ * Gujarati guest phone test, 6:55 p.m. EST): "It's not
+ * translating well."
+ *
+ * Screenshot turn (diag 18:55:33 EST): guest selected Gujarati,
+ * code-mixed "तुम क्यों हिंदी में बात कर रहे हो? ના હું તો
+ * ગુજરાતીમાં બોલી. इंदू" — badged HI (detected, not selected),
+ * translation flipped her gender (બોલી -> बोलता हूँ) and
+ * carried the stray STT token इंदू. Top language cards
+ * duplicated the transcript text.
+ *
+ * Fixed-phrase meaning battery, scored per direction with
+ * mocks (the deterministic guards + prompt contract); the
+ * small live battery against the Preview route is reported in
+ * FIX-REPORT-2026-12-13-TRANSLATION-QUALITY.md.
+ */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+
+const outDir = join(process.cwd(), ".unit-tmp", "translation-quality");
+rmSync(outDir, { recursive: true, force: true });
+execFileSync(
+  "npx",
+  [
+    "tsc",
+    "lib/translation-quality.ts",
+    "lib/transcript-turns.ts",
+    "lib/v5-latency.ts",
+    "--outDir", outDir,
+    "--module", "nodenext",
+    "--target", "es2022",
+    "--moduleResolution", "nodenext",
+    "--skipLibCheck",
+  ],
+  { cwd: process.cwd(), stdio: "pipe" },
+);
+const Q = await import(join(outDir, "translation-quality.js"));
+const T = await import(join(outDir, "transcript-turns.js"));
+const L = await import(join(outDir, "v5-latency.js"));
+
+let checks = 0;
+function check(name, fn) {
+  fn();
+  checks++;
+  console.log(`ok: ${name}`);
+}
+
+// 1. Badge = speaker's SELECTED language, never detected/target.
+check("tq badge: guest GU code-mix opening in Hindi badges GU; host HI badges HI", () => {
+  assert.equal(
+    T.turnBadgeLang({
+      heard: "तुम क्यों हिंदी में बात कर रहे हो? ના હું તો ગુજરાતીમાં બોલી.",
+      detectedLang: "hi",
+      fromLang: "gu",
+    }),
+    "gu",
+  );
+  assert.equal(
+    T.turnBadgeLang({ heard: "तुम क्यों हिंदी में बात कर रही हो?", detectedLang: "hi", fromLang: "hi" }),
+    "hi",
+  );
+  // Selection unknown: detected/script fallback still works.
+  assert.equal(T.turnBadgeLang({ heard: "નમસ્તે", detectedLang: null, fromLang: null }), "gu");
+  assert.equal(T.turnBadgeLang({ heard: "", detectedLang: "en", fromLang: "te" }), "te");
+});
+
+// 2. Stray trailing token (इंदू class) stripped; real speech stands.
+check("tq stray: cross-script lone token after complete sentence stripped", () => {
+  assert.equal(
+    Q.stripStrayTrailingToken("તુમ ક્યૉં? ના હું તો ગુજરાતીમાં બોલી. इंदू"),
+    "તુમ ક્યૉં? ના હું તો ગુજરાતીમાં બોલી.",
+  );
+  assert.equal(
+    Q.stripStrayTrailingToken("तुम हिंदी में बात क्यों कर रहे हो? नहीं, मैं तो गुजराती में बोलती हूँ। इंदू"),
+    // Same-script trailing name: NOT stripped deterministically
+    // (could be a vocative) — the prompt + input-side strip own it.
+    "तुम हिंदी में बात क्यों कर रहे हो? नहीं, मैं तो गुजराती में बोलती हूँ। इंदू",
+  );
+  // Real trailing sentence, repeated name, vocative: stand.
+  assert.equal(Q.stripStrayTrailingToken("હું કાલે આવીશ. તમે પણ આવજો."), "હું કાલે આવીશ. તમે પણ આવજો.");
+  assert.equal(Q.stripStrayTrailingToken("રાકેશ કાલે આવશે. રાકેશ"), "રાકેશ કાલે આવશે. રાકેશ");
+  assert.equal(Q.stripStrayTrailingToken("मैं कल आऊँगी, Rakesh"), "मैं कल आऊँगी, Rakesh");
+  // Store-level: the stray never enters a turn (heard or translated).
+  let turns = T.applyTranscriptTurnPatch([], "guest", "gu", {
+    heard: "ના હું તો ગુજરાતીમાં બોલી. इंदू", heardFinal: true, turnId: "v4-1",
+  }, () => "x1").turns;
+  assert.equal(turns[0].heard, "ના હું તો ગુજરાતીમાં બોલી.");
+  turns = T.applyTranscriptTurnPatch(turns, "guest", "gu", {
+    translated: "नहीं, मैं तो गुजराती में बोलती हूँ।", translatedFinal: true, turnId: "v4-1",
+  }, () => "x2").turns;
+  assert.equal(turns[0].translated, "नहीं, मैं तो गुजराती में बोलती हूँ।");
+  assert.equal(turns[0].final, true);
+});
+
+// 3. Pure target script: code-mix leakage removed, names/Latin stand.
+check("tq script: translation pure target script, whole utterance", () => {
+  assert.equal(
+    Q.enforceTargetScript("तुम हिंदी में बात क्यों कर रहे हो? ના मैं गुजराती में बोलती हूँ।", "hi"),
+    "तुम हिंदी में बात क्यों कर रहे हो? मैं गुजराती में बोलती हूँ।",
+  );
+  assert.equal(
+    Q.enforceTargetScript("તમે હિન્દીમાં કેમ વાત કરી રહી છો? रही", "gu"),
+    "તમે હિન્દીમાં કેમ વાત કરી રહી છો?",
+  );
+  assert.equal(Q.enforceTargetScript("I will come tomorrow. నేను", "en"), "I will come tomorrow.");
+  // Latin names/words inside Hindi stand; empty-guard never blanks.
+  assert.equal(Q.enforceTargetScript("Rakesh कल 5:30 बजे आएगा।", "hi"), "Rakesh कल 5:30 बजे आएगा।");
+  assert.equal(Q.enforceTargetScript("બોલી", "hi"), "બોલી");
+});
+
+// 4. Gender preserved both directions; addressee forms untouched.
+check("tq gender: GU fem -> HI fem, HI fem -> GU fem, masc symmetric", () => {
+  const guestSrc = "तुम क्यों हिंदी में बात कर रहे हो? ના હું તો ગુજરાતીમાં બોલી.";
+  assert.equal(
+    Q.guardTranslation("तुम हिंदी में बात क्यों कर रहे हो? नहीं, मैं तो गुजराती में बोलता हूँ।", guestSrc, "hi"),
+    "तुम हिंदी में बात क्यों कर रहे हो? नहीं, मैं तो गुजराती में बोलती हूँ।",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("હું ગુજરાતીમાં બોલી રહ્યો છું.", "मैं गुजराती में बोल रही हूँ।", "gu"),
+    "હું ગુજરાતીમાં બોલી રહી છું.",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("मैं गुजराती में बोलती हूँ।", "હું ગુજરાતીમાં બોલ્યો.", "hi"),
+    "मैं गुजराती में बोलता हूँ।",
+  );
+  // Addressee feminine (रही हो) is not the speaker: untouched.
+  assert.equal(
+    Q.fixSpeakerGender("तुम क्यों हिंदी में बात कर रही हो?", "તમે હિન્દીમાં કેમ વાત કરી રહી છો?", "hi"),
+    "तुम क्यों हिंदी में बात कर रही हो?",
+  );
+  // No gender marker in source: hands off (prompt/context own it).
+  assert.equal(Q.fixSpeakerGender("मैं कल आऊँगा।", "હું કાલે આવીશ.", "hi"), "मैं कल आऊँगा।");
+});
+
+// 5. Meaning battery (fixed phrases, mock-scored per direction):
+// each row = source phrase, a model-shaped raw translation with
+// the known defect class injected, and the scored expectation
+// after guards. Negation/numbers/names must survive untouched.
+check("tq battery HI<->GU + TE<->EN: code-mix/gender/negation/numbers/names/idiom", () => {
+  const rows = [
+    // GU->HI code-mix + gender (the screenshot shape)
+    ["ના હું તો ગુજરાતીમાં બોલી, હિન્દીમાં નહીં.", "नहीं, मैं तो गुजराती में बोलता हूँ, हिंदी में नहीं।", "hi",
+     "नहीं, मैं तो गुजराती में बोलती हूँ, हिंदी में नहीं।"],
+    // HI->GU negation + number + name preserved
+    ["Rakesh कल 5:30 बजे नहीं आएगा।", "Rakesh કાલે 5:30 વાગ્યે નહીં આવે.", "gu",
+     "Rakesh કાલે 5:30 વાગ્યે નહીં આવે."],
+    // GU->HI negation + number
+    ["હું કાલે ૫ વાગ્યે નહીં આવું.", "मैं कल 5 बजे नहीं आऊँगी।", "hi",
+     "मैं कल 5 बजे नहीं आऊँगी।"],
+    // TE->EN idiom rendered by meaning, Indic leakage stripped
+    ["నాకు కడుపులో ఎలుకలు పరుగెడుతున్నాయి.", "I am very hungry. ఎలుకలు", "en",
+     "I am very hungry."],
+    // EN->TE negation + name/number, Devanagari leakage stripped
+    ["Priya will not come at 10 tomorrow.", "Priya రేపు 10 గంటలకు రాదు. नहीं", "te",
+     "Priya రేపు 10 గంటలకు రాదు."],
+    // TE->EN person: నేను = I
+    ["నేను రేపు రాను.", "I will not come tomorrow.", "en",
+     "I will not come tomorrow."],
+  ];
+  for (const [src, raw, to, want] of rows) {
+    assert.equal(Q.guardTranslation(raw, src, to), want, `${src} -> ${to}`);
+  }
+});
+
+// 6. Prompt contract: pure target, gender, no-invent, compact.
+check("tq prompt: pure target script + gender + never invent, bounded", () => {
+  const prompt = L.buildInterpreterPrompt("Gujarati", "Hindi", "\nctx");
+  assert.match(prompt, /ONLY Hindi language\/script/);
+  assert.match(prompt, /preserve speaker gender\/person/);
+  assert.match(prompt, /never default masculine/);
+  assert.match(prompt, /બોલી\/રહી છું=feminine: Hindi बोलती\/रही हूँ not बोलता\/रहा हूँ/);
+  assert.match(prompt, /never invent words\/names or add trailing words/);
+  assert.match(prompt, /mix languages in one sentence/);
+  assert.match(prompt, /Never drop negation, numbers, names, or the final verb/);
+  assert.ok(prompt.length < 900, `prompt compact: ${prompt.length}`);
+});
+
+// 7. Wiring: routes guard + speakerLang; tiles status-only.
+check("tq wiring: routes/clients/tiles carry the fix", () => {
+  const v4route = readFileSync("app/api/v4/translate/route.ts", "utf8");
+  const groqroute = readFileSync("app/api/groq-translate/route.ts", "utf8");
+  for (const route of [v4route, groqroute]) {
+    assert.match(route, /guardTranslation\(/);
+    assert.match(route, /stripStrayTrailingToken\(text\)/);
+    assert.match(route, /speakerLang/);
+  }
+  const v4 = readFileSync("lib/call-v4.ts", "utf8");
+  assert.match(v4, /speakerLang: this\.sourceLang/);
+  assert.match(v4, /src=\$\{this\.sourceLang\} tgt=\$\{this\.targetLang\}/);
+  const stage = readFileSync("components/conference/ConferenceStage.tsx", "utf8");
+  assert.doesNotMatch(stage, /heardLine|translatedLine|conference-tile-bubble/);
+  assert.match(stage, /conference-tile-status/);
+  const page = readFileSync("app/page.tsx", "utf8");
+  assert.doesNotMatch(page, /heardLine:|translatedLine:/);
+  assert.match(page, /speakerLang: turn\.fromLang/);
+});
+
+// 8. Accent/fast-speech robustness (Dec 13 7:06 p.m.: "not
+// picking the accent", "words have to be spoken slow"):
+// selected-language hint on every STT leg (never a pin),
+// 300 ms onset prefix padding, 500 ms end-of-turn silence so
+// natural clause pauses do not split fast sentences.
+check("tq accent: language hint + onset padding + silence window", () => {
+  const v4 = readFileSync("lib/call-v4.ts", "utf8");
+  assert.match(v4, /languageCodes: asrLanguageCodes\(this\.sourceLang\)/);
+  assert.match(v4, /export const V4_SILENCE_MS = 500;/);
+  assert.match(v4, /prefixPaddingMs: 300,/);
+  for (const f of ["lib/call-live.ts", "lib/gemini4-live-translate.ts", "lib/v4-live-chunk.ts"]) {
+    assert.match(readFileSync(f, "utf8"), /prefixPaddingMs: 300,/, f);
+  }
+  assert.match(readFileSync("lib/call-groq.ts", "utf8"), /export const GROQ_SILENCE_MS = 500;/);
+  const capture = readFileSync("lib/stt-capture.ts", "utf8");
+  assert.match(capture, /fields\.speakerLang = speakerLang/);
+  assert.match(capture, /noiseSuppression: false/); // NS off: consonants intact
+  const whisper = readFileSync("app/api/groq-transcribe/route.ts", "utf8");
+  assert.match(whisper, /conversational speed with an Indian accent/);
+  assert.match(readFileSync("lib/openrouter-client.ts", "utf8"), /fast, accented/);
+  assert.match(readFileSync("lib/gemini-client.ts", "utf8"), /fast, accented/);
+});
+
+console.log(`translation-quality: ${checks} checks passed`);

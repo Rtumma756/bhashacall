@@ -4,8 +4,10 @@
  * Conference stage (Dec 11, 2026) — small identifiable avatars
  * replacing the holograms. One tile per participant (1:1 shows the
  * two people too): initials in their roster-slot colour, name +
- * language chip, speaking ring, muted/away badges, and their
- * latest translation bubble under the tile. Pure render consumer —
+ * language chip, speaking ring, muted/away badges. Status
+ * only (Dec 13): the tiles never duplicate transcript text —
+ * the feed below is the one place originals/translations
+ * render. Pure render consumer —
  * no engine calls, no state of its own.
  */
 import { renderSVG } from "uqr";
@@ -21,9 +23,7 @@ export type ConferenceTile = {
   isMe: boolean;
   isHost: boolean;
   awayKind: "away" | "no-audio" | null;
-  /** Latest turn lines for this speaker (heard, translated). */
-  heardLine?: string;
-  translatedLine?: string;
+  /** Status only — never transcript text (Dec 13). */
   translating?: boolean;
 };
 
@@ -94,14 +94,9 @@ export function ConferenceStage({ tiles }: { tiles: ConferenceTile[] }) {
             {t.muted ? " · Muted" : ""}
             {t.awayKind === "away" ? " · Away" : t.awayKind === "no-audio" ? " · Waiting for audio" : ""}
           </div>
-          {(t.heardLine || t.translatedLine || t.translating) && (
-            <div className="conf-tile-bubble" data-testid="conference-tile-bubble">
-              {t.heardLine && <div className="conf-tile-heard">{t.heardLine}</div>}
-              {t.translatedLine ? (
-                <div className="conf-tile-translated">{t.translatedLine}</div>
-              ) : t.translating ? (
-                <div className="conf-tile-translated">Translating…</div>
-              ) : null}
+          {(t.speaking || t.translating) && (
+            <div className="conf-tile-status" data-testid="conference-tile-status">
+              {t.translating ? "Translating…" : "Speaking…"}
             </div>
           )}
         </div>

@@ -131,8 +131,13 @@ export async function geminiTranslateText(opts: {
   fetchFn?: typeof fetch;
   /** The chain's per-leg timeout aborts a stalled Gemini call. */
   signal?: AbortSignal;
+  speakerLang?: string;
 }): Promise<GeminiResult> {
   const fetchFn = opts.fetchFn ?? fetch;
+  const speakerName =
+    opts.speakerLang && ["hi", "te", "gu", "en"].includes(opts.speakerLang)
+      ? { hi: "Hindi", te: "Telugu", gu: "Gujarati", en: "English" }[opts.speakerLang as "hi" | "te" | "gu" | "en"]
+      : null;
   const r = await callGemini(
     opts.apiKey,
     {
@@ -173,15 +178,24 @@ export async function geminiTranscribeAudio(opts: {
    * The route passes it; without it a hung Gemini call hung
    * the function until Vercel's cap. */
   signal?: AbortSignal;
+  speakerLang?: string;
 }): Promise<GeminiResult> {
   const fetchFn = opts.fetchFn ?? fetch;
+  const speakerName =
+    opts.speakerLang && ["hi", "te", "gu", "en"].includes(opts.speakerLang)
+      ? { hi: "Hindi", te: "Telugu", gu: "Gujarati", en: "English" }[opts.speakerLang as "hi" | "te" | "gu" | "en"]
+      : null;
   const r = await callGemini(
     opts.apiKey,
     {
       systemInstruction: {
         parts: [
           {
-            text: "Transcribe the speech in this audio clip. Output ONLY the transcription: no explanation, no quotes, no preamble. If there is no speech (silence, noise, a filler sound), output an empty string.",
+            text:
+              "Transcribe the speech in this audio clip. Output ONLY the transcription: no explanation, no quotes, no preamble. If there is no speech (silence, noise, a filler sound), output an empty string. The speaker may mix Hindi, Gujarati, Telugu and English in one sentence; transcribe every word exactly as spoken, in its own language and script." +
+              (speakerName
+                ? ` The speaker selected ${speakerName} and speaks it naturally at conversational speed with an Indian accent; expect fast, accented ${speakerName} with mixed words.`
+                : " Expect natural conversational speed and an Indian accent."),
           },
         ],
       },

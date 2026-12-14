@@ -78,7 +78,7 @@
  */
 
 import { GoogleGenAI } from "@google/genai";
-import { LANG_BCP47, hasSpeechText, isFillerOnly, sttResultUsable, type Lang } from "./peer";
+import { LANG_BCP47, asrLanguageCodes, hasSpeechText, isFillerOnly, sttResultUsable, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
 import type { CallLiveState } from "./call-live";
@@ -121,6 +121,7 @@ import {
 } from "./v5-latency";
 import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
 import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
+import { stripStrayTrailingToken } from "./translation-quality";
 import { appendTranscriptionDelta, buildSttFormData, mergeInterimTranscript, TurnPcmBuffer, audioFilenameForMime, blobToWav16kBounded, captureWorkletSource, encodeWav16kMono, Pcm16kResampler } from "./stt-capture";
 import { allLegsCooled, coolLeg, isDeterministicShapeRefusal, isLegCooled, legCoolUntilMs, DETERMINISTIC_LEG_COOLDOWN_MS } from "./leg-cooldown";
 // Dec 13 holding: WAV encode/decode+gain live in stt-capture
@@ -246,17 +247,16 @@ export interface V4LiveTransport {
 
 export const V4_TRANSCRIBE_MODEL = "gemini-3.5-transcribe-live";
 /** Trailing silence that closes a turn (same VAD as Live/Groq).
- * Dec 11 latency-first: 500 -> 350 ms. Sentence-splitting risk:
- * a mid-sentence thinking pause >350 ms now closes the turn and
- * the continuation becomes the next turn. Mitigations, in order:
- * speculative partial translation has usually already shown the
- * meaning; the both-sides context lets the continuation fragment
- * translate against the sentence behind it; turns still pair by
- * id, so a split is two correct lines, never a jumble. 350 ms
- * stays above typical intra-sentence breath pauses (~200 ms)
- * while cutting 150 ms off EVERY turn's critical path. The same
- * value feeds the Live server VAD (silenceDurationMs below). */
-export const V4_SILENCE_MS = 350;
+ * Dec 11 latency-first cut 500 -> 350 ms; Dec 13 accent round
+ * restores 500 ms: at natural conversational speed the user's
+ * clause pauses split sentences into fragments ("words have
+ * to be spoken slow for it to understand"), and a fragment of
+ * a verb-final Hindi/Gujarati/Telugu sentence translates
+ * badly. Speculative captions already show while speaking, so
+ * the +150 ms final delay costs little; whole sentences are
+ * worth more. The same value feeds the Live server VAD
+ * (silenceDurationMs below, prefixPaddingMs 300 for onsets). */
+export const V4_SILENCE_MS = 500;
 /** Minimum audio in a turn — shorter blips are noise, not speech.
  * Dec 11: 1000 -> 600 ms so a short reply ("हाँ, ठीक है") flushes
  * on its silence instead of waiting out a full second. */
@@ -1171,7 +1171,7 @@ export class CallV4Session {
    * Open the client-side Transcribe Live WebSocket. Config follows
    * the PROVEN server route (lib/v4-live-chunk.ts) exactly:
    * responseModalities TEXT, inputAudioTranscription ALWAYS set
-   * (languageCodes: [] — auto-detect; pinning did not rescue te,
+   * (languageCodes: selected-first candidates (Dec 13 accent round; bare [] auto-detect misheard accented HI/GU as other languages),
    * §16.2), server VAD 500 ms, interim + final inputTranscription
    * both read. Unlike the dialogue Live session (lib/call-live.ts)
    * there is NO resumption handle to keep: turns are independent,
@@ -1248,7 +1248,7 @@ export class CallV4Session {
               `Recent conversation for context only (do not transcribe or repeat it): ${primingContext.join(" | ").slice(0, 600)}`,
           }
         : {}),
-      inputAudioTranscription: { languageCodes: [] },
+      inputAudioTranscription: { languageCodes: asrLanguageCodes(this.sourceLang) },
       ...(plain || this.liveOutputTranscriptionRefused
         ? {}
         : { outputAudioTranscription: {} }),
@@ -1256,7 +1256,7 @@ export class CallV4Session {
         automaticActivityDetection: {
           startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
           endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-          prefixPaddingMs: 100,
+          prefixPaddingMs: 300,
           silenceDurationMs: V4_SILENCE_MS,
         },
       },
@@ -1295,7 +1295,10 @@ export class CallV4Session {
         this.lastLiveMessageAt = Date.now();
         this.setSttLeg("live");
         this.flushPcmBuffer();
-        this.callbacks.onDiagEvent?.("quiet-note", "v4 live session open");
+        this.callbacks.onDiagEvent?.(
+          "quiet-note",
+          `v4 live session open src=${this.sourceLang} tgt=${this.targetLang}`,
+        );
       },
       onmessage: (msg: unknown) => {
         if (attempt !== this.liveAttemptSeq) return;
@@ -1707,7 +1710,7 @@ export class CallV4Session {
     const detectedLang = this.interimLid.lang;
     const codeSwitch = this.interimLid.codeSwitch;
     this.latestInterim = { turnId, text, detectedLang, codeSwitch };
-    this.callbacks.onHeardText(normalizeDisplayText(text, this.sourceLang), false, {
+    this.callbacks.onHeardText(normalizeDisplayText(stripStrayTrailingToken(text), this.sourceLang), false, {
       turnId,
       detectedLang,
       patchSeq: this.nextPatchSeq(),
@@ -1803,6 +1806,7 @@ export class CallV4Session {
           body: JSON.stringify({
             text,
             from: "auto",
+            speakerLang: this.sourceLang,
             to: this.targetLang,
             context: this.effectiveContext(),
             engine: this.v5Mode ? "v5" : "v4",
@@ -3010,7 +3014,7 @@ export class CallV4Session {
     // DETECTED language, never the peer's declared language
     // (the Dec 9 "Hindi:" label was the declared language on
     // English/Dutch/Spanish words). The Live session stays on
-    // auto-detect (languageCodes: [] below) — pinning did not
+    // selected-first candidates (languageCodes below) — pinning did not
     // rescue te (§16.2: 0.433 pinned vs 0.445 auto) and would
     // mis-transcribe a speaker who switches language mid-call;
     // labelling by detected language is the safer default, with
@@ -3102,7 +3106,7 @@ export class CallV4Session {
     // — scattered 1-word marker runs are absorbed by LID, so
     // codeSwitch alone missed them (QA case 8 shape).
     if (detectedLang !== null && detectedLang === this.targetLang && !lid.codeSwitch && !hasRomanTeGuMarkers(heard.text, this.targetLang)) {
-      const displaySame = normalizeDisplayText(heard.text, this.sourceLang);
+      const displaySame = normalizeDisplayText(stripStrayTrailingToken(heard.text), this.sourceLang);
       const sameMeta: EngineTurnMeta = { ...meta, sameLanguage: true, patchSeq: this.nextPatchSeq() };
       this.translatedFinalIds.add(turnId);
       this.callbacks.onHeardText(displaySame, true, sameMeta);
@@ -3130,7 +3134,7 @@ export class CallV4Session {
     // Display normalisation (digits→words in the source language):
     // display only — the translation leg receives the raw heard
     // text, so a digit on screen is never a meaning loss.
-    const displayText = normalizeDisplayText(heard.text, this.sourceLang);
+    const displayText = normalizeDisplayText(stripStrayTrailingToken(heard.text), this.sourceLang);
     this.callbacks.onHeardText(displayText, true, { ...meta, patchSeq: this.nextPatchSeq() });
     this.callbacks.onTurnState?.(turnId, "translating");
     if (rec) rec.lifecycle = "translating";
@@ -3444,7 +3448,7 @@ export class CallV4Session {
     try {
       const wav = await this.wavForLegs(audio);
       if (!wav) return null;
-      const form = buildSttFormData("openrouter", wav, this.effectiveContext());
+      const form = buildSttFormData("openrouter", wav, this.effectiveContext(), this.sourceLang);
       const res = await fetchWithTimeoutAndSignal(
         this.fetchFn,
         "/api/v4/stt-openrouter",
@@ -3495,7 +3499,7 @@ export class CallV4Session {
    * Code-mix (Dec 11): every leg sends language "auto" — never
    * the declared language — so mixed words are captured as
    * spoken whatever pair was selected. (Live client session is
-   * already languageCodes: []; Whisper omits language on auto;
+   * already selected-first candidates; Whisper omits language on auto;
    * the OpenRouter prompt preserves code-mixed words. Pinning
    * did not rescue te in §16.2 — 0.433 pinned vs 0.445 auto —
    * so auto costs no WER.)
@@ -3582,7 +3586,7 @@ export class CallV4Session {
     ): Promise<{ text: string; leg: V4SttLeg } | null> => {
       if (legCooled("live-chunk")) return null;
       try {
-        const form = buildSttFormData("live-chunk", wav);
+        const form = buildSttFormData("live-chunk", wav, undefined, this.sourceLang);
         const res = await fetchWithTimeoutAndSignal(
           this.fetchFn,
           "/api/v4/stt-live",
@@ -3627,7 +3631,7 @@ export class CallV4Session {
       if (!shouldSendToOpenRouter(turnRms, this.speechGate.threshold)) return null;
       if (legCooled("openrouter")) return null;
       try {
-        const form = buildSttFormData("openrouter", wav, this.effectiveContext());
+        const form = buildSttFormData("openrouter", wav, this.effectiveContext(), this.sourceLang);
         const res = await fetchWithTimeoutAndSignal(
           this.fetchFn,
           "/api/v4/stt-openrouter",
@@ -3660,7 +3664,7 @@ export class CallV4Session {
       if (this.sourceLang !== "hi" && this.sourceLang !== "en") return null;
       if (legCooled("groq-whisper")) return null;
       try {
-        const form = buildSttFormData("groq-whisper", wav);
+        const form = buildSttFormData("groq-whisper", wav, undefined, this.sourceLang);
         const res = await fetchWithTimeoutAndSignal(
           this.fetchFn,
           "/api/groq-transcribe",
@@ -3793,6 +3797,7 @@ export class CallV4Session {
           body: JSON.stringify({
             text,
             from: "auto",
+            speakerLang: this.sourceLang,
             to: this.targetLang,
             context: this.effectiveContext(),
             // Shared-route discipline (§1.3): the engine version
@@ -3862,6 +3867,12 @@ export class CallV4Session {
           onStreamReset?.();
         } else if (event.t === "done") {
           via = event.via;
+          // Dec 13: the route's guarded final (pure target
+          // script, gender, no stray token) replaces the raw
+          // streamed assembly.
+          if (typeof event.translated === "string" && event.translated.trim()) {
+            assembled = event.translated;
+          }
         } else if (event.t === "error") {
           streamError = { error: event.error, status: event.status };
         }
@@ -4016,7 +4027,7 @@ export class CallV4Session {
     try {
       const wav = await this.wavForLegs(audio);
       if (!wav) return;
-      const form = buildSttFormData("groq-whisper", wav);
+      const form = buildSttFormData("groq-whisper", wav, undefined, this.sourceLang);
       const res = await fetchWithTimeout(
         this.fetchFn,
         "/api/groq-transcribe",

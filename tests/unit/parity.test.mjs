@@ -255,8 +255,8 @@ await checkAsync("OpenRouter input_audio format=wav; Gemini inlineData mime=audi
 check("wiring: PCM WAV legs, persistent cooldown, budget, resumption, webspeech disable", () => {
   assert.match(v4, /turnPcm\.wavFrom/);
   assert.match(v4, /buildSttFormData\("openrouter", wav/);
-  assert.match(v4, /buildSttFormData\("groq-whisper", wav\)/);
-  assert.match(v4, /buildSttFormData\("live-chunk", wav\)/);
+  assert.match(v4, /buildSttFormData\("groq-whisper", wav, undefined, this\.sourceLang\)/); // Dec 13 accent: speakerLang hint, language stays auto
+  assert.match(v4, /buildSttFormData\("live-chunk", wav, undefined, this\.sourceLang\)/);
   assert.doesNotMatch(v4, /form\.append\("file", audio,/);
   assert.match(v4, /coolLeg\(`v4:\$\{name\}`/);
   assert.match(v4, /dropped-fallback-dead/);
@@ -266,8 +266,8 @@ check("wiring: PCM WAV legs, persistent cooldown, budget, resumption, webspeech 
   assert.match(v4, /sessionResumptionUpdate/);
   assert.match(v4, /V4_CONFIRM_BUDGET_MS = 600/);
   assert.match(groq, /turnPcm\.wavFrom/);
-  assert.match(groq, /buildSttFormData\("groq-whisper", wav\)/);
-  assert.match(groq, /buildSttFormData\("gemini-transcribe", wav\)/);
+  assert.match(groq, /buildSttFormData\("groq-whisper", wav, undefined, this\.sourceLang\)/);
+  assert.match(groq, /buildSttFormData\("gemini-transcribe", wav, undefined, this\.sourceLang\)/);
   assert.doesNotMatch(groq, /form2?\.append\("file", (audio|geminiAudio),/);
   assert.match(ws, /export function webSpeechSupported/);
   assert.match(page, /!webSpeechSupported\(\)/);

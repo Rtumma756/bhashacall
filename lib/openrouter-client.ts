@@ -339,6 +339,7 @@ export async function openRouterTranscribeAudio(opts: {
   audioBase64: string;
   mimeType: string;
   context?: string[];
+  speakerLang?: string;
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
 }): Promise<OpenRouterResult> {
@@ -348,8 +349,17 @@ export async function openRouterTranscribeAudio(opts: {
   // every word is transcribed exactly as spoken, in the language
   // it was spoken — never translated across languages.
   // Context (last turns) disambiguates; it never adds words.
+  const speakerName =
+    opts.speakerLang && ["hi", "te", "gu", "en"].includes(opts.speakerLang)
+      ? { hi: "Hindi", te: "Telugu", gu: "Gujarati", en: "English" }[opts.speakerLang as "hi" | "te" | "gu" | "en"]
+      : null;
   let prompt =
-    "Transcribe the speech in this audio clip. Output ONLY the transcription: no explanation, no quotes, no preamble. If there is no speech (silence, noise, a filler sound), output an empty string. The speaker may mix languages (for example Telugu, Gujarati or Hindi with English words). Transcribe every word exactly as spoken, in the language it was spoken — do not translate English words into another language or vice versa; preserve code-mixed words as heard.";
+    "Transcribe the speech in this audio clip. Output ONLY the transcription: no explanation, no quotes, no preamble. If there is no speech (silence, noise, a filler sound), output an empty string. The speaker may mix languages (for example Telugu, Gujarati or Hindi with English words). Transcribe every word exactly as spoken, in the language it was spoken — do not translate English words into another language or vice versa; preserve code-mixed words as heard." +
+    // Dec 13 accent round: selected-language hint + natural
+    // speed/accent expectation (never a pin — code-mix stands).
+    (speakerName
+      ? ` The speaker selected ${speakerName} and speaks it naturally at conversational speed with an Indian accent; expect fast, accented ${speakerName} with mixed words.`
+      : " Expect natural conversational speed and an Indian accent.");
   const contextLines = (opts.context ?? [])
     .filter((c) => typeof c === "string" && c.trim())
     .slice(0, 2);

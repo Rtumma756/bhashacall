@@ -460,7 +460,14 @@ function buildInstruction(fromLang: Lang, toLang: Lang, textOnly = false): strin
     // transcribes the original; the model ONLY speaks the
     // translation, never the original words.
     `Never repeat their original words back, and never speak in ${LANG_NAME[fromLang]}. ` +
-    `If a word is unclear, leave it out — never invent a word, and never drop a word because it was spoken in another language. ` +
+    // Dec 13 translation-quality: pure target language/script
+    // for the WHOLE utterance incl. code-mixed parts; speaker
+    // gender/person preserved, never defaulted masculine
+    // (Gujarati બોલી feminine -> Hindi बोलती हूँ); no invented
+    // words/names tacked on (the stray इंदू).
+    `Speak ONLY ${LANG_NAME[toLang]}, in its own script, for the whole utterance including any mixed-language parts. ` +
+    `Preserve the speaker's gender and person exactly as they mark it — never default to masculine. ` +
+    `If a word is unclear, leave it out — never invent a word or a name, never add words at the end, and never drop a word because it was spoken in another language. ` +
     `If you hear silence or unclear speech, say nothing. ` +
     `Translate sentence by sentence, as the person speaks.`
   );
@@ -5723,7 +5730,7 @@ export default function Home() {
               // language the peer actually spoke — never assume the
               // declared one (the wrong pin returns an empty
               // translation).
-              body: JSON.stringify({ text: turn.heard, from: "auto", to, context }),
+              body: JSON.stringify({ text: turn.heard, from: "auto", speakerLang: turn.fromLang ?? undefined, to, context }),
             });
           } finally {
             clearTimeout(timer);
@@ -6376,15 +6383,16 @@ export default function Home() {
           : "Waiting for audio…");
     // Dec 11 conference: avatar tiles replace the holograms — one
     // identifiable tile per participant (initials + roster colour,
-    // name+language chip, speaking ring, muted/away badges) with
-    // that speaker's latest translation bubble. Pure render
-    // consumer of the same feed turns; no engine calls.
+    // name+language chip, speaking ring, muted/away badges).
+    // Dec 13: status only, no transcript text on the tiles.
     const latestBySpeaker = new Map<string, TranscriptTurn>();
     for (const t of feedTurns) latestBySpeaker.set(t.peerId, t);
+    // Dec 13: top language cards show selection/status ONLY —
+    // never a duplicate of the transcript text below (the
+    // Hindi/Gujarati phone test read the duplicated cards as
+    // a second, conflicting transcript).
     const confTiles: ConferenceTile[] = participants.map((p) => {
       const turn = latestBySpeaker.get(p.id);
-      const heardLang = turn ? turnBadgeLang(turn) : null;
-      const lines = turn ? twoLineFeedLines(turn, heardLang ? LANG_NAME[heardLang] : "") : [];
       return {
         id: p.id,
         displayName: p.displayName,
@@ -6396,8 +6404,6 @@ export default function Home() {
         isMe: p.isMe,
         isHost: p.isHost,
         awayKind: p.awayKind,
-        heardLine: lines[0] && showOriginal ? lines[0] : undefined,
-        translatedLine: lines[1] || undefined,
         translating: turn ? turnFeedState(turn) === "translating" : false,
       };
     });
