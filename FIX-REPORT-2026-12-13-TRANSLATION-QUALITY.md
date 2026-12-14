@@ -309,3 +309,52 @@ the silence change. (First worktree attempt in /tmp died on
 webServer timeout — symlinked node_modules broke Next root
 detection; hardlinked copy under ~/workspace worked. One VM
 restart killed a run; re-ran.)
+
+## Re-QA round 2 fix (Dec 13, 2026 evening — NO-SHIP R1/R2)
+
+Independent re-QA (`QA-REPORT-2026-12-13-TRANSLATION-QUALITY.md`,
+code ab70d9c): D1-D5 PASS adversarially; NO-SHIP on R1 Medium +
+R2 Low. Builder fix commit `9d79262` on justalk-hero-deploy,
+pushed. Preview (git auto-deploy, target null, READY, sha
+9d79262): https://bhashacall-achgvvkod-rtumma756.vercel.app
+(dpl_2zcbDxDypWNsmowMgRQUgd3UnoSY). Fingerprint: deployment
+meta githubCommitSha 9d79262 + `/api/v4/stt-live` GET
+`{"configured":true,"model":"gemini-3.5-transcribe-live"}`.
+Production verified untouched: latest production deployment
+still dpl_93KDgmVGwgvUEWo46REGBXvvjchU, commit c43e0b7 on main.
+Builder did not self-QA; re-QA (emphatic only) + phone test
+still owed.
+
+- **R1** Emphatic Gujarati જ: optional જ in the D1 participle
+  strip lookahead (કરી રહ્યો જ છું/હતો, કરી રહી જ છું/હતી), in the
+  રહ્યો/રહી છું markers, and in the generic habitual -તો/-તી
+  (જ) છું markers — emphatic masculine no longer reads feminine
+  and no longer flips a correct "मैं बात कर रहा हूँ" to रही.
+  Gujarati-target flips preserve જ (રહ્યો જ છું <-> રહી જ છું,
+  બોલતો જ છું <-> બોલતી જ છું, બોલતો જ હતો <-> બોલતી જ હતી).
+  No-pronoun past progressive (વાત કરી રહ્યો જ હતો) still hands
+  off — 1st/3rd-person ambiguous, safe by design.
+- **R2** Hindi -ता nouns fixed, not accepted: नेता/देवता/अभिनेता/
+  वक्ता/श्रोता/कर्ता/दाता/मतदाता/उपभोक्ता/निर्माता/विधाता/भर्ता/
+  पिता/माता neither vote masculine as a source marker nor flip
+  in a Hindi target (नेता never becomes नेती). Verb lookalikes
+  keep voting/flipping (करता vs कर्ता virama, देता vs दाता,
+  generic पढ़ता). A real marker beside the noun still votes
+  ("मैं नेता हूँ और गुजराती बोलती हूँ" -> feminine).
+
+Unit pins: translation-quality checks 15-16 (R1 masc/fem
+emphatic progressive+habitual, no-pronoun, past, GU-target
+જ-preserving flips; R2 noun class + verb controls).
+Verification (builder): `npm run test:unit` exit 0, 266 ok
+lines (translation-quality 16/16); `npx tsc --noEmit` clean;
+`npm run build` exit 0 (build-touched next-env.d.ts restored).
+QUALITY-BAR #62 updated.
+
+Live battery: NOT RUN this round (approval timed out twice in
+QA rounds; not retried per instruction). QA round-1 live
+screenshot-shape pass stands; the masculine-progressive live
+shape (હું ગુજરાતીમાં વાત કરી રહ્યો છું -> pure Hindi, masculine,
+no stray) remains owed in re-QA, max 4 quota-guarded calls with
+the screenshot shape. Phone test (natural speed, real Safari,
+both phones) remains final proof; production untouched until
+then.
