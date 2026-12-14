@@ -6,7 +6,12 @@ Hindi+Gujarati, translation gender-flipped (બોલી feminine ->
 बोलता हूँ masculine) with stray इंदू; top language cards
 duplicated the transcript text.
 
-Preview: PENDING-DEPLOY (branch justalk-hero-deploy).
+Preview: https://bhashacall-f4yl39ght-rtumma756.vercel.app
+(dpl_6eaZXYjM9vuvZh15aqjDF7zv3aGZ, target null, commit d333c95;
+first Preview bhashacall-ad6hpz3k8 at 23fa31e). Branch
+justalk-hero-deploy, pushed. Production verified untouched:
+latest production deployment dpl_93KDgmVGwgvUEWo46REGBXvvjchU,
+commit c43e0b7 on main — no new marker.
 Production https://bhashacall-one.vercel.app UNTOUCHED, not
 promoted. Not fixed until independent QA + phone verdict pass.
 Builder did not self-QA.
@@ -169,7 +174,26 @@ negation+number+name both ways, TE->EN idiom by meaning +
 leakage strip, EN->TE negation/name/number, TE person
 (నేను=I). All pass.
 
-Live battery vs Preview route: PENDING-DEPLOY.
+Live battery vs Preview route (/api/v4/translate, groq-b,
+6 calls, no 429; first Preview 23fa31e):
+- GU->HI screenshot shape: FAIL at 23fa31e — "…गुजराती में
+  बोलूँगा। इंदू" (future masculine + stray retained). Two
+  guard gaps found and fixed in d333c95: stray strip compared
+  against head-dominant script (code-mixed Hindi opening hid
+  it; now closing-sentence script), gender flip missed
+  first-person future -ऊँगा. Unit-pinned (tq check 9).
+  Live retest of this case on the d333c95 Preview did NOT
+  complete (approval card timed out; not retried) — retest
+  owed before QA sign-off.
+- HI->GU code-mix+gender: PASS — pure Gujarati, રહી છો /
+  બોલું છું, no leakage.
+- HI->GU negation+number+name: PASS — નહીં, 5, મીરા exact.
+- GU->HI negation+number+name: PARTIAL — नहीं/पाँच/मीरा
+  exact, but आऊँगा masculine from neutral આવું (no gender
+  marker in source; prompt-owned residual below).
+- TE->EN idiom+negation+number: PASS — "I'm starving; I
+  won't be coming at 7 tomorrow."
+- EN->TE idiom+negation+number: PASS — అనారోగ్యంగా, రాను, 7.
 
 ## Verification (builder)
 
@@ -177,8 +201,20 @@ Live battery vs Preview route: PENDING-DEPLOY.
   translation-quality 8/8; one intentional pin updated:
   rescue body carries speakerLang).
 - `npx tsc --noEmit` clean. `npm run build` exit 0.
-- Playwright local translation-local + conference:
-  PENDING.
+- Playwright local: conference 1 passed / 1 failed —
+  failure at conference.spec.ts:134 (engine-label still
+  "Gemini 4 Live Translate (beta)" after switching host to
+  text mode, before this round's tile assertion; untouched
+  by this diff, retry also failed; baseline/flake, reported
+  honestly, not fixed here). translation-local: NOT
+  completed — two runs killed by VM restarts (SIGTERM, /tmp
+  cleared) before finishing; owed in independent QA.
+- Finisher note: builder's "257 ok" did not hold as staged —
+  3 stale unit pins (v5-latency x2, host-telugu-overlap,
+  parity) still expected pre-accent STT signatures; updated
+  to the intended speakerLang-hint forms. Full unit suite
+  then exit 0, 258 ok lines; tsc clean; build exit 0.
+  After d333c95: translation-quality 9/9, tsc clean.
 - Independent QA follows separately; phone test after QA.
 
 ## Residuals (honest)
@@ -195,7 +231,7 @@ Live battery vs Preview route: PENDING-DEPLOY.
 
 ## Phone test (final proof, after independent QA)
 
-Open PENDING-DEPLOY in **real Safari on both phones**
+Open https://bhashacall-f4yl39ght-rtumma756.vercel.app in **real Safari on both phones**
 (long-press -> Open in Safari, never in-app), host Hindi,
 guest Gujarati, Hear translation, no login:
 
