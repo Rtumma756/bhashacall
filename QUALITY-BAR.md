@@ -779,7 +779,13 @@ Last updated: Dec 13, 2026.
     બોલતો/બોલતી છું flip, live-chunk STT leg actually consumes
     speakerLang (selected-first codes, was bare auto-detect),
     Gemini translate leg speakerLang wired end to end.
-    (Proven by unit translation-quality 14 checks; phone test
+    Re-QA round 2 added: emphatic જ forms (કરી રહ્યો જ છું /
+    બોલતો જ છું masc, રહી/બોલતી જ છું fem, no-pronoun and past
+    — emphatic masculine must never read feminine and flip a
+    correct Hindi translation), and Hindi -ता nouns (नेता/
+    देवता/कर्ता class) neither vote masculine nor flip to
+    नेती, while -ता verbs still vote and flip.
+    (Proven by unit translation-quality 16 checks; phone test
     final proof.)
 
 ## Process rule (user, Dec 3)

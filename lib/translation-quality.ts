@@ -148,13 +148,27 @@ export function enforceTargetScript(text: string, target: Lang): string {
   return out || text;
 }
 
+// Hindi -ता NOUNS (नेता/देवता class, QA R2 Dec 13): the generic
+// habitual marker /ता\s+हूँ/ read "मैं नेता हूँ" as masculine —
+// नेता is common-gender, and the flip side would corrupt it to
+// नेती. These are nouns, not verb participles, so they neither
+// vote as a source marker nor flip in a Hindi target. Verb
+// lookalikes stay live: करता (no virama) vs कर्ता, देता vs दाता.
+const HINDI_TA_NOUNS = new Set([
+  "नेता", "देवता", "अभिनेता", "वक्ता", "श्रोता", "कर्ता", "दाता",
+  "मतदाता", "उपभोक्ता", "निर्माता", "विधाता", "भर्ता", "पिता", "माता",
+]);
+
 // Speaker-gender markers in the SOURCE utterance. First-person
 // anchored where the form is ambiguous; Gujarati/Hindi feminine
 // past participles (બોલી/बोली "I spoke") count when a first-person
-// pronoun is present in the utterance.
+// pronoun is present in the utterance. Gujarati emphatic જ may sit
+// between the gendered form and છું (રહ્યો જ છું, બોલતો જ છું —
+// QA R1: without it the emphatic masculine read feminine and
+// actively flipped a correct Hindi translation).
 const FEM_MARKERS: RegExp[] = [
-  /રહી\s+છું/, /બોલતી/, /કરતી/, /જતી/, /આવતી/,
-  /[\u0A80-\u0AFF]તી\s+છું/, // any Gujarati habitual -તી છું
+  /રહી\s+(?:જ\s+)?છું/, /બોલતી/, /કરતી/, /જતી/, /આવતી/,
+  /[\u0A80-\u0AFF]તી\s+(?:જ\s+)?છું/, // any Gujarati habitual -તી (જ) છું
   /(?:હું|મેં)[^.!?।]{0,40}(?:બોલી|ગઈ|આવી|કરી|હતી)(?![\u0A80-\u0AFF])/,
   /रही\s+हूँ/, /बोलती/, /करती/, /जाती/, /आती/,
   /ती\s+हूँ/, // any Hindi habitual -ती हूँ
@@ -162,11 +176,11 @@ const FEM_MARKERS: RegExp[] = [
   /(?:मैं|मैने|मैंने)[^.!?।]{0,40}(?:बोली|गई|आई|थी)(?![\u0900-\u097F])/,
 ];
 const MASC_MARKERS: RegExp[] = [
-  /રહ્યો\s+છું/, /બોલતો/, /કરતો/, /જતો/, /આવતો/,
-  /[\u0A80-\u0AFF]તો\s+છું/, // any Gujarati habitual -તો છું
+  /રહ્યો\s+(?:જ\s+)?છું/, /બોલતો/, /કરતો/, /જતો/, /આવતો/,
+  /[\u0A80-\u0AFF]તો\s+(?:જ\s+)?છું/, // any Gujarati habitual -તો (જ) છું
   /(?:હું|મેં)[^.!?।]{0,40}(?:બોલ્યો|ગયો|આવ્યો|કર્યો|હતો)(?![\u0A80-\u0AFF])/,
   /रहा\s+हूँ/, /बोलता/, /करता/, /जाता/, /आता/,
-  /ता\s+हूँ/, // any Hindi habitual -ता हूँ
+  /ता\s+हूँ/, // any Hindi habitual -ता हूँ (नेता class neutralised below)
   /(?:ऊँ|ऊं|ूँ|ूं)गा(?=$|[\s.!?।,;:])/, // 1st-person future आऊँगा/बोलूँगा
   /(?:मैं|मैने|मैंने)[^.!?।]{0,40}(?:बोला|गया|आया|था)(?![\u0900-\u097F])/,
 ];
@@ -178,9 +192,18 @@ export function speakerGender(sourceText: string): "f" | "m" | null {
   // feminine, fem+masc both fired, and the guard handed off on
   // every masculine progressive (QA D1, Dec 13). Strip the
   // participle so only રહ્યો/રહી votes.
-  const t = (sourceText ?? "").replace(
-    /[\u0A80-\u0AFF]*ી\s+(રહ્યો|રહી)(?=\s+(?:છું|હતો|હતી)(?=$|[\s.!?।,;:]))/g,
+  // Emphatic જ between રહ્યો/રહી and છું/હતો/હતી (કરી રહ્યો જ છું)
+  // must not break the strip — QA R1, Dec 13: it did, કરી voted
+  // feminine, and a correct "मैं बात कर रहा हूँ" flipped to रही.
+  let t = (sourceText ?? "").replace(
+    /[\u0A80-\u0AFF]*ી\s+(રહ્યો|રહી)(?=\s+(?:જ\s+)?(?:છું|હતો|હતી)(?=$|[\s.!?।,;:]))/g,
     "$1",
+  );
+  // -ता nouns before हूँ are not habitual verbs (QA R2): neutralise
+  // so नेता/देवता/कर्ता never vote masculine. A real gender marker
+  // elsewhere in the utterance still votes.
+  t = t.replace(/([\u0900-\u097F]+?ता)(?=\s+हूँ)/g, (m) =>
+    HINDI_TA_NOUNS.has(m) ? "व्यक्ति" : m,
   );
   const fem = FEM_MARKERS.some((re) => re.test(t));
   const masc = MASC_MARKERS.some((re) => re.test(t));
@@ -208,7 +231,10 @@ export function fixSpeakerGender(
     if (gender === "f") {
       return translated
         .replace(/रहा\s+हूँ/g, "रही हूँ")
-        .replace(/([\u0900-\u097F]+?)ता\s+हूँ/g, "$1ती हूँ")
+        // -ता habitual flips, -ता nouns stand (नेता, not नेती — QA R2).
+        .replace(/([\u0900-\u097F]+?)ता\s+हूँ/g, (m, stem: string) =>
+          HINDI_TA_NOUNS.has(`${stem}ता`) ? m : `${stem}ती हूँ`,
+        )
         // First-person future: बोलूँगा/आऊँगा -> बोलूँगी/आऊँगी
         // (live battery Dec 13: બોલી feminine rendered बोलूँगा).
         // Both spellings: matra ू (U+0942, बोलूँगा) AND the
@@ -225,17 +251,18 @@ export function fixSpeakerGender(
     // Progressive રહ્યો/રહી છું AND habitual -તો/-તી છું
     // (QA D4: બોલતો છું from a feminine Hindi source stood;
     // asymmetric with the Hindi side's any-ता हूँ flip).
-    // Addressee forms (બોલતો છો) are never touched.
+    // Emphatic જ is preserved through the flip (રહ્યો જ છું ->
+    // રહી જ છું, QA R1). Addressee forms (બોલતો છો) never touched.
     if (gender === "f") {
       return translated
-        .replace(/રહ્યો\s+છું/g, "રહી છું")
-        .replace(/([\u0A80-\u0AFF]+?)તો\s+છું/g, "$1તી છું")
-        .replace(/([\u0A80-\u0AFF]+?)તો\s+હતો(?=$|[\s.!?।,;:])/g, "$1તી હતી");
+        .replace(/રહ્યો\s+(જ\s+)?છું/g, "રહી $1છું")
+        .replace(/([\u0A80-\u0AFF]+?)તો\s+(જ\s+)?છું/g, "$1તી $2છું")
+        .replace(/([\u0A80-\u0AFF]+?)તો\s+(જ\s+)?હતો(?=$|[\s.!?।,;:])/g, "$1તી $2હતી");
     }
     return translated
-      .replace(/રહી\s+છું/g, "રહ્યો છું")
-      .replace(/([\u0A80-\u0AFF]+?)તી\s+છું/g, "$1તો છું")
-      .replace(/([\u0A80-\u0AFF]+?)તી\s+હતી(?=$|[\s.!?।,;:])/g, "$1તો હતો");
+      .replace(/રહી\s+(જ\s+)?છું/g, "રહ્યો $1છું")
+      .replace(/([\u0A80-\u0AFF]+?)તી\s+(જ\s+)?છું/g, "$1તો $2છું")
+      .replace(/([\u0A80-\u0AFF]+?)તી\s+(જ\s+)?હતી(?=$|[\s.!?।,;:])/g, "$1તો $2હતો");
   }
   return translated;
 }

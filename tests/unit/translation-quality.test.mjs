@@ -326,4 +326,95 @@ check("tq QA-D5: speakerLang wired through translate chain", () => {
   assert.match(readFileSync("lib/gemini-client.ts", "utf8"), /speaker selected \$\{speakerName\}/);
 });
 
+// 15. QA R1 (re-QA round 2): emphatic જ — કરી રહ્યો જ છું read
+//     feminine (જ broke the D1 strip + masc marker) and actively
+//     flipped a CORRECT "मैं बात कर रहा हूँ" to रही. Same family:
+//     habitual બોલતો/બોલતી જ છું. Pin masc/fem, no-pronoun, past.
+check("tq QA-R1: emphatic જ progressive+habitual masc/fem, no-pronoun, past", () => {
+  // Progressive, with and without pronoun.
+  assert.equal(Q.speakerGender("હું વાત કરી રહ્યો જ છું."), "m");
+  assert.equal(Q.speakerGender("હું વાત કરી રહી જ છું."), "f");
+  assert.equal(Q.speakerGender("વાત કરી રહ્યો જ છું."), "m");
+  assert.equal(Q.speakerGender("વાત કરી રહી જ છું."), "f");
+  // The proven active corruption, both directions.
+  assert.equal(
+    Q.fixSpeakerGender("मैं बात कर रहा हूँ।", "હું વાત કરી રહ્યો જ છું.", "hi"),
+    "मैं बात कर रहा हूँ।",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("मैं बात कर रही हूँ।", "હું વાત કરી રહ્યો જ છું.", "hi"),
+    "मैं बात कर रहा हूँ।",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("मैं बात कर रहा हूँ।", "હું વાત કરી રહી જ છું.", "hi"),
+    "मैं बात कर रही हूँ।",
+  );
+  // Habitual emphatic, incl. generic verb without pronoun.
+  assert.equal(Q.speakerGender("હું ગુજરાતી બોલતો જ છું."), "m");
+  assert.equal(Q.speakerGender("હું ગુજરાતી બોલતી જ છું."), "f");
+  assert.equal(Q.speakerGender("રોજ વાંચતો જ છું."), "m");
+  assert.equal(Q.speakerGender("રોજ વાંચતી જ છું."), "f");
+  // Past emphatic with pronoun votes; without pronoun the
+  // progressive is 1st/3rd-person ambiguous — safe handoff.
+  assert.equal(Q.speakerGender("હું વાત કરી રહ્યો જ હતો."), "m");
+  assert.equal(Q.speakerGender("હું વાત કરી રહી જ હતી."), "f");
+  assert.equal(Q.speakerGender("વાત કરી રહ્યો જ હતો."), null);
+  assert.equal(Q.speakerGender("હું બોલતો જ હતો."), "m");
+  assert.equal(Q.speakerGender("હું બોલતી જ હતી."), "f");
+  // Gujarati target: emphatic flips preserve જ, both directions.
+  assert.equal(
+    Q.fixSpeakerGender("હું વાત કરી રહ્યો જ છું.", "मैं बात कर रही हूँ।", "gu"),
+    "હું વાત કરી રહી જ છું.",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("હું વાત કરી રહી જ છું.", "मैं बात कर रहा हूँ।", "gu"),
+    "હું વાત કરી રહ્યો જ છું.",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("હું ગુજરાતી બોલતો જ છું.", "मैं गुजराती बोलती हूँ।", "gu"),
+    "હું ગુજરાતી બોલતી જ છું.",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("હું ગુજરાતી બોલતી જ છું.", "मैं गुजराती बोलता हूँ।", "gu"),
+    "હું ગુજરાતી બોલતો જ છું.",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("હું બોલતો જ હતો.", "मैं गुजराती बोलती हूँ।", "gu"),
+    "હું બોલતી જ હતી.",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("હું બોલતી જ હતી.", "मैं गुजराती बोलता हूँ।", "gu"),
+    "હું બોલતો જ હતો.",
+  );
+});
+
+// 16. QA R2: generic /ता\s+हूँ/ read the common-gender noun नेता
+//     as masculine (and the flip would make नेती). -ता nouns
+//     neither vote nor flip; -ता verbs still do both.
+check("tq QA-R2: नेता-class -ता nouns neither vote nor flip", () => {
+  assert.equal(Q.speakerGender("मैं नेता हूँ।"), null);
+  assert.equal(Q.speakerGender("मैं देवता हूँ।"), null);
+  assert.equal(Q.speakerGender("मैं अभिनेता हूँ।"), null);
+  assert.equal(Q.speakerGender("मैं कर्ता हूँ।"), null);
+  // QA's proven corruption: feminine GU target stands.
+  assert.equal(
+    Q.fixSpeakerGender("હું ગુજરાતી બોલતી છું.", "मैं नेता हूँ।", "gu"),
+    "હું ગુજરાતી બોલતી છું.",
+  );
+  // Flip side: नेता never becomes नेती from a feminine source.
+  assert.equal(
+    Q.fixSpeakerGender("मैं नेता हूँ।", "હું ગુજરાતી બોલતી છું.", "hi"),
+    "मैं नेता हूँ।",
+  );
+  // A real marker beside the noun still votes.
+  assert.equal(Q.speakerGender("मैं नेता हूँ और गुजराती बोलती हूँ।"), "f");
+  // Verbs keep voting and flipping (करता vs कर्ता, generic पढ़ता).
+  assert.equal(Q.speakerGender("मैं काम करता हूँ।"), "m");
+  assert.equal(Q.speakerGender("मैं रोज़ पढ़ता हूँ।"), "m");
+  assert.equal(
+    Q.fixSpeakerGender("मैं गुजराती बोलता हूँ।", "હું ગુજરાતી બોલતી છું.", "hi"),
+    "मैं गुजराती बोलती हूँ।",
+  );
+});
+
 console.log(`translation-quality: ${checks} checks passed`);
