@@ -131,6 +131,9 @@ export interface TranslateChainOpts {
   /** The Gemini leg's key (the Live session's GEMINI_API_KEY) —
    * null skips the leg, exactly like the other legs. */
   geminiKey?: string | null;
+  /** Speaker's selected language (hi/te/gu/en) — anchored into
+   * the Gemini leg's prompt (QA D5: was dead code, never passed). */
+  speakerLang?: string;
   /** UAT only: skip Groq + ERNIE so a turn proves via Gemini. */
   forceGemini?: boolean;
   /** Tests only — per-leg timeout override (default LEG_TIMEOUT_MS). */
@@ -305,7 +308,7 @@ export async function translateWithFallback(opts: TranslateChainOpts): Promise<T
     if (ernie.rateLimited) rateLimitedLeg = "ernie";
   }
   if (opts.geminiKey) {
-    const gemini = await tryGemini(opts.systemPrompt, opts.userText, opts.geminiKey, fetchFn, timeoutMs);
+    const gemini = await tryGemini(opts.systemPrompt, opts.userText, opts.geminiKey, fetchFn, timeoutMs, opts.speakerLang);
     if (gemini.ok) return { ok: true, translated: gemini.translated, via: "gemini" };
     sawRateLimit = sawRateLimit || gemini.rateLimited;
     if (gemini.rateLimited) rateLimitedLeg = "gemini";
@@ -324,10 +327,11 @@ async function tryGemini(
   geminiKey: string,
   fetchFn: typeof fetch,
   timeoutMs: number,
+  speakerLang?: string,
 ): Promise<LayerOutcome> {
   const r = await runWithTimeout(
     (signal) =>
-      geminiTranslateText({ apiKey: geminiKey, systemPrompt, userText, fetchFn, signal }),
+      geminiTranslateText({ apiKey: geminiKey, systemPrompt, userText, fetchFn, signal, speakerLang }),
     timeoutMs,
   );
   if (r === null) return { ok: false, rateLimited: false };

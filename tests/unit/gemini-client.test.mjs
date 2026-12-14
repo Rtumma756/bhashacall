@@ -207,4 +207,17 @@ function geminiJson(text) {
   assert.equal(calls[0].body.contents[0].parts[0].inlineData.mimeType, "audio/mp4");
 }
 
-console.log("gemini-client: all 10 stubbed-model checks green (translate + transcribe, key header, empty-as-failure for translate, empty-as-success for transcribe).");
+// 11. Translate speakerLang anchor (QA D5, Dec 13): the
+//     speaker's selected language is appended to the system
+//     prompt (was computed and never used); absent = unchanged.
+{
+  const { fn, calls } = stubFetch([{ status: 200, json: geminiJson("નમસ્તે") }]);
+  const r = await geminiTranslateText({
+    apiKey: "gem-test-key", systemPrompt: SYSTEM, userText: TEXT, fetchFn: fn, speakerLang: "gu",
+  });
+  assert.deepEqual(r, { ok: true, text: "નમસ્તે" });
+  assert.match(calls[0].body.systemInstruction.parts[0].text, /speaker selected Gujarati/);
+  assert.ok(calls[0].body.systemInstruction.parts[0].text.startsWith(SYSTEM));
+}
+
+console.log("gemini-client: all 11 stubbed-model checks green (translate + transcribe, key header, empty-as-failure for translate, empty-as-success for transcribe, speakerLang anchor).");

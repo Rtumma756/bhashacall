@@ -48,6 +48,29 @@ const LANG_CODE: Record<string, string> = {
   en: "en-IN",
 };
 
+/**
+ * ASR language codes for the chunked leg (QA D3, Dec 13): the
+ * client sends speakerLang (the speaker's SELECTED language)
+ * with language="auto", but the route ignored it and this leg
+ * ran bare auto-detect (languageCodes: []) — the exact accent
+ * failure the Dec 13 round set out to remove. A valid
+ * speakerLang now yields the selected-first candidate list
+ * (same order as peer.asrLanguageCodes: hi/te/gu/en, selected
+ * first — a hint, never a pin, so code-mix still transcribes).
+ * An explicit pinned `language` (trial bench) still wins when
+ * no speakerLang is sent; neither = auto-detect [].
+ */
+export function liveChunkLanguageCodes(
+  language: string,
+  speakerLang?: string | null,
+): string[] {
+  if (speakerLang && LANG_CODE[speakerLang]) {
+    const rest = Object.keys(LANG_CODE).filter((c) => c !== speakerLang);
+    return [speakerLang, ...rest].map((c) => LANG_CODE[c]);
+  }
+  return language === "auto" || !LANG_CODE[language] ? [] : [LANG_CODE[language]];
+}
+
 export interface V4LiveChunkEvent {
   tMs: number;
   kind: string;
@@ -90,8 +113,11 @@ export async function runTranscribeLiveChunk(opts: {
   samples: Int16Array;
   sampleRate: number;
   language: string;
+  /** Speaker's selected language (hi/te/gu/en) — accent hint,
+   * selected-first candidate codes; see liveChunkLanguageCodes. */
+  speakerLang?: string | null;
 }): Promise<V4LiveChunkResult | V4LiveChunkFailure> {
-  const { apiKey, samples, sampleRate, language } = opts;
+  const { apiKey, samples, sampleRate, language, speakerLang } = opts;
   const started = Date.now();
   const elapsed = () => Date.now() - started;
   const events: V4LiveChunkEvent[] = [];
@@ -143,7 +169,7 @@ export async function runTranscribeLiveChunk(opts: {
     // official quickstart sets it even for auto-detect
     // (languageCodes: []). Omitting it leaves transcription off.
     config.inputAudioTranscription = {
-      languageCodes: language === "auto" ? [] : [LANG_CODE[language]],
+      languageCodes: liveChunkLanguageCodes(language, speakerLang),
     };
     const connected = await ai.live.connect({
       model: V4_TRANSCRIBE_MODEL,

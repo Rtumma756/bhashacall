@@ -169,6 +169,7 @@ export async function POST(req: Request): Promise<NextResponse> {
       groqKey: apiKey,
       openRouterKey,
       geminiKey,
+      speakerLang: typeof speakerLang === "string" ? speakerLang : undefined,
       forceGemini,
       fetchFn: fetch,
     });

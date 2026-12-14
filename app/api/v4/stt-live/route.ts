@@ -18,7 +18,9 @@ import { guardExpensiveRoute } from "@/lib/rate-limit";
  * route has no audio decoder).
  *
  * Body (multipart/form-data): file — a WAV file, 16-bit PCM mono,
- * 16 kHz. language — one of hi/te/gu/en, or "auto". Returns the
+ * 16 kHz. language — one of hi/te/gu/en, or "auto". speakerLang —
+ * optional hi/te/gu/en, the speaker's selected language: an
+ * accent hint (selected-first ASR codes, never a pin). Returns the
  * full event log + finalText (see lib/v4-live-chunk.ts).
  *
  * No key -> 503 { error: "not_configured" }. Live setup/connect
@@ -57,6 +59,15 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
   const file = form.get("file");
   const language = form.get("language");
+  // Dec 13 accent round (QA D3): the client sends speakerLang
+  // (speaker's selected language) on this leg; it was never
+  // read, so the leg ran bare auto-detect. Optional hint —
+  // an absent/invalid value just falls back to `language`.
+  const speakerLangRaw = form.get("speakerLang");
+  const speakerLang =
+    typeof speakerLangRaw === "string" && LANGS.has(speakerLangRaw) && speakerLangRaw !== "auto"
+      ? speakerLangRaw
+      : null;
   if (!(file instanceof Blob) || file.size === 0) {
     return NextResponse.json({ error: "bad_request", reason: "file_required" }, { status: 400 });
   }
@@ -75,6 +86,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     samples: wav.samples,
     sampleRate: wav.sampleRate,
     language,
+    speakerLang,
   });
   if ("error" in result) {
     return NextResponse.json(

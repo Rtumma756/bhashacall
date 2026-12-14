@@ -772,8 +772,15 @@ Last updated: Dec 13, 2026.
     pinned — code-mix stands), 300 ms onset prefix padding,
     500 ms end-of-turn silence so natural clause pauses do
     not split fast sentences; NS stays off, anti-aliased
-    16 kHz capture unchanged. (Proven by unit
-    translation-quality; phone test final proof.)
+    16 kHz capture unchanged. QA round 1 (Dec 13 evening,
+    NO-SHIP) added: Gujarati masculine progressive (કરી રહ્યો
+    છું — neutral participle must not vote feminine), Hindi
+    future आऊँगा/जाऊँगी (independent ऊ) flip, Gujarati habitual
+    બોલતો/બોલતી છું flip, live-chunk STT leg actually consumes
+    speakerLang (selected-first codes, was bare auto-detect),
+    Gemini translate leg speakerLang wired end to end.
+    (Proven by unit translation-quality 14 checks; phone test
+    final proof.)
 
 ## Process rule (user, Dec 3)
 

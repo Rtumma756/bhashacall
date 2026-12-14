@@ -141,7 +141,21 @@ export async function geminiTranslateText(opts: {
   const r = await callGemini(
     opts.apiKey,
     {
-      systemInstruction: { parts: [{ text: opts.systemPrompt }] },
+      systemInstruction: {
+        parts: [
+          {
+            // QA D5 (Dec 13): speakerName was computed and never
+            // used, and the chain never passed speakerLang — it
+            // read as wired when it was not. Now wired end to
+            // end and appended as the speaker-selection anchor.
+            text:
+              opts.systemPrompt +
+              (speakerName
+                ? ` The speaker selected ${speakerName} and may code-mix; preserve their gender and person.`
+                : ""),
+          },
+        ],
+      },
       contents: [{ parts: [{ text: opts.userText }] }],
       generationConfig: { temperature: 0.2, maxOutputTokens: 1024 },
     },

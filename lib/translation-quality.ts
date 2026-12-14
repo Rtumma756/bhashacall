@@ -154,19 +154,34 @@ export function enforceTargetScript(text: string, target: Lang): string {
 // pronoun is present in the utterance.
 const FEM_MARKERS: RegExp[] = [
   /રહી\s+છું/, /બોલતી/, /કરતી/, /જતી/, /આવતી/,
+  /[\u0A80-\u0AFF]તી\s+છું/, // any Gujarati habitual -તી છું
   /(?:હું|મેં)[^.!?।]{0,40}(?:બોલી|ગઈ|આવી|કરી|હતી)(?![\u0A80-\u0AFF])/,
   /रही\s+हूँ/, /बोलती/, /करती/, /जाती/, /आती/,
+  /ती\s+हूँ/, // any Hindi habitual -ती हूँ
+  /(?:ऊँ|ऊं|ूँ|ूं)गी(?=$|[\s.!?।,;:])/, // 1st-person future आऊँगी/बोलूँगी
   /(?:मैं|मैने|मैंने)[^.!?।]{0,40}(?:बोली|गई|आई|थी)(?![\u0900-\u097F])/,
 ];
 const MASC_MARKERS: RegExp[] = [
   /રહ્યો\s+છું/, /બોલતો/, /કરતો/, /જતો/, /આવતો/,
+  /[\u0A80-\u0AFF]તો\s+છું/, // any Gujarati habitual -તો છું
   /(?:હું|મેં)[^.!?।]{0,40}(?:બોલ્યો|ગયો|આવ્યો|કર્યો|હતો)(?![\u0A80-\u0AFF])/,
   /रहा\s+हूँ/, /बोलता/, /करता/, /जाता/, /आता/,
+  /ता\s+हूँ/, // any Hindi habitual -ता हूँ
+  /(?:ऊँ|ऊं|ूँ|ूं)गा(?=$|[\s.!?।,;:])/, // 1st-person future आऊँगा/बोलूँगा
   /(?:मैं|मैने|मैंने)[^.!?।]{0,40}(?:बोला|गया|आया|था)(?![\u0900-\u097F])/,
 ];
 
 export function speakerGender(sourceText: string): "f" | "m" | null {
-  const t = sourceText ?? "";
+  // Gujarati progressive: the -ી participle before રહ્યો/રહી is
+  // gender-NEUTRAL (કરી રહ્યો છું = masc, કરી રહી છું = fem) —
+  // gender rides on રહ્યો/રહી alone. Without this, કરી counted
+  // feminine, fem+masc both fired, and the guard handed off on
+  // every masculine progressive (QA D1, Dec 13). Strip the
+  // participle so only રહ્યો/રહી votes.
+  const t = (sourceText ?? "").replace(
+    /[\u0A80-\u0AFF]*ી\s+(રહ્યો|રહી)(?=\s+(?:છું|હતો|હતી)(?=$|[\s.!?।,;:]))/g,
+    "$1",
+  );
   const fem = FEM_MARKERS.some((re) => re.test(t));
   const masc = MASC_MARKERS.some((re) => re.test(t));
   if (fem === masc) return null; // both or neither: ambiguous, hands off
@@ -177,7 +192,9 @@ export function speakerGender(sourceText: string): "f" | "m" | null {
  * Flip a disagreeing first-person verb in a Hindi/Gujarati
  * translation to the gender the source utterance marks.
  * Hindi: "बोलता हूँ" <-> "बोलती हूँ", "रहा हूँ" <-> "रही हूँ"
- * (any -ता/-ती habitual + हूँ). Gujarati: "રહ્યો છું" <-> "રહી છું".
+ * (any -ता/-ती habitual + हूँ), future "आऊँगा" <-> "आऊँगी".
+ * Gujarati: "રહ્યો છું" <-> "રહી છું", habitual "બોલતો છું" <->
+ * "બોલતી છું" (any -તો/-તી + છું).
  * Addressee forms (रही हो / રહી છો) are never touched.
  */
 export function fixSpeakerGender(
@@ -194,16 +211,31 @@ export function fixSpeakerGender(
         .replace(/([\u0900-\u097F]+?)ता\s+हूँ/g, "$1ती हूँ")
         // First-person future: बोलूँगा/आऊँगा -> बोलूँगी/आऊँगी
         // (live battery Dec 13: બોલી feminine rendered बोलूँगा).
-        .replace(/(\u0942\u0901|\u0942\u0902|\u0941\u0901)गा(?=$|[\s.!?।,;:])/g, "$1गी");
+        // Both spellings: matra ू (U+0942, बोलूँगा) AND the
+        // independent vowel ऊ (U+090A, आऊँगा/जाऊँगा — QA D2:
+        // the commonest future verbs escaped the flip).
+        .replace(/(ऊँ|ऊं|\u0942\u0901|\u0942\u0902|\u0941\u0901)गा(?=$|[\s.!?।,;:])/g, "$1गी");
     }
     return translated
       .replace(/रही\s+हूँ/g, "रहा हूँ")
       .replace(/([\u0900-\u097F]+?)ती\s+हूँ/g, "$1ता हूँ")
-      .replace(/(\u0942\u0901|\u0942\u0902|\u0941\u0901)गी(?=$|[\s.!?।,;:])/g, "$1गा");
+      .replace(/(ऊँ|ऊं|\u0942\u0901|\u0942\u0902|\u0941\u0901)गी(?=$|[\s.!?।,;:])/g, "$1गा");
   }
   if (target === "gu") {
-    if (gender === "f") return translated.replace(/રહ્યો\s+છું/g, "રહી છું");
-    return translated.replace(/રહી\s+છું/g, "રહ્યો છું");
+    // Progressive રહ્યો/રહી છું AND habitual -તો/-તી છું
+    // (QA D4: બોલતો છું from a feminine Hindi source stood;
+    // asymmetric with the Hindi side's any-ता हूँ flip).
+    // Addressee forms (બોલતો છો) are never touched.
+    if (gender === "f") {
+      return translated
+        .replace(/રહ્યો\s+છું/g, "રહી છું")
+        .replace(/([\u0A80-\u0AFF]+?)તો\s+છું/g, "$1તી છું")
+        .replace(/([\u0A80-\u0AFF]+?)તો\s+હતો(?=$|[\s.!?।,;:])/g, "$1તી હતી");
+    }
+    return translated
+      .replace(/રહી\s+છું/g, "રહ્યો છું")
+      .replace(/([\u0A80-\u0AFF]+?)તી\s+છું/g, "$1તો છું")
+      .replace(/([\u0A80-\u0AFF]+?)તી\s+હતી(?=$|[\s.!?।,;:])/g, "$1તો હતો");
   }
   return translated;
 }

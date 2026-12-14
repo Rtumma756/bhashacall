@@ -29,6 +29,7 @@ execFileSync(
     "lib/translation-quality.ts",
     "lib/transcript-turns.ts",
     "lib/v5-latency.ts",
+    "lib/v4-live-chunk.ts",
     "--outDir", outDir,
     "--module", "nodenext",
     "--target", "es2022",
@@ -40,6 +41,7 @@ execFileSync(
 const Q = await import(join(outDir, "translation-quality.js"));
 const T = await import(join(outDir, "transcript-turns.js"));
 const L = await import(join(outDir, "v5-latency.js"));
+const C = await import(join(outDir, "v4-live-chunk.js"));
 
 let checks = 0;
 function check(name, fn) {
@@ -240,6 +242,88 @@ check("tq live-battery: code-mix stray strip + future gender flip", () => {
   );
   // Neutral source: future form stands (prompt-owned).
   assert.equal(Q.fixSpeakerGender("मैं कल आऊँगा।", "હું કાલે આવું.", "hi"), "मैं कल आऊँगा।");
+});
+
+// 10. QA D1 (Dec 13): Gujarati masculine progressive — the -ી
+//     participle (કરી/બોલી) is gender-neutral before રહ્યો/રહી;
+//     it counted feminine, both genders fired, guard handed off.
+check("tq QA-D1: GU masc progressive કરી/બોલી રહ્યો છું flips HI fem back", () => {
+  assert.equal(Q.speakerGender("હું વાત કરી રહ્યો છું."), "m");
+  assert.equal(Q.speakerGender("હું બોલી રહ્યો છું."), "m");
+  assert.equal(Q.speakerGender("હું વાત કરી રહી છું."), "f");
+  assert.equal(
+    Q.fixSpeakerGender("मैं बात कर रही हूँ।", "હું વાત કરી રહ્યો છું.", "hi"),
+    "मैं बात कर रहा हूँ।",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("मैं गुजराती में बोलती हूँ।", "હું ગુજરાતીમાં બોલી રહ્યો છું.", "hi"),
+    "मैं गुजराती में बोलता हूँ।",
+  );
+  // Plain feminine past still votes feminine (screenshot shape).
+  assert.equal(Q.speakerGender("ના હું તો ગુજરાતીમાં બોલી."), "f");
+});
+
+// 11. QA D2: Hindi future with independent ऊ (U+090A) —
+//     आऊँगा/जाऊँगा/आऊँगी — flips like the ू forms.
+check("tq QA-D2: Hindi future आऊँगा/जाऊँगी (ऊ) flips both ways", () => {
+  assert.equal(Q.fixSpeakerGender("मैं कल आऊँगा।", "હું કાલે બોલી.", "hi"), "मैं कल आऊँगी।");
+  assert.equal(Q.fixSpeakerGender("मैं कल जाऊँगा।", "मैं गुजराती बोलती हूँ।", "hi"), "मैं कल जाऊँगी।");
+  assert.equal(Q.fixSpeakerGender("मैं कल आऊँगी।", "હું ગુજરાતી બોલતો છું.", "hi"), "मैं कल आऊँगा।");
+  assert.equal(Q.fixSpeakerGender("मैं कल जाऊँगी।", "હું વાત કરી રહ્યો છું.", "hi"), "मैं कल जाऊँगा।");
+  // Future form itself is a first-person gender marker.
+  assert.equal(Q.speakerGender("मैं कल आऊँगी।"), "f");
+  assert.equal(Q.speakerGender("मैं कल जाऊँगा।"), "m");
+  // Neutral source: stands (prompt-owned).
+  assert.equal(Q.fixSpeakerGender("मैं कल आऊँगा।", "હું કાલે આવીશ.", "hi"), "मैं कल आऊँगा।");
+});
+
+// 12. QA D4: HI->GU habitual -તો/-તી છું flips (asymmetric
+//     with the Hindi side before); addressee છો untouched.
+check("tq QA-D4: GU habitual બોલતો/બોલતી છું flips both ways", () => {
+  assert.equal(
+    Q.fixSpeakerGender("હું ગુજરાતી બોલતો છું.", "मैं गुजराती बोलती हूँ।", "gu"),
+    "હું ગુજરાતી બોલતી છું.",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("હું ગુજરાતી બોલતી છું.", "मैं गुजराती बोलता हूँ।", "gu"),
+    "હું ગુજરાતી બોલતો છું.",
+  );
+  assert.equal(
+    Q.fixSpeakerGender("હું રોજ ખાતો છું.", "मैं कल आऊँगी।", "gu"),
+    "હું રોજ ખાતી છું.",
+  );
+  // Addressee habitual stands.
+  assert.equal(
+    Q.fixSpeakerGender("તમે ગુજરાતી બોલતો છો.", "मैं गुजराती बोलती हूँ।", "gu"),
+    "તમે ગુજરાતી બોલતો છો.",
+  );
+});
+
+// 13. QA D3: live-chunk STT leg consumes speakerLang —
+//     selected-first candidate codes, never bare auto-detect
+//     when the client sent the hint; route reads the field.
+check("tq QA-D3: stt-live speakerLang hint -> selected-first codes", () => {
+  assert.deepEqual(C.liveChunkLanguageCodes("auto", "gu"), ["gu-IN", "hi-IN", "te-IN", "en-IN"]);
+  assert.deepEqual(C.liveChunkLanguageCodes("auto", "hi"), ["hi-IN", "te-IN", "gu-IN", "en-IN"]);
+  assert.deepEqual(C.liveChunkLanguageCodes("auto", null), []);
+  assert.deepEqual(C.liveChunkLanguageCodes("te", null), ["te-IN"]); // trial pin stands
+  assert.deepEqual(C.liveChunkLanguageCodes("auto", "xx"), []);
+  const route = readFileSync("app/api/v4/stt-live/route.ts", "utf8");
+  assert.match(route, /form\.get\("speakerLang"\)/);
+  assert.match(route, /speakerLang,\n  \}\);/);
+  assert.match(readFileSync("lib/v4-live-chunk.ts", "utf8"),
+    /languageCodes: liveChunkLanguageCodes\(language, speakerLang\)/);
+});
+
+// 14. QA D5: speakerLang wired route -> chain -> Gemini leg
+//     (functional anchor pinned in gemini-client.test.mjs #11).
+check("tq QA-D5: speakerLang wired through translate chain", () => {
+  assert.match(readFileSync("app/api/groq-translate/route.ts", "utf8"),
+    /speakerLang: typeof speakerLang === "string"/);
+  const chain = readFileSync("lib/translate-chain.ts", "utf8");
+  assert.match(chain, /opts\.speakerLang/);
+  assert.match(chain, /geminiTranslateText\(\{[^}]*speakerLang \}\)/);
+  assert.match(readFileSync("lib/gemini-client.ts", "utf8"), /speaker selected \$\{speakerName\}/);
 });
 
 console.log(`translation-quality: ${checks} checks passed`);
