@@ -97,7 +97,15 @@ export function stripStrayTrailingToken(text: string): string {
   if (head.replace(SENTENCE_END, " ").trim().split(/\s+/).filter(Boolean).length < 3) {
     return text;
   }
-  const headScript = dominantScript(head);
+  // Compare against the LAST sentence before the cut, not the
+  // whole head: a code-mixed utterance opens in one script and
+  // closes in another ("तुम क्यों…? ના હું તો ગુજરાતીમાં બોલી.
+  // इंदू" — head-dominant Devanagari hid the stray; the closing
+  // sentence is Gujarati, the stray is not). Live battery
+  // Dec 13 evening caught this.
+  const headSentences = head.split(/[.!?।॥…]+/).filter((s) => s.trim());
+  const lastSentence = headSentences[headSentences.length - 1] ?? head;
+  const headScript = dominantScript(lastSentence);
   const tailScript = dominantScript(tailWord);
   if (!headScript || !tailScript || headScript === tailScript) return text;
   // A name already mentioned earlier is a vocative, not a stray.
@@ -183,11 +191,15 @@ export function fixSpeakerGender(
     if (gender === "f") {
       return translated
         .replace(/रहा\s+हूँ/g, "रही हूँ")
-        .replace(/([\u0900-\u097F]+?)ता\s+हूँ/g, "$1ती हूँ");
+        .replace(/([\u0900-\u097F]+?)ता\s+हूँ/g, "$1ती हूँ")
+        // First-person future: बोलूँगा/आऊँगा -> बोलूँगी/आऊँगी
+        // (live battery Dec 13: બોલી feminine rendered बोलूँगा).
+        .replace(/(\u0942\u0901|\u0942\u0902|\u0941\u0901)गा(?=$|[\s.!?।,;:])/g, "$1गी");
     }
     return translated
       .replace(/रही\s+हूँ/g, "रहा हूँ")
-      .replace(/([\u0900-\u097F]+?)ती\s+हूँ/g, "$1ता हूँ");
+      .replace(/([\u0900-\u097F]+?)ती\s+हूँ/g, "$1ता हूँ")
+      .replace(/(\u0942\u0901|\u0942\u0902|\u0941\u0901)गी(?=$|[\s.!?।,;:])/g, "$1गा");
   }
   if (target === "gu") {
     if (gender === "f") return translated.replace(/રહ્યો\s+છું/g, "રહી છું");

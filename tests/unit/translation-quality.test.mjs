@@ -221,4 +221,25 @@ check("tq accent: language hint + onset padding + silence window", () => {
   assert.match(readFileSync("lib/gemini-client.ts", "utf8"), /fast, accented/);
 });
 
+// 9. Live-battery catches (Dec 13 evening, Preview route):
+// code-mixed head hid the stray from head-dominant script
+// comparison; first-person future masculine escaped the
+// -ता हूँ gender rule.
+check("tq live-battery: code-mix stray strip + future gender flip", () => {
+  assert.equal(
+    Q.stripStrayTrailingToken("तुम क्यों हिंदी में बात कर रहे हो? ના હું તો ગુજરાતીમાં બોલી. इंदू"),
+    "तुम क्यों हिंदी में बात कर रहे हो? ના હું તો ગુજરાતીમાં બોલી.",
+  );
+  assert.equal(
+    Q.guardTranslation(
+      "तुम हिंदी में क्यों बात कर रहे हो? नहीं, मैं तो गुजराती में बोलूँगा।",
+      "तुम क्यों हिंदी में बात कर रहे हो? ના હું તો ગુજરાતીમાં બોલી.",
+      "hi",
+    ),
+    "तुम हिंदी में क्यों बात कर रहे हो? नहीं, मैं तो गुजराती में बोलूँगी।",
+  );
+  // Neutral source: future form stands (prompt-owned).
+  assert.equal(Q.fixSpeakerGender("मैं कल आऊँगा।", "હું કાલે આવું.", "hi"), "मैं कल आऊँगा।");
+});
+
 console.log(`translation-quality: ${checks} checks passed`);
