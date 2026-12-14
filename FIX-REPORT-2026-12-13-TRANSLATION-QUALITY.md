@@ -254,3 +254,58 @@ guest Gujarati, Hear translation, no login:
    hold, no echo row.
 6. Report: badge wrong, mixed script in translation, gender
    flip, invented trailing word, duplicated top-card text.
+
+## QA round 1 fix (Dec 13, 2026 evening — NO-SHIP D1-D5)
+
+Independent QA (`QA-REPORT-2026-12-13-TRANSLATION-QUALITY.md`,
+code d333c95): screenshot case PASS live; NO-SHIP on D1-D3
+Medium + D4-D5 Low. Builder fix commit `ab70d9c` on
+justalk-hero-deploy, pushed. Preview (git auto-deploy,
+target null, READY, sha ab70d9c):
+https://bhashacall-d67hotpyv-rtumma756.vercel.app
+(dpl_5qKAv2ePfY4Hy8dCE8paaaaduTCv). Fingerprint: deployment
+meta githubCommitSha ab70d9c + page serves + `/api/v4/stt-live`
+GET `{"configured":true,"model":"gemini-3.5-transcribe-live"}`.
+Production verified untouched: latest production deployment
+still dpl_93KDgmVGwgvUEWo46REGBXvvjchU, commit c43e0b7 on main.
+Builder did not self-QA; re-QA + phone test still owed.
+
+- **D1** GU masculine progressive: `speakerGender` strips the
+  gender-neutral -ી participle before રહ્યો/રહી (+છું/હતો/હતી)
+  so કરી/બોલી no longer votes feminine against રહ્યો છું.
+  કરી રહ્યો છું -> "m", કરી રહી છું -> "f", plain બોલી still "f".
+- **D2** Hindi future independent ऊ (U+090A): flip regex now
+  covers ऊँ/ऊं alongside ू forms — आऊँगा/जाऊँगा <-> आऊँगी/जाऊँगी.
+  Future forms also count as first-person gender markers.
+- **D3** Live-chunk STT hint: `/api/v4/stt-live` reads the
+  client's `speakerLang` and passes it to
+  `runTranscribeLiveChunk`; new pure `liveChunkLanguageCodes`
+  returns selected-first candidate codes (gu -> gu-IN,hi-IN,
+  te-IN,en-IN; hint, never pin), trial pin and bare-auto
+  fallbacks unchanged.
+- **D4** HI->GU habitual: Gujarati target flips any -તો છું
+  <-> -તી છું (and -તો હતો <-> -તી હતી); addressee છો stands.
+  Generic habitual markers added both languages (-તો/-તી છું,
+  -ता/-ती हूँ).
+- **D5** Dead `speakerName` in `geminiTranslateText`: wired
+  end to end — groq-translate route passes speakerLang ->
+  `TranslateChainOpts.speakerLang` -> tryGemini ->
+  geminiTranslateText appends "speaker selected X, may
+  code-mix; preserve gender/person" to the system prompt.
+
+Unit pins (QA probe cases): translation-quality checks 10-14
+(D1-D5), gemini-client check 11 (speakerLang anchor).
+Verification (builder): `npm run test:unit` exit 0, 264 ok
+lines (translation-quality 14/14); `npx tsc --noEmit` clean;
+`npm run build` exit 0. QUALITY-BAR #62 updated.
+
+Baseline classification (targeted, parent `d3ada85` worktree,
+translation-local 1b/1j/1ac/1ah only, 7.6m): **1b PASS**
+(32.1s); **1j, 1ac, 1ah FAIL** including retries — same
+failure shapes as QA's run, so those three are proven
+pre-existing, not this round. 1b also re-ran PASS on current
+branch code (32.8s), so QA's 1b failure reads as flake, not
+the silence change. (First worktree attempt in /tmp died on
+webServer timeout — symlinked node_modules broke Next root
+detection; hardlinked copy under ~/workspace worked. One VM
+restart killed a run; re-ran.)
