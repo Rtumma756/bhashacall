@@ -16244,7 +16244,7 @@ export default function Home() {
             the top replaced it. Mute / End keep their testids. */}
           {statusBanner.kind !== "failed" && (
             <div className="ref-status-banner" role="status" data-testid="mode-status-banner" data-banner-kind={statusBanner.kind} {...(statusBanner.kind === "quiet" ? { "data-quiet": "true" } : {})}>
-              <span className="ref-status-check" aria-hidden="true">✓</span>
+              <span className="ref-status-check" aria-hidden="true">{statusBanner.kind === "quiet" ? "◐" : "✓"}</span>
               <span>{modeBannerText}</span>
             </div>
           )}
