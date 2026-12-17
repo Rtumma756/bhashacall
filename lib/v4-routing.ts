@@ -29,7 +29,7 @@ import { sameTurnText } from "./v4-normalize";
 
 /** Which STT leg served a turn — the pill names it (QUALITY-BAR
  * item 28), so a later UAT can see which path is active. */
-export type V4SttLeg = "live" | "live-chunk" | "openrouter" | "groq-whisper";
+export type V4SttLeg = "live" | "live-chunk" | "openrouter" | "groq-whisper" | "gemini-transcribe";
 
 /** Human label for the pill ("Listening via …"). */
 export const V4_STT_LEG_LABEL: Record<V4SttLeg, string> = {
@@ -37,6 +37,7 @@ export const V4_STT_LEG_LABEL: Record<V4SttLeg, string> = {
   "live-chunk": "Transcribe Live (chunked)",
   openrouter: "OpenRouter",
   "groq-whisper": "Groq Whisper",
+  "gemini-transcribe": "Gemini",
 };
 
 /**

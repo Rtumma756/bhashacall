@@ -207,7 +207,7 @@ check("tq wiring: routes/clients/tiles carry the fix", () => {
 // natural clause pauses do not split fast sentences.
 check("tq accent: language hint + onset padding + silence window", () => {
   const v4 = readFileSync("lib/call-v4.ts", "utf8");
-  assert.match(v4, /languageCodes: asrLanguageCodes\(this\.sourceLang\)/);
+  assert.match(v4, /languageCodes: asrLanguageCodes\(this\.sourceLang, \[this\.sourceLang, this\.targetLang\]\)/);
   assert.match(v4, /export const V4_SILENCE_MS = 500;/);
   assert.match(v4, /prefixPaddingMs: 300,/);
   for (const f of ["lib/call-live.ts", "lib/gemini4-live-translate.ts", "lib/v4-live-chunk.ts"]) {

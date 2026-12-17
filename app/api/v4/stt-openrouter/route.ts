@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { openRouterTranscribeAudio } from "@/lib/openrouter-client";
 import { guardExpensiveRoute } from "@/lib/rate-limit";
 import { normalizeAudioMime } from "@/lib/stt-capture";
+import { isNoSpeechWav } from "@/lib/no-speech-audio";
 
 /**
  * POST /api/v4/stt-openrouter — JusTalk V4 STT leg (Dec 8, 2026):
@@ -82,7 +83,14 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
   let audioBase64: string;
   try {
-    audioBase64 = Buffer.from(await file.arrayBuffer()).toString("base64");
+    const audioBuf = Buffer.from(await file.arrayBuffer());
+    // Dec 16: server no-speech filter — OpenRouter hallucinates
+    // on pure silence; the gate now lives server-side too, not
+    // only in the engine.
+    if (isNoSpeechWav(audioBuf)) {
+      return NextResponse.json({ text: "", noSpeech: true, ms: 0, format: file.type || "audio/wav", bytes: file.size });
+    }
+    audioBase64 = audioBuf.toString("base64");
   } catch {
     return NextResponse.json({ error: "bad_request", reason: "file_unreadable" }, { status: 400 });
   }

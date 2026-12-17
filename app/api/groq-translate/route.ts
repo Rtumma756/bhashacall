@@ -9,7 +9,7 @@ import {
 } from "@/lib/groq-server";
 import { translateWithFallback } from "@/lib/translate-chain";
 import { buildInterpreterPrompt } from "@/lib/v5-latency";
-import { guardTranslation, stripStrayTrailingToken } from "@/lib/translation-quality";
+import { coverageValidation, guardTranslation, stripStrayTrailingToken } from "@/lib/translation-quality";
 import type { Lang } from "@/lib/peer";
 
 /**
@@ -171,6 +171,12 @@ export async function POST(req: Request): Promise<NextResponse> {
       geminiKey,
       speakerLang: typeof speakerLang === "string" ? speakerLang : undefined,
       forceGemini,
+      // Ranked verdict (round 4): soft coverage eligible for
+      // the least-violating-leg exhaustion pick; transliteration hard.
+      validate: (translated: string) =>
+        coverageValidation(
+          guardTranslation(translated, cleanText, to as Lang), cleanText, to as Lang,
+          (from !== "auto" ? from : speakerName ? speakerLang : undefined) as Lang | undefined),
       fetchFn: fetch,
     });
   } catch {
@@ -188,5 +194,8 @@ export async function POST(req: Request): Promise<NextResponse> {
   return NextResponse.json({
     translated: guardTranslation(result.translated, cleanText, to as Lang),
     via: result.via,
+    ...(result.coverageFallback
+      ? { coverageFallback: result.coverageFallback.reason }
+      : {}),
   });
 }

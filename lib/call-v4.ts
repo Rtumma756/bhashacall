@@ -78,7 +78,7 @@
  */
 
 import { GoogleGenAI } from "@google/genai";
-import { LANG_BCP47, asrLanguageCodes, hasSpeechText, isFillerOnly, sttResultUsable, type Lang } from "./peer";
+import { LANG_BCP47, asrLanguageCodes, hasSpeechText, isFillerOnly, languageLockViolation, sttResultUsableForPair, type Lang } from "./peer";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
 import type { CallLiveState } from "./call-live";
@@ -99,6 +99,8 @@ import {
 import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from "./v5-lid";
 import {
   shouldSpeculate,
+  speculativeMaxPerMin,
+  SPEC_429_SHED_MS,
   speculativeBlockedReason,
   recordSpeculativeCall,
   resetSpeculativeTurn,
@@ -222,6 +224,10 @@ export interface CallV4SessionOpts {
    * counting, F-3 bounded decode, F-4 failure flag, S2 finals
    * snapshot), which are V4 fixes, not V5 features. */
   v5Mode?: boolean;
+  /** Dec 16 quota budgeting: live participant count. Speculation
+   * is disabled at >=3 participants (finals own the shared
+   * 10-RPM Groq budget); absent = 1:1 ration. */
+  participantCount?: () => number;
 }
 
 export interface V4LiveSessionLike {
@@ -518,6 +524,7 @@ export class CallV4Session {
   private readonly liveTransport: V4LiveTransport | null;
   /** V5 Phase 3 (§1.3 flag): V5 coordinator behaviours on/off. */
   private readonly v5Mode: boolean;
+  private readonly participantCountFn: (() => number) | null;
 
   private state: V4State = "connecting";
   private ended = false;
@@ -873,6 +880,7 @@ export class CallV4Session {
     this.fetchFn = opts.fetchFn ?? fetch.bind(window);
     this.liveTransport = opts.liveTransport ?? null;
     this.v5Mode = opts.v5Mode ?? false;
+    this.participantCountFn = opts.participantCount ?? null;
     // V4 mode keeps the unbounded (process-chain) queue behaviour
     // — the cap + shedding are V5 coordinator behaviours (§7.8).
     if (!this.v5Mode) this.turnQueue.setCap(Number.MAX_SAFE_INTEGER);
@@ -1197,6 +1205,33 @@ export class CallV4Session {
     return this.liveUp && !this.liveDegraded;
   }
 
+  private participantCount(): number {
+    try {
+      const n = this.participantCountFn?.();
+      return typeof n === "number" && n >= 1 ? n : 2;
+    } catch {
+      return 2;
+    }
+  }
+
+  /** Dec 16: first 429 of ANY kind sheds speculation device-wide
+   * (shared persistent cooldown — every engine on this phone,
+   * and after reload) for 60 s. Finals keep the whole budget. */
+  private shedSpeculative(reason: string): void {
+    coolLeg("speculative-translate", SPEC_429_SHED_MS);
+    this.specGate.shedUntilMs = Date.now() + SPEC_429_SHED_MS;
+    this.specInFlight?.abort();
+    this.specInFlight = null;
+    this.callbacks.onDiagEvent?.(
+      "quiet-note",
+      `v4 speculative shed 60s (${reason}) — finals keep the quota budget`,
+    );
+  }
+
+  private speculativeShed(): boolean {
+    return Date.now() < this.specGate.shedUntilMs || isLegCooled("speculative-translate");
+  }
+
   private async connectLive(plain = false): Promise<void> {
     if (this.ended || this.failed) return;
     const tokenResult = await this.fetchV4Token();
@@ -1248,7 +1283,7 @@ export class CallV4Session {
               `Recent conversation for context only (do not transcribe or repeat it): ${primingContext.join(" | ").slice(0, 600)}`,
           }
         : {}),
-      inputAudioTranscription: { languageCodes: asrLanguageCodes(this.sourceLang) },
+      inputAudioTranscription: { languageCodes: asrLanguageCodes(this.sourceLang, [this.sourceLang, this.targetLang]) },
       ...(plain || this.liveOutputTranscriptionRefused
         ? {}
         : { outputAudioTranscription: {} }),
@@ -1782,7 +1817,13 @@ export class CallV4Session {
     ) {
       return;
     }
-    if (!shouldSpeculate(text, this.specGate, Date.now())) return;
+    if (this.speculativeShed()) return;
+    if (
+      !shouldSpeculate(text, this.specGate, Date.now(), {
+        maxPerMin: speculativeMaxPerMin(this.participantCount()),
+      })
+    )
+      return;
     if (this.specInFlight) {
       if (this.specInFlight.turnId === turnId) return; // max 1 in flight
       this.specInFlight.abort(); // stale turn — supersede
@@ -1814,8 +1855,7 @@ export class CallV4Session {
           }),
         });
         if (res.status === 429) {
-          // Shed speculative — finals keep the budget.
-          this.specGate.shedUntilMs = Date.now() + 60_000;
+          this.shedSpeculative("speculative translate 429");
           return;
         }
         if (!res.ok) return; // silent
@@ -2386,7 +2426,18 @@ export class CallV4Session {
     });
     if (shed) {
       const shedRecord = shed.payload.record;
-      this.terminateTurn(shedRecord, "dropped-queue-shed", `queue cap exceeded — oldest unstarted turn shed`);
+      // Dec 16: a shed turn carrying Live finals is delivered,
+      // not dropped (queue shed lost 6 turns in the 3-person
+      // call). No-final shed turns still shed — chunked quota
+      // is protected.
+      if (shed.payload.liveFinals.length > 0 && !this.rescueInFlight.has(shed.turnId)) {
+        this.rescueInFlight.add(shed.turnId);
+        void this.rescueQueuedTurn(shed)
+          .catch(() => {})
+          .finally(() => this.rescueInFlight.delete(shed.turnId));
+      } else {
+        this.terminateTurn(shedRecord, "dropped-queue-shed", `queue cap exceeded — oldest unstarted turn shed`);
+      }
     }
     void this.pumpQueue();
   }
@@ -2622,7 +2673,7 @@ export class CallV4Session {
     // While the chunked legs cool down after all-502, no rescue
     // can help (its legs are the cooled-down ones) — leave the
     // turns queued; the pump processes them after the cooldown.
-    if (this.isChunkedCoolingDown()) return;
+    if (this.isChunkedCoolingDown() && this.liveExhaustion.health !== "exhausted") return;
     const now = Date.now();
     for (const entry of this.turnQueue.queued()) {
       if (this.ended || this.failed) return;
@@ -2690,6 +2741,15 @@ export class CallV4Session {
         "quiet-note",
         `v4 queue rescue — turn ${turnId} waited ${Math.round(queueWaitMs / 1000)}s, running chunked STT now`,
       );
+      // Dec 16: a queued turn that already HAS Live finals
+      // delivers them — re-running chunked STT burned the shared
+      // quota and could hallucinate over real finals. Chunked
+      // only when Live produced nothing.
+      const liveText = payload.liveFinals.map((f) => f.text).join(" ").trim();
+      if (liveText) {
+        await this.deliverHeardTurn(turnId, { text: liveText, leg: "live" }, turnRms, audio, record);
+        return;
+      }
       const decodeState = { decodeTimedOut: false };
       const chunked = await this.transcribeChunked(audio, turnRms, { decodeState });
       if (this.ended || this.failed || record.outcome !== null) return;
@@ -2970,6 +3030,29 @@ export class CallV4Session {
       return;
     }
 
+    // Dec 16 language lock: dominant script outside the
+    // selected pair (Gujarati hallucinated on silence in an
+    // EN<->TE call) is no-speech, never a transcript row. A
+    // foreign minority inside pair speech (code-mix) stands.
+    // Fix round 2 (D4): shown rows retract at ANY energy — a
+    // speculative translation of a language-locked final must
+    // never promote to a held final.
+    const lockViolation = languageLockViolation(heard.text, [this.sourceLang, this.targetLang]);
+    if (lockViolation) {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `v4 ${lockViolation} — dropped: "${heard.text.slice(0, 60)}" (rms ${turnRms.toFixed(3)})`,
+      );
+      if (rec) {
+        this.terminateTurn(
+          rec,
+          "dropped-no-speech-detected",
+          `retract-invented: ${lockViolation}`,
+        );
+      }
+      return;
+    }
+
     // Dedup (Dec 6): the same sentence from the same speaker
     // within 10 s is a repeat delivery — dropped, line + voice.
     // A genuine repeat after the window still comes through.
@@ -3024,11 +3107,38 @@ export class CallV4Session {
     const detectedLang: Lang | null = lid.dominant === "unknown" ? null : (lid.dominant as Lang);
     const meta: EngineTurnMeta = { turnId, detectedLang, turnRms, sameLanguage: false };
 
+    // Dec 16 language lock (romanised): pure romanised speech in
+    // a language outside the selected pair (e.g. roman Gujarati
+    // in EN<->TE) with no pair-language code-switch span is a
+    // silence/noise hallucination shape, not a turn.
+    if (
+      detectedLang !== null &&
+      detectedLang !== "en" &&
+      detectedLang !== this.sourceLang &&
+      detectedLang !== this.targetLang &&
+      !lid.spans.some((sp) => sp.lang === this.sourceLang || sp.lang === this.targetLang)
+    ) {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `v4 language-lock: romanised ${detectedLang} outside selected pair ${this.sourceLang}/${this.targetLang} — dropped`,
+      );
+      if (rec) {
+        this.terminateTurn(
+          rec,
+          "dropped-no-speech-detected",
+          `retract-invented: language-lock romanised ${detectedLang}`,
+        );
+      }
+      return;
+    }
+
     // Bleed guard: the other peer's voice re-entering this mic
     // at bleed-level RMS, detected in the other peer's language
     // (the translation target). Filtered, never shown, 0 weight.
     if (
-      !this.speculativeShownIds.has(turnId) &&
+      // Fix round 2 (D4): speculative-shown never bypasses the
+      // bleed guard at any energy — bleed is the other peer's
+      // voice, and a shown speculative of it retracts below.
       detectedLang !== null &&
       !lid.codeSwitch &&
       // D5: Roman te/gu markers mean real mixed speech, not bleed.
@@ -3039,55 +3149,78 @@ export class CallV4Session {
         "quiet-note",
         `v4 bleed dropped — "${heard.text.slice(0, 60)}" detected ${detectedLang} at rms ${turnRms.toFixed(3)}`,
       );
-      if (rec) this.terminateTurn(rec, "dropped-bleed", `bleed: ${detectedLang} at rms ${turnRms.toFixed(3)}`);
+      if (rec) this.terminateTurn(rec, "dropped-bleed", `retract-invented: bleed ${detectedLang} at rms ${turnRms.toFixed(3)}`);
       return;
     }
 
-    // Hallucination guard: a single-leg final on a turn with
-    // audio energy below the quiet-speech floor (0 < rms <
-    // 0.02) is never surfaced unless a second leg confirms it
-    // — the Dec 9 Dutch/Spanish turns ("Lekker, we zijn
-    // klaar.", "Gracias.") were single-leg hallucinations on
-    // near-silence, faithfully translated into fiction.
-    // Digital silence (rms == 0) is EXEMPT: with no audio
-    // energy at all there is nothing to hallucinate from — a
-    // Live final there can only be a stale final from real
-    // earlier speech, and it STANDS (V4-3 silence gate: a
-    // silent turn with a Live final never reaches OpenRouter;
-    // V5-S2: recorder-dead finals snapshot as a turn). The
-    // guard must never send a digital-silence turn to the
-    // chunked legs for confirmation — that is the gate's job.
-    if (turnRms > 0 && turnRms < this.speechGate.threshold && heard.leg === "live" && !this.speculativeShownIds.has(turnId)) {
-      // Dec 9 QA DEFECT 2: the confirmation probe must respect
-      // the all-502 cooldown. While cooling down, drop the
-      // quiet final as unconfirmed WITHOUT probing — probing
-      // would re-arm the 60 s window on every quiet final and
-      // the backoff would leak indefinitely.
-      if (this.isChunkedCoolingDown() || allLegsCooled(["v4:live-chunk", "v4:openrouter", "v4:groq-whisper"])) {
-        // Dec 13 parity: confirm legs dead/cooled — dropping a
-        // genuine quiet final because the BACKUP is dead is the
-        // host-parity bug (5 guard drops/device). The Live
-        // final stands; hallucination risk is bounded by the
-        // speech-text + dedup + echo guards already passed.
-        this.callbacks.onDiagEvent?.(
-          "quiet-note",
-          `v4 hallucination guard — confirm legs unavailable, quiet Live final stands: "${heard.text.slice(0, 60)}" (rms ${turnRms.toFixed(3)})`,
-        );
-      } else {
-      const confirmed = await this.transcribeChunked(audio, turnRms, { confirmOnly: true });
-      if (!confirmed && this.lastChunkedUnavailable) {
-        this.callbacks.onDiagEvent?.(
-          "quiet-note",
-          `v4 hallucination guard — confirm probe unavailable, quiet Live final stands (rms ${turnRms.toFixed(3)})`,
-        );
-      } else if (!confirmed || !sameTurnText(confirmed.text, heard.text, this.sourceLang)) {
-        this.callbacks.onDiagEvent?.(
-          "quiet-note",
-          `v4 hallucination guard — quiet single-leg final dropped: "${heard.text.slice(0, 60)}" (rms ${turnRms.toFixed(3)})`,
-        );
-        if (rec) this.terminateTurn(rec, "dropped-quiet-speech", `unconfirmed quiet final (rms ${turnRms.toFixed(3)})`);
-        return;
-      }
+    // Hallucination guard (Dec 16 rewrite; Dec 9/13 history in
+    // QUALITY-BAR #53/#60/#61): a QUIET single-leg final
+    // (turnRms below the device speech gate, incl. rms ~0) never
+    // stands unconfirmed. Three Dec 16 holes closed:
+    //  1. rms == 0 was EXEMPT ("nothing to hallucinate from") —
+    //     the invented "Very cold / Dinner already done" finals
+    //     were rms~0 single-leg inventions. No exemption now:
+    //     the confirmation probe runs, and the server no-speech
+    //     filter (lib/no-speech-audio) stops silent audio from
+    //     hallucinating a matching "confirmation".
+    //  2. A shown speculative translation bypassed the guard —
+    //     the invented row was delivered, then a later guard
+    //     dropped a different turn. Speculative-shown no longer
+    //     bypasses: confirmation decides, and an unconfirmed
+    //     rms~0 row is RETRACTED (detail retract-invented; the
+    //     page force-removes + syncs the removal, echo-class).
+    //  3. Confirm legs cooled/unavailable let the final STAND —
+    //     exactly when quota died. Now unconfirmed never stands:
+    //     rms < quiet floor retracts; quiet-but-real energy
+    //     (rms >= 0.001) drops as dropped-quiet-speech and the
+    //     page holds the shown row failed/retry (never promoted
+    //     to a held final, never erased) so genuine quiet speech
+    //     can be rescued when legs return.
+    // A confirming leg that agrees (sameTurnText) delivers; a
+    // confirming leg with DIFFERENT real text at real energy
+    // corrects the heard line (the shown speculative row is
+    // replaced by the final translation of the corrected text).
+    // Chunked-leg finals (heard.leg !== "live") already came
+    // through the server no-speech filter; Live finals are the
+    // single-leg risk. te/gu OpenRouter-confirmed finals arrive
+    // as leg "openrouter" and skip this probe (already 2 legs).
+    if (turnRms < this.speechGate.threshold && heard.leg === "live") {
+      // All-502 chunked cooldown: do not re-probe dead legs on
+      // every quiet turn (quota), unless Live is exhausted and
+      // chunked is the only path left. Unconfirmed still never
+      // stands — the drop/retract below applies either way.
+      const confirmed =
+        this.isChunkedCoolingDown() && this.liveExhaustion.health !== "exhausted"
+          ? null
+          : await this.transcribeChunked(audio, turnRms, { confirmOnly: true });
+      const agrees =
+        confirmed !== null && sameTurnText(confirmed.text, heard.text, this.sourceLang);
+      if (!agrees) {
+        const noEnergy = turnRms < V4_QUIET_SPEECH_MIN_RMS;
+        if (confirmed && !noEnergy && hasSpeechText(confirmed.text)) {
+          // Correction: a second leg heard different real words
+          // at real energy — deliver ITS text, not the invention.
+          this.callbacks.onDiagEvent?.(
+            "quiet-note",
+            `v4 hallucination guard — quiet Live final corrected by ${confirmed.leg}: "${heard.text.slice(0, 40)}" -> "${confirmed.text.slice(0, 40)}" (rms ${turnRms.toFixed(3)})`,
+          );
+          heard = confirmed;
+        } else {
+          this.callbacks.onDiagEvent?.(
+            "quiet-note",
+            `v4 hallucination guard — unconfirmed quiet single-leg final ${noEnergy ? "retracted" : "dropped"}: "${heard.text.slice(0, 60)}" (rms ${turnRms.toFixed(3)}, confirm ${confirmed ? "disagreed" : "unavailable"})`,
+          );
+          if (rec) {
+            this.terminateTurn(
+              rec,
+              "dropped-quiet-speech",
+              noEnergy
+                ? `retract-invented: unconfirmed rms~0 final (rms ${turnRms.toFixed(3)})`
+                : `unconfirmed quiet final (rms ${turnRms.toFixed(3)})`,
+            );
+          }
+          return;
+        }
       }
     }
 
@@ -3180,7 +3313,10 @@ export class CallV4Session {
     // speculative call still in flight for it and drop its
     // result if it lands anyway (finalTranslateStartedIds).
     this.finalTranslateStartedIds.add(turnId);
-    if (this.specInFlight?.turnId === turnId) {
+    // Dec 16 finals priority: a final translation aborts ANY
+    // speculative call in flight (not only its own turn's) —
+    // speculation never competes with a final for the 10 RPM.
+    if (this.specInFlight) {
       this.specInFlight.abort();
       this.specInFlight = null;
     }
@@ -3195,6 +3331,19 @@ export class CallV4Session {
     let clauseScanFrom = 0;
     const onInterim = (interim: string): void => {
       if (this.ended || this.failed) return;
+      // Fix round 2 (D5): empty interim = stream reset with no
+      // replacement (every leg rejected/failed). Clear the
+      // abandoned streamed text from the row + sync; the heard
+      // row stands for rescue/retry, never promotes invented
+      // streamed text to a held final.
+      if (!interim.trim()) {
+        if (!this.translatedFinalIds.has(turnId)) {
+          this.callbacks.onTranslatedText("", false, {
+            ...meta, patchSeq: this.nextPatchSeq(), clearTranslated: true,
+          });
+        }
+        return;
+      }
       if (!this.translatedFinalIds.has(turnId)) {
         this.callbacks.onTranslatedText(interim, false, { ...meta, patchSeq: this.nextPatchSeq() });
       }
@@ -3411,12 +3560,22 @@ export class CallV4Session {
     // NOT re-probe them — the turn still terminates (counted
     // below) but makes no provider calls, so a dead upstream
     // cannot burn quota or mint budget turn after turn.
-    if (this.isChunkedCoolingDown()) {
+    if (this.isChunkedCoolingDown() && this.liveExhaustion.health !== "exhausted") {
       this.callbacks.onDiagEvent?.(
         "quiet-note",
         "v4 chunked legs cooling down — dead fallback, Live session stands, no re-probe",
       );
       return this.countTurnFailure("transcribe", record, false, true);
+    }
+    if (this.isChunkedCoolingDown()) {
+      // Dec 16: Live exhausted + chunked-all cooldown = zero
+      // legs. Probe the non-Groq chunked legs anyway (their own
+      // per-leg cooldowns still respected inside
+      // transcribeChunked) — OpenRouter/Gemini must actually run.
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        "v4 Live exhausted — probing OpenRouter/Gemini chunked legs despite chunked-all cooldown",
+      );
     }
     // Dec 9 (P1): the decode-timeout flag is per-turn state,
     // not an instance field — the bounded-wait rescue runs
@@ -3465,8 +3624,8 @@ export class CallV4Session {
       // Dec 13 QA D3: a wrong-script confirmation (Whisper-class
       // Tamil garbage on Telugu) must not override the Live
       // text — unusable means the Live final stands.
-      if (text && text.trim() && !sttResultUsable(text)) {
-        this.callbacks.onDiagEvent?.("quiet-note", "v4 openrouter confirm dropped — unsupported-script transcript, Live text stands");
+      if (text && text.trim() && !sttResultUsableForPair(text, this.sourceLang, this.targetLang)) {
+        this.callbacks.onDiagEvent?.("quiet-note", "v4 openrouter confirm dropped — language-lock/unsupported-script transcript, Live text stands");
         return null;
       }
       return text;
@@ -3541,8 +3700,13 @@ export class CallV4Session {
         `v4 ${name} leg deterministic ${upstreamStatus ?? res.status} — leg cooled 10 min (persistent), failing fast${detail ? ` — ${detail}` : ""}`,
       );
     } else if (res.status === 429 || upstreamStatus === 429) {
-      coolLeg(`v4:${name}`, 60_000);
-      this.callbacks.onDiagEvent?.("quiet-note", `v4 ${name} leg 429 — cooled 60s`);
+      // Dec 16: daily RPD exhausted (100/100) will not recover
+      // in 60 s — cool 30 min so finals go straight to the
+      // OpenRouter/Gemini legs instead of re-429ing every turn.
+      const daily = /per day|\bRPD\b|\bTPD\b|daily/i.test(detail);
+      coolLeg(`v4:${name}`, daily ? 30 * 60_000 : 60_000);
+      this.callbacks.onDiagEvent?.("quiet-note", `v4 ${name} leg 429${daily ? " daily-limit" : ""} — cooled ${daily ? "30min" : "60s"}`);
+      if (name.includes("groq")) this.shedSpeculative(`${name} 429`);
     }
   }
 
@@ -3602,8 +3766,8 @@ export class CallV4Session {
             // Dec 13 QA D3: wrong-script text is a failed leg,
             // never a race winner — fall through to the next leg
             // instead of vanishing at the page script guard.
-            if (!sttResultUsable(data.finalText)) {
-              this.callbacks.onDiagEvent?.("quiet-note", "v4 live-chunk leg dropped — unsupported-script transcript");
+            if (!sttResultUsableForPair(data.finalText, this.sourceLang, this.targetLang)) {
+              this.callbacks.onDiagEvent?.("quiet-note", "v4 live-chunk leg dropped — language-lock/unsupported-script transcript");
               return null;
             }
             return { text: data.finalText, leg: "live-chunk" };
@@ -3626,9 +3790,11 @@ export class CallV4Session {
       signal?: AbortSignal,
     ): Promise<{ text: string; leg: V4SttLeg } | null> => {
       // Behind the silence gate (it hallucinates on pure
-      // silence; the gate already passed here — turnRms >=
-      // threshold — but re-check, the gate is the rule).
-      if (!shouldSendToOpenRouter(turnRms, this.speechGate.threshold)) return null;
+      // silence). Dec 16: confirmOnly probes may send quiet
+      // audio — the server no-speech filter returns empty for
+      // silence before OpenRouter ever sees it, and a quiet
+      // final needs this second leg to stand or retract.
+      if (!confirmOnly && !shouldSendToOpenRouter(turnRms, this.speechGate.threshold)) return null;
       if (legCooled("openrouter")) return null;
       try {
         const form = buildSttFormData("openrouter", wav, this.effectiveContext(), this.sourceLang);
@@ -3644,8 +3810,8 @@ export class CallV4Session {
         if (res !== null && res.ok) {
           const data = (await res.json()) as { text?: string };
           if (typeof data.text === "string" && data.text.trim()) {
-            if (!sttResultUsable(data.text)) {
-              this.callbacks.onDiagEvent?.("quiet-note", "v4 openrouter leg dropped — unsupported-script transcript");
+            if (!sttResultUsableForPair(data.text, this.sourceLang, this.targetLang)) {
+              this.callbacks.onDiagEvent?.("quiet-note", "v4 openrouter leg dropped — language-lock/unsupported-script transcript");
               return null;
             }
             return { text: data.text, leg: "openrouter" };
@@ -3683,11 +3849,40 @@ export class CallV4Session {
             // this check it wins the race, then vanishes at the
             // page guard. Unusable = failed leg; the other racer
             // / OpenRouter fallback serves the turn.
-            if (!sttResultUsable(data.text)) {
-              this.callbacks.onDiagEvent?.("quiet-note", "v4 groq-whisper leg dropped — unsupported-script transcript");
+            if (!sttResultUsableForPair(data.text, this.sourceLang, this.targetLang)) {
+              this.callbacks.onDiagEvent?.("quiet-note", "v4 groq-whisper leg dropped — language-lock/unsupported-script transcript");
               return null;
             }
             return { text: data.text, leg: "groq-whisper" };
+          }
+        }
+      } catch {
+        legStatuses.push("network");
+      }
+      return null;
+    };
+
+    // Dec 16: Gemini transcribe leg — actually invoked when
+    // Live is exhausted and Groq/OpenRouter/live-chunk are
+    // cooled or failed. Previously this route existed but the
+    // V4 engine never called it, so a Groq cooldown + Live
+    // exhaustion left zero chunked legs in the log.
+    const geminiLeg = async (): Promise<{ text: string; leg: V4SttLeg } | null> => {
+      if (legCooled("gemini-transcribe")) return null;
+      try {
+        const form = buildSttFormData("gemini-transcribe", wav, undefined, this.sourceLang);
+        const res = await fetchWithTimeoutAndSignal(
+          this.fetchFn,
+          "/api/gemini-transcribe",
+          { method: "POST", body: form },
+          V4_TRANSCRIBE_TIMEOUT_MS,
+        );
+        legStatuses.push(res === null ? "timeout" : res.status);
+        await noteLegResponse("gemini-transcribe", res);
+        if (res !== null && res.ok) {
+          const data = (await res.json()) as { text?: string; noSpeech?: boolean };
+          if (typeof data.text === "string" && data.text.trim() && sttResultUsableForPair(data.text, this.sourceLang, this.targetLang)) {
+            return { text: data.text, leg: "gemini-transcribe" };
           }
         }
       } catch {
@@ -3714,6 +3909,9 @@ export class CallV4Session {
       if (this.ended || this.failed) return null;
       const fallback = await openRouterLeg();
       if (fallback) return finish(fallback);
+      if (this.ended || this.failed) return null;
+      const gemini = await geminiLeg();
+      if (gemini) return finish(gemini);
     } else {
       // Dec 12 STT fix — te/gu chunked order inverted:
       // OpenRouter (the quality authority AND the faster leg)
@@ -3742,6 +3940,9 @@ export class CallV4Session {
       if (this.ended || this.failed) return null;
       const whisper = await groqWhisperLeg();
       if (whisper) return finish(whisper);
+      if (this.ended || this.failed) return null;
+      const gemini = await geminiLeg();
+      if (gemini) return finish(gemini);
     }
     // Every attempted chunked leg answered 502 — arm the
     // cooldown so the next turns do not re-probe a dead upstream
@@ -3827,13 +4028,14 @@ export class CallV4Session {
         // "Translation unavailable — tap to retry", the rescue
         // can re-translate it, and the engine budget fails the
         // session only after three consecutive failures.
+        if (res.status === 429) this.shedSpeculative("final translate 429");
         return this.countTurnFailure("translate", record);
       }
       const contentType = res.headers?.get?.("content-type") ?? "";
       if (!contentType.includes("ndjson") || !res.body) {
         // JSON mode (stub / older route): parse as before.
         const data = (await res.json()) as { translated?: string; via?: string };
-        if (data.via === "groq-b" || data.via === "openrouter-d") {
+        if (data.via === "groq-b" || data.via === "openrouter-d" || data.via === "gemini-lite") {
           this.lastTranslateLeg = data.via;
           this.callbacks.onLegUsed?.("translate", data.via);
         }
@@ -3891,13 +4093,18 @@ export class CallV4Session {
       // (cast: TS cannot see handleEvent's closure assignment)
       const finalStreamError = streamError as { error: string; status?: number } | null;
       if (finalStreamError) {
+        // D5: reset with no replacement delta — the streamed
+        // partial was abandoned (all legs rejected/failed);
+        // clear it from the row instead of leaving it shown.
+        if (resetPending) onInterim?.("");
         if (finalStreamError.status === 503) {
           this.fail("no-key", "v4 translate chain not configured", "translate");
           return null;
         }
+        if (finalStreamError.status === 429) this.shedSpeculative("final translate 429");
         return this.countTurnFailure("translate", record);
       }
-      if (via === "groq-b" || via === "openrouter-d") {
+      if (via === "groq-b" || via === "openrouter-d" || via === "gemini-lite") {
         this.lastTranslateLeg = via;
         this.callbacks.onLegUsed?.("translate", via);
       }
@@ -4021,6 +4228,9 @@ export class CallV4Session {
 
   private async runWhisperConfirm(audio: Blob, deliveredText: string): Promise<void> {
     if (this.ended || this.failed) return;
+    // Dec 16: diag-only confirm never burns quota in a group
+    // call or after a 429 — finals own the Whisper budget.
+    if (this.participantCount() >= 3 || this.speculativeShed()) return;
     if (isLegCooled("v4:groq-whisper")) return;
     if (Date.now() - this.lastConfirmAt < V4_CONFIRM_MIN_GAP_MS) return;
     this.lastConfirmAt = Date.now();

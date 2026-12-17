@@ -173,11 +173,12 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   assert.deepEqual(outcomes, [{ turnId: outcomes[0].turnId, outcome: "delivered-original-only" }]);
 }
 
-// 5. V4 hallucination guard, digital-silence exemption (V4-3 /
-// V5-S2 shape): a Live final on a turn with NO audio energy
-// at all (rms 0) is a stale final from real earlier speech —
-// it STANDS, no chunked confirmation is attempted (V4-3 also
-// requires OpenRouter never to be called for it).
+// 5. V4 hallucination guard, digital silence (Dec 16 supersedes
+// the V4-3 exemption): a Live final on rms~0 audio is exactly
+// the invented-final shape ("Very cold" delivered). It never
+// stands unconfirmed: the confirmation probe runs (server
+// no-speech filter stops silent audio hallucinating a match),
+// unconfirmed retracts, translate never runs.
 {
   const heard = [];
   const translated = [];
@@ -193,7 +194,7 @@ const sinePcm = (amp = 0.1, n = 16000) => {
     callbacks: {
       onHeardText: (text, isFinal, meta) => heard.push({ text, isFinal, meta }),
       onTranslatedText: (text, isFinal, meta) => translated.push({ text, isFinal, meta }),
-      onTurnOutcome: (turnId, outcome) => outcomes.push({ turnId, outcome }),
+      onTurnOutcome: (turnId, outcome, detail) => outcomes.push({ turnId, outcome, detail }),
     },
     fetchFn: async (url) => {
       if (String(url) === "/api/v4/translate") {
@@ -201,20 +202,17 @@ const sinePcm = (amp = 0.1, n = 16000) => {
         return { ok: true, json: async () => ({ translated: "Hello, how are you?", via: "groq-b" }) };
       }
       sttCalls++;
-      throw new Error(`no STT call expected for a digital-silence turn, got ${url}`);
+      throw new Error(`confirm leg unavailable in stub: ${url}`);
     },
   });
   session.injectTestTurn(new Float32Array(16000), "నమస్తే");
-  for (let i = 0; i < 100 && translated.length === 0; i++) await sleep(20);
-  assert.equal(sttCalls, 0, "no chunked confirmation on digital silence — the Live final stands");
-  assert.equal(translateCalls, 1, "the standing final still translates");
-  assert.equal(heard.length, 1);
-  // "నమస్తే" is Telugu-script: LID tags it te (the word as
-  // spoken), never the session's declared source — and te ≠
-  // target en, so the translate leg runs.
-  assert.equal(heard[0].meta.detectedLang, "te");
-  assert.equal(translated[0].text, "Hello, how are you?");
-  assert.deepEqual(outcomes, [{ turnId: heard[0].meta.turnId, outcome: "delivered" }]);
+  for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
+  assert.ok(sttCalls >= 1, "confirmation probe runs on digital silence");
+  assert.equal(translateCalls, 0, "unconfirmed rms~0 final never translates");
+  assert.equal(heard.length, 0, "invented final never delivered as heard");
+  assert.equal(translated.length, 0);
+  assert.equal(outcomes[0].outcome, "dropped-quiet-speech");
+  assert.match(outcomes[0].detail, /^retract-invented/);
 }
 
 // 6. V4 hallucination guard, near-silence WITH energy: a Live
@@ -415,26 +413,25 @@ const sinePcm = (amp = 0.1, n = 16000) => {
     },
   });
   // Turn 1: quiet final, every chunked leg 502 → confirmation
-  // fails, cooldown arms (Live-chunk + Groq Whisper = 2 probes;
-  // OpenRouter is skipped below the silence floor).
+  // fails, cooldown arms (Dec 16 confirm chain: live-chunk +
+  // OpenRouter + Whisper + Gemini Flash-Lite = 4 probes).
   session.injectTestTurn(sinePcm(0.001), "Okay. Main us par ja raha hun.");
   for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
-  assert.equal(sttCalls, 2, "turn 1 probed both attempted chunked legs");
+  assert.equal(sttCalls, 4, "turn 1 probed all confirm legs incl. Gemini");
   assert.equal(session.debug().chunked502CoolingDown, true, "all-502 confirmation armed the cooldown");
   assert.deepEqual(outcomes, [{ turnId: outcomes[0].turnId, outcome: "dropped-quiet-speech" }]);
-  // Turn 2: same quiet shape inside the window — Dec 13
-  // parity: confirm legs dead, so the Live final STANDS
-  // (holding) WITHOUT probing; STT count does not move.
+  // Turn 2: same quiet shape inside the window — no re-probe
+  // of dead legs, and Dec 16: unconfirmed never stands.
   session.injectTestTurn(sinePcm(0.001), "Okay. Main us par ja raha hun.");
   for (let i = 0; i < 100 && outcomes.length < 2; i++) await sleep(20);
-  assert.equal(sttCalls, 2, "turn 2 probed nothing while cooling down");
+  assert.equal(sttCalls, 4, "turn 2 probed nothing while cooling down");
   assert.equal(session.debug().chunked502CoolingDown, true, "the drop did not re-arm or clear the window");
   assert.equal(outcomes[0].outcome, "dropped-quiet-speech");
-  assert.equal(outcomes[1].outcome, "delivered", "dead confirm legs: Live final stands");
-  assert.equal(heard.length, 1, "turn 2 surfaced, turn 1 did not");
-  assert.equal(translateCalls, 1, "only the standing turn reached translate");
+  assert.equal(outcomes[1].outcome, "dropped-quiet-speech", "dead confirm legs: unconfirmed never stands");
+  assert.equal(heard.length, 0, "neither unconfirmed quiet final surfaced");
+  assert.equal(translateCalls, 0, "no unconfirmed turn reached translate");
 }
 
-console.log("v5-seamless: 10 scenarios pass (Groq/V4 voice-policy setters, V4 turn-id pairing end to end, same-language heard-only, hallucination-guard digital-silence exemption, hallucination-guard near-silence drop, DEFECT 1 romanised-Hindi LID x2 + bleed-guard negative, DEFECT 2 502-cooldown confirmation gate)");
+console.log("v5-seamless: 10 scenarios pass (Groq/V4 voice-policy setters, V4 turn-id pairing end to end, same-language heard-only, hallucination-guard digital-silence retract, hallucination-guard near-silence drop, DEFECT 1 romanised-Hindi LID x2 + bleed-guard negative, DEFECT 2 502-cooldown confirmation gate)");
 
 rmSync(outDir, { recursive: true, force: true });

@@ -165,7 +165,7 @@ const ROMANISED: Record<Exclude<LangId, "en" | "unknown">, Set<string>> = {
     "chala", "chaala", "ekkuva", "takkuva", "konchem", "ippudu",
     "appudu", "eppudu", "enduku", "ekkada", "evaru", "enti",
     "cheyyi", "cheyandi", "vellandi", "randi", "ivvandi",
-    "teesukondi", "ardham", "ayindi", "ayyindi", "kaavali",
+    "teesukondi", "ardham", "ayindi", "ayyindi", "ayinda", "ayyinda", "unda", "unnaya", "tinnava", "tintunnava", "chesava", "vastunnava", "velthunnava", "bagunnava", "elaunnav", "kaavali",
     "kavali", "vaddu", "sare", "avunu", "kaani", "mari", "kuda",
     "matrame", "varaku", "nunchi", "daggara", "lopala", "bayata",
     "kinda", "paina", "mundu", "venaka", "roju", "iroju",
@@ -652,4 +652,23 @@ export function hasRomanTeGuMarkers(
     }
   }
   return false;
+}
+
+/** Count unambiguous romanised hi/te/gu marker words (Dec 16
+ * transliteration guard): "Dinner ayinda?" / "Weather ela undi?"
+ * in an English output is romanised Telugu, not a translation.
+ * Ambiguous collisions never count. */
+const ENGLISH_COLLISIONS = new Set(["us", "do", "main", "the", "a", "an", "in", "is", "am", "are", "go", "so", "me", "he", "we", "or", "no", "hi"]);
+export function romanisedMarkerCount(text: string): number {
+  let count = 0;
+  for (const raw of (text ?? "").split(/\s+/)) {
+    const folded = stripPunct(raw).toLowerCase();
+    if (!folded || AMBIGUOUS_MARKERS.has(folded)) continue;
+    // English collisions in the romanised lexicons ("us", "do",
+    // "main", "the" are ordinary English) never count as
+    // transliteration markers in an English output.
+    if (ENGLISH.has(folded) || ENGLISH_COLLISIONS.has(folded)) continue;
+    if (ROMANISED.te.has(folded) || ROMANISED.gu.has(folded) || ROMANISED.hi.has(folded)) count += 1;
+  }
+  return count;
 }

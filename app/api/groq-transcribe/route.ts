@@ -9,6 +9,7 @@ import {
   groqUpstreamError,
 } from "@/lib/groq-server";
 import { sanitizedUpstreamDetail } from "@/lib/stt-capture";
+import { isNoSpeechWav } from "@/lib/no-speech-audio";
 
 /**
  * POST /api/groq-transcribe — Groq fallback STT (Dec 3, 2026).
@@ -75,6 +76,13 @@ export async function POST(req: Request): Promise<NextResponse> {
       { error: "unsupported_audio_format", reason: "container_not_accepted_send_wav", upstreamStatus: 400 },
       { status: 415 },
     );
+  }
+
+  // Dec 16: server no-speech filter — silence never reaches
+  // Whisper (it hallucinates fluent sentences on it, and the
+  // call burns 10-RPM quota for fiction). Empty = no speech.
+  if (isNoSpeechWav(Buffer.from(await file.arrayBuffer()))) {
+    return NextResponse.json({ text: "", noSpeech: true });
   }
 
   const upstreamForm = new FormData();

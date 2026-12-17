@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { parseWavPcm16 } from "@/lib/v4-trial";
 import { V4_TRANSCRIBE_MODEL, runTranscribeLiveChunk } from "@/lib/v4-live-chunk";
 import { guardExpensiveRoute } from "@/lib/rate-limit";
+import { isNoSpeechWav } from "@/lib/no-speech-audio";
 
 /**
  * POST /api/v4/stt-live — JusTalk V4 chunked STT fallback
@@ -74,7 +75,13 @@ export async function POST(req: Request): Promise<NextResponse> {
   if (typeof language !== "string" || !LANGS.has(language)) {
     return NextResponse.json({ error: "bad_request", reason: "language_required" }, { status: 400 });
   }
-  const wav = parseWavPcm16(Buffer.from(await file.arrayBuffer()));
+  const wavBuf = Buffer.from(await file.arrayBuffer());
+  // Dec 16: server no-speech filter — a silent clip returns
+  // empty without opening a Live session (silence hallucinates).
+  if (isNoSpeechWav(wavBuf)) {
+    return NextResponse.json({ finalText: "", noSpeech: true, events: [] });
+  }
+  const wav = parseWavPcm16(wavBuf);
   if (!wav) {
     return NextResponse.json(
       { error: "bad_request", reason: "wav_16k_mono_pcm_required" },

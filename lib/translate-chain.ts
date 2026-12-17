@@ -110,8 +110,19 @@ async function runWithTimeout<T>(
 
 export type TranslateVia = "groq" | "ernie" | "gemini";
 
+/** Round 4 structural guard: ranked leg verdict (see
+ * lib/v4-translate LegValidation). Soft = coverage-only,
+ * eligible at exhaustion; hard = transliteration, never shown.
+ * A plain string reason is a hard rejection (legacy). */
+export interface LegValidation { reason: string; score: number; hard: boolean }
+
 export type TranslateResult =
-  | { ok: true; translated: string; via: TranslateVia }
+  | {
+      ok: true;
+      translated: string;
+      via: TranslateVia;
+      coverageFallback?: { reason: string; score: number };
+    }
   | {
       ok: false;
       error: "rate_limited" | "unavailable";
@@ -140,6 +151,8 @@ export interface TranslateChainOpts {
   legTimeoutMs?: number;
   /** Tests only — defaults to the global fetch. */
   fetchFn?: typeof fetch;
+  /** Dec 16 coverage/transliteration guard (see v4-translate). */
+  validate?: (translated: string) => string | LegValidation | null;
 }
 
 type LayerOutcome =
@@ -295,23 +308,50 @@ export async function translateWithFallback(opts: TranslateChainOpts): Promise<T
   const timeoutMs = opts.legTimeoutMs ?? LEG_TIMEOUT_MS;
   let sawRateLimit = false;
   let rateLimitedLeg: TranslateVia | undefined;
+  // Round 4 exhaustion ranking: soft coverage candidates are
+  // kept; any upstream failure / hard rejection blocks the pick
+  // (every attempted leg must fail ONLY coverage).
+  let nonCoverageFailure = false;
+  const candidates: Array<{ text: string; via: TranslateVia; score: number; reason: string }> = [];
+  const accept = (outcome: LayerOutcome, via: TranslateVia): TranslateResult | null => {
+    if (outcome.ok === true) {
+      const verdict = opts.validate?.(outcome.translated) ?? null;
+      if (!verdict) return { ok: true, translated: outcome.translated, via };
+      const v: LegValidation = typeof verdict === "string"
+        ? { reason: verdict, score: Number.POSITIVE_INFINITY, hard: true }
+        : verdict;
+      if (v.hard) nonCoverageFailure = true;
+      else candidates.push({ text: outcome.translated, via, score: v.score, reason: v.reason });
+      return null;
+    }
+    nonCoverageFailure = true;
+    if (outcome.rateLimited) {
+      sawRateLimit = true;
+      rateLimitedLeg = via;
+    }
+    return null;
+  };
   if (!opts.forceGemini && opts.groqKey) {
-    const groq = await tryGroq(opts.systemPrompt, opts.userText, opts.groqKey, fetchFn, timeoutMs);
-    if (groq.ok) return { ok: true, translated: groq.translated, via: "groq" };
-    sawRateLimit = groq.rateLimited;
-    if (groq.rateLimited) rateLimitedLeg = "groq";
+    const done = accept(await tryGroq(opts.systemPrompt, opts.userText, opts.groqKey, fetchFn, timeoutMs), "groq");
+    if (done) return done;
   }
   if (!opts.forceGemini && opts.openRouterKey) {
-    const ernie = await tryErnie(opts.systemPrompt, opts.userText, opts.openRouterKey, fetchFn, timeoutMs);
-    if (ernie.ok) return { ok: true, translated: ernie.translated, via: "ernie" };
-    sawRateLimit = sawRateLimit || ernie.rateLimited;
-    if (ernie.rateLimited) rateLimitedLeg = "ernie";
+    const done = accept(await tryErnie(opts.systemPrompt, opts.userText, opts.openRouterKey, fetchFn, timeoutMs), "ernie");
+    if (done) return done;
   }
   if (opts.geminiKey) {
-    const gemini = await tryGemini(opts.systemPrompt, opts.userText, opts.geminiKey, fetchFn, timeoutMs, opts.speakerLang);
-    if (gemini.ok) return { ok: true, translated: gemini.translated, via: "gemini" };
-    sawRateLimit = sawRateLimit || gemini.rateLimited;
-    if (gemini.rateLimited) rateLimitedLeg = "gemini";
+    const done = accept(
+      await tryGemini(opts.systemPrompt, opts.userText, opts.geminiKey, fetchFn, timeoutMs, opts.speakerLang),
+      "gemini",
+    );
+    if (done) return done;
+  }
+  if (!nonCoverageFailure && candidates.length > 0) {
+    const pick = candidates.reduce((best, c) => (c.score < best.score ? c : best));
+    return {
+      ok: true, translated: pick.text, via: pick.via,
+      coverageFallback: { reason: pick.reason, score: pick.score },
+    };
   }
   return {
     ok: false,
@@ -335,7 +375,7 @@ async function tryGemini(
     timeoutMs,
   );
   if (r === null) return { ok: false, rateLimited: false };
-  if (!r.ok) return { ok: false, rateLimited: r.rateLimited };
+  if (r.ok === false) return { ok: false, rateLimited: r.rateLimited };
   // An empty Gemini answer on real input is a failure (same
   // reasoning as ERNIE): Gemini only runs when Groq + ERNIE
   // already failed, so empty here is starvation, not

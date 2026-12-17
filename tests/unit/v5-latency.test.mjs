@@ -76,20 +76,22 @@ check("speculative: throttle gap + new-words rule + same text", () => {
   // Same text never re-fires.
   assert.equal(latency.shouldSpeculate("kal meeting hai subah das", st, 9000), false);
 });
-check("speculative: rolling cap 6/min (D6, Dec 12) + 429 shed + turn reset keeps cap+gap", () => {
-  // D6 math: normal pace both directions = 15 final/min +
-  // 2 x SPEC_MAX_PER_MIN speculative must stay under Groq's
-  // 30/min key cap with headroom.
-  assert.equal(latency.SPEC_MAX_PER_MIN, 6);
-  assert.ok(15 + 2 * latency.SPEC_MAX_PER_MIN <= 27, "normal pace <=27/min, under the 30/min cap");
+check("speculative: rolling cap 2/min (Dec 16 quota) + 429 shed + turn reset keeps cap+gap", () => {
+  // Dec 16 math: shared Groq gpt-oss is 10 RPM (not 30). Both
+  // directions speculative = 2 x 2 = 4/min, leaving >=6/min for
+  // finals/rescue; group calls disable speculation entirely.
+  assert.equal(latency.SPEC_MAX_PER_MIN, 2);
+  assert.equal(latency.speculativeMaxPerMin(2), 2);
+  assert.equal(latency.speculativeMaxPerMin(3), 0);
+  assert.ok(2 * latency.SPEC_MAX_PER_MIN <= 4, "speculative <=4/min of the 10 RPM budget");
   const st = latency.newSpeculativeGateState();
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 2; i++) {
     latency.recordSpeculativeCall(st, `word one two three ${i} extra words here`, i * 2000);
   }
   assert.equal(
     latency.shouldSpeculate("completely new sentence with enough words", st, 20000),
     false,
-    "7th speculative call inside a minute is capped",
+    "3rd speculative call inside a minute is capped",
   );
   assert.equal(
     latency.shouldSpeculate("completely new sentence with more than enough words in it now", st, 70000),
@@ -270,8 +272,9 @@ check("STT legs send language auto (code-mix capture), Live auto-detect", () => 
   const v4 = readFileSync(join(ROOT, "lib/call-v4.ts"), "utf8");
   // Dec 13 accent round: bare [] auto-detect misheard accented
   // HI/GU as other languages; selected-first candidates, all
-  // four kept so code-mix still transcribes (hint, never a pin).
-  assert.ok(v4.includes("inputAudioTranscription: { languageCodes: asrLanguageCodes(this.sourceLang) }"), "live selected-first candidates");
+  // pair + English kept so code-mix still transcribes; other
+  // pair languages are not offered (Gujarati silence lock).
+  assert.ok(v4.includes("asrLanguageCodes(this.sourceLang, [this.sourceLang, this.targetLang])"), "live pair-locked candidates (Dec 16)");
   assert.ok(!v4.includes('form.append("language", this.sourceLang)'), "no pinned chunked leg");
   assert.ok((v4.match(/buildSttFormData\(/g) ?? []).length >= 3); // Dec 13 parity: pinned payload builder (language=auto inside)
   const groq = readFileSync(join(ROOT, "lib/call-groq.ts"), "utf8");
@@ -538,7 +541,7 @@ check("D3 speculative guards: filler/same-language blocked, code-mix exempt", ()
   // Dec 11 hold round: dropped turn HOLDS (promote/rescue);
   // only no-speech/bleed force-removes (page outcome handler).
   const page = readFileSync(join(ROOT, "app/page.tsx"), "utf8");
-  assert.ok(page.includes("holdActionForDroppedTurn(turn, outcome)"), "dropped turn holds, not vanishes");
+  assert.ok(page.includes("holdActionForDroppedTurn(turn, outcome, detail)"), "dropped turn holds, not vanishes");
   assert.ok(page.includes("{ remove: true, removeForce: true, turnId }"), "no-speech/bleed force-remove only");
 });
 

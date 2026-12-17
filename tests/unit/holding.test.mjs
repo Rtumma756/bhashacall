@@ -64,7 +64,7 @@ const apply = (turns, peerId, fromLang, patch) =>
   T.applyTranscriptTurnPatch(turns, peerId, fromLang, patch, () => `row-${++idc}`);
 
 // 1. Exact log sequence: speculative shown, final guard-dropped.
-check("speculative shown -> quiet guard-drop -> row held final + synced", () => {
+check("speculative shown -> quiet guard-drop -> held for rescue, never promoted/erased (Dec 16)", () => {
   let turns = [];
   // Host Telugu interim + speculative English (rendered ~300 ms).
   turns = apply(turns, "host", "te", {
@@ -74,10 +74,14 @@ check("speculative shown -> quiet guard-drop -> row held final + synced", () => 
     translated: "We will go to the office tomorrow", translatedFinal: false, turnId: "v4-e-1",
   }).turns;
   assert.equal(T.turnFeedState(turns[0]), "complete");
-  // Final dropped by hallucination guard at rms 0.005.
+  // Final dropped by hallucination guard at rms 0.005 (real
+  // energy, unconfirmed). Dec 16: shown speculative must NOT
+  // promote to a held final (that bypass delivered invented
+  // rows) and must NOT be erased — hold-failed rescue
+  // re-translates the heard final through the guarded route.
   const action = T.holdActionForDroppedTurn(turns[0], "dropped-quiet-speech");
-  assert.equal(action, "promote-final", "shown speculative must promote, never guard-drop");
-  // Page promote branch: both sides final, synced to peer.
+  assert.equal(action, "hold-failed", "quiet unconfirmed holds for rescue, never promotes/erases");
+  // Rescue final lands: both sides final, synced to peer.
   turns = apply(turns, "host", "te", {
     heard: turns[0].heard, heardFinal: true,
     translated: turns[0].translated, translatedFinal: true, turnId: "v4-e-1",
@@ -146,7 +150,7 @@ check("overlap: both complete, attribution + order held, mic never held", () => 
   turns = apply(turns, "host", "te", { translated: "I am telling you", turnId: "v4-e-10" }).turns;
   turns = apply(turns, "guest", "en", { translated: "నేను మీ మీద మాట్లాడుతున్నాను", turnId: "v4-e-11" }).turns;
   // Host final guard-dropped mid-overlap; guest final lands.
-  assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-quiet-speech"), "promote-final");
+  assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-quiet-speech"), "hold-failed");
   turns = apply(turns, "host", "te", {
     heard: turns[0].heard, heardFinal: true, translated: turns[0].translated,
     translatedFinal: true, turnId: "v4-e-10",
@@ -159,8 +163,10 @@ check("overlap: both complete, attribution + order held, mic never held", () => 
   assert.equal(turns[0].peerId, "host");
   assert.equal(turns[1].peerId, "guest");
   assert.ok(turns.every((t) => t.final && T.turnFeedState(t) === "complete"));
-  // Engine: speculative-shown turns exempt from bleed/hallucination guards.
-  assert.match(v4, /speculativeShownIds\.has\(turnId\)/);
+  // Engine Dec 16: speculative-shown does NOT bypass the quiet
+  // hallucination guard (rms~0 retracts; real-energy holds).
+  assert.match(v4, /retract-invented/);
+  assert.doesNotMatch(v4, /speculativeShown && turnRms > 0/);
   // Mic never held by voice-over (QUALITY-BAR #58 re-pin).
   const policy = readFileSync("lib/v5-mode-policy.ts", "utf8");
   assert.match(policy, /micTrackEnabled/);

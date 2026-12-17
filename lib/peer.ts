@@ -62,9 +62,15 @@ export function langFromBcp47(code: string | undefined): Lang | null {
  * auto-detect, which mis-detects on short utterances (the "debería"
  * case) — never used here.
  */
-export function asrLanguageCodes(primary: Lang): string[] {
-  const rest = LANGS.map((l) => l.code).filter((c) => c !== primary);
-  return [LANG_BCP47[primary], ...rest.map((c) => LANG_BCP47[c])];
+export function asrLanguageCodes(primary: Lang, pair?: readonly Lang[]): string[] {
+  // Dec 16 language lock: when the selected pair is known, ASR
+  // candidates are the pair + English code-mix ONLY — offering
+  // Gujarati/Hindi candidates in an EN<->TE call invited the
+  // silence hallucination to pick Gujarati.
+  const candidates = pair
+    ? [...new Set<Lang>([primary, ...pair, "en"])]
+    : [primary, ...LANGS.map((l) => l.code).filter((c) => c !== primary)];
+  return candidates.map((c) => LANG_BCP47[c]);
 }
 
 const SCRIPT_RANGES: Record<Lang, Array<[number, number]>> = {
@@ -204,6 +210,60 @@ export function sttResultUsable(text: string): boolean {
   if (!hasSpeechText(text)) return false;
   const { supported, unsupported } = scriptLetterCounts(text);
   return supported > 0 && unsupported <= supported;
+}
+
+/**
+ * Language lock (Dec 16, EN<->TE call): a Gujarati sentence
+ * hallucinated on silence reached the transcript of a call whose
+ * selected pair was English/Telugu. STT text whose letters are
+ * dominantly in a script OUTSIDE the selected pair (Latin
+ * code-mix always allowed) is a mis-transcription, not speech:
+ * reject it as a failed leg / no-speech turn. Code-mix evidence
+ * stands: a foreign-script minority inside pair-script speech
+ * (a quoted word/name) is kept; only pure/dominant foreign
+ * script is rejected.
+ */
+export function languageLockViolation(
+  text: string,
+  pair: readonly Lang[],
+): string | null {
+  const allowed = new Set<Lang>([...pair, "en"]);
+  let allowedLetters = 0;
+  let foreignLetters = 0;
+  let foreignLang: Lang | "other" | null = null;
+  const foreignCounts = new Map<string, number>();
+  for (const ch of text.match(/\p{L}/gu) ?? []) {
+    const cp = ch.codePointAt(0) ?? 0;
+    let lang: Lang | null = null;
+    for (const l of Object.keys(SCRIPT_RANGES) as Lang[]) {
+      if (SCRIPT_RANGES[l].some(([lo, hi]) => cp >= lo && cp <= hi)) { lang = l; break; }
+    }
+    if (lang !== null && allowed.has(lang)) allowedLetters++;
+    else {
+      foreignLetters++;
+      const key = lang ?? "other";
+      foreignCounts.set(key, (foreignCounts.get(key) ?? 0) + 1);
+    }
+  }
+  if (foreignLetters === 0) return null;
+  for (const [k, n] of foreignCounts) {
+    if (foreignLang === null || n > (foreignCounts.get(foreignLang) ?? 0)) {
+      foreignLang = k as Lang | "other";
+    }
+  }
+  if (allowedLetters === 0 || foreignLetters >= allowedLetters) {
+    return `language-lock: ${foreignLang} script outside selected pair ${pair.join("/")}`;
+  }
+  return null;
+}
+
+export function sttResultUsableForPair(
+  text: string,
+  sourceLang: Lang,
+  targetLang: Lang,
+): boolean {
+  return sttResultUsable(text) &&
+    languageLockViolation(text, [sourceLang, targetLang]) === null;
 }
 
 /**
@@ -951,6 +1011,10 @@ export type TurnSyncMessage = {
   patchSeq?: number;
   /** Dec 11 hold fix round 2 (D5/D8): terminal guard drop mark. */
   guardDropped?: boolean;
+  /** Fix round 2 (QA NO-SHIP D5): abandon the shown interim
+   * translation (stream reset, all legs rejected) — receiver
+   * clears its copy; the heard row stands for rescue. */
+  clearTranslated?: boolean;
   /** Dec 11 conference fan-out: this turn was translated ONCE by
    * the designated listener for `targetLang` and broadcast to the
    * room. Receivers whose language is targetLang render + voice

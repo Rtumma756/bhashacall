@@ -67,11 +67,13 @@ export const LIVE_MODEL = "gemini-3.8-live";
 /** Remote audio in: 16 kHz 16-bit PCM mono. Model out: 24 kHz PCM mono. */
 export const LIVE_INPUT_RATE = 16000;
 export const LIVE_OUTPUT_RATE = 24000;
-/** Lead time for scheduled model-audio buffers — a jitter buffer so
- * chunks arriving late over a mobile link do not leave audible gaps
- * between them. The 20 ms lead before this was tighter than LTE
- * WebSocket jitter, so the translation voice sounded choppy. */
-export const PLAYBACK_LEAD_S = 0.2;
+/** Lead time for scheduled model-audio buffers (Dec 16: 200 ->
+ * 50 ms). The lead only applies when playback (re)starts — the
+ * pending voice-over audio is already buffered behind the pause
+ * gate by then, and within a run chunks schedule contiguously on
+ * the cursor, so 50 ms does not reintroduce the choppiness the
+ * old 20 ms streaming lead had. */
+export const PLAYBACK_LEAD_S = 0.05;
 /** If the scheduled cursor drifts this far ahead (e.g. after a stall
  * or a long turn), resync instead of letting latency grow. */
 export const PLAYBACK_MAX_AHEAD_S = 1.0;
@@ -124,10 +126,19 @@ export const GROUP_MAX_QUEUE_WAIT_MS = 5000;
  * reaches it. */
 export const VOICE_OVER_MAX_WAIT_ABSOLUTE_MS = 10000;
 /** A silence gap this long in the remote audio counts as a natural
- * pause — only then does a queued translation start speaking. */
-export const PAUSE_GATE_MS = 900;
+ * pause — only then does a queued translation start speaking.
+ * Dec 16: 900 -> 275 ms (gate+poll+lead was 900+250+200 =
+ * ~1.35 s of dead air after every clause; now ~275+50+50 =
+ * ~375 ms worst case). Echo/AEC guards unchanged; the local
+ * mic is never held (#58). */
+export const PAUSE_GATE_MS = 275;
 /** How often the pause check runs while a translation is queued. */
-export const PAUSE_CHECK_MS = 250;
+export const PAUSE_CHECK_MS = 50;
+/** Speech-onset latency-clock quiet gap — deliberately NOT the
+ * pause gate: onset semantics (new utterance after a real
+ * silence) stay at the Dec 13 900 ms so latency measurements
+ * remain comparable across the Dec 16 gate change. */
+export const SPEECH_ONSET_QUIET_MS = 900;
 /** RMS above this counts as the remote person speaking (pause gate
  * + speech-onset latency clock). 0.02 (was 0.03, Dec 13 VAD
  * tuning): it was the outlier above every other speech threshold
@@ -1373,7 +1384,7 @@ export class CallLiveSession {
       // for a full pause gate) is the start of an utterance —
       // the honest latency-clock start, earlier than the first
       // heard interim the server sends back.
-      if (now - this.lastRemoteSpeechAt >= PAUSE_GATE_MS) {
+      if (now - this.lastRemoteSpeechAt >= SPEECH_ONSET_QUIET_MS) {
         try {
           this.opts.callbacks.onSpeechOnset?.(now);
         } catch { /* instrumentation only */ }

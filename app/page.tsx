@@ -72,6 +72,7 @@ import {
   TRANSLATION_TTS_VOLUME,
 } from "@/lib/v5-latency";
 import { ConferenceStage, InviteQr, ParticipantAvatar, type ConferenceTile } from "@/components/conference/ConferenceStage";
+import { translationCoverageViolations, transliterationViolation } from "@/lib/translation-quality";
 import { JustTalkHero, JustTalkWaveMark, type JustTalkHeroState } from "@/components/justtalk/JustTalkHero";
 import { LanguageDropdown } from "@/components/justtalk/LanguageDropdown";
 import {
@@ -159,6 +160,7 @@ import {
   asrLanguageCodes,
   heardTextDroppedByScriptGuard,
   hasSpeechText,
+  languageLockViolation,
   type DataConnection,
   type ClarifyMessage,
   type FloorMessage,
@@ -1584,7 +1586,7 @@ export default function Home() {
   const [legNotice, setLegNotice] = useState<string | null>(null);
   const legNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showLegNotice = useCallback(
-    (step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini" | "groq-b" | "openrouter-d") => {
+    (step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini" | "groq-b" | "openrouter-d" | "gemini-lite") => {
       if (leg === "groq" || leg === "groq-b") {
         if (legNoticeTimerRef.current) {
           clearTimeout(legNoticeTimerRef.current);
@@ -2395,7 +2397,7 @@ export default function Home() {
     (
       speakerPeerId: string,
       meta: EngineTurnMeta | undefined,
-      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce" | "patchSeq" | "guardDropped">,
+      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce" | "patchSeq" | "guardDropped" | "clearTranslated">,
     ) => void
   >(() => {});
   // Dec 9 (P2, turn sync): the last turn-sync send attempt —
@@ -4985,7 +4987,7 @@ export default function Home() {
     (
       speakerPeerId: string,
       meta: EngineTurnMeta | undefined,
-      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce" | "patchSeq" | "guardDropped">,
+      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce" | "patchSeq" | "guardDropped" | "clearTranslated">,
     ): void => {
       const turnId = meta?.turnId;
       if (!turnId) return;
@@ -5042,7 +5044,10 @@ export default function Home() {
         patch.translatedFinal === true ||
         patch.failed === true ||
         patch.remove === true ||
-        patch.guardDropped === true;
+        patch.guardDropped === true ||
+        // D5: abandoning an invented stream is terminal for
+        // that interim — sync at once, never throttled behind it.
+        patch.clearTranslated === true;
       if (!isFinal) {
         const throttleKey = `${speakerPeerId}|${turnId}`;
         const last = turnSyncThrottleRef.current.get(throttleKey) ?? 0;
@@ -5089,6 +5094,7 @@ export default function Home() {
           ? { patchSeq: patch.patchSeq ?? meta?.patchSeq }
           : {}),
         ...(patch.guardDropped !== undefined ? { guardDropped: patch.guardDropped } : {}),
+        ...(patch.clearTranslated !== undefined ? { clearTranslated: patch.clearTranslated } : {}),
         ...(meta?.detectedLang !== undefined ? { detectedLang: meta.detectedLang } : {}),
         ...(meta?.turnRms !== undefined ? { turnRms: meta.turnRms } : {}),
         ...(meta?.sameLanguage !== undefined ? { sameLanguage: meta.sameLanguage } : {}),
@@ -5424,14 +5430,18 @@ export default function Home() {
           ) {
             return;
           }
+          // Dec 16 hold: EVERY phone holds original + translation
+          // in a 3-person call — the speaker (and same-language
+          // listener) gets a DISPLAY copy of the translation.
+          // No voice duplicate: this branch never enqueues TTS,
+          // and the original voice stays unmuted for them.
           updateTranscriptTurn(msg.speaker, sourceLang, {
             heard: msg.heard,
             heardFinal: msg.heardFinal,
-            // Close as heard-only when the translation finalises:
-            // the row must not sit on "Translating…" for a
-            // translation this listener never needed.
-            ...(msg.translatedFinal === true
-              ? { translated: "", translatedFinal: true, sameLanguage: true }
+            translated: msg.translated,
+            translatedFinal: msg.translatedFinal,
+            ...(msg.translatedFinal === true && !msg.translated?.trim()
+              ? { sameLanguage: true }
               : {}),
             patchSeq: msg.patchSeq,
             guardDropped: msg.guardDropped,
@@ -5441,6 +5451,7 @@ export default function Home() {
             failed: msg.failed,
             remove: msg.remove,
             removeForce: msg.removeForce,
+            clearTranslated: msg.clearTranslated,
           });
           return;
         }
@@ -5470,6 +5481,7 @@ export default function Home() {
           failed: msg.failed,
           remove: msg.remove,
           removeForce: msg.removeForce,
+            clearTranslated: msg.clearTranslated,
         });
         if (
           msg.translatedFinal === true &&
@@ -5558,6 +5570,7 @@ export default function Home() {
         failed: msg.failed,
         remove: msg.remove,
         removeForce: msg.removeForce,
+            clearTranslated: msg.clearTranslated,
       });
     },
     [updateTranscriptTurn, confParticipants, drainConfVoiceQueue, heardIsEcho, registerPlayedEchoText],
@@ -5756,7 +5769,7 @@ export default function Home() {
           // — a fallback leg is said plainly, like everywhere else.
           // V4 (Dec 8): the B→D chain reports "groq-b" (primary —
           // clears the notice) or "openrouter-d" (fallback).
-          if (data.via === "groq-b" || data.via === "openrouter-d") {
+          if (data.via === "groq-b" || data.via === "openrouter-d" || data.via === "gemini-lite") {
             showLegNotice("translate", data.via);
           }
           if (!translated) {
@@ -6213,7 +6226,9 @@ export default function Home() {
   const [feedFilter, setFeedFilter] = useState<"all" | "recent">("all");
   const [feedNow, setFeedNow] = useState(() => Date.now());
   const feedTurns = useMemo(() => {
-    if (voiceMode === "call") return [];
+    // Dec 16: switching to Original voice must NOT clear or hide
+    // the held transcript — turns already read stay on screen in
+    // every mode; Original only stops new translation.
     // Dec 9 (P2, side-by-side): the P1-5 exclusion is GONE —
     // the latest open turn no longer lives in the live caption
     // only; it renders in-lane as the interim row (§4.4), and
@@ -6407,7 +6422,7 @@ export default function Home() {
         translating: turn ? turnFeedState(turn) === "translating" : false,
       };
     });
-    if (voiceMode === "call") {
+    if (voiceMode === "call" && feedTurns.length === 0) {
       return (
         <section className="transcript-panel ref-feed" data-testid="transcript-panel" aria-label="Live transcript">
           <ConferenceStage tiles={confTiles} />
@@ -7010,10 +7025,16 @@ export default function Home() {
               detectedLang: meta?.detectedLang,
               turnRms: meta?.turnRms,
               sameLanguage: meta?.sameLanguage,
+              clearTranslated: meta?.clearTranslated,
             });
             // Dec 9 (P2): sync this turn to the speaker's phone
-            // — see the heard half above.
-            sendTurnSync(peerId, meta, { translated: text, translatedFinal: isFinal === true });
+            // — see the heard half above. D5 clear syncs too, so
+            // the speaker's phone drops the abandoned stream.
+            sendTurnSync(peerId, meta, {
+              translated: text,
+              translatedFinal: isFinal === true,
+              clearTranslated: meta?.clearTranslated,
+            });
           },
           onFailure: (kind, step) => {
             rec.groq = null;
@@ -7126,9 +7147,14 @@ export default function Home() {
         // turn records + ledger per turn). V4 mode keeps the V4
         // path plus the fix-first patches (F-2/F-3/F-4, S2).
         v5Mode: engineFlag === "v5",
+        participantCount: () => confParticipants().length,
         callbacks: {
           onHeardText: (text, isFinal, meta) => {
             if (from && heardTextDroppedByScriptGuard(text, { engine: "v4" })) return;
+            // Dec 16 language lock: dominant script outside the
+            // selected pair (Gujarati on silence in EN<->TE)
+            // never becomes a transcript row.
+            if (from && languageLockViolation(text, [from, to])) return;
             // Dec 6 UAT: "." / "00" is no speech, not a turn —
             // drop it before the diag counts it or the transcript
             // shows it (the engine guards too; this is the
@@ -7181,10 +7207,16 @@ export default function Home() {
               detectedLang: meta?.detectedLang,
               turnRms: meta?.turnRms,
               sameLanguage: meta?.sameLanguage,
+              clearTranslated: meta?.clearTranslated,
             });
             // Dec 9 (P2): sync this turn to the speaker's phone
-            // — see the heard half above.
-            sendTurnSync(peerId, meta, { translated: text, translatedFinal: isFinal === true });
+            // — see the heard half above. D5 clear syncs too, so
+            // the speaker's phone drops the abandoned stream.
+            sendTurnSync(peerId, meta, {
+              translated: text,
+              translatedFinal: isFinal === true,
+              clearTranslated: meta?.clearTranslated,
+            });
           },
           onFailure: (kind, step) => {
             // V5 Phase 3 (D2): stash the dead session's ledger
@@ -7287,7 +7319,7 @@ export default function Home() {
           // "openrouter-d" (fallback, named); the transcribe leg
           // is named by the pill itself, not a notice.
           onLegUsed: (step, leg) => {
-            if (step === "translate" && (leg === "groq-b" || leg === "openrouter-d")) {
+            if (step === "translate" && (leg === "groq-b" || leg === "openrouter-d" || leg === "gemini-lite")) {
               showLegNotice(step, leg);
             }
           },
@@ -7382,11 +7414,13 @@ export default function Home() {
               //   to a held final (user already read it; the
               //   guard must never erase it), heard-only holds
               //   for rescue, only a text-less row guard-drops.
-              // - bleed/no-speech: a shown translation HOLDS
-              //   (promote-final — a false positive must not
-              //   delete a read turn); no shown translation
-              //   removes cleanly, heard-final or not (never
-              //   stuck "Translating…" forever).
+              // - bleed/language-lock: never the speaker's turn
+              //   — a shown speculative RETRACTS at any energy
+              //   (fix round 2 D4), never promotes. Other
+              //   no-speech: a shown translation holds
+              //   (promote-final); no shown translation removes
+              //   cleanly, heard-final or not (never stuck
+              //   "Translating…" forever).
               // - everything else (queue-shed, STT failure,
               //   stale/session-end, decode timeout): shown
               //   speculative promotes; heard-only is
@@ -7396,8 +7430,8 @@ export default function Home() {
               // the same terminal state.
               const turn = transcriptTurnsRef.current.find((t) => t.id === turnId);
               if (turn && !turn.final) {
-                const action = holdActionForDroppedTurn(turn, outcome);
-                if (action === "guard-drop" || action === "remove") {
+                const action = holdActionForDroppedTurn(turn, outcome, detail);
+                if (action === "retract" || action === "guard-drop" || action === "remove") {
                   guardDroppedTurnIdsRef.current.add(turnId);
                   updateTranscriptTurn(turn.peerId, turn.fromLang, { remove: true, removeForce: true, turnId });
                   sendTurnSync(turn.peerId, { turnId }, { remove: true, removeForce: true });
@@ -7430,8 +7464,9 @@ export default function Home() {
                 const action = holdActionForDroppedTurn(
                   { heard: "", translated: "", final: false },
                   outcome,
+                  detail,
                 );
-                if (action === "guard-drop" || action === "remove") {
+                if (action === "retract" || action === "guard-drop" || action === "remove") {
                   guardDroppedTurnIdsRef.current.add(turnId);
                 }
               }
@@ -7534,6 +7569,7 @@ export default function Home() {
       startGroqFor,
       updateTranscriptTurn,
       updateWebSpeechSession,
+      confParticipants,
     ],
   );
 
@@ -7627,7 +7663,7 @@ export default function Home() {
       sourceLanguageCodes:
         peerCode && !isCoreLanguageCode(peerCode)
           ? [justTalkLanguage(peerCode)?.bcp47 ?? peerCode]
-          : asrLanguageCodes(from),
+          : asrLanguageCodes(from, [from, myLangRef.current]),
       targetLanguageCode: isCoreLanguageCode(myCode)
         ? LANG_BCP47[to]
         : (justTalkLanguage(myCode)?.bcp47 ?? myCode),
@@ -7795,6 +7831,14 @@ export default function Home() {
             })
           )
             return;
+          // Dec 16 language lock (core pair only; non-core peers
+          // exempt): Gujarati/other dominant script in an
+          // EN<->TE call is a silence hallucination, not a row.
+          if (
+            fromLang && !peerNonCore &&
+            languageLockViolation(text, [fromLang, myLangRef.current])
+          )
+            return;
           // Dec 6 UAT: "." / "00" is no speech, not a turn —
           // drop it before the diag counts it or the transcript
           // shows it. The script guard above passes letter-less
@@ -7864,6 +7908,34 @@ export default function Home() {
         },
         onTranslatedText: (text, isFinal, meta) => {
           if (translatedIsEchoTurn(peerId, meta)) return;
+          // Dec 16 Gemini 4 parity: coverage/transliteration
+          // guard on the FINAL (invented number/name/negation,
+          // romanised pass-through). A violating final is not
+          // delivered or synced; the heard-final rescue
+          // re-translates through the guarded route instead.
+          // Full coverage only against a FINAL heard line (a
+          // partial heard would false-reject); transliteration
+          // is source-independent and always checked.
+          if (isFinal === true && text.trim()) {
+            const turn = meta?.turnId
+              ? transcriptTurnsRef.current.find((t) => t.peerId === peerId && t.id === meta.turnId)
+              : undefined;
+            const violations =
+              turn?.heardFinal && turn.heard.trim()
+                ? translationCoverageViolations(text, turn.heard, to, from)
+                : transliterationViolation(text, to)
+                  ? [{ kind: "transliteration" as const, detail: transliterationViolation(text, to) as string }]
+                  : [];
+            if (violations.length > 0) {
+              diagRef.current?.noteEngineEvent(
+                "quiet-note",
+                `gemini4 coverage guard rejected final (${violations.map((v) => v.kind).join(",")}) — rescue re-translates`,
+                shortPeerId(peerId),
+              );
+              void catchUpPendingTurns(peerId);
+              return;
+            }
+          }
           // Dec 2 round 3: "Translation spoke" flips ONLY on a
           // FINAL translated turn, in every mode. Interim text
           // (a fragment, or the model's "<no speech detected>"
@@ -13565,12 +13637,10 @@ export default function Home() {
         setListeningEmpty(false);
       }
       if (mode === "call") {
-        // Plain voice call: stop the Live session and clear any
-        // stale translation so nothing lingers on screen.
+        // Plain voice call: stop translation engines. Dec 16:
+        // the held transcript (original + translation already
+        // read) is NEVER cleared by a mode switch.
         endLive();
-        setTranslatedCaption("");
-        setHeardCaption("");
-        setTranscriptTurns([]);
         rawFallbackRef.current = false;
         setRawFallback(false);
       } else {

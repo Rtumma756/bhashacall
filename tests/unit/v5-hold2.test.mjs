@@ -156,10 +156,11 @@ check("D4 failed turn holds shown speculative under retry", () => {
 
 // D5: duplicate/quiet guard drops stay dropped — no promote, no
 // rescue; tombstone wiring in the page outcome handler.
-check("D5 superseded Dec 13 holding: shown promotes, heard-only rescues", () => {
+check("D5 Dec 16 holding: quiet shown holds for rescue, duplicate promotes", () => {
   const shown = { heard: "Yes please", translated: "हाँ कृपया", final: false };
   assert.equal(T.holdActionForDroppedTurn(shown, "dropped-duplicate"), "promote-final");
-  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-quiet-speech"), "promote-final");
+  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-quiet-speech"), "hold-failed");
+  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-quiet-speech", "retract-invented: rms~0"), "retract");
   assert.equal(T.holdActionForDroppedTurn({ ...shown, translated: "" }, "dropped-duplicate"), "hold-failed");
   // Queue-shed / STT-fail / stale still hold (real speech).
   assert.equal(T.holdActionForDroppedTurn(shown, "dropped-queue-shed"), "promote-final");
@@ -172,7 +173,7 @@ check("D5 superseded Dec 13 holding: shown promotes, heard-only rescues", () => 
   assert.equal(T.turnFeedState(turns[0]), "hidden");
   // Page: guard-drop branch tombstones + removes, never catchUp.
   const outcome = page.slice(page.indexOf('outcome.startsWith("dropped-")'), page.indexOf("onTranslationState:"));
-  assert.match(outcome, /action === "guard-drop" \|\| action === "remove"/);
+  assert.match(outcome, /action === "retract" \|\| action === "guard-drop" \|\| action === "remove"/);
   assert.match(outcome, /guardDroppedTurnIdsRef\.current\.add\(turnId\)/);
   assert.match(page, /guardDroppedTurnIdsRef\.current\.has\(patch\.turnId\)/);
 });
@@ -231,11 +232,12 @@ check("D7 banner truth, quiet latch, no stacked alerts", () => {
   assert.match(page, /remoteQuiet && !rawFallback && !liveFailed && !chainDead/);
 });
 
-// D8: bleed/no-speech shown row holds; heard-final no-speech
-// closes cleanly instead of sticking open.
-check("D8 bleed/no-speech: shown holds, heard-final closes clean", () => {
+// D8 + fix round 2 D4: bleed shown row RETRACTS (other peer's
+// voice, any energy); other no-speech shown row holds;
+// heard-final no-speech closes cleanly instead of sticking open.
+check("D8 bleed retracts, no-speech shown holds, heard-final closes clean", () => {
   const shown = { heard: "Real sentence here", translated: "असली वाक्य", final: false };
-  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-bleed"), "promote-final");
+  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-bleed"), "retract");
   assert.equal(T.holdActionForDroppedTurn(shown, "dropped-no-speech-detected"), "promote-final");
   assert.equal(T.holdActionForDroppedTurn({ ...shown, translated: "" }, "dropped-no-speech-detected"), "remove");
   // Store: removeForce on a heard-final row removes it (the page

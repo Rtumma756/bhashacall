@@ -76,17 +76,19 @@ check("hold: remove promotes shown translation, fails heard-only, drops empty", 
   // filler-only row with no translation: holdAction says remove is
   // allowed only for true no-speech outcomes (page decision).
   assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-no-speech-detected"), "remove");
-  assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-bleed"), "remove");
+  assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-bleed"), "retract"); // D4: bleed retracts at any energy
   // Dec 13 holding: heard-only quiet/duplicate holds for rescue.
   assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-duplicate"), "hold-failed");
   assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-quiet-speech"), "hold-failed");
   assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-queue-shed"), "hold-failed");
   assert.equal(T.holdActionForDroppedTurn(turns[0], "dropped-stt-all-legs-failed"), "hold-failed");
   const shown = { ...turns[0], translated: "उम" };
-  // Dec 13 holding: ANY shown translation promotes (user read
-  // it — guard must never erase it), duplicate included.
+  // Dec 13 holding: shown translation promotes (user read it —
+  // guard must never erase it), duplicate included. Fix round 2
+  // (D4): bleed is the other peer's voice, never the speaker's
+  // turn — shown speculative retracts at any energy.
   assert.equal(T.holdActionForDroppedTurn(shown, "dropped-duplicate"), "promote-final");
-  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-bleed"), "promote-final");
+  assert.equal(T.holdActionForDroppedTurn(shown, "dropped-bleed"), "retract");
   assert.equal(T.holdActionForDroppedTurn(shown, "dropped-no-speech-detected"), "promote-final");
 });
 

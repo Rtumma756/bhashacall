@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { translateV4, translateV4Stream } from "@/lib/v4-translate";
 import { guardExpensiveRoute } from "@/lib/rate-limit";
 import { buildInterpreterPrompt } from "@/lib/v5-latency";
-import { guardTranslation, stripStrayTrailingToken } from "@/lib/translation-quality";
+import { coverageValidation, guardTranslation, stripStrayTrailingToken } from "@/lib/translation-quality";
 import type { Lang } from "@/lib/peer";
 
 /**
@@ -59,7 +59,8 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
   const groqKey = process.env.GROQ_API_KEY ?? null;
   const openRouterKey = process.env.OPENROUTER_API_KEY ?? null;
-  if (!groqKey && !openRouterKey) {
+  const geminiKey = process.env.GEMINI_API_KEY ?? null;
+  if (!groqKey && !openRouterKey && !geminiKey) {
     return NextResponse.json(
       { error: "not_configured", reason: "no_translate_key" },
       { status: 503 },
@@ -138,6 +139,17 @@ export async function POST(req: Request): Promise<NextResponse> {
   // adds zero roundtrips.
   const systemPrompt = buildInterpreterPrompt(fromName, toName, contextBlock);
 
+  // Dec 16: coverage/transliteration guard per leg — invented
+  // number/name/negation or romanised pass-through rejects the
+  // leg and the next leg serves the final.
+  const sourceLang = (from !== "auto" ? from : speakerName ? speakerLang : undefined) as Lang | undefined;
+  // Ranked verdict (round 4): soft coverage failures are
+  // eligible for the least-violating-leg exhaustion pick;
+  // transliteration/foreign script stays a hard rejection.
+  // Speculative partials never get the pick (groqOnly in chain).
+  const validate = (translated: string) =>
+    coverageValidation(
+      guardTranslation(translated, cleanText, to as Lang), cleanText, to as Lang, sourceLang);
   const started = Date.now();
   const wantStream =
     !!body && typeof body === "object" && (body as { stream?: unknown }).stream === true;
@@ -168,6 +180,9 @@ export async function POST(req: Request): Promise<NextResponse> {
             userText: cleanText,
             groqKey,
             openRouterKey,
+            geminiKey: speculative ? null : geminiKey,
+            speakerLang: typeof speakerLang === "string" ? speakerLang : undefined,
+            validate,
             fetchFn: fetch,
             groqOnly: speculative,
             onDelta: (delta) => send({ t: "delta", text: delta }),
@@ -182,6 +197,9 @@ export async function POST(req: Request): Promise<NextResponse> {
               // gender, no stray token) — the client replaces
               // the streamed interim assembly with this.
               translated: guardTranslation(result.translated, cleanText, to as Lang),
+              ...(result.coverageFallback
+                ? { coverageFallback: result.coverageFallback.reason }
+                : {}),
             });
           } else {
             send({
@@ -214,6 +232,9 @@ export async function POST(req: Request): Promise<NextResponse> {
       userText: cleanText,
       groqKey,
       openRouterKey,
+      geminiKey: speculative ? null : geminiKey,
+      speakerLang: typeof speakerLang === "string" ? speakerLang : undefined,
+      validate,
       fetchFn: fetch,
       groqOnly: speculative,
     });
@@ -237,10 +258,18 @@ export async function POST(req: Request): Promise<NextResponse> {
       { status: result.status },
     );
   }
+  if (result.coverageFallback) {
+    console.log(
+      `[v4-translate] coverage-fallback via=${result.via} score=${result.coverageFallback.score} reason=${result.coverageFallback.reason.slice(0, 160)}`,
+    );
+  }
   return NextResponse.json({
     translated: guardTranslation(result.translated, cleanText, to as Lang),
     via: result.via,
     ms: Date.now() - started,
+    ...(result.coverageFallback
+      ? { coverageFallback: result.coverageFallback.reason }
+      : {}),
   });
 }
 

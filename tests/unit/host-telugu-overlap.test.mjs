@@ -377,7 +377,7 @@ ok("wiring: mic gate, sync replay, badge, Groq leg, quiet-speech flush");
   assert.match(page2, /"first-caption"/, "first-caption latency recorded in page wiring");
   assert.match(page2, /glossaryTerms:/, "participant names ride the Gemini 4 setup");
   const v4src = readFileSync("lib/call-v4.ts", "utf8");
-  assert.ok((v4src.match(/sttResultUsable\(/g) ?? []).length >= 4,
+  assert.ok((v4src.match(/sttResultUsableForPair\(/g) ?? []).length >= 4,
     "V4 legs (live-chunk/openrouter/whisper/confirm) check script usability");
   assert.match(v4src, /groq-whisper leg dropped/, "Whisper race loser on wrong script is named in diag");
   const live2 = readFileSync("lib/call-live.ts", "utf8");

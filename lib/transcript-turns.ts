@@ -130,6 +130,12 @@ export interface TranscriptTurnPatch {
   patchSeq?: number;
   /** Dec 11 hold fix round 2 (D5): mark a terminal guard drop. */
   guardDropped?: boolean;
+  /** Fix round 2 (QA NO-SHIP D5): clear a shown interim
+   * translation that was abandoned (stream reset + every leg
+   * rejected/failed). The heard row stands for rescue/retry;
+   * the invented streamed text must not remain or promote.
+   * Only ever clears a NON-final turn. */
+  clearTranslated?: boolean;
 }
 
 /** Dec 9: the engine turn id carried through a callback, plus
@@ -143,6 +149,9 @@ export interface EngineTurnMeta {
   detectedLang?: Lang | null;
   turnRms?: number;
   sameLanguage?: boolean;
+  /** Fix round 2 (D5): abandon the shown interim translation
+   * (stream reset, all legs rejected) — see clearTranslated. */
+  clearTranslated?: boolean;
 }
 
 /** Dec 9: a turn's two feed lines. Line 1 is always
@@ -285,11 +294,32 @@ export function stripLangLabelPrefix(text: string): string {
  * a row whose speculative translation was already shown promotes
  * to final (the user read it — it must hold); a heard-only row
  * becomes failed+retry. Never silent loss. */
-export type HoldAction = "remove" | "promote-final" | "hold-failed" | "guard-drop";
+export type HoldAction = "remove" | "promote-final" | "hold-failed" | "guard-drop" | "retract";
 export function holdActionForDroppedTurn(
   turn: Pick<TranscriptTurn, "heard" | "translated" | "final">,
   outcome: string,
+  detail?: string | null,
 ): HoldAction {
+  // Dec 16: an unconfirmed rms~0 invented final retracts its
+  // shown row (echo-class force-remove + sync), even though the
+  // speculative translation was read. Genuine quiet speech at
+  // real energy keeps the Dec 13 hold below.
+  if (detail?.startsWith("retract-invented")) return "retract";
+  // Fix round 2 (QA NO-SHIP D4): language-lock / bleed rows are
+  // never the speaker's turn — a foreign-script hallucination or
+  // the other peer's voice re-entering the mic. A shown
+  // speculative translation of one must NOT promote to a held
+  // final at ANY energy (real-energy rows promoted before);
+  // retract the row + sync the removal, echo-class.
+  if (outcome === "dropped-bleed" || detail?.includes("language-lock")) {
+    return "retract";
+  }
+  // Dec 16: quiet single-leg final dropped unconfirmed at real
+  // energy — shown speculative must NOT promote to a held final
+  // (that was the bypass); hold failed/retry for rescue instead.
+  if (outcome === "dropped-quiet-speech" && turn.translated.trim()) {
+    return "hold-failed";
+  }
   // Dec 13 holding round (phone test ~16:10 EST): a speculative
   // translation the user already READ must never vanish because
   // the final leg was guard-dropped (quiet host Telugu at rms
@@ -659,6 +689,31 @@ export function applyTranscriptTurnPatch(
   // Dec 13 echo-hardening: a patch carrying BOTH remove and
   // guardDropped is a removal (echo row) — the remove branch
   // below owns it, force included.
+  if (patch.clearTranslated === true) {
+    const cidx = patch.turnId
+      ? next.findIndex((t) => t.peerId === peerId && t.id === patch.turnId)
+      : -1;
+    if (cidx < 0) {
+      const last = next[next.length - 1];
+      return {
+        turns: next,
+        patched: last ?? { id: "none", peerId, fromLang, heard: "", translated: "", final: false, at: Date.now() },
+        dropped: true,
+      };
+    }
+    const crow = next[cidx];
+    if (!crow.final) crow.translated = "";
+    // Round 3 QA (D5 seq race): the clear is newer than every
+    // interim it abandons — advance translatedSeq so a throttled
+    // trailing interim sync (150 ms window) landing after the
+    // clear reads stale and cannot re-add the abandoned text on
+    // the speaker's phone. A fresher interim (higher patchSeq,
+    // the fallback leg) still lands.
+    if (patch.patchSeq !== undefined) {
+      crow.translatedSeq = Math.max(crow.translatedSeq ?? 0, patch.patchSeq);
+    }
+    return { turns: next, patched: crow };
+  }
   if (patch.guardDropped === true && patch.remove !== true) {
     const gidx = patch.turnId
       ? next.findIndex((t) => t.peerId === peerId && t.id === patch.turnId)

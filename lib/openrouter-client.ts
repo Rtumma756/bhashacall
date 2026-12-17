@@ -187,7 +187,12 @@ function parseContent(data: unknown): {
   text: string | null;
   contentShape: string;
   rawMessage?: string;
+  finishReason?: string;
 } {
+  const finishReason =
+    data && typeof data === "object" && "choices" in data
+      ? (data as { choices?: Array<{ finish_reason?: unknown }> }).choices?.[0]?.finish_reason
+      : undefined;
   const message =
     data && typeof data === "object" && "choices" in data
       ? (data as { choices?: Array<{ message?: unknown }> }).choices?.[0]?.message
@@ -198,7 +203,7 @@ function parseContent(data: unknown): {
       : undefined;
   if (typeof content === "string") {
     const text = content.trim();
-    return { text: text || null, contentShape: "string" };
+    return { text: text || null, contentShape: "string", ...(typeof finishReason === "string" ? { finishReason } : {}) };
   }
   if (Array.isArray(content)) {
     const kinds = content
@@ -216,10 +221,10 @@ function parseContent(data: unknown): {
       .map((p) => p.text)
       .join("")
       .trim();
-    if (joined) return { text: joined, contentShape: `array:${content.length}:${kinds}` };
+    if (joined) return { text: joined, contentShape: `array:${content.length}:${kinds}`, ...(typeof finishReason === "string" ? { finishReason } : {}) };
     const raw = JSON.stringify(message).slice(0, 500);
     console.warn("[openrouter] array content with no text parts; raw message:", raw);
-    return { text: null, contentShape: `array:${content.length}:${kinds}`, rawMessage: raw };
+    return { text: null, contentShape: `array:${content.length}:${kinds}`, rawMessage: raw, ...(typeof finishReason === "string" ? { finishReason } : {}) };
   }
   // Null / missing / non-string, non-array content: log the raw
   // message so the next empty is diagnosable from the server log
@@ -231,6 +236,7 @@ function parseContent(data: unknown): {
     contentShape:
       content === null ? "null" : content === undefined ? "missing" : `other:${typeof content}`,
     ...(raw ? { rawMessage: raw } : {}),
+    ...(typeof finishReason === "string" ? { finishReason } : {}),
   };
 }
 
@@ -242,6 +248,17 @@ function parseUsage(data: unknown): { promptTokens?: number; completionTokens?: 
   if (typeof u.prompt_tokens === "number") out.promptTokens = u.prompt_tokens;
   if (typeof u.completion_tokens === "number") out.completionTokens = u.completion_tokens;
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Dec 16: HTTP 200 with null/missing content (reasoning ate the
+ * budget / provider shape) is a FAILED leg, never an empty
+ * success — an empty success stopped the fallback chain and
+ * Gemini Flash-Lite never ran. One bounded retry with reasoning
+ * excluded + doubled budget; still null = failure, chain falls
+ * through. A genuine empty STRING (shape "string") is the
+ * no-speech contract and is NOT retried. */
+function isNullContent(parsed: { text: string | null; contentShape: string }): boolean {
+  return parsed.text === null && parsed.contentShape !== "string";
 }
 
 async function callChatCompletions(
@@ -289,20 +306,20 @@ export async function openRouterTranslateText(opts: {
   signal?: AbortSignal;
 }): Promise<OpenRouterResult> {
   const fetchFn = opts.fetchFn ?? fetch;
-  const r = await callChatCompletions(
-    opts.apiKey,
-    {
-      model: OPENROUTER_MODEL,
-      temperature: 0.2,
-      max_tokens: OPENROUTER_TRANSLATE_MAX_TOKENS,
-      messages: [
-        { role: "system", content: opts.systemPrompt },
-        { role: "user", content: opts.userText },
-      ],
-    },
-    fetchFn,
-    opts.signal,
-  );
+  const body = (retry: boolean) => ({
+    model: OPENROUTER_MODEL,
+    temperature: 0.2,
+    max_tokens: retry ? OPENROUTER_TRANSLATE_MAX_TOKENS * 2 : OPENROUTER_TRANSLATE_MAX_TOKENS,
+    ...(retry ? { reasoning: { exclude: true } } : {}),
+    messages: [
+      { role: "system", content: opts.systemPrompt },
+      { role: "user", content: opts.userText },
+    ],
+  });
+  let r = await callChatCompletions(opts.apiKey, body(false), fetchFn, opts.signal);
+  if (!("thrown" in r) && r.status === 200 && isNullContent(parseContent(r.data))) {
+    r = await callChatCompletions(opts.apiKey, body(true), fetchFn, opts.signal);
+  }
   if ("thrown" in r) return { ok: false, rateLimited: false };
   if (r.status !== 200)
     return {
@@ -317,6 +334,7 @@ export async function openRouterTranslateText(opts: {
       ok: false,
       rateLimited: false,
       status: r.status,
+      errorDetail: `null content (${parsed.contentShape}${parsed.finishReason ? `, finish=${parsed.finishReason}` : ""})`,
       contentShape: parsed.contentShape,
       ...(parsed.rawMessage ? { rawMessage: parsed.rawMessage } : {}),
     };
@@ -366,12 +384,11 @@ export async function openRouterTranscribeAudio(opts: {
   if (contextLines.length > 0) {
     prompt += ` Conversation context from the previous turns (use it only to disambiguate what you hear — transcribe ONLY the speech in this clip, nothing from the context): ${contextLines.map((c) => `"${c}"`).join(" | ")}`;
   }
-  const r = await callChatCompletions(
-    opts.apiKey,
-    {
+  const body = (retry: boolean) => ({
       model: OPENROUTER_MODEL,
       temperature: 0,
-      max_tokens: OPENROUTER_TRANSCRIBE_MAX_TOKENS,
+      max_tokens: retry ? OPENROUTER_TRANSCRIBE_MAX_TOKENS * 2 : OPENROUTER_TRANSCRIBE_MAX_TOKENS,
+      ...(retry ? { reasoning: { exclude: true } } : {}),
       messages: [
         {
           role: "user",
@@ -390,10 +407,11 @@ export async function openRouterTranscribeAudio(opts: {
           ],
         },
       ],
-    },
-    fetchFn,
-    opts.signal,
-  );
+  });
+  let r = await callChatCompletions(opts.apiKey, body(false), fetchFn, opts.signal);
+  if (!("thrown" in r) && r.status === 200 && isNullContent(parseContent(r.data))) {
+    r = await callChatCompletions(opts.apiKey, body(true), fetchFn, opts.signal);
+  }
   if ("thrown" in r) return { ok: false, rateLimited: false };
   if (r.status !== 200)
     return {
@@ -403,7 +421,19 @@ export async function openRouterTranscribeAudio(opts: {
       errorDetail: openRouterErrorDetail(r.data),
     };
   const parsed = parseContent(r.data);
-  // Empty = no speech in the clip (the prompt's contract) —
+  // Dec 16: null/missing content is a FAILED leg (fall through
+  // to Gemini Flash-Lite), never an empty no-speech success.
+  if (isNullContent(parsed)) {
+    return {
+      ok: false,
+      rateLimited: false,
+      status: r.status,
+      errorDetail: `null content (${parsed.contentShape}${parsed.finishReason ? `, finish=${parsed.finishReason}` : ""})`,
+      contentShape: parsed.contentShape,
+      ...(parsed.rawMessage ? { rawMessage: parsed.rawMessage } : {}),
+    };
+  }
+  // Empty string = no speech in the clip (the prompt's contract) —
   // returned as an empty success, exactly like Whisper's "".
   // contentShape/rawMessage ride along so an empty on real
   // speech is diagnosable (genuinely-empty vs parser-dropped).

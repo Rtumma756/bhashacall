@@ -788,6 +788,100 @@ Last updated: Dec 13, 2026.
     (Proven by unit translation-quality 16 checks; phone test
     final proof.)
 
+63. **Quota, hallucination, language lock (Dec 16 3-person
+    EN<->TE call)** — finals own the shared Groq budget (10 RPM,
+    daily RPD 100): speculative capped 2/min/engine 1:1,
+    disabled at >=3 participants, shed 60 s device-wide after
+    the first 429, aborted by any final; daily-limit 429 cools
+    Groq 30 min (server translate + client STT) so finals go
+    straight to OpenRouter/Gemini Flash-Lite. OpenRouter null
+    content retries once (reasoning excluded) then FAILS as a
+    leg — never an empty success that stops the chain; Gemini
+    Flash-Lite is in the V4 translate + chunked-STT/confirm
+    fallback chain (finals only, free tier). An rms~0/quiet
+    single-leg final never stands unconfirmed (speculative-
+    shown does not bypass); unconfirmed rms~0 shown rows
+    retract + sync-remove, quiet real-energy rows hold
+    failed/retry for rescue, never promoted/erased. Server
+    no-speech filter on every STT route: silence returns empty
+    before any upstream call. Language lock: dominant script
+    outside the selected pair (Gujarati on silence in EN<->TE)
+    is rejected at ASR candidates (pair + English only), STT
+    legs, heard display and translation output; foreign
+    minority code-mix stands. Coverage guard on every final
+    (incl. Gemini 4): invented/dropped number, negation flip,
+    invented entity, transliteration (romanised Telugu is not
+    English; Latin output is not Telugu) rejects the leg and
+    falls through. Original mode never clears the held
+    transcript; in 3-person calls every phone holds original +
+    translation (speaker display copy, no voice duplicate).
+    Hear voice gate 275 ms pause + 50 ms poll + 50 ms lead
+    (was 900+250+200). (Proven by unit dec16 17 checks + full
+    unit suite; repeat live-call phone test final proof.)
+
+64. **Coverage guard language-aware + common sentences (fix
+    round 2, Dec 16 QA NO-SHIP D1-D5)** — coverage reads each
+    side in its own language (speaker-selected under auto):
+    romanised Hindi collisions do/teen/char/bees/tees and mat
+    never count as number/negation on an English side, still
+    count on a romanised Hindi side. Negation knows Telugu
+    morphology (కూడదు should-not, కండి don't, లేదు-family
+    not-yet/nobody, లేకుండా without) and discourse idioms (No
+    problem = పర్వాలేదు = It's fine) vote on neither side.
+    Numbers compose: 25 = twenty-five = ఇరవై ఐదు = పాతిక =
+    पच्चीस = પચ્ચીસ, five people = ఐదుగురు, 5:30 = five thirty
+    = ఐదున్నర = साढ़े पाँच, 2026 = two thousand twenty-six =
+    రెండు వేల ఇరవై ఆరు; a lone weak "one" never counts.
+    Language-lock/bleed shown speculative retracts at ANY
+    energy, never promotes. A stream whose every leg is
+    rejected emits reset and the abandoned interim clears
+    (heard row stands for rescue). (Proven by unit
+    common-sentences battery 16 checks + full unit suite;
+    repeat live-call phone test final proof.)
+
+65. **Coverage guard round 3 (Dec 16 re-QA blockers 1-5)** —
+    "and"-compounds compose (two hundred and fifty = 250, two
+    thousand and twenty-six = 2026, one hundred and five =
+    105; list "five and thirty" stays separate). Negation is
+    three-class pairwise (idiom / literal / real): No
+    need/trouble/worries, Never mind, Don't mention it, Not
+    bad and పర్లేదు/పర్వాలేదు render literally (అవసరం లేదు,
+    ఏం కాదు, చెడ్డది కాదు), as idiom, or affirmatively
+    (బాగుంది) without flipping, while real flips still reject
+    (అవసరం లేదు vs "It is needed", "I will not come" ->
+    పర్వాలేదు). Both = ఇద్దరం/మేమిద్దరం (ముగ్గురం-class
+    inclusive forms count). Quarter clocks: ఐదు ముప్పావు =
+    quarter to six, पौने पाँच/પોણા પાંચ = 4:45, सवा पाँच/
+    સવા પાંચ = 5:15. clearTranslated advances translatedSeq
+    so a throttled trailing interim cannot re-add abandoned
+    streamed text. (Proven by unit common-sentences battery
+    20 checks + full unit suite + tsc + build; re-QA, then
+    repeat live-call phone test final proof.)
+
+66. **Coverage guard round 4 (Dec 16 round-3 re-QA list +
+    structural exit)** — Telugu couldn't -లేకపోయా-
+    (రాలేకపోయాను/చేయలేకపోయాను), negative future 1pl/3pl
+    curated stems (వెళ్లము/రాము/వెళ్లరు; affirmative
+    వెళ్తాము/వెళ్తారు never negation), emphatic idiom nouns
+    (ఏ ఇబ్బందీ/సమస్యా/అవసరమే లేదు), teen-hour clocks
+    (పదకొండున్నర = 11:30, పన్నెండున్నర = 12:30,
+    పన్నెండుంపావు = 12:15), plural scales (రెండు వేలు =
+    2000, మూడు వందలు = 300), minors (పట్టించుకోకండి =
+    never mind, చెడ్డగా లేదు = not bad, couple = 2, Indic
+    hundreds బసో/ત્રણસો/દોઢસો/અઢીસો, ढाई/डेढ़/सवा सौ,
+    चिंता की कोई बात नहीं = don't worry). Structural: when
+    every attempted leg fails ONLY coverage
+    (script/transliteration clean), coverage is a ranking at
+    exhaustion — the least-violating leg is shown
+    (coverageFallback; negation-flip > invented > dropped,
+    earliest leg on a tie) in both chains, stream included
+    (reset + pick whole). Transliteration/foreign script,
+    upstream failure/empty/timeout, and speculative partials
+    never get the pick. (Proven by unit common-sentences
+    battery 29 checks + full unit suite 312 ok + tsc +
+    build; re-QA, then repeat live-call phone test final
+    proof.)
+
 ## Process rule (user, Dec 3)
 
 New fixes must never compromise the basics. Regression test cases run

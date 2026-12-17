@@ -30,22 +30,27 @@
  * below is the real rate guard; the gap only de-dupes bursts). */
 export const SPEC_MIN_GAP_MS = 450; // Dec 13 parity: 700 -> 450 (caption target 400-700 ms; cap below is the quota guard)
 /** Rolling cap on speculative calls per minute (one engine).
- * Rate math (Dec 11 fix round, D6 — tightened from 8): Groq
- * gpt-oss free tier is 30 req/min for the whole key (both
- * directions share it). Normal pace = a turn every 8 s per
- * direction = 7.5 final translates/min/direction = 15/min both
- * directions. Speculative at 4/min/direction adds 8/min, for
- * 23/min total — under the 30/min cap with 7/min headroom for
- * bounded rescue attempts and other routes sharing the key.
- * Dec 12 STT fix: 4 -> 6/min/direction (normal-pace total
- * 15 + 12 = 27/min, still under the 30/min cap) so a long
- * sentence's rolling translation does not stall mid-turn.
- * (At the old 8/min/direction the normal-pace total was
- * 31/min — already over the cap before any rescue, QA D6.)
- * Fast pace (turn/4 s/direction) is 30 final/min alone; there
- * speculative sheds on its own 429 (60 s shed) and the cap
- * still binds, so finals keep priority. */
-export const SPEC_MAX_PER_MIN = 6;
+ * Dec 16 3-person EN<->TE call (room 6v94xu): the shared Groq
+ * key is 10 RPM for Whisper AND 10 RPM for gpt-oss — not the
+ * 30/min the Dec 11 math assumed. At 6 speculative/min/engine
+ * speculation alone (6 of 7 translate 429s were speculative)
+ * starved finals. Finals are the budget; speculation is a
+ * luxury rationed to 2/min/engine in 1:1 (both directions = 4,
+ * leaving >=6/min of the 10 for finals/rescue) and DISABLED at
+ * >=3 participants, where designated-translator finals for
+ * several speakers already consume the whole budget. After the
+ * first 429 of any kind the caller sheds speculation for 60 s
+ * (shared leg cooldown, lib/call-v4.ts) — finals keep priority. */
+export const SPEC_MAX_PER_MIN = 2;
+export const SPEC_GROUP_DISABLE_PARTICIPANTS = 3;
+export const SPEC_429_SHED_MS = 60_000;
+
+/** Speculative budget for a call of `participants` people.
+ * 0 = speculation disabled (group call); finals only. */
+export function speculativeMaxPerMin(participants: number): number {
+  if (!Number.isFinite(participants) || participants < 2) return SPEC_MAX_PER_MIN;
+  return participants >= SPEC_GROUP_DISABLE_PARTICIPANTS ? 0 : SPEC_MAX_PER_MIN;
+}
 /** A partial needs at least this many words (or a clause-ending
  * punctuation mark) before it is worth translating. */
 export const SPEC_MIN_WORDS = 3;
@@ -84,7 +89,10 @@ export function shouldSpeculate(
   text: string,
   state: SpeculativeGateState,
   nowMs: number,
+  opts?: { maxPerMin?: number },
 ): boolean {
+  const maxPerMin = opts?.maxPerMin ?? SPEC_MAX_PER_MIN;
+  if (maxPerMin <= 0) return false;
   const trimmed = text.trim();
   if (!trimmed) return false;
   if (nowMs < state.shedUntilMs) return false;
@@ -99,7 +107,7 @@ export function shouldSpeculate(
   if (words < minWords && !clauseEnded) return false;
   if (state.lastAtMs > 0 && nowMs - state.lastAtMs < SPEC_MIN_GAP_MS) return false;
   const recent = state.callTimesMs.filter((t) => nowMs - t < 60_000);
-  if (recent.length >= SPEC_MAX_PER_MIN) return false;
+  if (recent.length >= maxPerMin) return false;
   if (state.lastText) {
     const newWords = words - countWords(state.lastText);
     // Re-translate only when meaning moved: >=2 new words, or a
@@ -598,7 +606,7 @@ export function buildInterpreterPrompt(
   // words (the stray इंदू). Deterministic net for the same
   // classes: lib/translation-quality.ts, applied by both
   // translate routes to every leg's output.
-  return `Live interpreter: translate spoken ${fromName} into ${toName}, meaning/tone, never word-for-word. Speaker may mix languages in one sentence (Hinglish Roman/native, English+Hindi/Telugu/Gujarati) or switch: understand the whole utterance, render exact meaning naturally in ONLY ${toName} language/script, keep names/numbers exactly, leave no fragment untranslated unless a name. Never drop negation, numbers, names, or the final verb (Telugu/Hindi/Gujarati verbs last); idioms render by meaning, never literal image (కడుపులో ఎలుకలు=very hungry); preserve speaker gender/person from utterance/context, never default masculine (Gujarati બોલી/રહી છું=feminine: Hindi बोलती/रही हूँ not बोलता/रहा हूँ; Telugu నేను=I takes రాను/వస్తాను); never invent words/names or add trailing words. Use context for pronouns/references. Translate ONLY the new input; output ONLY the translation. Non-speech: output empty.${contextBlock}`;
+  return `Live interpreter: translate spoken ${fromName} into ${toName}, meaning/tone, never word-for-word. Speaker may mix languages in one sentence (Hinglish etc) or switch: render exact meaning in ONLY ${toName} language/script, keep names/numbers exactly, leave no fragment untranslated unless a name; never transliterate/romanize (ayinda/ela undi are not English — render meaning; Telugu/Hindi/Gujarati output in that script, never Latin). Never drop negation, numbers, names, or the final verb; idioms render by meaning (కడుపులో ఎలుకలు=very hungry); preserve speaker gender/person, never default masculine (બોલી/રહી છું=feminine: Hindi बोलती/रही हूँ not बोलता/रहा हूँ; నేను=I: రాను/వస్తాను); never invent words/names or add trailing words. Context for pronouns. ONLY new input; output ONLY the translation. Non-speech: empty.${contextBlock}`;
 }
 
 // ----------------------------------------------------------------
