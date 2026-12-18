@@ -9,7 +9,8 @@ import {
   groqUpstreamError,
 } from "@/lib/groq-server";
 import { sanitizedUpstreamDetail } from "@/lib/stt-capture";
-import { isNoSpeechWav } from "@/lib/no-speech-audio";
+import { isNoSpeechWav, wavSpeechStats } from "@/lib/no-speech-audio";
+import { filterWhisperSegments, rmsBucket } from "@/lib/hallucination-guard";
 
 /**
  * POST /api/groq-transcribe — Groq fallback STT (Dec 3, 2026).
@@ -81,8 +82,14 @@ export async function POST(req: Request): Promise<NextResponse> {
   // Dec 16: server no-speech filter — silence never reaches
   // Whisper (it hallucinates fluent sentences on it, and the
   // call burns 10-RPM quota for fiction). Empty = no speech.
-  if (isNoSpeechWav(Buffer.from(await file.arrayBuffer()))) {
-    return NextResponse.json({ text: "", noSpeech: true });
+  // Dec 17: privacy-safe stats bucket in the response + log
+  // (engine/gate/confidence only, never transcript text) so a
+  // phone test is diagnosable from runtime logs.
+  const audioBuf = Buffer.from(await file.arrayBuffer());
+  const stats = wavSpeechStats(audioBuf);
+  if (isNoSpeechWav(audioBuf)) {
+    console.log(`[groq-transcribe] gate=no-speech speechRmsBucket=${rmsBucket(stats?.speechRms ?? 0)} durationMs=${stats?.durationMs ?? -1}`);
+    return NextResponse.json({ text: "", noSpeech: true, stt: { gate: "no-speech", speechRmsBucket: rmsBucket(stats?.speechRms ?? 0) } });
   }
 
   const upstreamForm = new FormData();
@@ -102,7 +109,11 @@ export async function POST(req: Request): Promise<NextResponse> {
   // Auto-detect needs verbose_json: plain "json" never reports the
   // detected language, and the translate step needs to know what
   // was actually spoken (it must not assume the declared language).
-  upstreamForm.append("response_format", autoDetect ? "verbose_json" : "json");
+  // Dec 17: verbose_json ALWAYS — segments carry
+  // no_speech_prob / avg_logprob / compression_ratio, the
+  // confidence evidence that was previously discarded while
+  // Whisper stock phrases ("Thank you.") were delivered.
+  upstreamForm.append("response_format", "verbose_json");
   upstreamForm.append("temperature", "0");
   // Dec 13 accent round: Whisper prompt priming — the speaker's
   // selected language as a hint (language field stays omitted/
@@ -159,10 +170,22 @@ export async function POST(req: Request): Promise<NextResponse> {
       { status: 502 },
     );
   }
-  const text =
+  const rawText =
     data && typeof data === "object" && "text" in data
       ? (data as { text?: unknown }).text
       : undefined;
+  const segments =
+    data && typeof data === "object" && Array.isArray((data as { segments?: unknown }).segments)
+      ? ((data as { segments: unknown[] }).segments as never[])
+      : [];
+  const filtered = filterWhisperSegments(segments);
+  // Segments present: their filtered text is authoritative
+  // (all-dropped = non-speech, empty). No segments (shape
+  // change upstream): fall back to raw text, buckets unknown.
+  const text = segments.length > 0 ? filtered.text : rawText;
+  console.log(
+    `[groq-transcribe] gate=pass speechRmsBucket=${rmsBucket(stats?.speechRms ?? 0)} noSpeech=${filtered.noSpeechBucket} logprob=${filtered.logprobBucket} kept=${filtered.keptSegments} dropped=${filtered.droppedSegments}`,
+  );
   const detected =
     autoDetect && data && typeof data === "object" && "language" in data
       ? (data as { language?: unknown }).language
@@ -170,6 +193,14 @@ export async function POST(req: Request): Promise<NextResponse> {
   return NextResponse.json({
     text: typeof text === "string" ? text : "",
     ...(typeof detected === "string" && detected ? { detectedLanguage: detected } : {}),
+    stt: {
+      gate: "pass",
+      speechRmsBucket: rmsBucket(stats?.speechRms ?? 0),
+      noSpeechBucket: filtered.noSpeechBucket,
+      logprobBucket: filtered.logprobBucket,
+      keptSegments: filtered.keptSegments,
+      droppedSegments: filtered.droppedSegments,
+    },
   });
 }
 

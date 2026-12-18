@@ -105,6 +105,17 @@ import {
 } from "@/lib/conference";
 import { warmUpVoices, pickVoiceForLang, pitchForSpeaker } from "@/lib/voice-warmup";
 import { departureAction, electHost, isDuplicateDeparture, participantCount, presenceNotice, shouldTakeRoomAlias } from "@/lib/multi-call-drop";
+import { isCreditPhrase, isRepetitionLoop } from "@/lib/hallucination-guard";
+import {
+  clearTabLock,
+  clearTombstone,
+  decideRestore,
+  isTombstoned,
+  otherTabHoldsCall,
+  readTabLock,
+  stampTabLock,
+  writeTombstone,
+} from "@/lib/session-lifecycle";
 import {
   enforceEchoCancellation,
   MIC_CONSTRAINT_LADDER,
@@ -705,6 +716,26 @@ function saveSession(s: SavedSession): void {
   }
 }
 
+/** Dec 17 session lifecycle: explicit End clears EVERYTHING
+ * call-shaped on this device — session (room/peer id/host
+ * alias), the diag transcript store — and writes a tombstone
+ * so reopening the same link starts fresh instead of
+ * resurrecting the old room. Pagehide/drop never calls this:
+ * the drop/rejoin-same-code path is preserved. */
+function clearSessionForExplicitEnd(room: string): void {
+  clearSession();
+  try {
+    localStorage.removeItem("bhashacall-diag-logs");
+  } catch {
+    /* ignore */
+  }
+  try {
+    writeTombstone(localStorage, room);
+  } catch {
+    /* ignore */
+  }
+}
+
 function clearSession(): void {
   try {
     sessionStorage.removeItem(SESSION_KEY);
@@ -836,6 +867,10 @@ export default function Home() {
   }, []);
   const [joinCode, setJoinCode] = useState("");
   const [roomCode, setRoomCode] = useState("");
+  const roomCodeRef = useRef("");
+  useEffect(() => {
+    roomCodeRef.current = roomCode;
+  }, [roomCode]);
   const [callState, setCallState] = useState<CallState>("idle");
   const [peerLang, setPeerLang] = useState<Lang | null>(null);
   const [liveState, setLiveState] = useState<CallLiveState>("connecting");
@@ -2233,6 +2268,28 @@ export default function Home() {
   // A call was live in this tab when the page went away (reload,
   // discarded background tab) — offer to rejoin it.
   const [restoreSession, setRestoreSession] = useState<SavedSession | null>(null);
+  // Dec 17: previous call explicitly ended on this device —
+  // fresh home with a plain note, never auto-rejoin.
+  const [endedNotice, setEndedNotice] = useState(false);
+  // Dec 17: auto-rejoin only for bare-URL drop returns; a URL
+  // arrival (Safari handoff / tapped link) or a duplicate tab
+  // shows the card and waits for a confirm tap.
+  const [restoreAutoAllowed, setRestoreAutoAllowed] = useState(false);
+  // Tab identity lives in sessionStorage: a reload keeps it
+  // (not a duplicate), a genuinely new tab gets a fresh one.
+  const tabIdRef = useRef<string>("");
+  if (!tabIdRef.current) {
+    try {
+      tabIdRef.current =
+        sessionStorage.getItem("bhashacall-tab-id") ??
+        (typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `tab-${Math.random().toString(36).slice(2)}`);
+      sessionStorage.setItem("bhashacall-tab-id", tabIdRef.current);
+    } catch {
+      tabIdRef.current = `tab-${Math.random().toString(36).slice(2)}`;
+    }
+  }
   // Dec 5 round 4: the saved session a rejoin is in flight for.
   // rejoinCall sets it and only clears it once the peer has
   // registered (the rejoin is past the failure point) — a failed
@@ -2800,6 +2857,27 @@ export default function Home() {
     // IS there, so the host restores from the mirror.
     const saved = readSession();
     const hostFlag = params.get("host") === "1";
+    // Dec 17 session lifecycle: explicit-End tombstone wins
+    // over every restore path; URL arrivals and duplicate
+    // tabs confirm instead of auto-joining.
+    let tombstoned = false;
+    let duplicateTab = false;
+    try {
+      tombstoned =
+        isTombstoned(localStorage, saved?.room ?? null) ||
+        isTombstoned(localStorage, room || null);
+      duplicateTab = otherTabHoldsCall(localStorage, tabIdRef.current);
+    } catch {
+      /* storage unavailable — old behaviour */
+    }
+    if (tombstoned && (saved || room)) {
+      clearSession();
+      setEndedNotice(true);
+      if (room) setJoinCode(room);
+      // Fall through with no restore: home (or the joiner
+      // question for a join link) is the fresh start, and
+      // joining again is the explicit confirm.
+    }
     const isHostRestore =
       saved !== null &&
       saved.role === "host" &&
@@ -2807,7 +2885,41 @@ export default function Home() {
     const isJoinerRestore =
       saved !== null && saved.role === "joiner" && (!room || room === saved.room);
     const isUrlHostRestore = saved === null && room.length > 0 && hostFlag;
-    if (isHostRestore || isJoinerRestore) {
+    if (!tombstoned && (isHostRestore || isJoinerRestore)) {
+      setRestoreAutoAllowed(
+        decideRestore({
+          savedRoom: saved?.room ?? null,
+          urlRoom: room || null,
+          savedAgeMs: saved?.savedAt ? Date.now() - saved.savedAt : Number.POSITIVE_INFINITY,
+          autoFreshMs: AUTO_REJOIN_FRESH_MS,
+          tombstoned,
+          duplicateTab,
+          urlOnlyRestore: false,
+          sameTabReload: saved?.source === "session",
+        }) === "auto-rejoin",
+      );
+      if (duplicateTab && !room) {
+        // A destroyed tab's lock looks identical to a live
+        // duplicate for a few seconds. If the heartbeat does
+        // not advance, the other tab is gone (swipe-down
+        // return) and auto-rejoin proceeds; a live tab keeps
+        // stamping and this tab stays on the confirm card.
+        const lockAt = (() => {
+          try {
+            return readTabLock(localStorage)?.at ?? 0;
+          } catch {
+            return 0;
+          }
+        })();
+        setTimeout(() => {
+          try {
+            const now = readTabLock(localStorage);
+            if (!now || now.at <= lockAt) setRestoreAutoAllowed(true);
+          } catch {
+            /* ignore */
+          }
+        }, 3200);
+      }
       setRestoreSession(saved);
       setJoinCode(saved.room);
       setRoomCode(saved.room);
@@ -2846,7 +2958,7 @@ export default function Home() {
         lastHostModeAtRef.current = saved.modeAt ?? 0;
       }
       setInviteHostLang(null);
-    } else if (isUrlHostRestore) {
+    } else if (!tombstoned && isUrlHostRestore) {
       // Card only (source "url" — the auto-rejoin effect skips
       // it). savedAt is now, but the card is the manual gate.
       const urlHost: SavedSession = {
@@ -2912,7 +3024,27 @@ export default function Home() {
   // latest known language for every peer.
   const rosterLangs = participants.map((p) => `${p.id}:${p.lang ?? ""}`).join(",");
   useEffect(() => {
+    if (screen !== "waiting" && screen !== "calling") return;
+    const stamp = () => {
+      try {
+        stampTabLock(localStorage, tabIdRef.current);
+      } catch {
+        /* ignore */
+      }
+    };
+    stamp();
+    const t = setInterval(stamp, 2000);
+    return () => clearInterval(t);
+  }, [screen]);
+  useEffect(() => {
     if ((screen === "waiting" || screen === "calling") && roomCode && roleRef.current) {
+      // Dec 17: never re-save a session for a room that was
+      // explicitly ended (the 900 ms teardown window).
+      try {
+        if (isTombstoned(localStorage, roomCode)) return;
+      } catch {
+        /* ignore */
+      }
       saveSession({
         role: roleRef.current,
         room: roomCode,
@@ -7039,6 +7171,10 @@ export default function Home() {
             // Dec 13 echo-hardening: played translation coming
             // back through a mic is not the peer's speech.
             if (heardIsEcho(peerId, text, isFinal === true, meta)) return;
+            if (isFinal === true && (isRepetitionLoop(text) || isCreditPhrase(text))) {
+              diagRef.current?.noteEngineEvent("quiet-note", "invented final retracted at page (repetition/credit)", shortPeerId(peerId));
+              return;
+            }
             diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId), meta?.turnId);
             if (text.trim() && isFinal === true) {
               setHeardAny(true);
@@ -7221,6 +7357,10 @@ export default function Home() {
             // Dec 13 echo-hardening: played translation coming
             // back through a mic is not the peer's speech.
             if (heardIsEcho(peerId, text, isFinal === true, meta)) return;
+            if (isFinal === true && (isRepetitionLoop(text) || isCreditPhrase(text))) {
+              diagRef.current?.noteEngineEvent("quiet-note", "invented final retracted at page (repetition/credit)", shortPeerId(peerId));
+              return;
+            }
             diagRef.current?.noteHeard(text, isFinal === true, shortPeerId(peerId), meta?.turnId);
             if (text.trim() && isFinal === true) {
               setHeardAny(true);
@@ -12120,6 +12260,21 @@ export default function Home() {
       // fire-and-forget so it can never delay the hangup.
       diagRef.current?.finalize(reason);
       diagRef.current = null;
+      // Dec 17: explicit End (mine, or host end-for-all)
+      // clears all call state + tombstones the room so a
+      // reopened link starts fresh. A dropped connection is
+      // NOT an explicit end — its session stays restorable.
+      const explicitEnd =
+        !opts?.quiet &&
+        (/^You ended/.test(reason) || reason === "The host ended the call.");
+      if (explicitEnd) {
+        clearSessionForExplicitEnd(roomCodeRef.current);
+        try {
+          clearTabLock(localStorage, tabIdRef.current);
+        } catch {
+          /* ignore */
+        }
+      }
       // Bye to every peer (the host ending the call ends it for
       // everyone; a joiner leaving tells all peers to drop them).
       // Skipped when quiet (Dec 5 round 3): a replaced tab's bye
@@ -13027,6 +13182,14 @@ export default function Home() {
   }, [addToRoster]);
 
   const createCall = useCallback(async (codeOverride?: string, attempt = 0) => {
+    // Dec 17: creating/joining is the explicit confirm that
+    // clears an ended-call tombstone.
+    setEndedNotice(false);
+    try {
+      clearTombstone(localStorage);
+    } catch {
+      /* ignore */
+    }
     // A previous peer left registered answers stale rooms (round 7
     // follow-up): creating a second call without destroying the
     // first leaves the old peer id live on the server, so a joiner
@@ -13257,6 +13420,12 @@ export default function Home() {
       joinRetryAttempt = 0,
       recallFromOverride?: string,
     ) => {
+      setEndedNotice(false);
+      try {
+        clearTombstone(localStorage);
+      } catch {
+        /* ignore */
+      }
       // Same stale-peer rule as createCall (round 7 follow-up): a
       // double-tap on a language card must not leave two live
       // joiner peers — the first one's continuation stalls harmlessly
@@ -14465,11 +14634,14 @@ export default function Home() {
   useEffect(() => {
     if (!restoreSession || autoRejoinDoneRef.current) return;
     if (restoreSession.source === "url") return;
+    // Dec 17: URL arrival / duplicate tab / tombstone never
+    // auto-joins — the card waits for a confirm tap.
+    if (!restoreAutoAllowed) return;
     const savedAt = restoreSession.savedAt ?? 0;
     if (Date.now() - savedAt > AUTO_REJOIN_FRESH_MS) return;
     autoRejoinDoneRef.current = true;
     void rejoinCall();
-  }, [restoreSession, rejoinCall]);
+  }, [restoreSession, rejoinCall, restoreAutoAllowed]);
 
   const isIOS =
     typeof navigator !== "undefined" &&
@@ -14834,6 +15006,15 @@ export default function Home() {
             {/* Reload restore (round 5): a call was live in this tab
                 when the page went away. Offer to rejoin the same
                 room instead of silently losing it. */}
+            {endedNotice && !restoreSession && (
+              <div className="jt-restore-card" data-testid="ended-notice">
+                <h2 className="h5 fw-bold mb-1">Previous call ended</h2>
+                <p className="mb-0">
+                  Start a new call below, or join with a code — the old
+                  room will not reopen by itself.
+                </p>
+              </div>
+            )}
             {restoreSession && (
               <div className="jt-restore-card" data-testid="restore-call">
                 <h2 className="h5 fw-bold mb-1">Your call was interrupted</h2>
@@ -14856,7 +15037,7 @@ export default function Home() {
                     data-testid="restore-dismiss-btn"
                     className="btn btn-outline-light"
                     onClick={() => {
-                      clearSession();
+                      clearSessionForExplicitEnd(restoreSession.room);
                       pendingRejoinRef.current = null;
                       setRejoining(false);
                       setRestoreSession(null);
@@ -15222,6 +15403,15 @@ export default function Home() {
               </span>
             </a>
           </nav>
+          {endedNotice && (
+            <div className="jt-restore-card" data-testid="ended-notice">
+              <h2 className="h5 fw-bold mb-1">Previous call ended</h2>
+              <p className="mb-0">
+                Start a new call, or join with a code below — the old
+                room will not reopen by itself.
+              </p>
+            </div>
+          )}
           <div className="jt-joiner-card" data-testid="joiner-question">
             <h2 className="h4 fw-bold mb-1">
               They speak{" "}

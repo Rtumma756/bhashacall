@@ -126,6 +126,7 @@ import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
 import { stripStrayTrailingToken } from "./translation-quality";
 import { appendTranscriptionDelta, buildSttFormData, mergeInterimTranscript, TurnPcmBuffer, audioFilenameForMime, blobToWav16kBounded, captureWorkletSource, encodeWav16kMono, Pcm16kResampler } from "./stt-capture";
 import { allLegsCooled, coolLeg, isDeterministicShapeRefusal, isLegCooled, legCoolUntilMs, DETERMINISTIC_LEG_COOLDOWN_MS } from "./leg-cooldown";
+import { classifyHeardRisk, turnAudioEvidence, rmsBucket, wordCount, type TurnAudioEvidence } from "./hallucination-guard";
 // Dec 13 holding: WAV encode/decode+gain live in stt-capture
 // (shared with the Groq engine); re-exported for existing tests.
 export { audioFilenameForMime, blobToWav16k, blobToWav16kBounded, encodeWav16kMono } from "./stt-capture";
@@ -804,6 +805,12 @@ export class CallV4Session {
    * (module + localStorage) — an engine restart must not
    * re-probe a deterministic-400 leg. Names: v4:<leg>. */
   private speechGate = new AdaptiveSpeechGate();
+  /** Dec 17 hallucination round: per-turn audio evidence
+   * (speechMs / peak) measured at flush, read by the guard in
+   * deliverHeardTurn — stock phrases in the ambient band must
+   * corroborate even above the adaptive gate (room gzse79). */
+  private turnEvidence = new Map<string, TurnAudioEvidence>();
+  private interimWithheldTurnId: string | null = null;
   private turnPcm = new TurnPcmBuffer();
   private turnHadSpeech = false;
   private liveResumptionHandle: string | null = null;
@@ -1725,6 +1732,26 @@ export class CallV4Session {
     const finals = this.liveFinals.map((f) => f.text).join(" ");
     const text = mergeInterimTranscript(finals, this.livePartial);
     if (!text) return;
+    // Dec 17: Live text alone is not speech evidence — it set
+    // turnHadSpeech and showed instantly even over digital
+    // silence (the invented words the user saw before any
+    // final guard could retract them). Withhold the interim
+    // (and speculative translation) while this window holds
+    // no sample at/above the quiet floor; genuine quiet
+    // speech (rms 0.0015+) clears it, silence never does.
+    // The final still flushes and the guard decides it.
+    const windowPeak = this.turnRmsSamples.reduce((a, v) => Math.max(a, v), 0);
+    if (windowPeak < V4_QUIET_SPEECH_MIN_RMS && this.turnRmsSamples.length >= 3) {
+      const tid = this.pendingTurnId ?? this.turnIdForSeq(this.turnSeq + 1);
+      if (this.interimWithheldTurnId !== tid) {
+        this.interimWithheldTurnId = tid;
+        this.callbacks.onDiagEvent?.(
+          "quiet-note",
+          `v4 interim withheld — no audio energy in window (peak ${windowPeak.toFixed(4)}), words=${wordCount(text)}`,
+        );
+      }
+      return;
+    }
     if (this.pendingTurnId === null) this.pendingTurnId = this.turnIdForSeq(this.turnSeq + 1);
     const turnId = this.pendingTurnId;
     const words = text.split(/\s+/).filter(Boolean).length;
@@ -2299,6 +2326,11 @@ export class CallV4Session {
     const blobs = this.turnBlobs;
     this.turnBlobs = [];
     const turnRms = turnSpeechRms(this.turnRmsSamples);
+    const evidence: TurnAudioEvidence = {
+      turnRms,
+      gate: this.speechGate.threshold,
+      ...turnAudioEvidence(this.turnRmsSamples, this.speechGate.threshold),
+    };
     this.turnRmsSamples = [];
     const windowStartedAt = this.turnStartedAt;
     const hadSpeech = this.turnHadSpeech;
@@ -2343,6 +2375,10 @@ export class CallV4Session {
     // speculative translation already opened.
     const turnId = this.pendingTurnId ?? this.turnIdForSeq(this.turnSeq + 1);
     this.turnSeq += 1;
+    this.turnEvidence.set(turnId, evidence);
+    if (this.turnEvidence.size > 100) {
+      this.turnEvidence.delete(this.turnEvidence.keys().next().value as string);
+    }
     this.pendingTurnId = null;
     this.interimLid = null;
     resetSpeculativeTurn(this.specGate);
@@ -2839,6 +2875,12 @@ export class CallV4Session {
     } catch {
       /* ignore */
     }
+    this.turnEvidence.set(turnId, {
+      turnRms,
+      gate: this.speechGate.threshold,
+      speechMs: turnRms >= this.speechGate.threshold ? 1000 : 0,
+      peakRms: turnRms,
+    });
     this.callbacks.onTurnState?.(turnId, "transcribing");
     this.enqueueTurn(turnId, audio, turnRms, liveFinals, "", record);
   }
@@ -3153,38 +3195,50 @@ export class CallV4Session {
       return;
     }
 
-    // Hallucination guard (Dec 16 rewrite; Dec 9/13 history in
-    // QUALITY-BAR #53/#60/#61): a QUIET single-leg final
-    // (turnRms below the device speech gate, incl. rms ~0) never
-    // stands unconfirmed. Three Dec 16 holes closed:
-    //  1. rms == 0 was EXEMPT ("nothing to hallucinate from") —
-    //     the invented "Very cold / Dinner already done" finals
-    //     were rms~0 single-leg inventions. No exemption now:
-    //     the confirmation probe runs, and the server no-speech
-    //     filter (lib/no-speech-audio) stops silent audio from
-    //     hallucinating a matching "confirmation".
-    //  2. A shown speculative translation bypassed the guard —
-    //     the invented row was delivered, then a later guard
-    //     dropped a different turn. Speculative-shown no longer
-    //     bypasses: confirmation decides, and an unconfirmed
-    //     rms~0 row is RETRACTED (detail retract-invented; the
-    //     page force-removes + syncs the removal, echo-class).
-    //  3. Confirm legs cooled/unavailable let the final STAND —
-    //     exactly when quota died. Now unconfirmed never stands:
-    //     rms < quiet floor retracts; quiet-but-real energy
-    //     (rms >= 0.001) drops as dropped-quiet-speech and the
-    //     page holds the shown row failed/retry (never promoted
-    //     to a held final, never erased) so genuine quiet speech
-    //     can be rescued when legs return.
-    // A confirming leg that agrees (sameTurnText) delivers; a
-    // confirming leg with DIFFERENT real text at real energy
-    // corrects the heard line (the shown speculative row is
-    // replaced by the final translation of the corrected text).
-    // Chunked-leg finals (heard.leg !== "live") already came
-    // through the server no-speech filter; Live finals are the
-    // single-leg risk. te/gu OpenRouter-confirmed finals arrive
-    // as leg "openrouter" and skip this probe (already 2 legs).
-    if (turnRms < this.speechGate.threshold && heard.leg === "live") {
+    // Hallucination guard (Dec 16 rewrite + Dec 17 ambient
+    // round; Dec 9/13 history in QUALITY-BAR #53/#60/#61).
+    // Dec 16: a QUIET single-leg final (turnRms below the
+    // device speech gate, incl. rms ~0) never stands
+    // unconfirmed — rms==0 exemption removed, speculative-
+    // shown bypass removed, cooled confirm legs no longer let
+    // it stand (rms < quiet floor retracts; quiet-but-real
+    // drops held for rescue).
+    // Dec 17 (room gzse79): the delivered inventions
+    // ("Thank you.", "Okay.", "That's okay.", "Good evening,
+    // Ms.", "Bello.", repetition gibberish) all cleared the
+    // adaptive gate on ambient/other-phone energy, so no
+    // confirmation ever ran. Now lib/hallucination-guard
+    // classifies every final against measured evidence:
+    // repetition loops / subtitle credits reject outright;
+    // a short stock phrase in the ambient band (<0.004)
+    // without voice-like sustained energy, and multi-word
+    // finals over implausibly little speech, must be
+    // corroborated by a second leg agreeing on the same
+    // words — unconfirmed retracts (never held as a failed
+    // row: it was never verified speech). Long quiet
+    // sentences and clear-energy speech pay no tax.
+    const evidence: TurnAudioEvidence =
+      this.turnEvidence.get(turnId) ?? {
+        turnRms,
+        gate: this.speechGate.threshold,
+        speechMs: turnRms >= this.speechGate.threshold ? 1000 : 0,
+        peakRms: turnRms,
+      };
+    const risk = classifyHeardRisk(heard.text, evidence);
+    const gateDiag = (decision: string) =>
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `v4 turn-gate leg=${heard.leg} rmsBucket=${rmsBucket(turnRms)} gate=${this.speechGate.threshold.toFixed(4)} speechMs=${evidence.speechMs} peakBucket=${rmsBucket(evidence.peakRms)} words=${wordCount(heard.text)} risk=${risk.risk}${risk.risk !== "none" ? `:${risk.reason}` : ""} decision=${decision}`,
+      );
+    if (risk.risk === "reject") {
+      gateDiag("retracted");
+      if (rec) {
+        this.terminateTurn(rec, "dropped-no-speech-detected", `retract-invented: ${risk.reason}`);
+      }
+      return;
+    }
+    const quietSingleLeg = turnRms < this.speechGate.threshold && heard.leg === "live";
+    if (quietSingleLeg || risk.risk === "confirm") {
       // All-502 chunked cooldown: do not re-probe dead legs on
       // every quiet turn (quota), unless Live is exhausted and
       // chunked is the only path left. Unconfirmed still never
@@ -3197,7 +3251,7 @@ export class CallV4Session {
         confirmed !== null && sameTurnText(confirmed.text, heard.text, this.sourceLang);
       if (!agrees) {
         const noEnergy = turnRms < V4_QUIET_SPEECH_MIN_RMS;
-        if (confirmed && !noEnergy && hasSpeechText(confirmed.text)) {
+        if (confirmed && !noEnergy && hasSpeechText(confirmed.text) && classifyHeardRisk(confirmed.text, evidence).risk !== "reject") {
           // Correction: a second leg heard different real words
           // at real energy — deliver ITS text, not the invention.
           this.callbacks.onDiagEvent?.(
@@ -3205,23 +3259,32 @@ export class CallV4Session {
             `v4 hallucination guard — quiet Live final corrected by ${confirmed.leg}: "${heard.text.slice(0, 40)}" -> "${confirmed.text.slice(0, 40)}" (rms ${turnRms.toFixed(3)})`,
           );
           heard = confirmed;
+          gateDiag("corrected-by-confirm");
         } else {
+          const retract = noEnergy || risk.risk === "confirm";
           this.callbacks.onDiagEvent?.(
             "quiet-note",
-            `v4 hallucination guard — unconfirmed quiet single-leg final ${noEnergy ? "retracted" : "dropped"}: "${heard.text.slice(0, 60)}" (rms ${turnRms.toFixed(3)}, confirm ${confirmed ? "disagreed" : "unavailable"})`,
+            `v4 hallucination guard — unconfirmed quiet single-leg final ${retract ? "retracted" : "dropped"}: "${heard.text.slice(0, 60)}" (rms ${turnRms.toFixed(3)}, confirm ${confirmed ? "disagreed" : "unavailable"})`,
           );
+          gateDiag(retract ? "retracted-unconfirmed" : "dropped-unconfirmed");
           if (rec) {
             this.terminateTurn(
               rec,
               "dropped-quiet-speech",
-              noEnergy
-                ? `retract-invented: unconfirmed rms~0 final (rms ${turnRms.toFixed(3)})`
+              retract
+                ? risk.risk === "confirm"
+                  ? `retract-invented: unconfirmed ${risk.reason}`
+                  : `retract-invented: unconfirmed rms~0 final (rms ${turnRms.toFixed(3)})`
                 : `unconfirmed quiet final (rms ${turnRms.toFixed(3)})`,
             );
           }
           return;
         }
+      } else {
+        gateDiag("confirmed-agree");
       }
+    } else {
+      gateDiag("delivered");
     }
 
     // Same-language: the speaker spoke the TARGET language
@@ -3841,7 +3904,13 @@ export class CallV4Session {
         legStatuses.push(res === null ? "timeout" : res.status);
         await noteLegResponse("groq-whisper", res);
         if (res !== null && res.ok) {
-          const data = (await res.json()) as { text?: string };
+          const data = (await res.json()) as { text?: string; stt?: { noSpeechBucket?: string; logprobBucket?: string; droppedSegments?: number } };
+          if (data.stt) {
+            this.callbacks.onDiagEvent?.(
+              "quiet-note",
+              `v4 groq-whisper confidence noSpeech=${data.stt.noSpeechBucket ?? "?"} logprob=${data.stt.logprobBucket ?? "?"} droppedSegments=${data.stt.droppedSegments ?? 0}`,
+            );
+          }
           if (typeof data.text === "string" && data.text.trim()) {
             // Dec 13 QA D3: the hi/en race — Whisper auto-detect
             // can return wrong-script garbage (Tamil on Telugu

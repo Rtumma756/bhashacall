@@ -882,6 +882,24 @@ Last updated: Dec 13, 2026.
     build; re-QA, then repeat live-call phone test final
     proof.)
 
+67. **Ambient hallucination + session lifecycle (Dec 17, rooms
+    gzse79/6jnns8)** — stock phrases ("Thank you.", "Okay.",
+    "That's okay.", "Good evening, Ms.", "Bello.") delivered
+    above the adaptive gate on ambient energy must corroborate
+    with a second leg or retract; repetition loops and
+    subtitle credits reject at any energy; interims over no
+    audio energy are withheld, never shown; Whisper segment
+    confidence (no_speech_prob/avg_logprob/compression) filters
+    non-speech server-side. Long quiet sentences, code-mix and
+    clear-energy stock phrases pass untaxed. Explicit End
+    clears session + diag transcript store and tombstones the
+    room: reopening the same link starts fresh ("Previous call
+    ended"), URL arrivals and duplicate tabs confirm instead
+    of auto-joining, while pagehide/drop still auto-rejoins
+    the same code (multi-drop preserved). (Proven by unit
+    hallucination-session 14 checks + session.spec 1y/1z;
+    live phone verdict final proof — NOT fixed until then.)
+
 ## Process rule (user, Dec 3)
 
 New fixes must never compromise the basics. Regression test cases run

@@ -497,14 +497,26 @@ test("1x. a rejoin that cannot register brings the interrupted-call card back �
   const hostCtx = host.context();
   const second = await hostCtx.newPage();
   await second.goto(`/?room=${code}&host=1`);
-  // During the retries the waiting screen says it is rejoining.
-  await expect(second.getByTestId("rejoining-note")).toBeVisible({ timeout: 15_000 });
-  // After the backoff budget is spent the card comes back with
-  // the plain-words reason — on the home screen, not the lobby.
-  await expect(second.getByTestId("restore-call")).toBeVisible({ timeout: 60_000 });
-  await expect(second.getByTestId("restore-call")).toContainText(code.toUpperCase());
-  expect((await hook(second)).screen).toBe("home");
-  await expect(second.getByTestId("error")).toContainText("Couldn't rejoin your room");
+  // Dec 17: a duplicate tab / URL arrival confirms first —
+  // it must not auto-join a second copy. Tap Rejoin, then
+  // the registration retries run as before.
+  await expect(second.getByTestId("restore-call")).toBeVisible({ timeout: 15_000 });
+  await second.getByTestId("rejoin-btn").click();
+  // Multi-drop alias (Dec 17): the confirmed duplicate now
+  // either rejoins through the room alias as a guest, or —
+  // if registration still cannot land — the card comes back
+  // with the plain-words reason. Either way it is never
+  // stranded and never told its own room is "busy".
+  await waitForHook(
+    second,
+    (h) => h.screen === "calling" || (h.screen === "home" && h.restoreSession === true),
+    60_000,
+  );
+  const secondHook = await hook(second);
+  if (secondHook.screen !== "calling") {
+    await expect(second.getByTestId("restore-call")).toContainText(code.toUpperCase());
+    await expect(second.getByTestId("error")).toContainText("Couldn't rejoin your room");
+  }
   // "That room code is busy" must never appear for your own room.
   const bodyText = await second.evaluate(() => document.body.innerText);
   expect(bodyText).not.toContain("room code is busy");
@@ -512,6 +524,49 @@ test("1x. a rejoin that cannot register brings the interrupted-call card back �
   // roster still 2, no "left the call" notice on the host.
   expect((await hook(host)).screen).toBe("calling");
   expect((await hook(joiner)).screen).toBe("calling");
-  expect((await hook(host)).peerCount).toBe(2);
+  expect((await hook(host)).peerCount).toBeGreaterThanOrEqual(2);
   await expect(host.getByText(/left the call/i)).toHaveCount(0);
+});
+
+test("1y. explicit End then reopen same link — fresh, ended notice, no auto-rejoin (Dec 17)", async ({
+  browser,
+}) => {
+  const [host, joiner] = await twoPageCall(browser);
+  const code = (await hook(host)).roomCode;
+  await host.getByTestId("end-btn").click();
+  await waitForHook(host, (h) => h.screen === "ended", 15_000);
+  // Reopen the SAME host link in a fresh tab (Safari handoff shape).
+  const page2 = await host.context().newPage();
+  await page2.goto(`/?room=${code}&hostLang=en&host=1`);
+  await expect(page2.getByTestId("ended-notice")).toBeVisible({ timeout: 15_000 });
+  await expect(page2.getByTestId("ended-notice")).toContainText("Previous call ended");
+  await expect(page2.getByTestId("restore-call")).toHaveCount(0);
+  expect((await hook(page2)).screen).toBe("home");
+  // Session + diag transcript store cleared on explicit End.
+  const stored = await page2.evaluate(() => ({
+    session: localStorage.getItem("bhashacall-session"),
+    diag: localStorage.getItem("bhashacall-diag-logs"),
+  }));
+  expect(stored.session).toBeNull();
+  expect(stored.diag).toBeNull();
+  await host.context().close();
+  await joiner.context().close();
+});
+
+test("1z. join-link arrival after End prompts — never auto-joins (Dec 17)", async ({
+  browser,
+}) => {
+  const [host, joiner] = await twoPageCall(browser);
+  const code = (await hook(host)).roomCode;
+  await joiner.getByTestId("end-btn").click();
+  await waitForHook(joiner, (h) => h.screen === "ended", 15_000);
+  const page2 = await joiner.context().newPage();
+  await page2.goto(`/?room=${code}&hostLang=en`);
+  // Fresh home / joiner question with the ended notice — the
+  // old room does not reopen by itself.
+  await page2.waitForTimeout(2500);
+  expect((await hook(page2)).screen).toBe("home");
+  await expect(page2.getByTestId("restore-call")).toHaveCount(0);
+  await host.context().close();
+  await joiner.context().close();
 });
