@@ -74,12 +74,42 @@ export function shouldTakeRoomAlias(input: {
   myPeerId: string | null;
   winnerId: string | null;
   originalHostId: string | null;
+  survivors?: string[];
 }): boolean {
-  return (
-    !!input.myPeerId &&
-    input.winnerId === input.myPeerId &&
-    input.deadHostId.length > 0 &&
-    input.deadHostId !== input.myPeerId &&
-    input.deadHostId === input.originalHostId
-  );
+  if (!input.myPeerId || input.winnerId !== input.myPeerId) return false;
+  if (!input.originalHostId || input.originalHostId === input.myPeerId) return false;
+  // Original host back among survivors reclaims its own address.
+  if (input.survivors?.includes(input.originalHostId)) return false;
+  // First host drop (dead = original) or a later drop of the
+  // alias holder in a 4-person call: the room address must move
+  // to the new winner either way.
+  return input.deadHostId.length > 0 && input.deadHostId !== input.myPeerId;
+}
+
+/**
+ * Head count for a departure decision. The roster is
+ * authoritative when it lists 2+ people — the peer-record map
+ * can hold a stale record (replaced tab, un-replaced rejoin id)
+ * which must never inflate a 1:1 call into a "group" and keep
+ * it alive after the last real peer left.
+ */
+export function participantCount(rosterSize: number, peerRecordCount: number): number {
+  return rosterSize >= 2 ? rosterSize : peerRecordCount + 1;
+}
+
+/**
+ * A bye/leaving from someone already removed (the duplicate
+ * data+media bye every leaver sends, or a late grace expiry
+ * after a bye) must be ignored — otherwise the second copy
+ * recounts the shrunken room as 1:1 and ends the survivors'
+ * session. The current host is never a duplicate.
+ */
+export function isDuplicateDeparture(input: {
+  id: string;
+  rosterIds: string[];
+  peerIds: string[];
+  hostId: string | null;
+}): boolean {
+  if (input.id === input.hostId) return false;
+  return !input.rosterIds.includes(input.id) && !input.peerIds.includes(input.id);
 }

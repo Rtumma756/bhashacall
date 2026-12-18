@@ -89,3 +89,32 @@ test("dropped guest rejoins the same session with the same code after host drop"
   await waitForHook(j2, (h) => h.peerCount >= 3 && h.screen === "calling", 45_000);
   await ctxB.close(); await ctxC.close(); await ctxD.close();
 });
+
+test("duplicate bye copy does not end the survivors' session (QA C1)", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { ctxA, ctxB, ctxC, host, j1, j2 } = await threePageCall(browser);
+  const guestId = (await hook(j2)).myPeerId as string;
+  await j2.getByTestId("end-btn").click();
+  await expectStillCalling(host);
+  await expectStillCalling(j1);
+  // The second bye copy (data+media duplicate) arrives late.
+  await host.evaluate((id) => {
+    (window as unknown as { __BHASHACALL__?: { injectBye: (f: string) => void } }).__BHASHACALL__?.injectBye(id);
+  }, guestId);
+  await j1.evaluate((id) => {
+    (window as unknown as { __BHASHACALL__?: { injectBye: (f: string) => void } }).__BHASHACALL__?.injectBye(id);
+  }, guestId);
+  await host.waitForTimeout(3_000);
+  expect((await hook(host)).screen).toBe("calling");
+  expect((await hook(j1)).screen).toBe("calling");
+  await ctxA.close(); await ctxB.close(); await ctxC.close();
+});
+
+test("host End call for everyone still ends it for all (QA H1)", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { ctxA, ctxB, ctxC, host, j1, j2 } = await threePageCall(browser);
+  await host.getByTestId("host-end-all-btn").click();
+  await waitForHook(j1, (h) => h.screen !== "calling", 45_000);
+  await waitForHook(j2, (h) => h.screen !== "calling", 45_000);
+  await ctxA.close(); await ctxB.close(); await ctxC.close();
+});

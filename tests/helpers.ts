@@ -199,6 +199,7 @@ export type Hook = {
   injectBackgrounded: (from: string) => void;
   injectReturned: (from: string) => void;
   injectLeaving: (from: string) => void;
+  injectBye: (from: string, endForAll?: boolean) => void;
   // Dec 5 round 3: simulate the host's "replaced" message.
   injectReplaced: () => void;
   injectFull: () => void;

@@ -803,7 +803,7 @@ export type HelloMessage = {
    * clients — dedupe then falls back to the recallFrom path. */
   deviceId?: string;
 };
-export type ByeMessage = { type: "bye" };
+export type ByeMessage = { type: "bye"; endForAll?: boolean };
 /** Fast close (Dec 5 follow-up #3): a tab going away for real
  * (pagehide while visible — a close, a navigation, or a reload)
  * tells its peers it is leaving, so the survivor ends the call
