@@ -74,6 +74,7 @@ export type Hook = {
   myLangCode: string;
   theirLangCode: string;
   hostNotice: string | null;
+  peerNotice: string | null;
   conference: {
     participants: Array<{ id: string; lang: string | null; langCode?: string | null; name?: string | null; muted?: boolean; isHost?: boolean }>;
     routing: Record<string, { action: string; designatedId: string | null; targetLang: string | null }>;

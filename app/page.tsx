@@ -104,6 +104,7 @@ import {
   type LatencyStage,
 } from "@/lib/conference";
 import { warmUpVoices, pickVoiceForLang, pitchForSpeaker } from "@/lib/voice-warmup";
+import { departureAction, electHost, presenceNotice, shouldTakeRoomAlias } from "@/lib/multi-call-drop";
 import {
   enforceEchoCancellation,
   MIC_CONSTRAINT_LADDER,
@@ -1626,6 +1627,18 @@ export default function Home() {
   // same pattern as lastSpeakingSent.
   const [clarifyNotice, setClarifyNotice] = useState<string | null>(null);
   const [hostNotice, setHostNotice] = useState<string | null>(null);
+  // Multi-call drop (Dec 17): plain "X left — the call continues
+  // with 2 people" / "X rejoined" notice for the people who
+  // remain. Transient (8 s), never interrupts audio/translation.
+  const [peerNotice, setPeerNotice] = useState<string | null>(null);
+  const peerNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showPeerNotice = useCallback((text: string) => {
+    setPeerNotice(text);
+    if (peerNoticeTimerRef.current) clearTimeout(peerNoticeTimerRef.current);
+    peerNoticeTimerRef.current = setTimeout(() => setPeerNotice(null), 8000);
+  }, []);
+  const showPeerNoticeRef = useRef(showPeerNotice);
+  showPeerNoticeRef.current = showPeerNotice;
   const clarifyNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [lastClarifySent, setLastClarifySent] = useState<{ to: string; turnId?: string; at: number } | null>(null);
   // Per-turn "Original" toggles (Dec 2): the heard line is shown
@@ -2012,11 +2025,15 @@ export default function Home() {
         if (screenRef.current !== "calling") return;
         // A return (hello/media/"returned") cancels the timer,
         // so reaching here means the peer really is gone.
-        if (id === hostIdRef.current || rosterRef.current.length <= 2) {
-          endCallRef.current("The call dropped — the connection didn't come back. Try again.");
-        } else {
-          removePeerRef.current(id, "left");
-        }
+        // Multi-call drop (Dec 17): in a 3+ call a departure —
+        // host included — never ends the session for the rest.
+        const action = departureAction({
+          participantCount: Math.max(rosterRef.current.length, peersRef.current.size + 1),
+          departingIsHost: id === hostIdRef.current,
+        });
+        if (action === "elect") handleHostLossRef.current(id);
+        else if (action === "remove") removePeerRef.current(id, "left");
+        else endCallRef.current("The call dropped — the connection didn't come back. Try again.");
       }, grace);
       leavingTimersRef.current.set(id, t);
     },
@@ -2205,6 +2222,12 @@ export default function Home() {
   const mountPeerIdRef = useRef<string | null>(null);
 
   const peerRef = useRef<Peer | null>(null);
+  // Multi-call drop (Dec 17): after a host drop the elected
+  // survivor also registers the room's host peer id (the address
+  // the join link/code dials) as an alias peer, so a dropped
+  // participant can rejoin the SAME session with the same link.
+  const aliasPeerRef = useRef<Peer | null>(null);
+  const aliasTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const peerConfigRef = useRef<PeerConfig | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
@@ -3275,6 +3298,7 @@ export default function Home() {
         voiceQueueOrder: confVoiceQueueRef.current.peekOrder(),
       },
       hostNotice,
+      peerNotice,
       injectProfile: (msg: ProfileMessage) => {
         const rec = peersRef.current.get(msg.from);
         if (!rec) return;
@@ -8579,6 +8603,7 @@ export default function Home() {
   // ------------------------------------------------------------------
   const wireMediaConnRef = useRef<(conn: MediaConnection, peerId?: string) => void>(() => {});
   const wireDataConnRef = useRef<(conn: DataConnection, peerId?: string) => void>(() => {});
+  const handleIncomingCallRef = useRef<(incoming: MediaConnection, stream: MediaStream | null) => void>(() => {});
   const dialPeerRef = useRef<(id: string, lang?: Lang | null) => void>(() => {});
   const removePeerRef = useRef<(id: string, reason: "bye" | "flap" | "left") => void>(() => {});
   const teardownRef = useRef<() => void>(() => {});
@@ -9025,6 +9050,37 @@ export default function Home() {
   const broadcastProfileRef = useRef(broadcastProfile);
   broadcastProfileRef.current = broadcastProfile;
 
+  // Multi-call drop (Dec 17): register the room's host peer id
+  // as an alias peer on the elected survivor. Incoming data/media
+  // on the alias wire exactly like the main peer, so a rejoin via
+  // the original link/code lands in this live session. The old
+  // host's registration may linger on the signaling server, so
+  // unavailable-id retries on a short backoff; if the original
+  // host itself rejoins and reclaims the id, the alias simply
+  // never registers and the original-host authority rule wins.
+  const startRoomAlias = useCallback((aliasId: string, attempt = 0) => {
+    if (aliasPeerRef.current || tearingDownRef.current) return;
+    if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
+    const cfg = peerConfigRef.current;
+    if (!cfg) return;
+    void createPeer(aliasId, cfg).then((alias) => {
+      if (tearingDownRef.current || aliasPeerRef.current) { try { alias.destroy(); } catch { /* ignore */ } return; }
+      aliasPeerRef.current = alias;
+      alias.on("connection", (conn) => wireDataConnRef.current(conn, conn.peer));
+      alias.on("call", (incoming) => handleIncomingCallRef.current(incoming, localStreamRef.current));
+      alias.on("error", (err: unknown) => {
+        const type = (err as { type?: string })?.type ?? "";
+        if (aliasPeerRef.current === alias) aliasPeerRef.current = null;
+        try { alias.destroy(); } catch { /* ignore */ }
+        if (type === "unavailable-id" && attempt < 6 && !tearingDownRef.current) {
+          aliasTimerRef.current = setTimeout(() => startRoomAliasRef.current(aliasId, attempt + 1), 3000);
+        }
+      });
+    }).catch(() => { /* alias is best-effort; mesh rejoin still works */ });
+  }, []);
+  const startRoomAliasRef = useRef(startRoomAlias);
+  startRoomAliasRef.current = startRoomAlias;
+
   // Dec 3 host-drop resilience: the host is gone (flap grace
   // expired, or its track ended with healthy ICE) and other
   // peers are still live — the call survives. The dead peer is
@@ -9068,13 +9124,7 @@ export default function Home() {
         (id): id is string => typeof id === "string" && id.length > 0,
       );
       if (survivors.length === 0) return;
-      const orig = originalHostIdRef.current;
-      const outranks = (a: string, b: string) => {
-        if (orig && a === orig) return true;
-        if (orig && b === orig) return false;
-        return a < b;
-      };
-      const winner = [...survivors].sort((a, b) => (outranks(a, b) ? -1 : outranks(b, a) ? 1 : 0))[0];
+      const winner = electHost(survivors, originalHostIdRef.current) ?? survivors[0];
       hostIdRef.current = winner;
       if (winner === myPeerIdRef.current) {
         roleRef.current = "host";
@@ -9093,6 +9143,12 @@ export default function Home() {
         broadcastRoster();
       }
       diagRef.current?.noteEngineEvent("host-handover", winner, shortPeerId(winner));
+      // Multi-call drop (Dec 17): the elected host takes over the
+      // room address so the dropped person can rejoin this same
+      // session with the same link/code.
+      if (shouldTakeRoomAlias({ deadHostId: deadId, myPeerId: myPeerIdRef.current, winnerId: winner, originalHostId: originalHostIdRef.current })) {
+        startRoomAliasRef.current(deadId);
+      }
       syncParticipants();
     } finally {
       hostLossHandlingRef.current = null;
@@ -9126,6 +9182,12 @@ export default function Home() {
     ];
     broadcastRoster();
     syncParticipants();
+    // Multi-call drop (Dec 17): plain joined/rejoined notice once
+    // the call is a group (the first guest joining is the call
+    // starting, not news).
+    if (rosterRef.current.length >= 3 && screenRef.current === "calling") {
+      showPeerNoticeRef.current(presenceNotice({ name: recForRoster?.name ?? null, kind: "joined", remainingCount: rosterRef.current.length }));
+    }
     // Dec 5 UAT: the host leaves "Waiting…" the moment the first
     // peer is admitted — not only when the first media stream
     // arrives. With both mics blocked no track ever arrives, so
@@ -9328,6 +9390,12 @@ export default function Home() {
   // give-up for a peer that never connected does not).
   const removePeer = useCallback((id: string, _reason: "bye" | "flap" | "left") => {
     const rec = peersRef.current.get(id);
+    // Multi-call drop (Dec 17): remember who left + head count so
+    // the survivors get a plain notice. The held translation feed
+    // is deliberately untouched — removal never clears it.
+    const departedName = rec?.name ?? rosterRef.current.find((e) => e.id === id)?.name ?? null;
+    const countBefore = Math.max(rosterRef.current.length, peersRef.current.size + 1);
+    const wasPresent = !!rec || rosterRef.current.some((e) => e.id === id);
     peerLastSeenRef.current.delete(id);
     peerUnavailableRef.current.delete(id);
     takeoverSpeakersRef.current.delete(id);
@@ -9406,6 +9474,9 @@ export default function Home() {
       hostLossHandlingRef.current !== id
     ) {
       handleHostLoss(id);
+    }
+    if (wasPresent && countBefore >= 3 && peersRef.current.size >= 1 && screenRef.current === "calling" && !tearingDownRef.current) {
+      showPeerNoticeRef.current(presenceNotice({ name: departedName, kind: "left", remainingCount: peersRef.current.size + 1 }));
     }
   }, [endLiveFor, handleHostLoss, setPrimaryPeer, removeFromRoster, syncParticipants]);
 
@@ -9676,6 +9747,15 @@ export default function Home() {
       startTimer();
     }
     const rosterVersionChanged = msg.v !== lastRosterVersionRef.current;
+    // Multi-call drop (Dec 17): a peer appearing in the roster
+    // after the group formed = joined/rejoined — say so plainly.
+    if (rosterRef.current.length >= 2 && msg.peers.length >= 3 && screenRef.current === "calling") {
+      for (const entry of msg.peers) {
+        if (entry.id !== myPeerIdRef.current && !rosterRef.current.some((e) => e.id === entry.id)) {
+          showPeerNoticeRef.current(presenceNotice({ name: entry.name ?? null, kind: "rejoined", remainingCount: msg.peers.length }));
+        }
+      }
+    }
     lastRosterVersionRef.current = msg.v;
     rosterVersionRef.current = msg.v;
     rosterRef.current = msg.peers;
@@ -10855,13 +10935,17 @@ export default function Home() {
         }
         const recBye = peersRef.current.get(fromId);
         if (recBye) recBye.byeReceived = true;
-        if (fromId === hostIdRef.current) {
+        // Multi-call drop (Dec 17): host leaving a 3+ call elects
+        // a survivor — the session stays active for the other 2.
+        const byeAction = departureAction({
+          participantCount: Math.max(rosterRef.current.length, peersRef.current.size + 1),
+          departingIsHost: fromId === hostIdRef.current,
+        });
+        if (byeAction === "elect") handleHostLossRef.current(fromId);
+        else if (byeAction === "remove") removePeerRef.current(fromId, "bye");
+        else {
           byeReceivedRef.current = true;
           endCallRef.current("The other person left the call.");
-        } else if (rosterRef.current.length <= 2) {
-          endCallRef.current("The other person left the call.");
-        } else {
-          removePeerRef.current(fromId, "bye");
         }
         return;
       }
@@ -11201,6 +11285,8 @@ export default function Home() {
     [maybeStartTranslatorFor, wireMediaConn, applyRoster, applyWsText, addToRoster, replacePeerId, currentRosterMessage, handleFull, ensurePeerRecord, syncParticipants, admitAndReply, setRosterLang, setRosterProfile, notePeerSeen],
   );
 
+  handleIncomingCallRef.current = handleIncomingCall;
+
   const wireDataConn = useCallback(
     (conn: DataConnection, peerId?: string) => {
       const id = peerId ?? conn.peer;
@@ -11440,17 +11526,18 @@ export default function Home() {
           // everyone; a peer leaving only removes them (unless
           // they were the last one).
           rec.byeReceived = true;
-          if (id === hostIdRef.current) {
+          // Multi-call drop (Dec 17): host leaving a 3+ call
+          // elects a survivor; guest leaving just leaves; only a
+          // 1:1 departure ends the call.
+          const byeAction = departureAction({
+            participantCount: Math.max(rosterRef.current.length, peersRef.current.size + 1),
+            departingIsHost: id === hostIdRef.current,
+          });
+          if (byeAction === "elect") handleHostLossRef.current(id);
+          else if (byeAction === "remove") removePeer(id, "bye");
+          else {
             byeReceivedRef.current = true;
             endCall("The other person left the call.");
-          } else if (rosterRef.current.length <= 2) {
-            // The roster is the authoritative head count (host +
-            // this peer = the last other person) — the peer-record
-            // map can hold a stale record, which must never keep a
-            // call alive after the last real peer left.
-            endCall("The other person left the call.");
-          } else {
-            removePeer(id, "bye");
           }
         } else if (isLeavingMessage(data)) {
           // Dec 5 follow-up #3: fast close — the peer's tab is
@@ -11841,6 +11928,13 @@ export default function Home() {
       }
       peerRef.current = null;
     }
+    if (aliasTimerRef.current) { clearTimeout(aliasTimerRef.current); aliasTimerRef.current = null; }
+    if (aliasPeerRef.current) {
+      try { aliasPeerRef.current.destroy(); } catch { /* ignore */ }
+      aliasPeerRef.current = null;
+    }
+    if (peerNoticeTimerRef.current) { clearTimeout(peerNoticeTimerRef.current); peerNoticeTimerRef.current = null; }
+    setPeerNotice(null);
     if (localStreamRef.current) {
       for (const track of localStreamRef.current.getTracks()) {
         try {
@@ -16054,6 +16148,12 @@ export default function Home() {
             repeat a turn — a small notice only, gone after 6 s.
             It interrupts nothing: no mute, no replay, no mic
             change. */}
+          {peerNotice && (
+            <div className="alert alert-info d-flex justify-content-between align-items-center" role="status" aria-live="polite" data-testid="peer-presence-notice">
+              <span className="fw-semibold">{peerNotice}</span>
+              <button type="button" className="btn-close" aria-label="Dismiss" onClick={() => setPeerNotice(null)} />
+            </div>
+          )}
           {hostNotice && (
             <div className="alert alert-warning d-flex justify-content-between align-items-center" role="status" data-testid="host-notice">
               <span className="fw-semibold">{hostNotice}</span>
