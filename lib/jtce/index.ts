@@ -100,7 +100,7 @@ export {
   type SubmissionDisposition, type SubmissionMark, type SubmissionState,
 } from "./source-ledger";
 export {
-  TurnGraph, normalizeProviderEvent, replayTurnGraph,
+  TurnGraph, normalizeProviderEvent, replayTurnGraph, canonicalProvider,
   type CorrectionKind, type EdgeDecision, type EdgeKind,
   type EvidenceClass, type GraphEdge, type GraphNode,
   type ListenerRevisionState, type NodeKind,
@@ -627,9 +627,14 @@ export class JtceObservable {
         ? seg.cancel(ev.reason ?? "cancelled", ev.stopFrame ?? null)
         : seg.finish();
       // JTCE-R3 render evidence (own edge only; never upgrades
-      // any source/provider association).
+      // any source/provider association). Graph is frozen once
+      // the generation finished (D2): late render evidence is
+      // rejected + counted, dead generation never mutated.
+      // (R1 segment accounting above is unchanged.)
       try {
-        this.turnGraph.noteRender({
+        if (this.generationFinished) {
+          this.staleTurnGraphEvents += 1;
+        } else this.turnGraph.noteRender({
           outputId: segId, listenerId: "me",
           state: outcome === "completed" ? "graph-rendered"
             : outcome === "partial" ? "partial"
@@ -733,6 +738,12 @@ export class JtceObservable {
         // utterance stays unlinked to any turn.
         try {
           const linked = ev.response.linkedSpanIds ?? [];
+          if (this.generationFinished && linked.length) {
+            // R2 ledger resolution above still resolves by
+            // design; the R3 graph is frozen after End (D2).
+            this.staleTurnGraphEvents += 1;
+            return;
+          }
           if (linked.length && ev.response.sessionId) {
             const spans = this.sourceLedger.allSpans()
               .filter((sp) => linked.includes(sp.spanId) &&
@@ -783,6 +794,16 @@ export class JtceObservable {
   noteTurnGraphEvent(ev: TurnGraphEvent): void {
     if (!this.enabled) return;
     try {
+      // D2: finished-generation rejection for ALL event types.
+      // After Leave/End/endCall the graph is frozen; late
+      // provider/render/lifecycle events — including an
+      // in-flight final for a known turn (explicit decision) —
+      // are rejected via guard() (logged) + counted here,
+      // never applied to the dead generation.
+      if (this.guard(`noteTurnGraphEvent:${ev.type}`)) {
+        this.staleTurnGraphEvents += 1;
+        return;
+      }
       if (ev.type === "provider-event") {
         if (ev.event.generation !== this.lifecycle.generation) {
           this.staleTurnGraphEvents += 1;

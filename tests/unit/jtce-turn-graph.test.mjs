@@ -103,7 +103,8 @@ for (let i = 0; i < 12; i++) {
     [["utt", "u1", "other", 1, provider],
      ["turn", "t1", `nat-${i}`, "other", 1, provider, ["u1"], "explicit", "provider-native-id"]],
     { edges: [["utterance-in-turn", "u1", "t1", "explicit", true]], unlinkedTurns: 0,
-      coverage: { [provider]: { explicit: 1, unknown: 0 } } });
+      coverage: { [provider === "groq-transcribe" ? "groq" : provider]:
+        { explicit: 1, unknown: 0 } } });
   else if (i < 9) add("explicit", `explicit-annotation-${i}`,
     [["span", "s1"], ["utt", "u1", "other", 1, provider, ["s1"], "explicit", "explicit-annotation"]],
     { edges: [["span-in-utterance", "s1", "u1", "explicit", true]] });
@@ -137,7 +138,7 @@ for (let i = 0; i < 12; i++) {
        ["output", "o1", "other", 1, "live", [], [], Array.from({ length: n }, (_, k) => `u${k}`), ["me"], "derived", "code-turn-id"]],
       { edges: [...Array.from({ length: n }, (_, k) =>
           ["utterance-in-output", `u${k}`, "o1", "derived", true]),
-        ["output-to-listener", "o1", "listener:me", "derived", true]] });
+        ["output-to-listener", "o1", "listener:g1:me", "derived", true]] });
   } else if (i < 11) {
     add("split-merge", `one-turn-many-outputs-${i}`,
       [["turn", "t1", "nat1"],
@@ -145,12 +146,12 @@ for (let i = 0; i < 12; i++) {
        ["output", "o2", "other", 1, "live", [], ["t1"], [], ["me", "peer2"]]],
       { edges: [["turn-in-output", "t1", "o1", "derived", true],
         ["turn-in-output", "t1", "o2", "derived", true],
-        ["output-to-listener", "o2", "listener:peer2", "derived", true]] });
+        ["output-to-listener", "o2", "listener:g1:peer2", "derived", true]] });
   } else add("split-merge", "one-output-many-listeners",
     [["output", "o1", "other", 1, "live", [], [], [], ["me", "peer2", "peer3"]]],
-    { edges: [["output-to-listener", "o1", "listener:me", "derived", true],
-      ["output-to-listener", "o1", "listener:peer2", "derived", true],
-      ["output-to-listener", "o1", "listener:peer3", "derived", true]] });
+    { edges: [["output-to-listener", "o1", "listener:g1:me", "derived", true],
+      ["output-to-listener", "o1", "listener:g1:peer2", "derived", true],
+      ["output-to-listener", "o1", "listener:g1:peer3", "derived", true]] });
 }
 
 // partial/final revisions (12)
@@ -250,7 +251,7 @@ for (let i = 0; i < 12; i++) {
     [["span", "s1"], ["utt", "u1", "other", 1, "live", ["s1"]],
      ["event", { kind: "final", textLength: 10 + i, providerMonoMs: 500 }]],
     { unlinkedTurns: 1, unlinkedUtterances: 1,
-      coverage: { live: { unknown: 1, explicit: 0 } } });
+      coverage: { live: { unknown: 0, explicit: 0 } } });
   else if (i < 8) add("missing-ids", `partials-without-id-do-not-group-${i}`,
     [["event", { kind: "partial", textLength: 2 }],
      ["event", { kind: "partial", textLength: 4 }],
@@ -314,7 +315,7 @@ for (let i = 0; i < 10; i++) {
      ["render", "o1", null, "me", "graph-rendered"],
      ["supersede", "$1", "$0", "speaker-self-correction", "explicit", "explicit-annotation"]],
     { listenerStates: { "$0@me": "correction-required" },
-      edges: [["output-to-listener", "o1", "listener:me", "explicit", true]] });
+      edges: [["output-to-listener", "o1", "listener:g1:me", "explicit", true]] });
   else if (i < 9) add("listener-divergence", `listeners-diverge-${i}`,
     [...base, ["output", "o1", "other", 1, "live", ["$0"], [], [], ["me", "peer2"]],
      ["render", "o1", null, "me", "graph-rendered"],
@@ -332,13 +333,15 @@ for (let i = 0; i < 8; i++) {
     [["event", { kind: "partial", nativeTurnId: "n1", nativeEventId: "e1" }],
      ["event", { kind: "cancelled", nativeTurnId: "n1", nativeEventId: "e2" }]],
     { revisionStates: { $0: "cancelled", $1: "cancelled" } });
-  else if (i < 5) add("reconnect-cancel-end", `new-turn-after-end-rejected-inflight-resolves-${i}`,
+  else if (i < 5) add("reconnect-cancel-end", `after-end-inflight-final-also-rejected-${i}`,
+    // D2 explicit decision: finished scope is immutable; an
+    // in-flight final after End is rejected + counted too.
     [["event", { kind: "partial", nativeTurnId: "n1", nativeEventId: "e1" }],
      ["lifecycle", "end", "other", 1, "live"],
      ["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e2" }],
      ["event", { kind: "final", nativeTurnId: "n9", nativeEventId: "e9" }]],
-    { revisionStates: { $2: "committed" },
-      counters: { rejectedAfterEnd: 1 }, unlinkedTurns: 1 });
+    { revisionStates: { $0: "provisional" },
+      counters: { rejectedAfterEnd: 2 }, unlinkedTurns: 1 });
   else if (i < 7) add("reconnect-cancel-end", `reconnect-new-generation-no-cross-link-${i}`,
     [["utt", "u1", "other", 1, "live"],
      ["lifecycle", "reconnect", "other", 1, "live"],
@@ -359,7 +362,7 @@ for (let i = 0; i < 6; i++) {
      ["output", "o1", "other", 1, "live", [], ["t1"], [], ["me"]],
      ["render", "o1", null, "me", "graph-rendered"]],
     { edges: [["utterance-in-turn", "u1", "t1", "estimated", true],
-        ["output-to-listener", "o1", "listener:me", "explicit", true]] });
+        ["output-to-listener", "o1", "listener:g1:me", "explicit", true]] });
   else if (i < 4) add("contradictory", `telemetry-gap-recorded-links-unchanged-${i}`,
     [["utt", "u1"], ["turn", "t1", "nat1", "other", 1, "live", ["u1"], "derived", "code-turn-window"],
      ["lifecycle", "telemetry-gap", "other", 1, "live"]],
@@ -373,12 +376,235 @@ for (let i = 0; i < 6; i++) {
       counters: { duplicateAssociationsBlocked: 1 } });
 }
 
+
+/* ---- QA fix round fixtures (independent QA NO SHIP, D1-D8) ---- */
+// D1: explicit claim on weak basis -> ambiguous/unknown UNCOMMITTED.
+for (const [basis, cls] of [["ambiguous-window", "ambiguous"],
+    ["unspecified", "unknown"], ["code-turn-window", "ambiguous"],
+    ["invented-basis", "unknown"], ["", "unknown"]])
+  add("qa-fix", `d1-explicit-on-weak-basis-${basis || "empty"}`,
+    [["utt", "u1"], ["turn", "t1"],
+     ["assoc", "utterance-in-turn", "u1", "t1", "explicit", basis]],
+    { edges: [["utterance-in-turn", "u1", "t1", cls, false]],
+      unlinkedTurns: 1, counters: { falseVerifiedBlocked: 1 } });
+// D1: derived/estimated on weak basis also never committed.
+for (const [claimed, basis, cls] of [["derived", "ambiguous-window", "ambiguous"],
+    ["derived", "unspecified", "unknown"],
+    ["estimated", "invented-basis", "unknown"]])
+  add("qa-fix", `d1-${claimed}-on-weak-basis-${basis}`,
+    [["utt", "u1"], ["turn", "t1"],
+     ["assoc", "utterance-in-turn", "u1", "t1", claimed, basis]],
+    { edges: [["utterance-in-turn", "u1", "t1", cls, false]],
+      unlinkedTurns: 1 });
+// D1: supersede(explicit, weak, deterministic:true) never commits.
+for (const [basis, cls] of [["ambiguous-window", "ambiguous"],
+    ["unspecified", "unknown"], ["code-turn-window", "ambiguous"],
+    ["invented-basis", "unknown"], ["", "unknown"]])
+  add("qa-fix", `d1-supersede-explicit-weak-${basis || "empty"}`,
+    [["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e1" }],
+     ["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e2" }],
+     ["supersede", "$1", "$0", "recognition-revision", "explicit", basis, true]],
+    { revisionStates: { $0: "committed", $1: "committed" },
+      edges: [["revision-supersedes", "$1", "$0", cls, false]],
+      counters: { unsupportedCorrectionsUncommitted: 1,
+        unsupportedCorrectionsCommitted: 0 } });
+// D1: deterministic flag does not rescue a non-deterministic basis.
+for (const [basis, cls, committed] of [
+    ["code-turn-window", "derived", true],
+    ["ambiguous-window", "ambiguous", false],
+    ["unspecified", "unknown", false]])
+  add("qa-fix", `d1-supersede-derived-deterministic-${basis}`,
+    [["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e1" }],
+     ["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e2" }],
+     ["supersede", "$1", "$0", "recognition-revision", "derived", basis, true]],
+    { revisionStates: { $0: "committed" },
+      edges: [["revision-supersedes", "$1", "$0", cls, committed]],
+      counters: { unsupportedCorrectionsUncommitted: 1 } });
+// D3: error/empty create no revision, no ghost turn.
+add("qa-fix", "d3-error-no-revision-no-ghost-turn",
+  [["event", { kind: "error", nativeTurnId: "n1", nativeEventId: "e1" }]],
+  { unlinkedTurns: 0, counters: { providerErrorEvents: 1 } });
+add("qa-fix", "d3-empty-no-revision-no-ghost-turn",
+  [["event", { kind: "empty", nativeTurnId: "n1", nativeEventId: "e1" }]],
+  { unlinkedTurns: 0, counters: { providerEmptyEvents: 1 } });
+add("qa-fix", "d3-error-on-known-turn-then-final-commits",
+  [["event", { kind: "partial", nativeTurnId: "n1", nativeEventId: "e1" }],
+   ["event", { kind: "error", nativeTurnId: "n1", nativeEventId: "e2" }],
+   ["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e3" }]],
+  { revisionStates: { $0: "provisional", $2: "committed" },
+    counters: { providerErrorEvents: 1 } });
+add("qa-fix", "d3-duplicate-empty-deduped",
+  [["event", { kind: "empty", nativeTurnId: "n1", nativeEventId: "e1" }],
+   ["event", { kind: "empty", nativeTurnId: "n1", nativeEventId: "e1" }]],
+  { counters: { providerEmptyEvents: 1, duplicateEventsBlocked: 1 } });
+// D6: out-of-order lineage resolves via bounded pending set.
+add("qa-fix", "d6-turn-before-utterance",
+  [["turn", "t1", "nat1", "other", 1, "live", ["u1"], "explicit", "provider-native-id"],
+   ["utt", "u1"]],
+  { edges: [["utterance-in-turn", "u1", "t1", "explicit", true]],
+    unlinkedTurns: 0, counters: { pendingLineageResolved: 1 } });
+add("qa-fix", "d6-utterance-before-span",
+  [["utt", "u1", "other", 1, "groq", ["s1"], "derived", "code-turn-window"],
+   ["span", "s1", "other", 1, "groq"]],
+  { edges: [["span-in-utterance", "s1", "u1", "derived", true]],
+    counters: { pendingLineageResolved: 1 } });
+add("qa-fix", "d6-output-before-turn",
+  [["output", "o1", "other", 1, "live", [], ["t1"], [], ["me"]],
+   ["turn", "t1", "nat1"]],
+  { edges: [["turn-in-output", "t1", "o1", "derived", true]],
+    counters: { pendingLineageResolved: 1 } });
+add("qa-fix", "d6-provider-event-utterance-declared-later",
+  [["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e1",
+      utteranceIds: ["u1"], evidenceClass: "derived", basis: "code-turn-window" }],
+   ["utt", "u1"]],
+  { edges: [["utterance-in-turn", "u1", "turn-g1-other-1", "derived", true]],
+    unlinkedTurns: 0, counters: { pendingLineageResolved: 1 } });
+add("qa-fix", "d6-supersede-native-target-declared-later",
+  [["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e2",
+      supersedesNativeEventId: "e1" }],
+   ["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e1" }]],
+  { revisionStates: { $0: "committed", $1: "superseded" },
+    counters: { pendingLineageResolved: 1 } });
+add("qa-fix", "d6-associate-before-both-nodes",
+  [["assoc", "utterance-in-turn", "u1", "t1", "explicit", "explicit-annotation"],
+   ["utt", "u1"], ["turn", "t1"]],
+  { edges: [["utterance-in-turn", "u1", "t1", "explicit", true]],
+    unlinkedTurns: 0, counters: { pendingLineageResolved: 1 } });
+// D7: ID collisions rejected + counted.
+add("qa-fix", "d7-collision-kind",
+  [["span", "x1"], ["utt", "x1"]],
+  { counters: { idCollisionsRejected: 1 } });
+add("qa-fix", "d7-collision-participant",
+  [["utt", "x1", "alice", 1, "live"], ["turn", "x1", "nat1", "bob", 1, "live"]],
+  { counters: { idCollisionsRejected: 1 } });
+add("qa-fix", "d7-collision-generation",
+  [["span", "x1", "other", 1, "live"], ["span", "x1", "other", 2, "live"]],
+  { counters: { idCollisionsRejected: 1 } });
+add("qa-fix", "d7-collision-native-turn-remap",
+  [["turn", "t1", "nat1"], ["turn", "t2", "nat1"]],
+  { counters: { idCollisionsRejected: 1 } });
+// D7: per-generation listener nodes; reconnect listener edges work.
+add("qa-fix", "d7-listener-per-generation",
+  [["output", "o1", "other", 1, "live", [], [], [], ["me"]],
+   ["output", "o2", "other", 2, "live", [], [], [], ["me"]]],
+  { edges: [["output-to-listener", "o1", "listener:g1:me", "derived", true],
+      ["output-to-listener", "o2", "listener:g2:me", "derived", true]] });
+add("qa-fix", "d7-reconnect-render-upgrades-only-new-generation",
+  [["output", "o1", "other", 1, "live", [], [], [], ["me"]],
+   ["output", "o2", "other", 2, "live", [], [], [], ["me"]],
+   ["render", "o2", null, "me", "graph-rendered"]],
+  { edges: [["output-to-listener", "o1", "listener:g1:me", "derived", true],
+      ["output-to-listener", "o2", "listener:g2:me", "explicit", true]] });
+// D8: partial render never upgrades to explicit/verified.
+add("qa-fix", "d8-partial-render-stays-derived",
+  [["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e1" }],
+   ["output", "o1", "other", 1, "live", ["$0"], [], [], ["me"]],
+   ["render", "o1", null, "me", "partial"]],
+  { edges: [["output-to-listener", "o1", "listener:g1:me", "derived", true]],
+    listenerStates: { "$0@me": "pending" } });
+// D8: ghost renders rejected + counted, never graph-rendered.
+add("qa-fix", "d8-ghost-render-unknown-output",
+  [["render", "o-ghost", null, "me", "graph-rendered"]],
+  { absentEdges: [["output-to-listener", "o-ghost", "listener:g1:me"]],
+    counters: { ghostRendersRejected: 1 } });
+add("qa-fix", "d8-ghost-render-unknown-revision",
+  [["output", "o1", "other", 1, "live", [], [], [], ["me"]],
+   ["render", "o1", "rev-ghost", "me", "graph-rendered"]],
+  { edges: [["output-to-listener", "o1", "listener:g1:me", "derived", true]],
+    counters: { ghostRendersRejected: 1 } });
+add("qa-fix", "d8-ghost-render-revision-not-in-output",
+  [["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e1" }],
+   ["output", "o1", "other", 1, "live", [], [], [], ["me"]],
+   ["render", "o1", "$0", "me", "graph-rendered"]],
+  { edges: [["output-to-listener", "o1", "listener:g1:me", "derived", true]],
+    listenerStates: { "$0@me": "unresolved" },
+    counters: { ghostRendersRejected: 1 } });
+add("qa-fix", "d8-ghost-render-neither-output-nor-revision",
+  [["render", null, null, "me", "graph-rendered"]],
+  { counters: { ghostRendersRejected: 1 } });
+// D8: cancelled/provisional cannot supersede committed.
+add("qa-fix", "d8-provisional-cannot-supersede-committed",
+  [["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e1" }],
+   ["event", { kind: "partial", nativeTurnId: "n1", nativeEventId: "e2" }],
+   ["supersede", "$1", "$0", "recognition-revision", "explicit", "provider-supersedes-id"]],
+  { revisionStates: { $0: "committed", $1: "provisional" },
+    counters: { unsupportedCorrectionsUncommitted: 1 } });
+add("qa-fix", "d8-cancelled-cannot-supersede-committed",
+  [["event", { kind: "final", nativeTurnId: "n1", nativeEventId: "e1" }],
+   ["event", { kind: "cancelled", nativeTurnId: "n1", nativeEventId: "e2" }],
+   ["supersede", "$1", "$0", "recognition-revision", "explicit", "provider-supersedes-id"]],
+  { revisionStates: { $0: "committed", $1: "cancelled" },
+    counters: { unsupportedCorrectionsUncommitted: 1 } });
+add("qa-fix", "d8-provisional-supersedes-provisional",
+  [["event", { kind: "partial", nativeTurnId: "n1", nativeEventId: "e1" }],
+   ["event", { kind: "partial", nativeTurnId: "n1", nativeEventId: "e2" }],
+   ["supersede", "$1", "$0", "recognition-revision", "explicit", "provider-supersedes-id"]],
+  { revisionStates: { $0: "superseded", $1: "provisional" } });
+// D8: coverage arithmetic + canonical groq path.
+add("qa-fix", "d8-coverage-unknown-is-edges-only",
+  [["event", { kind: "final", textLength: 5 }]],
+  { unlinkedTurns: 1,
+    coverage: { live: { derived: 1, unknown: 0, explicit: 0 } } });
+add("qa-fix", "d8-groq-transcribe-canonical-path",
+  [["event", { kind: "final", provider: "groq-transcribe",
+      nativeTurnId: "n1", nativeEventId: "e1" }],
+   ["output", "o1", "other", 1, "groq", [], ["turn-g1-other-1"], [], ["me"]]],
+  { coverage: { groq: { explicit: 1, derived: 2, unknown: 0 } } });
+// D4: caps reject-and-mark (renders / edge history / pending).
+add("qa-fix", "d4-render-cap-overflow",
+  [["output", "o1", "other", 1, "live", [], [], [], ["me"]],
+   ["output", "o2", "other", 1, "live", [], [], [], ["me"]],
+   ["render", "o1", null, "me", "graph-rendered"],
+   ["render", "o2", null, "me", "graph-rendered"]],
+  { edges: [["output-to-listener", "o1", "listener:g1:me", "explicit", true],
+      ["output-to-listener", "o2", "listener:g1:me", "derived", true]],
+    counters: { overflowRenders: 1 } },
+  { renderCap: 1 });
+add("qa-fix", "d4-edge-history-cap-overflow",
+  [["utt", "u1"], ["turn", "t1"],
+   ["assoc", "utterance-in-turn", "u1", "t1", "ambiguous", "ambiguous-window"],
+   ["assoc", "utterance-in-turn", "u1", "t1", "explicit", "explicit-annotation"],
+   ["assoc", "utterance-in-turn", "u1", "t1", "explicit", "explicit-annotation"]],
+  { edges: [["utterance-in-turn", "u1", "t1", "explicit", true]],
+    counters: { overflowEdgeHistory: 1, duplicateAssociationsBlocked: 1 } },
+  { edgeHistoryCap: 2 });
+add("qa-fix", "d4-pending-cap-overflow",
+  [["assoc", "utterance-in-turn", "u1", "t1", "explicit", "explicit-annotation"],
+   ["assoc", "utterance-in-turn", "u2", "t2", "explicit", "explicit-annotation"]],
+  { counters: { overflowPending: 1, rejectedInvalid: 1 } },
+  { pendingCap: 1 });
+// D4: partial coalescing (page-shaped traffic).
+add("qa-fix", "d4-partials-coalesce-per-turn",
+  [["event", { kind: "partial", turnId: "t-code", channel: "heard", textLength: 2 }],
+   ["event", { kind: "partial", turnId: "t-code", channel: "heard", textLength: 5 }],
+   ["event", { kind: "partial", turnId: "t-code", channel: "heard", textLength: 9 }],
+   ["event", { kind: "final", turnId: "t-code", channel: "heard", textLength: 11 }]],
+  { revisionStates: { $0: "provisional", $3: "committed" },
+    counters: { coalescedPartials: 2 } });
+add("qa-fix", "d4-partials-do-not-coalesce-across-channels",
+  [["event", { kind: "partial", turnId: "t-code", channel: "heard", textLength: 2 }],
+   ["event", { kind: "partial", turnId: "t-code", channel: "translated", textLength: 3 }],
+   ["event", { kind: "partial", turnId: "t-code", channel: "heard", textLength: 6 }]],
+  { counters: { coalescedPartials: 1 } });
+// D2 graph-level: error/render after End rejected, not applied.
+add("qa-fix", "d2-error-after-end-rejected",
+  [["lifecycle", "end", "other", 1, "live"],
+   ["event", { kind: "error", nativeTurnId: "n1", nativeEventId: "e1" }]],
+  { counters: { rejectedAfterEnd: 1, providerErrorEvents: 0 } });
+add("qa-fix", "d2-render-after-end-rejected",
+  [["output", "o1", "other", 1, "live", [], [], [], ["me"]],
+   ["lifecycle", "end", "other", 1, "live"],
+   ["render", "o1", null, "me", "graph-rendered"]],
+  { edges: [["output-to-listener", "o1", "listener:g1:me", "derived", true]],
+    counters: { rejectedAfterEnd: 1, ghostRendersRejected: 0 } });
+
+
 const FAMILY_COUNTS = { explicit: 12, "split-merge": 12, "partial-final": 12,
   corrections: 14, simultaneous: 12, "out-of-order-duplicate": 10,
   "missing-ids": 12, ambiguous: 12, "listener-divergence": 10,
-  "reconnect-cancel-end": 8, contradictory: 6 };
-check("fixture census: exactly 120 with spec family counts", () => {
-  assert.equal(FIXTURES.length, 120);
+  "reconnect-cancel-end": 8, contradictory: 6, "qa-fix": 49 };
+check("fixture census: 120 spec + 49 QA-fix = 169 with family counts", () => {
+  assert.equal(FIXTURES.length, 169);
   for (const [family, n] of Object.entries(FAMILY_COUNTS))
     assert.equal(FIXTURES.filter((f) => f.family === family).length, n, family);
 });
@@ -424,6 +650,72 @@ check("bounded caps reject-and-mark overflow", () => {
   assert.ok(g.snapshot().markers.some((m) => m.kind === "node-overflow"));
   assert.equal(g.summary().audioRetained, false);
   assert.equal(g.summary().textRetained, false);
+});
+check("D5 replay past event cap explicitly not faithful", () => {
+  const g = new J.TurnGraph({ eventCap: 3 });
+  for (let i = 0; i < 6; i++)
+    g.declareSpan({ spanId: `s${i}`, participantId: "other", generation: 1 });
+  assert.ok(g.overflowEvents > 0);
+  assert.equal(g.exportLogMeta().faithful, false);
+  assert.match(g.exportLogMeta().scope, /NOT-replay-faithful/);
+  assert.equal(g.summary().replayFaithful, false);
+  assert.equal(g.snapshot().replay.faithful, false);
+  assert.ok(g.snapshot().markers.some((m) => m.kind === "event-log-overflow"));
+  const within = new J.TurnGraph();
+  within.declareSpan({ spanId: "s1", participantId: "other", generation: 1 });
+  assert.equal(within.exportLogMeta().faithful, true);
+  assert.deepEqual(J.replayTurnGraph(within.exportLog()).snapshot(),
+    within.snapshot());
+});
+check("D8 uncommittedCorrections from counter incl estimated", () => {
+  const g = new J.TurnGraph();
+  const a = g.noteProviderEvent(J.normalizeProviderEvent({ provider: "live",
+    participantId: "other", generation: 1, kind: "final",
+    nativeTurnId: "n1", nativeEventId: "e1" }));
+  const b = g.noteProviderEvent(J.normalizeProviderEvent({ provider: "live",
+    participantId: "other", generation: 1, kind: "final",
+    nativeTurnId: "n1", nativeEventId: "e2" }));
+  g.supersede({ newRevisionId: b.revisionId, oldRevisionId: a.revisionId,
+    correctionKind: "recognition-revision", evidenceClass: "estimated",
+    basis: "code-turn-window" });
+  assert.equal(g.summary().uncommittedCorrections, 1);
+  assert.equal(g.gaps().uncommittedCorrections.length, 1);
+  assert.equal(g.revision(a.revisionId).state, "committed");
+});
+check("D8 coverage arithmetic + canonical groq path", () => {
+  const g = new J.TurnGraph();
+  g.noteProviderEvent(J.normalizeProviderEvent({ provider: "groq-transcribe",
+    participantId: "other", generation: 1, kind: "final",
+    nativeTurnId: "n1", nativeEventId: "e1" }));
+  const cov = g.coverageByPath();
+  assert.equal(cov["groq-transcribe"], undefined);
+  assert.equal(Object.values(cov.groq.edgesByClass).reduce((x, y) => x + y, 0),
+    cov.groq.totalEdges);
+  assert.equal(cov.groq.unlinkedTurns, 1);
+});
+check("D4 page-shaped 60-min partials coalesce, zero overflow, replay identical", () => {
+  const g = new J.TurnGraph();
+  for (let sec = 0; sec < 3600; sec++) {
+    const provider = sec % 2 ? "live" : "groq";
+    for (let k = 0; k < 10; k++)
+      g.noteProviderEvent(J.normalizeProviderEvent({ provider,
+        participantId: "other", generation: 1, kind: "partial",
+        channel: "heard", turnId: `code-${sec}`, textLength: k + 1 }));
+    const fin = g.noteProviderEvent(J.normalizeProviderEvent({ provider,
+      participantId: "other", generation: 1, kind: "final",
+      channel: "heard", turnId: `code-${sec}`, textLength: 12 }));
+    const out = g.declareOutput({ participantId: "other", generation: 1,
+      provider, revisionIds: [fin.revisionId], listenerIds: ["me"] });
+    g.noteRender({ outputId: out, listenerId: "me", state: "graph-rendered" });
+  }
+  const s = g.summary();
+  assert.equal(s.coalescedPartials, 3600 * 9);
+  assert.equal(s.revisions, 7200);
+  assert.deepEqual([s.overflow.nodes, s.overflow.edges, s.overflow.revisions,
+    s.overflow.renders, s.overflow.events], [0, 0, 0, 0, 0]);
+  assert.equal(s.replayFaithful, true);
+  assert.deepEqual(J.replayTurnGraph(g.exportLog()).snapshot(), g.snapshot(),
+    "coalesced-partial replay identical");
 });
 check("deterministic replay identical", () => {
   const g = new J.TurnGraph();
@@ -474,7 +766,9 @@ check("randomized lifecycle 20000 iterations, invariants hold", () => {
   const CLASSES = ["explicit", "derived", "estimated", "ambiguous", "unknown"];
   const BASES = ["provider-native-id", "code-turn-id", "explicit-annotation",
     "code-turn-window", "ambiguous-window", "timestamp-proximity",
-    "transcript-similarity", "arrival-order", "render-ack"];
+    "transcript-similarity", "arrival-order", "render-ack",
+    "unspecified", "invented-basis", "", "provider-supersedes-id"];
+  let ambiguousBasisCommitted = 0;
   for (let iter = 0; iter < 20000; iter++) {
     const g = new J.TurnGraph();
     const participants = ["alice", "bob"];
@@ -491,7 +785,7 @@ check("randomized lifecycle 20000 iterations, invariants hold", () => {
       else if (action === 2) {
         const r = g.noteProviderEvent(J.normalizeProviderEvent({ provider,
           participantId: p, generation: gen,
-          kind: pick(["partial", "final", "final", "cancelled"]),
+          kind: pick(["partial", "final", "final", "cancelled", "error", "empty"]),
           nativeTurnId: rnd() < 0.7 ? `n${Math.floor(rnd() * 4)}` : null,
           nativeEventId: rnd() < 0.8 ? `e${Math.floor(rnd() * 20)}` : null,
           utteranceIds: rnd() < 0.5 ? [`u${Math.floor(rnd() * 14)}`] : [],
@@ -540,6 +834,12 @@ check("randomized lifecycle 20000 iterations, invariants hold", () => {
       const cap = { explicit: 1, derived: 0.95, estimated: 0.6,
         ambiguous: 0.4, unknown: 0 }[e.evidenceClass];
       assert.ok(e.confidence <= cap + 1e-9, "confidence cap");
+      if (e.committed && ["ambiguous-window", "unspecified",
+          "invented-basis", "", "timestamp-proximity", "arrival-order",
+          "transcript-similarity"].includes(e.basis))
+        ambiguousBasisCommitted += 1;
+      assert.ok(!(e.committed && e.basis === "ambiguous-window"),
+        "ambiguous-basis committed must be 0");
     }
     for (const rev of g.allRevisions()) {
       invariantChecks++;
@@ -559,7 +859,9 @@ check("randomized lifecycle 20000 iterations, invariants hold", () => {
         "deterministic replay identical");
     }
   }
-  console.log(`  randomized invariant checks: ${invariantChecks}`);
+  console.log(`  randomized invariant checks: ${invariantChecks}` +
+    `, ambiguous-basis committed: ${ambiguousBasisCommitted}`);
+  assert.equal(ambiguousBasisCommitted, 0);
   assert.ok(invariantChecks > 100000);
 });
 
@@ -579,11 +881,41 @@ check("facade: flag-off no-op, flag-on graph in snapshot, stale gen rejected", (
   const snap = on.snapshot();
   assert.equal(snap.turnGraph.summary.unlinkedTurns, 1); // Live unlinked
   assert.equal(snap.staleTurnGraphEvents, 1);
-  assert.ok(snap.turnGraph.coverageByPath.live.edgesByClass.unknown >= 1);
+  const covLive = snap.turnGraph.coverageByPath.live;
+  assert.equal(Object.values(covLive.edgesByClass).reduce((a, b) => a + b, 0),
+    covLive.totalEdges, "coverage class sum = totalEdges");
+  assert.equal(covLive.unlinkedTurns, 1, "unlinked reported separately");
+});
+check("facade D2: after End all turn-graph event types rejected + counted", () => {
+  const on = new J.JtceObservable(true, { roomId: "r", generation: 1 });
+  on.start("me");
+  on.noteTurnGraphEvent({ type: "provider-event", event: J.normalizeProviderEvent(
+    { provider: "live", participantId: "other", generation: 1, kind: "partial",
+      nativeTurnId: "n1", nativeEventId: "e1", textLength: 4 }) });
+  const before = on.snapshot().turnGraph.summary;
+  assert.equal(before.revisions, 1);
+  on.noteEnd("me");
+  // In-flight final, render, and lifecycle after End: all rejected.
+  on.noteTurnGraphEvent({ type: "provider-event", event: J.normalizeProviderEvent(
+    { provider: "live", participantId: "other", generation: 1, kind: "final",
+      nativeTurnId: "n1", nativeEventId: "e2", textLength: 9 }) });
+  on.noteTurnGraphEvent({ type: "render", outputId: "o1", listenerId: "me",
+    state: "graph-rendered", provider: "live" });
+  on.noteTurnGraphEvent({ type: "lifecycle", kind: "reconnect",
+    participantId: "other", provider: "live" });
+  const snap = on.snapshot();
+  assert.equal(snap.staleTurnGraphEvents, 3);
+  assert.equal(snap.turnGraph.summary.revisions, 1,
+    "dead generation not mutated by in-flight final");
+  assert.equal(snap.turnGraph.summary.nodes, before.nodes);
+  assert.equal(snap.turnGraph.summary.edges, before.edges);
 });
 check("wiring pins: page partials+finals, panel, no new provider calls", () => {
   assert.match(page, /noteTurnGraphEvent/);
   assert.match(page, /Turn graph \(R3\)/);
+  assert.match(page, /overflow nodes/);
+  assert.match(page, /replay-faithful/);
+  assert.match(facade, /guard\(`noteTurnGraphEvent:/);
   assert.match(page, /jtceNoteResponse\("live", "heard", text, isFinal === true, meta\?\.turnId, peerId\)/);
   assert.match(page, /jtceNoteResponse\("groq", "translated", text, isFinal === true, meta\?\.turnId, peerId\)/);
   assert.match(facade, /turnGraph: this\.turnGraph\.snapshot\(\)/);
@@ -591,4 +923,4 @@ check("wiring pins: page partials+finals, panel, no new provider calls", () => {
   assert.doesNotMatch(graphSrc, /nearest.*link|forceLink/i);
 });
 
-console.log(`\njtce-turn-graph: ${passed} checks passed (120 fixtures + invariants)`);
+console.log(`\njtce-turn-graph: ${passed} checks passed (${FIXTURES.length} fixtures + invariants)`);
