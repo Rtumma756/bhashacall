@@ -254,5 +254,30 @@ check("QA B1r: flush disarms; stopFrame captured synchronously (pins)", () => {
   assert.match(groq, /const stopFrame = Math\.round\(ctx\.currentTime/);
 });
 
+check("R5.5 facade playback attempts: canonical trace id, replay clean x2 attempts", () => {
+  const j = new J.JtceObservable(true, { roomId: "r", generation: 1 });
+  j.start("me");
+  for (const attempt of ["attempt-1", "attempt-2"]) {
+    j.noteRenderedSegment({ type: "scheduled", source: "live",
+      segmentId: "seg-1", logicalSegmentId: "seg-1",
+      playbackAttemptId: attempt,
+      attemptSampleRange: { start: 0, end: 4800 },
+      attemptReason: attempt === "attempt-1" ? "initial" : "recovery-replay",
+      revisionId: "r1", generation: 1, totalSamples: 4800,
+      sampleRate: 48000, scheduledStartFrame: 100000, tapInserted: true });
+    j.noteRenderedSegment({ type: "quantum", ack: {
+      segmentId: "seg-1", revisionId: "r1", generation: 1,
+      graphStart: 100000, graphEnd: 104800,
+      sourcePresent: true, sourceNonZeroFrames: 4800 } });
+    j.noteRenderedSegment({ type: "finished", segmentId: "seg-1" });
+  }
+  const snap = j.snapshot();
+  assert.equal(snap.replay.accountingClean, true,
+    JSON.stringify(snap.replay.violations));
+  assert.equal(snap.renderedSegmentList.length, 2);
+  assert.ok(snap.renderedSegmentList.every(
+    (x) => x.outcome === "completed" && x.playbackAttemptId));
+});
+
 console.log(`jtce-rendered: ${passed}/${passed} passed`);
 // QA B1 fixtures appended checks run via summary below

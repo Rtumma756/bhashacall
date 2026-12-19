@@ -664,7 +664,7 @@ export class JtceObservable {
           : ev.segmentId;
         if (this.segments.has(attemptKey)) {
           this.ledger.noteBlockedDuplicate();
-          this.record("delivery.duplicate-blocked", { deliveryId: ev.segmentId });
+          this.record("delivery.duplicate-blocked", { deliveryId: attemptKey });
           return;
         }
         const seg = new RenderedSegment({
@@ -694,7 +694,7 @@ export class JtceObservable {
             : null;
           const turnNode = turnId ? this.turnGraph.node(turnId) : null;
           this.turnGraph.declareOutput({
-            outputId: ev.segmentId,
+            outputId: attemptKey,
             participantId: turnNode?.participantId ?? "other",
             generation: this.lifecycle.generation,
             provider: ev.source,
@@ -703,13 +703,13 @@ export class JtceObservable {
             evidenceClass: "derived", basis: "code-turn-id",
           });
           this.turnGraph.noteRender({
-            outputId: ev.segmentId, listenerId: "me",
+            outputId: attemptKey, listenerId: "me",
             state: "pending", generation: this.lifecycle.generation,
             provider: ev.source,
           });
         } catch { /* never break the call */ }
         this.record("playback.scheduled", {
-          deliveryId: ev.segmentId, revisionId: ev.revisionId,
+          deliveryId: attemptKey, revisionId: ev.revisionId,
           evidenceLevel: "E1",
           sampleRate: ev.sampleRate,
           detail: `segment;source=${ev.source};totalSamples=${ev.totalSamples};tap=${ev.tapInserted ? "worklet" : "none-unknown"};claim=scheduled`,
@@ -733,6 +733,9 @@ export class JtceObservable {
         });
         return;
       }
+      // One canonical trace id per attempt (re-QA4): plain id
+      // would collide across attempts and split accounting.
+      const canonicalId = seg.meta.segmentId;
       if (ev.type === "quantum") {
         const before = seg.contiguousAckSamples;
         const range = seg.noteGraphQuantum(
@@ -746,10 +749,10 @@ export class JtceObservable {
         // (bounded; snapshot carries exact ranges).
         const mark = Math.floor(seg.contiguousAckSamples / Math.max(1, seg.meta.totalSamples / 4));
         this.traceSegmentStarted(seg);
-        if (before === 0 || mark > (this.segmentTraceMarks.get(segId) ?? 0)) {
-          this.segmentTraceMarks.set(segId, mark);
+        if (before === 0 || mark > (this.segmentTraceMarks.get(canonicalId) ?? 0)) {
+          this.segmentTraceMarks.set(canonicalId, mark);
           this.record("playback.rendered", {
-            deliveryId: segId, revisionId: seg.meta.revisionId,
+            deliveryId: canonicalId, revisionId: seg.meta.revisionId,
             evidenceLevel: "E3", sampleRange: range,
             sampleRate: seg.meta.sampleRate,
             detail: `claim=graph-rendered;contiguousAck=${seg.contiguousAckSamples}/${seg.meta.totalSamples}`,
@@ -771,7 +774,7 @@ export class JtceObservable {
         if (this.generationFinished) {
           this.staleTurnGraphEvents += 1;
         } else this.turnGraph.noteRender({
-          outputId: segId, listenerId: "me",
+          outputId: canonicalId, listenerId: "me",
           state: outcome === "completed" ? "graph-rendered"
             : outcome === "partial" ? "partial"
             : outcome === "cancelled" ? "cancelled" : "unknown",
@@ -785,12 +788,12 @@ export class JtceObservable {
           (outcome === "cancelled" || outcome === "unknown")) {
         if (outcome === "unknown") {
           this.record("playback.unknown", {
-            deliveryId: segId, revisionId: seg.meta.revisionId,
+            deliveryId: canonicalId, revisionId: seg.meta.revisionId,
             evidenceLevel: "E1", sampleRate: seg.meta.sampleRate,
             detail: `segment;outcome=unknown;claim=${seg.claim}`,
           });
         }
-        this.record("delivery.accounted", { deliveryId: segId, detail: outcome });
+        this.record("delivery.accounted", { deliveryId: canonicalId, detail: outcome });
         return;
       }
       this.traceSegmentStarted(seg);
@@ -799,7 +802,7 @@ export class JtceObservable {
           : outcome === "unknown" ? "playback.unknown"
           : "playback.interrupted",
         {
-          deliveryId: segId, revisionId: seg.meta.revisionId,
+          deliveryId: canonicalId, revisionId: seg.meta.revisionId,
           evidenceLevel: outcome === "completed" ? "E4"
             : seg.renderedRanges.length ? "E3" : "E1",
           sampleRate: seg.meta.sampleRate,
@@ -807,7 +810,7 @@ export class JtceObservable {
             (ev.estimate ? `;estimate=${ev.estimate.method}` : ""),
         },
       );
-      this.record("delivery.accounted", { deliveryId: segId, detail: outcome });
+      this.record("delivery.accounted", { deliveryId: canonicalId, detail: outcome });
     } catch { /* observability must never break the call */ }
   }
 
