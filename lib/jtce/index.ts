@@ -38,6 +38,10 @@ import {
 } from "./rendered-range";
 import { TraceRecorder, type EvidenceRung, type JtceEventKind, type JtceTraceExport } from "./trace";
 import {
+  TurnGraph, normalizeProviderEvent,
+  type NormalizedProviderEvent,
+} from "./turn-graph";
+import {
   SourceLedger, type CaptureSessionMeta, type MarkOutcome,
   type ProviderResponse, type SourceLifecycleKind, type SourceQuantum,
   type SourceRange,
@@ -95,6 +99,15 @@ export {
   type SourceSpan, type SpanClass, type SpanSubmission,
   type SubmissionDisposition, type SubmissionMark, type SubmissionState,
 } from "./source-ledger";
+export {
+  TurnGraph, normalizeProviderEvent, replayTurnGraph,
+  type CorrectionKind, type EdgeDecision, type EdgeKind,
+  type EvidenceClass, type GraphEdge, type GraphNode,
+  type ListenerRevisionState, type NodeKind,
+  type NormalizedProviderEvent, type ProviderEventKind,
+  type RenderState, type RevisionRecord, type RevisionState,
+  type TurnGraphOpts,
+} from "./turn-graph";
 export {
   SOURCE_TAP_PROCESSOR, SOURCE_TAP_WORKLET, attachSourceTap,
   preloadSourceTap, sourceTapReady,
@@ -184,6 +197,16 @@ export type SourceLedgerEvent =
   | { type: "annotate"; responseId: string; linkedSpanIds: string[];
       annotation?: string | null };
 
+/** JTCE-R3 turn/revision linking events (flag-on only). */
+export type TurnGraphEvent =
+  | { type: "provider-event"; event: NormalizedProviderEvent }
+  | { type: "render"; outputId?: string | null;
+      revisionId?: string | null; listenerId: string;
+      state: "pending" | "partial" | "graph-rendered" | "cancelled" | "unknown";
+      monoMs?: number | null; provider?: string | null }
+  | { type: "lifecycle"; kind: "end" | "reconnect" | "cancel" | "telemetry-gap";
+      participantId: string; provider: string; detail?: string };
+
 export class JtceObservable {
   readonly lifecycle: SessionLifecycle;
   private trace: TraceRecorder;
@@ -201,6 +224,8 @@ export class JtceObservable {
   // Counted, never silent (QA H3/L8/M6).
   private segments = new Map<string, RenderedSegment>();
   private sourceLedger = new SourceLedger();
+  private turnGraph = new TurnGraph();
+  staleTurnGraphEvents = 0;
   staleSourceEvents = 0;
   private segmentTraceMarks = new Map<string, number>();
   private segmentStartedTraced = new Set<string>();
@@ -527,6 +552,35 @@ export class JtceObservable {
           tapInserted: ev.tapInserted,
         });
         this.segments.set(ev.segmentId, seg);
+        // JTCE-R3: output segment node. A Groq chunk revision id
+        // "<turnId>-chunk-<seq>" is a code-level turn reference
+        // (derived); Live local-seq revisions link to no turn.
+        try {
+          const chunk = /^(.+)-chunk-\d+$/.exec(ev.revisionId);
+          const turnId = chunk
+            ? this.turnGraph.turnIdForNative("groq", "other",
+                this.lifecycle.generation, chunk[1]) ??
+              [...this.turnGraph.allNodes()].find(
+                (n) => n.kind === "provider-turn" &&
+                  n.nativeId === chunk[1] &&
+                  n.generation === this.lifecycle.generation)?.id ?? null
+            : null;
+          const turnNode = turnId ? this.turnGraph.node(turnId) : null;
+          this.turnGraph.declareOutput({
+            outputId: ev.segmentId,
+            participantId: turnNode?.participantId ?? "other",
+            generation: this.lifecycle.generation,
+            provider: ev.source,
+            turnIds: turnId ? [turnId] : [],
+            listenerIds: ["me"],
+            evidenceClass: "derived", basis: "code-turn-id",
+          });
+          this.turnGraph.noteRender({
+            outputId: ev.segmentId, listenerId: "me",
+            state: "pending", generation: this.lifecycle.generation,
+            provider: ev.source,
+          });
+        } catch { /* never break the call */ }
         this.record("playback.scheduled", {
           deliveryId: ev.segmentId, revisionId: ev.revisionId,
           evidenceLevel: "E1",
@@ -572,6 +626,18 @@ export class JtceObservable {
       const outcome = ev.type === "cancelled"
         ? seg.cancel(ev.reason ?? "cancelled", ev.stopFrame ?? null)
         : seg.finish();
+      // JTCE-R3 render evidence (own edge only; never upgrades
+      // any source/provider association).
+      try {
+        this.turnGraph.noteRender({
+          outputId: segId, listenerId: "me",
+          state: outcome === "completed" ? "graph-rendered"
+            : outcome === "partial" ? "partial"
+            : outcome === "cancelled" ? "cancelled" : "unknown",
+          generation: this.lifecycle.generation,
+          provider: seg.meta.source,
+        });
+      } catch { /* never break the call */ }
       // Zero-rendered cancelled/unknown: no started/interrupted
       // overclaim; accounted withdrawal/unknown only (replay-clean).
       if (!seg.renderedRanges.length &&
@@ -659,10 +725,88 @@ export class JtceObservable {
       }
       if (ev.type === "response") {
         this.sourceLedger.noteResponse(ev.response);
+        // JTCE-R3: a code-level turn window linking spans is
+        // DERIVED evidence (window-estimated ranges), never
+        // explicit semantic identity. Aggregate those spans into
+        // a canonical utterance and link it to the provider turn
+        // named in the response id when present; otherwise the
+        // utterance stays unlinked to any turn.
+        try {
+          const linked = ev.response.linkedSpanIds ?? [];
+          if (linked.length && ev.response.sessionId) {
+            const spans = this.sourceLedger.allSpans()
+              .filter((sp) => linked.includes(sp.spanId) &&
+                sp.sessionId === ev.response.sessionId);
+            if (spans.length) {
+              const participantId = spans[0].participantId;
+              for (const sp of spans)
+                this.turnGraph.declareSpan({
+                  spanId: sp.spanId, participantId: sp.participantId,
+                  generation: this.lifecycle.generation,
+                  provider: ev.response.provider,
+                  monoStartMs: sp.monoStartMs, monoEndMs: sp.monoEndMs,
+                });
+              const utteranceId = this.turnGraph.declareUtterance({
+                participantId, generation: this.lifecycle.generation,
+                provider: ev.response.provider,
+                spanIds: spans.map((sp) => sp.spanId),
+                evidenceClass: "derived", basis: "code-turn-window",
+              });
+              const m = /^groq-(.+)-heard$/.exec(ev.response.responseId);
+              if (utteranceId && m) {
+                const turnId = this.turnGraph.declareTurn({
+                  nativeTurnId: m[1], participantId,
+                  generation: this.lifecycle.generation,
+                  provider: "groq", utteranceIds: [utteranceId],
+                  evidenceClass: "derived", basis: "code-turn-window",
+                });
+                void turnId;
+              }
+            }
+          }
+        } catch { /* never break the call */ }
         return;
       }
       this.sourceLedger.annotateResponse(ev.responseId, {
         linkedSpanIds: ev.linkedSpanIds, annotation: ev.annotation,
+      });
+    } catch { /* observability must never break the call */ }
+  }
+
+  /**
+   * JTCE-R3: semantic turn/revision linking. Generation must
+   * match; stale rejected + counted. Live events arrive with no
+   * utterance evidence and stay unlinked (unknown) — never
+   * force-linked by timestamp/order/similarity. Render evidence
+   * never upgrades a source/provider edge.
+   */
+  noteTurnGraphEvent(ev: TurnGraphEvent): void {
+    if (!this.enabled) return;
+    try {
+      if (ev.type === "provider-event") {
+        if (ev.event.generation !== this.lifecycle.generation) {
+          this.staleTurnGraphEvents += 1;
+          this.record("callback.rejected-late", {
+            detail: `turn-graph-stale-generation:g${ev.event.generation}!=g${this.lifecycle.generation}`,
+          });
+          return;
+        }
+        this.turnGraph.noteProviderEvent(ev.event);
+        return;
+      }
+      if (ev.type === "render") {
+        this.turnGraph.noteRender({
+          outputId: ev.outputId, revisionId: ev.revisionId,
+          listenerId: ev.listenerId, state: ev.state,
+          monoMs: ev.monoMs, generation: this.lifecycle.generation,
+          provider: ev.provider,
+        });
+        return;
+      }
+      this.turnGraph.noteLifecycle({
+        kind: ev.kind, participantId: ev.participantId,
+        generation: this.lifecycle.generation,
+        provider: ev.provider, detail: ev.detail,
       });
     } catch { /* observability must never break the call */ }
   }
@@ -940,6 +1084,8 @@ export class JtceObservable {
         [...this.segments.values()].slice(-SNAPSHOT_ARRAY_CAP).map((s) => s.snapshot()),
       ),
       staleSourceEvents: this.staleSourceEvents,
+      turnGraph: this.turnGraph.snapshot(),
+      staleTurnGraphEvents: this.staleTurnGraphEvents,
       renderedSegmentList: [...this.segments.values()]
         .slice(-SNAPSHOT_ARRAY_CAP).map((s) => s.snapshot()),
       staleSegmentEvents: this.staleSegmentEvents,

@@ -1557,8 +1557,29 @@ export default function Home() {
   const jtceNoteResponse = useCallback((
     provider: string, kind: "heard" | "translated",
     text: string, isFinal: boolean, turnId?: string,
+    participantId = "other",
   ) => {
-    if (!isFinal || !jtceRef.current) return;
+    if (!jtceRef.current) return;
+    // JTCE-R3: partials + finals as provider events (native
+    // turn id preserved, text length only). No utterance
+    // evidence is claimed here — Live stays unlinked (unknown),
+    // Groq gains a derived code-window link via its engine
+    // response. Never force-linked by time/order/similarity.
+    jtceRef.current.noteTurnGraphEvent({
+      type: "provider-event",
+      event: {
+        provider, participantId,
+        generation: jtceRef.current.lifecycle.generation,
+        kind: isFinal ? "final" : "partial", channel: kind,
+        nativeTurnId: turnId ?? null, nativeEventId: null,
+        turnId: null, utteranceIds: [],
+        evidenceClass: "unknown", basis: "unspecified",
+        textLength: text.length, providerMonoMs: null,
+        monoMs: performance.now(), correctionKind: null,
+        supersedesNativeEventId: null,
+      },
+    });
+    if (!isFinal) return;
     jtceRef.current.noteSourceEvent({
       type: "response",
       response: {
@@ -7359,7 +7380,7 @@ export default function Home() {
           jtceSpanIdsInWindow: (sid, a, b) =>
             jtceRef.current?.sourceSpanIdsInWindow(sid, a, b) ?? [],
           onHeardText: (text, isFinal, meta) => {
-            jtceNoteResponse("groq", "heard", text, isFinal === true, meta?.turnId);
+            jtceNoteResponse("groq", "heard", text, isFinal === true, meta?.turnId, peerId);
             if (from && heardTextDroppedByScriptGuard(text, { engine: "groq" })) return;
             // Dec 6 UAT: "." / "00" is no speech, not a turn —
             // drop it before the diag counts it or the transcript
@@ -7397,7 +7418,7 @@ export default function Home() {
             sendTurnSync(peerId, meta, { heard: text, heardFinal: isFinal === true });
           },
           onTranslatedText: (text, isFinal, meta) => {
-            jtceNoteResponse("groq", "translated", text, isFinal === true, meta?.turnId);
+            jtceNoteResponse("groq", "translated", text, isFinal === true, meta?.turnId, peerId);
             if (translatedIsEchoTurn(peerId, meta)) return;
             if (text.trim() && isFinal === true) setSpokeAny(true);
             if (text.trim()) {
@@ -8210,7 +8231,7 @@ export default function Home() {
           aggregateLiveStateRef.current();
         },
         onHeardText: (text, isFinal, meta) => {
-          jtceNoteResponse("live", "heard", text, isFinal === true, meta?.turnId);
+          jtceNoteResponse("live", "heard", text, isFinal === true, meta?.turnId, peerId);
           const fromLang = rec.lang;
           // Dec 12 hero: a non-core peer speaks a script outside
           // the core four by definition — the guard below would
@@ -8312,7 +8333,7 @@ export default function Home() {
           }
         },
         onTranslatedText: (text, isFinal, meta) => {
-          jtceNoteResponse("live", "translated", text, isFinal === true, meta?.turnId);
+          jtceNoteResponse("live", "translated", text, isFinal === true, meta?.turnId, peerId);
           if (translatedIsEchoTurn(peerId, meta)) return;
           // Dec 16 Gemini 4 parity: coverage/transliteration
           // guard on the FINAL (invented number/name/negation,
@@ -15289,6 +15310,8 @@ export default function Home() {
             Rendered segments: {snap.renderedSegments ? `${snap.renderedSegments.total} · completed ${snap.renderedSegments.byOutcome.completed} · partial ${snap.renderedSegments.byOutcome.partial} · unknown ${snap.renderedSegments.byOutcome.unknown} · cancelled ${snap.renderedSegments.byOutcome.cancelled} · graph-rendered claim ${snap.renderedSegments.byClaim["graph-rendered"]} · estimated ${snap.renderedSegments.byClaim.estimated} · false-completed ${snap.renderedSegments.falseCompleted} · stale-gen acks ${snap.renderedSegments.staleGenerationAcks}` : "—"}
             <br />
             Source ledger (R2): {snap.sourceLedger ? (() => { const sm = snap.sourceLedger.summary; return `sessions ${sm.sessions} · spans ${sm.spans} (speech ${sm.byClass.speech} quiet ${sm.byClass.quiet} silence ${sm.byClass.silence} muted ${sm.byClass.muted}) · submitted ${sm.byState.submitted} recognized ${sm.byState.recognized} unrecognized ${sm.byState.unrecognized} unknown ${sm.byState.unknown} · suppressed ${sm.suppressedSpans} lost ${sm.lostSpans} · submitted-unanswered ${sm.submittedUnansweredSpeechSpans} · responses ${sm.responses} (unlinked ${sm.unlinkedResponses}) · gaps ${sm.gaps} · rejected-after-end ${sm.rejectedAfterEnd} · overflow spans ${sm.overflow.spans}`; })() : "—"}
+            <br />
+            Turn graph (R3): {snap.turnGraph ? (() => { const g = snap.turnGraph.summary; const cov = Object.entries(snap.turnGraph.coverageByPath ?? {}).map(([path, c]: [string, any]) => `${path}[exp ${c.edgesByClass.explicit} der ${c.edgesByClass.derived} est ${c.edgesByClass.estimated} amb ${c.edgesByClass.ambiguous} unk ${c.edgesByClass.unknown} unlinkedTurns ${c.unlinkedTurns}]`).join(" "); return `nodes ${g.nodes} edges ${g.edges} verified(explicit) ${g.verifiedEdges} revisions ${g.revisions} unlinked turns ${g.unlinkedTurns} utterances ${g.unlinkedUtterances} ambiguous ${g.ambiguousEdges} uncommitted corrections ${g.uncommittedCorrections} · coverage ${cov || "—"} · association evidence ≠ semantic ground truth`; })() : "—"}
             <br />
             Four tracks: capture {snap.fourTracks?.capture?.length ?? 0} · submission {snap.fourTracks?.submission?.length ?? 0} · response {snap.fourTracks?.response?.length ?? 0} · rendered {snap.fourTracks?.rendered?.length ?? 0} · unlinked responses {snap.fourTracks?.unlinked?.responses?.length ?? 0} (semantic alignment = R3, not inferred) · captured evidence ≠ semantic ground truth · no audio retained
             <br />
