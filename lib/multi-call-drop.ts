@@ -10,7 +10,11 @@
  *  - 3+ people: a guest leaving just leaves ("remove"); the host
  *    leaving triggers an election among the survivors ("elect")
  *    — the call NEVER ends for the remaining people.
- *  - 2 people (1:1): the other person leaving ends the call.
+ *  - 2 people (1:1): a DROP ends the call, but an explicit
+ *    Leave never ends it for the survivor — they stay in the
+ *    room (host waits / guest is elected host) and the leaver
+ *    can rejoin with the same link. Only host End-for-everyone
+ *    ends it for all.
  */
 
 export type DepartureAction = "end" | "remove" | "elect";
@@ -19,8 +23,10 @@ export function departureAction(input: {
   /** People in the call BEFORE the departure, including me. */
   participantCount: number;
   departingIsHost: boolean;
+  /** Explicit Leave tap (bye carries leave:true), not a drop. */
+  explicitLeave?: boolean;
 }): DepartureAction {
-  if (input.participantCount >= 3) {
+  if (input.participantCount >= 3 || input.explicitLeave) {
     return input.departingIsHost ? "elect" : "remove";
   }
   return "end";

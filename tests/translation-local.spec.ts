@@ -2190,7 +2190,7 @@ test("1ad. a rejoin after both sides ended lists only the rejoiner — no ghost 
   // media call). The prune stays as defence in depth.
   const [host, joiner] = await twoPageCall(browser);
   const code = (await hook(host)).roomCode;
-  await host.getByTestId("end-btn").click();
+  await host.getByTestId("host-end-all-btn").click();
   await waitForHook(host, (h) => h.screen === "ended", 15_000);
   await waitForHook(joiner, (h) => h.screen === "ended", 15_000);
   // Host rejoins via the share link, same as the UAT.

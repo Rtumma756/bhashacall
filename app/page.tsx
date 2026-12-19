@@ -48,7 +48,7 @@ import {
   type WebSpeechFailureKind,
 } from "@/lib/call-webspeech";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
-import { JtceObservable, readJtceFlag } from "@/lib/jtce";
+import { JtceObservable, readJtceFlag, withJtceFlag } from "@/lib/jtce";
 import {
   applyTranscriptTurnPatch,
   enrichSyncPatch,
@@ -1026,6 +1026,11 @@ export default function Home() {
   // effect, so the server render and the first client render
   // agree (no hydration mismatch on ?debug=1).
   const [showDiag, setShowDiag] = useState(false);
+  // JTCE UAT fix: flag is visible state (persisted by
+  // readJtceFlag), driving the trace panel + guest-link carry.
+  const [jtceEnabled, setJtceEnabled] = useState(false);
+  const [jtceSnapshot, setJtceSnapshot] = useState<Record<string, any> | null>(null);
+  useEffect(() => { setJtceEnabled(readJtceFlag()); }, []);
   const diagTapRef = useRef({ count: 0, firstAt: 0 });
   useEffect(() => {
     try {
@@ -1537,6 +1542,14 @@ export default function Home() {
   // behaviour). In-memory/session only, no audio retained, export
   // user-initiated via the test hook. PeerJS untouched.
   const jtceRef = useRef<JtceObservable | null>(null);
+  useEffect(() => {
+    if (!jtceEnabled) return;
+    const tick = () =>
+      setJtceSnapshot((jtceRef.current?.snapshot() as Record<string, any> | null) ?? null);
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [jtceEnabled, screen]);
   // When the current turn's translated text went final — the
   // voice-over delay is measured from here to the voice starting.
   const diagTranslatedFinalAtRef = useRef(0);
@@ -2097,7 +2110,7 @@ export default function Home() {
   // (it would recount the shrunken room as 1:1 and end the
   // survivors' session — QA C1). End-for-everyone is honoured
   // only from the current host, on either path (QA H1).
-  const handlePeerBye = useCallback((fromId: string, endForAll = false) => {
+  const handlePeerBye = useCallback((fromId: string, endForAll = false, explicitLeave = false) => {
     if (tearingDownRef.current) return;
     if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
     if (endForAll && fromId === hostIdRef.current) {
@@ -2109,10 +2122,24 @@ export default function Home() {
     const action = departureAction({
       participantCount: participantCount(rosterRef.current.length, peersRef.current.size),
       departingIsHost: fromId === hostIdRef.current,
+      explicitLeave,
     });
-    if (action === "elect") handleHostLossRef.current(fromId);
-    else if (action === "remove") removePeerRef.current(fromId, "bye");
-    else {
+    if (action === "elect" || action === "remove") {
+      // Explicit Leave (or group departure): survivors CONTINUE.
+      // JTCE records their leave without finishing my generation.
+      jtceRef.current?.noteParticipantLeft("other");
+      if (action === "elect") handleHostLossRef.current(fromId);
+      else removePeerRef.current(fromId, "bye");
+      if (peersRef.current.size === 0) {
+        // 1:1 survivor: stay in the room, waiting — never ended
+        // by someone else's Leave. Same link rejoins.
+        setCallState("connecting");
+        setScreen("waiting");
+        showPeerNoticeRef.current(
+          "They left — you're still in the room. Share the link again or wait for them to rejoin.",
+        );
+      }
+    } else {
       byeReceivedRef.current = true;
       endCallRef.current("The other person left the call.");
     }
@@ -2331,7 +2358,7 @@ export default function Home() {
   // participant can rejoin the SAME session with the same link.
   const aliasPeerRef = useRef<Peer | null>(null);
   const aliasTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const endCallRef = useRef<(reason: string, opts?: { quiet?: boolean; endForAll?: boolean }) => void>(() => {});
+  const endCallRef = useRef<(reason: string, opts?: { quiet?: boolean; endForAll?: boolean; leave?: boolean }) => void>(() => {});
   const departedIdsRef = useRef<Set<string>>(new Set());
   const joinCallRef = useRef<(code?: string) => Promise<void>>(async () => {});
   const peerConfigRef = useRef<PeerConfig | null>(null);
@@ -3424,7 +3451,7 @@ export default function Home() {
       injectBackgrounded: (from: string) => markPeerBackgroundedRef.current(from),
       injectReturned: (from: string) => clearPeerBackgroundedRef.current(from),
       injectLeaving: (from: string) => handlePeerLeavingRef.current(from),
-      injectBye: (from: string, endForAll = false) => handlePeerByeRef.current(from, endForAll),
+      injectBye: (from: string, endForAll = false, leave = false) => handlePeerByeRef.current(from, endForAll, leave),
       // Test-only (Dec 5 round 3): simulate receiving a
       // "replaced" message from the host (the data channel never
       // opens in the VM). Goes through the same quiet-end handler
@@ -11006,7 +11033,7 @@ export default function Home() {
             recall?: unknown;
             recallFrom?: unknown;
             full?: unknown;
-            bye?: unknown; endForAll?: unknown;
+            bye?: unknown; endForAll?: unknown; leave?: unknown;
             presence?: unknown;
             backgrounded?: unknown;
             leaving?: unknown;
@@ -11175,7 +11202,7 @@ export default function Home() {
         }
         const recBye = peersRef.current.get(fromId);
         if (recBye) recBye.byeReceived = true;
-        handlePeerByeRef.current(fromId, meta?.endForAll === true);
+        handlePeerByeRef.current(fromId, meta?.endForAll === true, meta?.leave === true);
         return;
       }
 
@@ -11755,7 +11782,7 @@ export default function Home() {
           // everyone; a peer leaving only removes them (unless
           // they were the last one).
           rec.byeReceived = true;
-          handlePeerByeRef.current(id, data.endForAll === true);
+          handlePeerByeRef.current(id, data.endForAll === true, data.leave === true);
         } else if (isLeavingMessage(data)) {
           // Dec 5 follow-up #3: fast close — the peer's tab is
           // going away (pagehide). Not a minimise: that sends
@@ -12054,7 +12081,7 @@ export default function Home() {
     // address bar goes bare — the saved session (not the URL)
     // is what brings a rejoin back.
     try {
-      window.history.replaceState(null, "", "/");
+      window.history.replaceState(null, "", readJtceFlag() ? "/?jtce=1" : "/");
     } catch {
       /* history unavailable — the session is still cleared */
     }
@@ -12298,7 +12325,7 @@ export default function Home() {
   }, [endLive, releaseRecordAudioSession, stopTimer]);
 
   const endCall = useCallback(
-    (reason: string, opts?: { quiet?: boolean; endForAll?: boolean }) => {
+    (reason: string, opts?: { quiet?: boolean; endForAll?: boolean; leave?: boolean }) => {
       // Idempotent: the first end wins (teardown is scheduled once).
       if (tearingDownRef.current) return;
       tearingDownRef.current = true;
@@ -12321,9 +12348,11 @@ export default function Home() {
       // clears all call state + tombstones the room so a
       // reopened link starts fresh. A dropped connection is
       // NOT an explicit end — its session stays restorable.
+      // Leave is NOT End: no tombstone, room lives on for the
+      // others. Only End-for-everyone / host-ended tombstones.
       const explicitEnd =
-        !opts?.quiet &&
-        (/^You ended/.test(reason) || reason === "The host ended the call.");
+        !opts?.quiet && !opts?.leave &&
+        (opts?.endForAll === true || reason === "The host ended the call.");
       if (explicitEnd) {
         clearSessionForExplicitEnd(roomCodeRef.current);
         try {
@@ -12338,7 +12367,7 @@ export default function Home() {
       // would end the host's 1:1 call — the slot is still live,
       // just under the new tab now.
       if (!opts?.quiet) {
-        sendToAllDataConns({ type: "bye", endForAll: opts?.endForAll === true });
+        sendToAllDataConns({ type: "bye", endForAll: opts?.endForAll === true, leave: opts?.leave === true });
       // Media-bye: a short return call to each peer carrying
       // {bye:true} (see handleIncomingCall step 0b). The data bye
       // is primary, but the data channel is the flakiest part of
@@ -12363,7 +12392,7 @@ export default function Home() {
         for (const id of byeTargets) {
           try {
             const back = peer.call(id, liveStream, {
-              metadata: { lang: myLangRef.current, bye: true, endForAll: opts?.endForAll === true },
+              metadata: { lang: myLangRef.current, bye: true, endForAll: opts?.endForAll === true, leave: opts?.leave === true },
             });
             back.on("error", () => {
               /* the callee closing it is the normal path */
@@ -13300,10 +13329,11 @@ export default function Home() {
     // opening it must get the one-question screen, not a host
     // restore.
     try {
-      window.history.replaceState(null, "", `/?room=${code}&hostLang=${myLangRef.current}&host=1`);
+      window.history.replaceState(null, "", withJtceFlag(`/?room=${code}&hostLang=${myLangRef.current}&host=1`, readJtceFlag()));
     } catch {
       /* history unavailable — the session still restores */
     }
+    if (readJtceFlag()) setJtceEnabled(true);
     setCallState("connecting");
     setScreen("waiting");
     // Dec 3 quick connect: warm the voice list on the Create tap
@@ -13539,6 +13569,17 @@ export default function Home() {
       warmUpVoices();
       roleRef.current = "joiner";
       setRoomCode(code);
+      // JTCE UAT fix: joining must not drop ?jtce=1 — persist
+      // it in storage (readJtceFlag) and keep it in the URL.
+      if (readJtceFlag()) {
+        setJtceEnabled(true);
+        try {
+          const u = new URL(window.location.href);
+          u.searchParams.set("room", code);
+          u.searchParams.set("jtce", "1");
+          window.history.replaceState(null, "", u.pathname + u.search);
+        } catch { /* storage persistence already applied */ }
+      }
       setCallState("connecting");
       setScreen("calling");
       // Dec 9 (V5 fix round, issue 3 minimal alternative):
@@ -14363,11 +14404,36 @@ export default function Home() {
   // quiet/failure override the real-time claim in the same box
   // (the screenshot showed "translation is quiet" AND "reading
   // the translation in real time" stacked together).
+  // Honest hearing: raw claim needs RTP flowing + playable
+  // element + speaker on + a peer; translated claim needs a
+  // voice-over that actually started on this phone.
+  const rawAudioFlowing =
+    participants.length > 1 && audioConnected && mediaFlowing &&
+    speakerOn && !remoteAudioBlocked && !rtpStalledRef.current &&
+    lastRemoteBytesGrowthAtRef.current > 0 &&
+    Date.now() - lastRemoteBytesGrowthAtRef.current < 12_000;
+  // Actual voice-over playback state only — a translated text
+  // final (spokeAny) is NOT audio heard.
+  const translationAudioFlowing =
+    participants.length > 1 && speakerOn && !remoteAudioBlocked &&
+    liveState === "speaking";
   const statusBanner = deriveStatusBanner({
     mode: voiceMode,
     translationQuiet: rawFallback,
     liveFailed: liveFailed !== null,
     chainDead: chainDead !== null,
+    rawAudioFlowing,
+    translationAudioFlowing,
+    audioState: !speakerOn
+      ? "speaker-off"
+      : remoteAudioBlocked
+        ? "tap-to-hear"
+        : participants.length <= 1
+          ? "no-peer"
+          : rawAudioFlowing
+            ? "flowing"
+            : "waiting",
+    micBlocked: micMissing,
   });
   const modeBannerText = statusBanner.text;
 
@@ -14469,7 +14535,10 @@ export default function Home() {
     // Dec 12 hero: the link also carries the full catalogue
     // codes — my real pick and the guest language I suggested.
     // hostLang (core) stays for old clients / the joiner cards.
-    return `${window.location.origin}/?room=${roomCode}&hostLang=${myLang}&hostLangCode=${myLangCode}&guestLang=${theirLangCode}`;
+    return withJtceFlag(
+      `${window.location.origin}/?room=${roomCode}&hostLang=${myLang}&hostLangCode=${myLangCode}&guestLang=${theirLangCode}`,
+      readJtceFlag(),
+    );
   }, [roomCode, myLang, myLangCode, theirLangCode]);
 
   const copyLink = useCallback(async () => {
@@ -14567,10 +14636,10 @@ export default function Home() {
   // busy).
   const safariMoveLink = useCallback(() => {
     if (roleRef.current === "host") {
-      return `${window.location.origin}/?room=${roomCode}&hostLang=${myLang}&host=1`;
+      return withJtceFlag(`${window.location.origin}/?room=${roomCode}&hostLang=${myLang}&host=1`, readJtceFlag());
     }
     const peer = myPeerIdRef.current;
-    return `${window.location.origin}/?room=${roomCode}&hostLang=${peerLang ?? myLang}${peer ? `&peer=${peer}` : ""}`;
+    return withJtceFlag(`${window.location.origin}/?room=${roomCode}&hostLang=${peerLang ?? myLang}${peer ? `&peer=${peer}` : ""}`, readJtceFlag());
   }, [roomCode, myLang, peerLang]);
   const copySafariMoveLink = useCallback(async () => {
     try {
@@ -14989,6 +15058,67 @@ export default function Home() {
     throw new Error("test render crash (crashRender hook)");
   }
 
+
+  // JTCE UAT fix: visible trace panel whenever ?jtce=1 — not
+  // buried in 5-tap diagnostics / test hook only.
+  const renderJtcePanel = () => {
+    if (!jtceEnabled) return null;
+    const snap = jtceSnapshot;
+    const deliveries: any[] = snap?.deliveries ?? [];
+    const eCounts = ["E0","E1","E2","E3","E4","E5"].map(
+      (e) => `${e}:${deliveries.filter((d) => d.evidence === e).length}`,
+    ).join(" ");
+    const unknown = deliveries.filter((d) => d.state === "unknown").length;
+    const rec = snap?.reconciliation;
+    const roster: any[] = snap?.roster ?? [];
+    const events: any[] = snap?.events ?? [];
+    return (
+      <section
+        data-testid="jtce-trace-panel"
+        aria-label="JTCE trace"
+        style={{
+          margin: "8px auto", maxWidth: 720, padding: "10px 12px",
+          border: "1px solid #7c5cff", borderRadius: 12,
+          background: "rgba(124,92,255,0.10)", fontSize: 13,
+          lineHeight: 1.5, wordBreak: "break-word",
+        }}
+      >
+        <strong>JTCE trace</strong> · flag on (?jtce=1)
+        {snap ? (
+          <>
+            {" "}· rung {String(snap.evidenceRung)} · generation {String(snap.generation)}
+            <br />
+            Lifecycle: {String(snap.sessionState)}
+            {snap.tombstoned ? " (tombstoned)" : ""}
+            {snap.endCallAction ? ` · last action ${String(snap.endCallAction)}` : ""}
+            {" "}· roster: {roster.length
+              ? roster.map((r) => `${r.id}:${r.presence}`).join(", ")
+              : "—"}
+            <br />
+            Playback evidence (latest {deliveries.length} deliveries) {eCounts} · unknown outcomes: {unknown}
+            {" "}· deliveries {String(snap.deliveriesTotal ?? deliveries.length)}
+            {" "}· source turns {String(snap.sourceTurnsTotal ?? 0)}
+            <br />
+            Reconciliation: addressed {rec ? String(rec.addressed) : "—"}
+            {" "}· unknown share {rec?.unknownShare == null ? "not evaluable" : `${Math.round(rec.unknownShare * 100)}%`}
+            {" "}· Gate A {rec ? String(rec.gateAStatus) : "—"}
+            {" "}· duplicates blocked {String(snap.blockedDuplicateAttempts ?? 0)}
+            {" "}· rejected entries {String(snap.rejectedEntries ?? 0)}
+            <br />
+            Events: {events.length}
+            {events.length ? ` · last: ${events.slice(-3).map((e) => e.kind).join(", ")}` : " · none yet"}
+          </>
+        ) : (
+          <>
+            <br />
+            Lifecycle: waiting to start · Playback evidence E0:0 E1:0 E2:0 E3:0 E4:0 E5:0
+            {" "}· unknown outcomes: 0 · Reconciliation: not evaluable yet
+          </>
+        )}
+      </section>
+    );
+  };
+
   return (
     <main className="jt-main">
       {/* Raw-audio fallback (hidden): the remote stream is attached
@@ -15026,6 +15156,7 @@ export default function Home() {
       {screen !== "home" && (
         <JustTalkHero state={heroState} speakingSide={heroSpeakingSide} variant="call" />
       )}
+      {renderJtcePanel()}
 
       {screen === "home" && (!inviteHostLang || restoreSession) && (
         <>
@@ -15646,6 +15777,9 @@ export default function Home() {
           )}
           <div className="spinner-border text-success mb-2" role="status" aria-label="Waiting" />
           <p className="fw-semibold">Waiting for the other person…</p>
+          {peerNotice && (
+            <div className="alert alert-info" role="status" data-testid="peer-presence-notice">{peerNotice}</div>
+          )}
           {/* Dec 5 round 4: a rejoin retrying its peer registration
             (the old registration has not expired on the server
             yet) says so — the wait is the server catching up,
@@ -15685,7 +15819,7 @@ export default function Home() {
               setScreen("home");
             }}
           >
-            Cancel
+            Leave room
           </button>
         </div>
         </div>
@@ -16309,25 +16443,6 @@ export default function Home() {
                     </div>
                   );
                 })}
-                {meParticipant?.isHost && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-outline-danger mt-2"
-                    data-testid="host-end-all-btn"
-                    onClick={() => {
-                      if (!canHostControl(confParticipants(), myPeerIdRef.current, "end-for-all")) return;
-                      sendToAllDataConns({
-                        type: "host-control",
-                        action: "end-for-all",
-                        from: myPeerIdRef.current ?? "",
-                        at: Date.now(),
-                      });
-                      endCall("You ended the call for everyone.", { endForAll: true });
-                    }}
-                  >
-                    End call for everyone
-                  </button>
-                )}
                 </div>
               </div>
             </div>
@@ -16506,15 +16621,15 @@ export default function Home() {
             <div className="alert alert-danger" role="alert" data-testid="chain-dead-note">
               {chainDeadStep === "transcribe"
                 ? chainDead === "service-unavailable"
-                  ? "Transcription stopped — this browser's speech service isn't available right now, and Groq and Gemini both failed too. You're hearing their original voice now. The call itself still works."
+                  ? "Transcription stopped — this browser's speech service isn't available right now, and Groq and Gemini both failed too. " + (rawAudioFlowing ? "You're hearing their original voice now." : "No audio is arriving yet either.") + " The call itself still works."
                   : chainDead === "unsupported"
-                    ? "Transcription stopped — this browser has no speech recognition, and Groq and Gemini both failed too. You're hearing their original voice now. The call itself still works."
-                    : "Transcription stopped — Groq and Gemini both failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."
+                    ? "Transcription stopped — this browser has no speech recognition, and Groq and Gemini both failed too. " + (rawAudioFlowing ? "You're hearing their original voice now." : "No audio is arriving yet either.") + " The call itself still works."
+                    : "Transcription stopped — Groq and Gemini both failed, and this browser's speech service isn't available. " + (rawAudioFlowing ? "You're hearing their original voice now." : "No audio is arriving yet either.") + " The call itself still works."
                 : chainDead === "service-unavailable"
-                  ? "Translation stopped — this browser's speech service isn't available right now, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
+                  ? "Translation stopped — this browser's speech service isn't available right now, and Groq, ERNIE and Gemini all failed too. " + (rawAudioFlowing ? "You're hearing their original voice now." : "No audio is arriving yet either.") + " The call itself still works."
                   : chainDead === "unsupported"
-                    ? "Translation stopped — this browser has no speech recognition, and Groq, ERNIE and Gemini all failed too. You're hearing their original voice now. The call itself still works."
-                    : "Translation stopped — Groq, ERNIE and Gemini all failed, and this browser's speech service isn't available. You're hearing their original voice now. The call itself still works."}{" "}
+                    ? "Translation stopped — this browser has no speech recognition, and Groq, ERNIE and Gemini all failed too. " + (rawAudioFlowing ? "You're hearing their original voice now." : "No audio is arriving yet either.") + " The call itself still works."
+                    : "Translation stopped — Groq, ERNIE and Gemini all failed, and this browser's speech service isn't available. " + (rawAudioFlowing ? "You're hearing their original voice now." : "No audio is arriving yet either.") + " The call itself still works."}{" "}
               <button
                 type="button"
                 data-testid="retry-translation-chain"
@@ -16615,8 +16730,10 @@ export default function Home() {
             <div className="alert alert-warning" role="alert" data-testid="mic-missing-note">
               <div className="fw-bold">They can&apos;t hear you — the mic is blocked.</div>
               <div>
-                You can still hear them. Check the mic permission in your browser settings, or
-                try again.
+                {rawAudioFlowing
+                  ? "You can still hear them. "
+                  : "No audio from them is arriving yet either. "}
+                Check the mic permission in your browser settings, or try again.
               </div>
               <div className="mt-2">
                 <button type="button" className="btn btn-warning btn-sm fw-bold" onClick={() => void retryMic()}>
@@ -16726,12 +16843,38 @@ export default function Home() {
             <button
               type="button"
               data-testid="end-btn"
+              data-action="leave"
               className="ref-ctrl-btn"
-              onClick={() => endCall("You ended the call.")}
+              aria-label="Leave — only you leave, the others continue"
+              title="Leave — only you leave, the others continue"
+              onClick={() => endCall("You left the call. The others can continue.", { leave: true })}
             >
               <span className="ref-ctrl-circle ref-ctrl-end" aria-hidden="true">📵</span>
-              <span className="ref-ctrl-label">End Call</span>
+              <span className="ref-ctrl-label">Leave</span>
             </button>
+            {meParticipant?.isHost && (
+              <button
+                type="button"
+                data-testid="host-end-all-btn"
+                data-action="end-for-everyone"
+                className="ref-ctrl-btn"
+                aria-label="End for everyone — ends the call for all participants"
+                title="End for everyone — ends the call for all participants"
+                onClick={() => {
+                  if (!canHostControl(confParticipants(), myPeerIdRef.current, "end-for-all")) return;
+                  sendToAllDataConns({
+                    type: "host-control",
+                    action: "end-for-all",
+                    from: myPeerIdRef.current ?? "",
+                    at: Date.now(),
+                  });
+                  endCall("You ended the call for everyone.", { endForAll: true });
+                }}
+              >
+                <span className="ref-ctrl-circle ref-ctrl-end" aria-hidden="true">⏹</span>
+                <span className="ref-ctrl-label">End for everyone</span>
+              </button>
+            )}
             <button
               type="button"
               data-testid="speaker-btn"
@@ -16745,8 +16888,10 @@ export default function Home() {
               <span className="ref-ctrl-label">Speaker</span>
             </button>
           </div>
-          <p className="text-muted small text-center mt-2 mb-2">
-            Earphones give the clearest translation — speakerphone can echo it back.
+          <p className="text-muted small text-center mt-2 mb-2" data-testid="leave-end-note">
+            Leave = only you leave, the others continue.
+            {meParticipant?.isHost ? " End for everyone = ends it for all." : ""}
+            {" "}Earphones give the clearest translation.
           </p>
 
           <div className="ref-flow-bar">
@@ -16935,7 +17080,7 @@ export default function Home() {
         <div className="jt-call-inner text-center">
           <div className="card mb-3">
             <div className="card-body">
-              <h2 className="h5">Call ended</h2>
+              <h2 className="h5">{/^You left/.test(endReason) ? "You left the call" : "Call ended"}</h2>
               <p className="text-muted mb-1">{endReason || "The call has ended."}</p>
               {/* No duration, no room, no transcript: once a call
                   ends there is no record of it anywhere in the app

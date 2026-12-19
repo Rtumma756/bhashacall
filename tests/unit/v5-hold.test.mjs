@@ -138,11 +138,16 @@ check("banner: one derived status, quiet/failure beats real-time claim", () => {
   const quiet = L.deriveStatusBanner({ mode: "text", translationQuiet: true, liveFailed: false, chainDead: false });
   assert.match(quiet.text, /quiet right now/);
   assert.doesNotMatch(quiet.text, /real time/);
-  const live = L.deriveStatusBanner({ mode: "text", translationQuiet: false, liveFailed: false, chainDead: false });
+  const live = L.deriveStatusBanner({ mode: "text", translationQuiet: false, liveFailed: false, chainDead: false, rawAudioFlowing: true });
+  const noAudio = L.deriveStatusBanner({ mode: "text", translationQuiet: false, liveFailed: false, chainDead: false, micBlocked: true });
+  assert.doesNotMatch(noAudio.text, /You're hearing/);
+  assert.match(noAudio.text, /mic is blocked and no audio/);
   assert.match(live.text, /reading the translation in real time/);
   const failed = L.deriveStatusBanner({ mode: "translated", translationQuiet: false, liveFailed: true, chainDead: false });
   assert.doesNotMatch(failed.text, /real time/);
-  const call = L.deriveStatusBanner({ mode: "call", translationQuiet: true, liveFailed: false, chainDead: false });
+  const call = L.deriveStatusBanner({ mode: "call", translationQuiet: true, liveFailed: false, chainDead: false, rawAudioFlowing: true });
+  const callSilent = L.deriveStatusBanner({ mode: "call", translationQuiet: false, liveFailed: false, chainDead: false });
+  assert.doesNotMatch(callSilent.text, /You're hearing/);
   assert.match(call.text, /original voice/);
   // Quiet = remote speaking recently but no translation final for
   // a while; a fresh final or a silent peer is NOT quiet (text mode

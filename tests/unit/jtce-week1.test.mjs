@@ -650,4 +650,38 @@ check("L8: disconnect deduped and counted; overshoot clamped; supersede-after-re
   assert.equal(J.reconcile([early]).addressed, 0);
 });
 
+// ---- UAT fix: flag persist + guest link + visible panel ----
+check("UAT: ?jtce=1 persists, guest link carries, panel visible", () => {
+  const store = new Map();
+  globalThis.window = {
+    location: { search: "?jtce=1" },
+    localStorage: {
+      getItem: (k) => store.get(k) ?? null,
+      removeItem: (k) => store.delete(k),
+      setItem: (k, v) => store.set(k, v),
+    },
+  };
+  try {
+    assert.equal(J.readJtceFlag(), true);
+    assert.equal(store.get("justalk-jtce"), "1");
+    globalThis.window.location.search = "?room=abc123&host=1";
+    assert.equal(J.readJtceFlag(), true, "create/join URL rewrite keeps flag");
+  } finally { delete globalThis.window; }
+  assert.equal(J.withJtceFlag("https://x/?room=abc", true), "https://x/?room=abc&jtce=1");
+  assert.equal(J.withJtceFlag("https://x/?room=abc", false), "https://x/?room=abc");
+  assert.match(page, /data-testid="jtce-trace-panel"/);
+  assert.match(page, /Playback evidence/);
+  assert.match(page, /Reconciliation:/);
+  assert.match(page, /withJtceFlag\(\s*`\$\{window\.location\.origin\}\/\?room=/);
+});
+check("UAT: other participant Leave does not finish my generation", () => {
+  const j = new J.JtceObservable(true, { roomId: "r" });
+  j.start("me");
+  j.noteParticipantLeft("other");
+  assert.equal(j.generationFinished, false);
+  assert.equal(j.snapshot().roster.find((r) => r.id === "other").presence, "left");
+  assert.equal(J.mapEndCallReason("You left the call. The others can continue.").action, "leave");
+});
+
+
 console.log(`\njtce-week1: ${passed} checks passed`);

@@ -35,7 +35,11 @@ check("host drop in 3-person call: elect a survivor, never end", () => {
   assert.equal(M.departureAction({ participantCount: 4, departingIsHost: true }), "elect");
 });
 
-check("1:1 departure still ends the call (both roles)", () => {
+check("explicit Leave in 1:1 never ends survivor; drop still ends", () => {
+  assert.equal(M.departureAction({ participantCount: 2, departingIsHost: false, explicitLeave: true }), "remove");
+  assert.equal(M.departureAction({ participantCount: 2, departingIsHost: true, explicitLeave: true }), "elect");
+});
+check("1:1 drop still ends the call (both roles)", () => {
   assert.equal(M.departureAction({ participantCount: 2, departingIsHost: true }), "end");
   assert.equal(M.departureAction({ participantCount: 2, departingIsHost: false }), "end");
   assert.equal(M.departureAction({ participantCount: 1, departingIsHost: false }), "end");
@@ -99,3 +103,11 @@ check("stale peer record cannot inflate 1:1 into a group (QA M1)", () => {
 });
 
 console.log(`multi-call-drop: ${passed} checks passed`);
+
+check("page wiring: Leave vs End labels + explicit-leave bye", () => {
+  assert.match(page, /data-action="leave"/);
+  assert.match(page, />Leave</);
+  assert.match(page, /End for everyone/);
+  assert.match(page, /leave: opts\?\.leave === true/);
+  assert.match(page, /still in the room/);
+});

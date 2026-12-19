@@ -814,26 +814,54 @@ export function isTranslationQuiet(opts: {
 
 /** THE single status banner, derived from actual state. Exactly
  * one message renders: failure/quiet states override the mode's
- * real-time claim instead of contradicting it in a second box. */
+ * real-time claim instead of contradicting it in a second box.
+ * UAT honesty fix: a "You're hearing…" claim is made ONLY when
+ * audio is actually flowing to this phone — raw RTP + playable
+ * remote element for original-voice modes, a voice-over that
+ * actually started for translated modes. Mic blocked, no peer,
+ * speaker off, tap-to-hear pending, or no audio yet all read as
+ * waiting/blocked, never as hearing. */
+export type HearingAudioState =
+  | "flowing" | "waiting" | "no-peer" | "speaker-off" | "tap-to-hear";
 export function deriveStatusBanner(opts: {
   mode: StatusBannerMode;
   translationQuiet: boolean;
   liveFailed: boolean;
   chainDead: boolean;
+  /** Raw remote audio actually flowing + playable here. */
+  rawAudioFlowing?: boolean;
+  /** A translated voice-over actually started here. */
+  translationAudioFlowing?: boolean;
+  audioState?: HearingAudioState;
+  micBlocked?: boolean;
 }): { text: string; kind: "ok" | "quiet" | "failed" } {
+  const raw = opts.rawAudioFlowing === true;
+  const translated = opts.translationAudioFlowing === true;
+  const waitingText =
+    opts.audioState === "speaker-off"
+      ? "Speaker is off — you won't hear them until you turn it on."
+      : opts.audioState === "tap-to-hear"
+        ? "Audio is waiting — tap “Tap to hear them” to hear their voice."
+        : opts.audioState === "no-peer"
+          ? "Waiting for the other person — no audio yet."
+          : opts.micBlocked
+            ? "Your mic is blocked and no audio is arriving yet — they can't hear you, and you can't hear them yet."
+            : "Connected — waiting for audio. Nothing to hear yet.";
   if (opts.mode === "call") {
-    return { text: "You're hearing their original voice — no translation in this mode.", kind: "ok" };
+    return raw
+      ? { text: "You're hearing their original voice — no translation in this mode.", kind: "ok" }
+      : { text: `${waitingText} Original voice mode — no translation.`, kind: "quiet" };
   }
   if (opts.chainDead || opts.liveFailed) {
-    // Dec 11 hold fix round 2 (D7): say only what is true.
-    // chainDead fails the raw voice OPEN in every mode (Dec 6),
-    // and text mode hears the raw voice anyway — "hearing them
-    // directly" is true there. liveFailed without chainDead in
-    // translated/moderated leaves the raw voice MUTED by design,
-    // so the old text lied in exactly those modes.
+    // chainDead fails the raw voice OPEN; text mode hears raw
+    // anyway — but "hearing them directly" still needs raw
+    // audio actually flowing. liveFailed in translated/
+    // moderated leaves raw MUTED by design.
     if (opts.chainDead || opts.mode === "text") {
       return {
-        text: "Translation stopped right now — you're hearing them directly. Tap Retry translation above.",
+        text: raw
+          ? "Translation stopped right now — you're hearing them directly. Tap Retry translation above."
+          : "Translation stopped right now — and no audio is arriving yet. Tap Retry translation above.",
         kind: "failed",
       };
     }
@@ -843,26 +871,29 @@ export function deriveStatusBanner(opts: {
     };
   }
   if (opts.translationQuiet) {
-    // Text mode hears the raw voice; translated/moderated mute it,
-    // so "hearing them directly" would be a lie there.
     return {
       text:
         opts.mode === "text"
-          ? "Hearing them directly — translation is quiet right now. Turns still land in the transcript when it catches up."
+          ? raw
+            ? "Hearing them directly — translation is quiet right now. Turns still land in the transcript when it catches up."
+            : "Translation is quiet right now and no audio is arriving yet. Turns still land in the transcript when it catches up."
           : "Translation is quiet right now — turns still land in the transcript when it catches up.",
       kind: "quiet",
     };
   }
   if (opts.mode === "text") {
-    return { text: "You're hearing them and reading the translation in real time.", kind: "ok" };
+    return raw
+      ? { text: "You're hearing them and reading the translation in real time.", kind: "ok" }
+      : { text: `${waitingText} The translation will appear here as text.`, kind: "quiet" };
   }
   if (opts.mode === "translated") {
-    return { text: "You're hearing and reading the translation in real time.", kind: "ok" };
+    return translated
+      ? { text: "You're hearing and reading the translation in real time.", kind: "ok" }
+      : { text: opts.audioState === "speaker-off" || opts.audioState === "tap-to-hear" || opts.audioState === "no-peer" ? waitingText : "Listening — the translated voice plays here when they speak.", kind: "quiet" };
   }
-  return {
-    text: "You're taking turns — hearing the translation when it's your turn to listen.",
-    kind: "ok",
-  };
+  return translated
+    ? { text: "You're taking turns — hearing the translation when it's your turn to listen.", kind: "ok" }
+    : { text: opts.audioState === "speaker-off" || opts.audioState === "tap-to-hear" || opts.audioState === "no-peer" ? waitingText : "You're taking turns — the translation plays on your turn to listen.", kind: "quiet" };
 }
 
 /** Voice-queue watchdog (host voice stopped after a few minutes):

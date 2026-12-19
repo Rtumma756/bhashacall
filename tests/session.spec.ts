@@ -118,7 +118,7 @@ test("1d. swipe-down dismiss — destroyed page reopens into the same room", asy
   await page2.close();
 });
 
-test("1e. explicit end disconnects — no restore after End", async ({ browser }) => {
+test("1e. explicit End for everyone disconnects — no restore after End", async ({ browser }) => {
   // Disconnect rule (Dec 3, user-set): the call SHOULD disconnect
   // on an explicit end. End sends bye, clears the saved session,
   // and the ended screen shows; a reload after that is a fresh
@@ -128,7 +128,7 @@ test("1e. explicit end disconnects — no restore after End", async ({ browser }
   const [host, joiner] = await twoPageCall(browser);
   const code = (await hook(host)).roomCode;
   expect(code).not.toBe("");
-  await host.getByTestId("end-btn").click();
+  await host.getByTestId("host-end-all-btn").click();
   await waitForHook(host, (h) => h.screen === "ended", 15_000);
   // The bye reaches the other side (media-bye path).
   await waitForHook(joiner, (h) => h.screen === "ended", 15_000);
@@ -533,7 +533,7 @@ test("1y. explicit End then reopen same link — fresh, ended notice, no auto-re
 }) => {
   const [host, joiner] = await twoPageCall(browser);
   const code = (await hook(host)).roomCode;
-  await host.getByTestId("end-btn").click();
+  await host.getByTestId("host-end-all-btn").click();
   await waitForHook(host, (h) => h.screen === "ended", 15_000);
   // Reopen the SAME host link in a fresh tab (Safari handoff shape).
   const page2 = await host.context().newPage();
@@ -553,13 +553,14 @@ test("1y. explicit End then reopen same link — fresh, ended notice, no auto-re
   await joiner.context().close();
 });
 
-test("1z. join-link arrival after End prompts — never auto-joins (Dec 17)", async ({
+test("1z. guest Leave keeps host in room; join-link arrival prompts — never auto-joins", async ({
   browser,
 }) => {
   const [host, joiner] = await twoPageCall(browser);
   const code = (await hook(host)).roomCode;
   await joiner.getByTestId("end-btn").click();
   await waitForHook(joiner, (h) => h.screen === "ended", 15_000);
+  await waitForHook(host, (h) => h.screen === "waiting", 15_000);
   const page2 = await joiner.context().newPage();
   await page2.goto(`/?room=${code}&hostLang=en`);
   // Fresh home / joiner question with the ended notice — the

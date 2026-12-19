@@ -32,8 +32,26 @@ export function resolveJtceFlag(
   return stored === "1" || stored === "true";
 }
 
+/** Append jtce=1 to a same-app link when the flag is on, so a
+ * guest opening the invite (and a host reopening their own tab)
+ * keeps the trace UI instead of silently dropping to P0. */
+export function withJtceFlag(url: string, enabled: boolean): string {
+  if (!enabled) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}${JTCE_FLAG_PARAM}=1`;
+}
+
 export function readJtceFlag(): boolean {
   if (typeof window === "undefined") return false;
+  // UAT fix: ?jtce=1 PERSISTS (localStorage), so create/join
+  // URL rewrites that drop the query cannot lose the flag.
+  if (jtceFlagParam(window.location.search) === true) {
+    try {
+      window.localStorage.setItem(JTCE_FLAG_STORAGE_KEY, "1");
+    } catch {
+      /* storage unavailable — param still wins this load */
+    }
+    return true;
+  }
   // QA L8: ?jtce=0 clears any stored opt-in, not just this load.
   if (jtceFlagParam(window.location.search) === false) {
     try {

@@ -220,9 +220,11 @@ check("D7 banner truth, quiet latch, no stacked alerts", () => {
   const muted = L.deriveStatusBanner({ mode: "translated", translationQuiet: false, liveFailed: true, chainDead: false });
   assert.doesNotMatch(muted.text, /hearing them directly/);
   assert.match(muted.text, /muted/);
-  const failOpen = L.deriveStatusBanner({ mode: "translated", translationQuiet: false, liveFailed: true, chainDead: true });
+  const failOpen = L.deriveStatusBanner({ mode: "translated", translationQuiet: false, liveFailed: true, chainDead: true, rawAudioFlowing: true });
+  const failSilent = L.deriveStatusBanner({ mode: "translated", translationQuiet: false, liveFailed: true, chainDead: true });
+  assert.doesNotMatch(failSilent.text, /hearing them directly/);
   assert.match(failOpen.text, /hearing them directly/);
-  const textMode = L.deriveStatusBanner({ mode: "text", translationQuiet: false, liveFailed: true, chainDead: false });
+  const textMode = L.deriveStatusBanner({ mode: "text", translationQuiet: false, liveFailed: true, chainDead: false, rawAudioFlowing: true });
   assert.match(textMode.text, /hearing them directly/);
   // Page: latch recomputed both directions; alerts mutually
   // exclusive; status banner hides in failure state.

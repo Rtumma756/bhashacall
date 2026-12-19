@@ -44,7 +44,7 @@ export {
   type OffsetMethod, type UncertaintyBasis,
 } from "./clock";
 export {
-  JTCE_FLAG_PARAM, JTCE_FLAG_STORAGE_KEY, jtceFlagParam, readJtceFlag, resolveJtceFlag,
+  JTCE_FLAG_PARAM, JTCE_FLAG_STORAGE_KEY, jtceFlagParam, readJtceFlag, resolveJtceFlag, withJtceFlag,
 } from "./flag";
 export {
   SessionLifecycle,
@@ -97,7 +97,7 @@ export function mapEndCallReason(
     return { action: "end-for-all", participantId: "me", outcome: "ended" };
   if (reason === "The host ended the call.")
     return { action: "host-ended", participantId: "host", outcome: "ended" };
-  if (/^You ended/.test(reason))
+  if (/^You (ended|left)/.test(reason))
     return { action: "leave", participantId: "me", outcome: "left" };
   if (reason === "The other person left the call.")
     return { action: "other-left", participantId: "other", outcome: "left" };
@@ -517,6 +517,21 @@ export class JtceObservable {
       this.localCallEnded = true;
       this.record("session.ended", { participantId, detail });
       this.closePending("end");
+    } catch { /* never break the call */ }
+  }
+
+  /** Explicit Leave by ANOTHER participant: record their
+   * departure WITHOUT finishing my generation — the survivors'
+   * session (and trace) continues. */
+  noteParticipantLeft(participantId = "other"): void {
+    if (!this.enabled) return;
+    try {
+      if (this.guard("noteParticipantLeft")) return;
+      this.ensurePresent(participantId);
+      this.lifecycle.leave(participantId);
+      this.record("participant.left", {
+        participantId, detail: "explicit-leave:survivors-continue",
+      });
     } catch { /* never break the call */ }
   }
 
