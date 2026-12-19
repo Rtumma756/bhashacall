@@ -18,8 +18,8 @@
  * semantic eligibility, not heard/understood, not benefit.
  */
 import {
-  DECLINE_CODES, isPseudonymousSessionId, PRODUCTION_HOSTS,
-  type ResearchAuth,
+  DECLINE_CODES, isPseudonymousSessionId, parseResearchAuth,
+  PRODUCTION_HOSTS, type ResearchAuth,
 } from "./observer";
 
 export const PREFLIGHT_PARAM = "jtce-preflight";
@@ -136,6 +136,133 @@ export function resolvePreflightResearchAuth(input: {
   }
   const authorized = reasons.length === 0;
   return { authorized, sessionId: authorized ? sessionId : null, reasons };
+}
+
+/** Any `jtce-preflight` param at all — valid, invalid or
+ * duplicated. Its mere presence means this load was offered
+ * the preflight consent screen, so legacy URL auth must
+ * never silently take over (see below). */
+export function hasPreflightParam(
+  searchParams?: string | null,
+): boolean {
+  try {
+    return new URLSearchParams(searchParams ?? "")
+      .getAll(PREFLIGHT_PARAM).length > 0;
+  } catch { return false; }
+}
+
+/**
+ * Page-level research authorization (re-QA residual fix).
+ * Exactly one of three outcomes:
+ * - preflight mode established at load: in-app consent +
+ *   auto-id only (resolvePreflightResearchAuth against the
+ *   established mode, since create/join rewrites may drop
+ *   the param from the URL mid-load);
+ * - legacy R5.7A URL auth, ONLY when no `jtce-preflight`
+ *   param is present and the decline/withdraw latch is not
+ *   set — a valid or duplicated preflight param, or a
+ *   decline/withdraw earlier in this load, blocks legacy
+ *   auth for the REST of the load, even after URL rewrites
+ *   drop the preflight param;
+ * - otherwise denied, reason named.
+ * Declining the consent screen can therefore never fall
+ * through to collecting under a legacy
+ * `jtce-research`+`jtce-consent` URL riding in the link.
+ */
+export function resolvePageResearchAuth(input: {
+  searchParams?: string | null;
+  hostname?: string | null;
+  preflightEnabled: boolean;
+  inAppConsent: boolean;
+  autoSessionId?: string | null;
+  legacyAuthBlocked: boolean;
+}): ResearchAuth {
+  if (input.preflightEnabled) {
+    return resolvePreflightResearchAuth({
+      searchParams: `?jtce=1&${PREFLIGHT_PARAM}=1`,
+      hostname: input.hostname,
+      inAppConsent: input.inAppConsent,
+      autoSessionId: input.autoSessionId,
+    });
+  }
+  if (input.legacyAuthBlocked ||
+      hasPreflightParam(input.searchParams)) {
+    return { authorized: false, sessionId: null, reasons: [
+      "legacy-auth-blocked-preflight-presence-or-decline"] };
+  }
+  return parseResearchAuth(input.searchParams, input.hostname);
+}
+
+/* ---------- segment lifecycle (one consent, one segment) ---------- */
+
+export interface PreflightFinalizeResult {
+  /** An active segment was finalized by this call. False on
+   * every repeat call (idempotent): endCall's finalize plus
+   * the teardown 900 ms later can never double-add a
+   * segment. */
+  finalized: boolean;
+  /** Clear collection consent. True ONLY when the finalized
+   * segment is the one the current consent authorized: a
+   * reconsent tapped after endCall (inside the 900 ms
+   * teardown window) or a pre-call consent no segment has
+   * consumed yet is never cleared by a teardown. */
+  clearConsent: boolean;
+}
+
+/**
+ * Consent/segment state machine for one page load. Each
+ * consent tap mints a new generation; a segment binds to
+ * the generation that authorized it; finalizing clears
+ * consent only if no newer tap has superseded it. Pure and
+ * timer-free so every termination path (endCall, teardown-
+ * only room-full / join-failure / data-connection error,
+ * failed rejoin) shares the same idempotent finalize.
+ */
+export class PreflightSegmentLifecycle {
+  private generation = 0;
+  private activeGeneration: number | null = null;
+  private consent = false;
+  get consentActive(): boolean { return this.consent; }
+  get segmentActive(): boolean {
+    return this.activeGeneration !== null;
+  }
+  get consentGeneration(): number { return this.generation; }
+  /** In-app consent tap (first consent or reconsent). */
+  noteConsent(): number {
+    this.generation++;
+    this.consent = true;
+    return this.generation;
+  }
+  /** A consented observer segment starts collecting. False
+   * when a segment is already active (never double-bind) or
+   * no consent is active. */
+  beginSegment(): boolean {
+    if (!this.consent || this.activeGeneration !== null) {
+      return false;
+    }
+    this.activeGeneration = this.generation;
+    return true;
+  }
+  /** Finalize the active segment, if any. Idempotent. */
+  finalizeSegment(): PreflightFinalizeResult {
+    if (this.activeGeneration === null) {
+      return { finalized: false, clearConsent: false };
+    }
+    const clearConsent =
+      this.activeGeneration === this.generation && this.consent;
+    this.activeGeneration = null;
+    if (clearConsent) this.consent = false;
+    return { finalized: true, clearConsent };
+  }
+  /** Decline/withdraw: no segment, no consent. The
+   * generation counter stays monotonic so a stale finalize
+   * can never alias a later tap. (The legacy-auth latch is
+   * separate and is NOT reset here — it holds for the rest
+   * of the load.) */
+  reset(): void {
+    this.activeGeneration = null;
+    this.consent = false;
+  }
 }
 
 /* ---------- independent continuous speech sampling loop ---------- */
@@ -491,7 +618,7 @@ export class D6ShadowPrepTracker {
 
 export const PREFLIGHT_SEGMENT_OUTCOMES = [
   "ended", "ended-for-all", "host-ended", "left",
-  "dropped-or-quiet-end", "in-progress",
+  "dropped-or-quiet-end", "setup-failed", "in-progress",
 ] as const;
 
 export interface PreflightSegmentInput {

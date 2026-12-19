@@ -643,7 +643,11 @@ check("pooled 30-seed scenarios = 12000 each candidate", () => {
 
 /* --- wiring guards (grep-assertable) --- */
 check("page wires research observer flag+auth gated only", () => {
-  assert.match(page, /parseResearchAuth\(/);
+  // R5.7B0 re-QA: page auth resolves via the latch-aware
+  // resolver (legacy parseResearchAuth inside it, blocked
+  // after preflight presence/decline) — never raw in page.
+  assert.match(page, /resolvePageResearchAuth\(\{/);
+  assert.doesNotMatch(page, /parseResearchAuth\(/);
   assert.match(page, /jtceResearchRef\.current = researchAuth\.authorized/);
   assert.match(page, /onResearchObservation: readJtceFlag\(\) &&/);
   assert.match(page, /jtceResearchExport:/);

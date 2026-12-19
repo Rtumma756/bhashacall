@@ -522,4 +522,209 @@ check("samplingDelta: per-segment counters from cumulative loop", () => {
 });
 
 
+
+/* --- re-QA residual 1: centralized finalize, every path --- */
+check("lifecycle: endCall finalize + teardown repeat = one segment, consent cleared once", () => {
+  const lc = new J.PreflightSegmentLifecycle();
+  const acc = new J.PreflightEvidenceAccumulator();
+  const finalize = (outcome) => {
+    const r = lc.finalizeSegment();
+    if (r.finalized) acc.addSegment({ outcome });
+    return r;
+  };
+  lc.noteConsent();
+  assert.equal(lc.beginSegment(), true);
+  assert.equal(lc.beginSegment(), false); // never double-bind
+  assert.deepEqual(finalize("ended"),
+    { finalized: true, clearConsent: true }); // endCall
+  assert.equal(lc.consentActive, false);
+  // Teardown 900 ms later: idempotent, no double segment.
+  assert.deepEqual(finalize("ended"),
+    { finalized: false, clearConsent: false });
+  assert.equal(acc.count, 1);
+});
+check("lifecycle: reconsent in 900ms window survives teardown, binds next segment", () => {
+  const lc = new J.PreflightSegmentLifecycle();
+  lc.noteConsent(); lc.beginSegment();
+  assert.deepEqual(lc.finalizeSegment(),
+    { finalized: true, clearConsent: true }); // endCall
+  lc.noteConsent(); // reconsent tap inside the window
+  assert.deepEqual(lc.finalizeSegment(),
+    { finalized: false, clearConsent: false }); // teardown
+  assert.equal(lc.consentActive, true);
+  // Next call collects under the reconsent, then clears it.
+  assert.equal(lc.beginSegment(), true);
+  assert.deepEqual(lc.finalizeSegment(),
+    { finalized: true, clearConsent: true });
+  assert.equal(lc.consentActive, false);
+});
+check("lifecycle: pre-call consent survives initial teardown, consumed by segment", () => {
+  const lc = new J.PreflightSegmentLifecycle();
+  lc.noteConsent(); // consent screen, before create/join
+  // create/join attempt-0 teardown + cancel-waiting teardown:
+  assert.deepEqual(lc.finalizeSegment(),
+    { finalized: false, clearConsent: false });
+  assert.equal(lc.consentActive, true);
+  assert.equal(lc.beginSegment(), true);
+  // Teardown-only failure (room-full/join/data error):
+  assert.deepEqual(lc.finalizeSegment(),
+    { finalized: true, clearConsent: true });
+});
+check("lifecycle: reconsent during active segment not cleared by its finalize", () => {
+  const lc = new J.PreflightSegmentLifecycle();
+  lc.noteConsent(); lc.beginSegment();
+  lc.noteConsent(); // newer generation supersedes
+  assert.deepEqual(lc.finalizeSegment(),
+    { finalized: true, clearConsent: false });
+  assert.equal(lc.consentActive, true);
+  assert.equal(lc.beginSegment(), true);
+});
+check("lifecycle: no consent = no segment; withdraw reset monotonic", () => {
+  const lc = new J.PreflightSegmentLifecycle();
+  assert.equal(lc.beginSegment(), false);
+  const g1 = lc.noteConsent(); lc.beginSegment();
+  lc.reset(); // decline/withdraw
+  assert.equal(lc.consentActive, false);
+  assert.equal(lc.segmentActive, false);
+  assert.deepEqual(lc.finalizeSegment(),
+    { finalized: false, clearConsent: false });
+  assert.ok(lc.noteConsent() > g1); // generation never aliases
+});
+check("setup-failed outcome preserved in segment + export", () => {
+  const acc = new J.PreflightEvidenceAccumulator();
+  acc.addSegment({ outcome: "setup-failed" });
+  assert.equal(acc.exportSegments()[0].outcome, "setup-failed");
+  const payload = J.buildPreflightDiagnostic({
+    sessionId: autoId, consented: true,
+    collectionConsentActive: false, generatedAtMonoMs: 0,
+    segments: acc.exportSegments() });
+  assert.equal(payload.segments[0].outcome, "setup-failed");
+  assert.ok(J.PREFLIGHT_SEGMENT_OUTCOMES.includes("setup-failed"));
+});
+check("wiring: ONE central finalize; teardown+endCall+failRejoin share it", () => {
+  // Exactly one segment-add site in the page (the helper).
+  assert.equal(
+    page.split("jtcePreflightSegmentsRef.current.addSegment").length - 1, 1);
+  assert.match(page,
+    /const jtceFinalizeResearchSegment = useCallback\(/);
+  // Helper stops loop, finalizes lifecycle, clears consent.
+  const helper = page.slice(
+    page.indexOf("const jtceFinalizeResearchSegment"),
+    page.indexOf("const jtcePreflightExport"));
+  assert.match(helper, /jtceSamplingLoopRef\.current\?\.\s*stop\(\)/);
+  assert.match(helper, /finalizeSegment\(\)/);
+  assert.match(helper, /segment\.clearConsent/);
+  assert.match(helper, /segment\.finalized/);
+  // Teardown runs it first, with the caller's outcome.
+  assert.match(page,
+    /const teardown = useCallback\(\(outcome = "ended"\) => \{\s*\n(?:.*\n)*?\s*jtceFinalizeResearchSegment\(outcome\);/);
+  // endCall runs it with the categorical outcome.
+  assert.match(page, /jtceFinalizeResearchSegment\(\s*\n?\s*opts\?\.endForAll/);
+  // Failed rejoin (no teardown) finalizes as setup-failed.
+  assert.match(page,
+    /const failRejoin = useCallback\(\(message: string\) => \{[\s\S]*?jtceFinalizeResearchSegment\("setup-failed"\);/);
+});
+check("wiring: room-full/join-failure/data-error teardowns are setup-failed", () => {
+  // handleFull (room-full) via teardownRef.
+  assert.match(page, /teardownRef\.current\("setup-failed"\)/);
+  // join-failure + data-connection error + setup errors:
+  // busy room, server unreachable x2, room unreachable x2
+  // (data-conn error + unavailable), nobody-waiting x2.
+  assert.ok(
+    page.split('teardown("setup-failed")').length - 1 >= 7,
+    String(page.split('teardown("setup-failed")').length - 1));
+  assert.match(page,
+    /This call is full[\s\S]{0,200}teardownRef\.current\("setup-failed"\)/);
+  assert.match(page,
+    /Could not reach that room[\s\S]{0,200}teardown\("setup-failed"\)/);
+});
+check("wiring: reconsent in teardown window spawns no segment", () => {
+  assert.match(page,
+    /screenRef\.current === "calling" &&\s*\n\s*!tearingDownRef\.current\) jtceCreateResearchObserver\(\)/);
+  assert.match(page, /jtceSegmentLifecycleRef\.current\.noteConsent\(\)/);
+  assert.match(page, /jtceSegmentLifecycleRef\.current\.beginSegment\(\)/);
+});
+
+/* --- re-QA residual 2: decline latch, no legacy fallback --- */
+const LEGACY = "?jtce=1&jtce-research=sess-57001-a&jtce-consent=1";
+const pageAuth = (over) => J.resolvePageResearchAuth({
+  searchParams: LEGACY, hostname: HOST, preflightEnabled: false,
+  inAppConsent: false, autoSessionId: null,
+  legacyAuthBlocked: false, ...over });
+check("latch: legacy URL alone (no preflight) still authorizes", () => {
+  const a = pageAuth({});
+  assert.equal(a.authorized, true);
+  assert.equal(a.sessionId, "sess-57001-a");
+});
+check("latch: valid preflight presence never legacy-fallbacks", () => {
+  for (const suffix of ["&jtce-preflight=1", "&jtce-preflight=true",
+      "&jtce-preflight=0", "&jtce-preflight=", "&jtce-preflight"]) {
+    const a = pageAuth({ searchParams: LEGACY + suffix });
+    assert.equal(a.authorized, false, suffix);
+    assert.equal(a.sessionId, null, suffix);
+    assert.ok(a.reasons.includes(
+      "legacy-auth-blocked-preflight-presence-or-decline"), suffix);
+  }
+});
+check("latch: duplicate preflight param never legacy-fallbacks", () => {
+  for (const suffix of ["&jtce-preflight=1&jtce-preflight=1",
+      "&jtce-preflight=1&jtce-preflight=0",
+      "&jtce-preflight=0&jtce-preflight=1"]) {
+    assert.equal(pageAuth({ searchParams: LEGACY + suffix })
+      .authorized, false, suffix);
+  }
+  assert.equal(J.hasPreflightParam(LEGACY), false);
+  assert.equal(J.hasPreflightParam(LEGACY + "&jtce-preflight=0"), true);
+  assert.equal(J.hasPreflightParam(""), false);
+  assert.equal(J.hasPreflightParam(null), false);
+});
+check("latch: decline/withdraw blocks legacy rest of load, even rewritten URL", () => {
+  // After decline the URL may be rewritten (preflight param
+  // dropped, legacy params retained or re-added): latch wins.
+  for (const searchParams of [LEGACY, LEGACY + "&jtce-preflight=1",
+      "?room=abc123&jtce=1&jtce-research=sess-57001-a&jtce-consent=1"]) {
+    const a = pageAuth({ searchParams, legacyAuthBlocked: true });
+    assert.equal(a.authorized, false, searchParams);
+    assert.equal(a.sessionId, null, searchParams);
+  }
+});
+check("latch: preflight path unaffected by latch; consent still required", () => {
+  // Established preflight mode + latch (set at load) + tap:
+  const ok = pageAuth({ searchParams: "?room=abc123&jtce=1",
+    preflightEnabled: true, inAppConsent: true,
+    autoSessionId: autoId, legacyAuthBlocked: true });
+  assert.equal(ok.authorized, true);
+  assert.equal(ok.sessionId, autoId);
+  // No tap: legacy params in the link do not authorize.
+  const no = pageAuth({ searchParams: LEGACY + "&jtce-preflight=1",
+    preflightEnabled: true, inAppConsent: false,
+    autoSessionId: autoId, legacyAuthBlocked: true });
+  assert.equal(no.authorized, false);
+});
+check("wiring: latch set at load + decline/withdraw, never cleared", () => {
+  assert.match(page,
+    /hasPreflightParam\(window\.location\.search\)\) \{\s*\n\s*jtceLegacyAuthBlockedRef\.current = true;/);
+  const clearAll = page.slice(
+    page.indexOf("const jtcePreflightClearAll = useCallback"),
+    page.indexOf("const jtcePreflightDecline ="));
+  assert.match(clearAll, /jtceLegacyAuthBlockedRef\.current = true;/);
+  assert.match(clearAll, /jtceSegmentLifecycleRef\.current\.reset\(\)/);
+  // No code path clears the latch (init is useRef(false)).
+  assert.doesNotMatch(page, /jtceLegacyAuthBlockedRef\.current = false/);
+  // Consent tap does not clear it either.
+  const consent = page.slice(
+    page.indexOf("const jtcePreflightConsent = useCallback"),
+    page.indexOf("const jtcePreflightClearAll = useCallback"));
+  assert.doesNotMatch(consent, /jtceLegacyAuthBlockedRef/);
+});
+check("wiring: creator + call-live gate resolve via latch, no raw legacy parse", () => {
+  assert.doesNotMatch(page, /parseResearchAuth\(/);
+  assert.doesNotMatch(page, /resolvePreflightResearchAuth\(/);
+  assert.ok(page.split("resolvePageResearchAuth({").length - 1 >= 2);
+  assert.match(page,
+    /legacyAuthBlocked: jtceLegacyAuthBlockedRef\.current/);
+  assert.match(page,
+    /legacyAuthBlocked:\s*\n\s*jtceLegacyAuthBlockedRef\.current/);
+});
+
 console.log(`\njtce-r57b0-preflight: ${passed} checks passed`);

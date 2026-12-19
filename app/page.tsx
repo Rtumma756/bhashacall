@@ -49,7 +49,7 @@ import {
 } from "@/lib/call-webspeech";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
-  D6ShadowPrepTracker, JtceObservable, PREFLIGHT_STORAGE_KEY, PassiveDelayObserver, PreflightEvidenceAccumulator, ResearchObserver, SpeechSamplingLoop, buildPreflightDiagnostic, generatePseudonymousSessionId, parseAlignmentQuery, parsePreflightMode, parseRecoverySelection, parseResearchAuth, readJtceFlag, resolvePreflightResearchAuth, samplingDelta, withJtceFlag,
+  D6ShadowPrepTracker, JtceObservable, PREFLIGHT_STORAGE_KEY, PassiveDelayObserver, PreflightEvidenceAccumulator, ResearchObserver, SpeechSamplingLoop, buildPreflightDiagnostic, generatePseudonymousSessionId, hasPreflightParam, parseAlignmentQuery, parsePreflightMode, parseRecoverySelection, PreflightSegmentLifecycle, readJtceFlag, resolvePageResearchAuth, samplingDelta, withJtceFlag,
   type CardProgress, type FeedbackAnswers, type SamplingSummary,
   attachSourceTap, preloadSourceTap, type SourceTapHandle,
 } from "@/lib/jtce";
@@ -1595,6 +1595,17 @@ export default function Home() {
   const jtceSamplingLoopRef = useRef<SpeechSamplingLoop | null>(null);
   const jtceD6TrackerRef = useRef(new D6ShadowPrepTracker());
   const jtcePreflightDeclinedRef = useRef(false);
+  // Re-QA residual: decline/withdraw latch. Once set (any
+  // jtce-preflight param at load, or a decline/withdraw tap)
+  // legacy URL auth is blocked for the REST of this load —
+  // never cleared, so declining the consent screen cannot
+  // fall through to a legacy jtce-research URL in the link.
+  const jtceLegacyAuthBlockedRef = useRef(false);
+  // One consent generation binds one collecting segment;
+  // the shared finalize is idempotent across endCall and
+  // teardown-only terminations (see helper below).
+  const jtceSegmentLifecycleRef =
+    useRef(new PreflightSegmentLifecycle());
   const jtcePreflightEverConsentedRef = useRef(false);
   const jtcePreflightCollectionEndedRef = useRef(false);
   // Every call segment in this load, preserved for export.
@@ -1736,6 +1747,12 @@ export default function Home() {
       try {
         window.sessionStorage.removeItem(PREFLIGHT_STORAGE_KEY);
       } catch { /* storage unavailable */ }
+      // Any jtce-preflight presence (valid, invalid or
+      // duplicated) latches legacy URL auth off for this
+      // load, even if preflight mode itself is denied.
+      if (hasPreflightParam(window.location.search)) {
+        jtceLegacyAuthBlockedRef.current = true;
+      }
       if (!readJtceFlag()) return;
       const mode = parsePreflightMode(
         window.location.search, window.location.hostname);
@@ -2900,27 +2917,27 @@ export default function Home() {
   // the consent tap (consent may land before or during a call).
   // Preflight mode: URL alone is NEVER sufficient — in-app
   // consent + auto-id required, URL session ids ignored.
-  // Legacy mode (no preflight): R5.7A URL auth unchanged.
+  // Legacy R5.7A URL auth applies ONLY with no jtce-preflight
+  // presence and no decline/withdraw latch this load
+  // (resolvePageResearchAuth) — declining can never fall
+  // through to legacy collection.
   const jtceCreateResearchObserver = useCallback(() => {
     if (jtceResearchRef.current) {
       jtceStartSamplingLoop();
       return;
     }
     const preflight = jtcePreflightEnabledRef.current;
-    // Create/join rewrites may drop jtce-preflight; the mode was
-    // established at load / from the stored in-tab session, so
-    // resolve against the established mode, not the rewritten URL.
-    const search = preflight
-      ? "?jtce=1&jtce-preflight=1" : window.location.search;
-    const researchAuth = preflight
-      ? resolvePreflightResearchAuth({
-          searchParams: search,
-          hostname: window.location.hostname,
-          inAppConsent: jtcePreflightConsentRef.current,
-          autoSessionId: jtcePreflightSessionIdRef.current,
-        })
-      : parseResearchAuth(
-          window.location.search, window.location.hostname);
+    // Create/join rewrites may drop jtce-preflight; the mode
+    // was established at load, so the resolver checks the
+    // established mode + latch, not only the rewritten URL.
+    const researchAuth = resolvePageResearchAuth({
+      searchParams: window.location.search,
+      hostname: window.location.hostname,
+      preflightEnabled: preflight,
+      inAppConsent: jtcePreflightConsentRef.current,
+      autoSessionId: jtcePreflightSessionIdRef.current,
+      legacyAuthBlocked: jtceLegacyAuthBlockedRef.current,
+    });
     jtceResearchAuthRef.current = researchAuth.authorized;
     jtceResearchOverlapStartRef.current = null;
     jtceResearchLocalActiveRef.current = false;
@@ -2950,7 +2967,12 @@ export default function Home() {
         performance.now(), "ringCoverage",
         "no-retained-pcm-ring-live");
       // New segment: prior segments/final export are PRESERVED
-      // (lifecycle accumulation), never erased on rejoin.
+      // (lifecycle accumulation), never erased on rejoin. Bind
+      // the segment to the consent generation authorizing it
+      // so the shared finalize clears exactly that consent.
+      if (preflight) {
+        jtceSegmentLifecycleRef.current.beginSegment();
+      }
       jtceSegmentOverlapObservedRef.current = false;
       jtceStartSamplingLoop();
       jtceSegmentSamplingStartRef.current =
@@ -2959,7 +2981,12 @@ export default function Home() {
   }, [myLang, peerLang, jtceStartSamplingLoop]);
   const jtcePreflightConsent = useCallback(() => {
     // In-memory only, one load / one call: never stored, so a
-    // reload or a later call always needs a fresh tap.
+    // reload or a later call always needs a fresh tap. Each
+    // tap mints a new consent generation (reconsent inside
+    // endCall's 900 ms window is a NEW generation the pending
+    // teardown must not clear). The legacy-auth latch is
+    // deliberately NOT cleared by consent.
+    jtceSegmentLifecycleRef.current.noteConsent();
     jtcePreflightConsentRef.current = true;
     jtcePreflightEverConsentedRef.current = true;
     jtcePreflightCollectionEndedRef.current = false;
@@ -2972,13 +2999,22 @@ export default function Home() {
     } catch { /* ignore */ }
     // If a call is already up, start collecting now; otherwise
     // the call-start effect creates the observer + loop.
-    if (screenRef.current === "calling") jtceCreateResearchObserver();
+    // Never inside the teardown window: screen is still
+    // "calling" for endCall's 900 ms bye-flush, and a segment
+    // spawned there would collect on a dying call — this tap
+    // consents to the NEXT call instead.
+    if (screenRef.current === "calling" &&
+        !tearingDownRef.current) jtceCreateResearchObserver();
   }, [jtceCreateResearchObserver]);
   // Decline/withdraw: FULLY delete the preflight session —
   // D6 decisions, cards, feedback, every evidence segment,
   // observer/final export, sampling loop, session id and all
   // refs/state. The read-back hook returns null afterwards.
   const jtcePreflightClearAll = useCallback(() => {
+    // Latch first: legacy URL auth stays blocked for the
+    // rest of this load, whatever URL rewrites follow.
+    jtceLegacyAuthBlockedRef.current = true;
+    jtceSegmentLifecycleRef.current.reset();
     jtceStopSamplingLoop();
     jtceSamplingLoopRef.current = null;
     jtceResearchRef.current = null;
@@ -3016,6 +3052,89 @@ export default function Home() {
   }, [jtceStopSamplingLoop]);
   const jtcePreflightDecline = jtcePreflightClearAll;
   const jtcePreflightWithdraw = jtcePreflightClearAll;
+  // CENTRAL preflight/research finalize + consent-clear for
+  // EVERY termination path (re-QA residual): endCall, and
+  // the teardown-only paths that never reach endCall
+  // (room-full, join-failure, data-connection error, setup
+  // errors, cancel, new-call) via teardown(), plus failed
+  // rejoin. Stops the sampling loop, finalizes the segment
+  // into the accumulator exactly once, and clears the
+  // consent that authorized it. Idempotent: endCall
+  // finalizes immediately, teardown() 900 ms later finds no
+  // active segment and adds nothing; a reconsent tapped in
+  // that window (new consent generation) and a pre-call
+  // consent no segment consumed are both preserved. Legacy
+  // (non-preflight) observers finalize the same way, with
+  // no segment/consent bookkeeping.
+  const jtceFinalizeResearchSegment = useCallback(
+    (outcome: string) => {
+      // Stop the independent sampling loop first so its
+      // counters are final; the loop object (summary only)
+      // is retained for the one-tap export after the call.
+      jtceSamplingLoopRef.current?.stop();
+      // An overlap still open at termination is D6
+      // declined-terminated, not a completed overlap.
+      if (jtceResearchOverlapStartRef.current !== null) {
+        jtceD6TerminatedOverlapRef.current = true;
+      }
+      const preflight = jtcePreflightEnabledRef.current;
+      const segment = preflight
+        ? jtceSegmentLifecycleRef.current.finalizeSegment()
+        : { finalized: false, clearConsent: false };
+      if (jtceResearchRef.current) {
+        try {
+          jtceResearchPoll();
+          jtceResearchLocalActiveRef.current = false;
+          jtceResearchOverlapUpdate();
+          // Categorical outcome only, never a raw reason string.
+          jtceResearchRef.current.noteOutcome(
+            performance.now(), outcome);
+          jtceResearchRef.current.finalize(performance.now());
+          jtceResearchFinalRef.current =
+            jtceResearchRef.current.exportJson({
+              generatedAtMonoMs: performance.now() });
+          if (preflight && segment.finalized) {
+            // Preserve this segment; drop/rejoin/end segments
+            // accumulate for the whole session export.
+            if (!jtceSegmentOverlapObservedRef.current) {
+              jtceD6TrackerRef.current.record({ overlapMs: 0 });
+            }
+            jtcePreflightSegmentsRef.current.addSegment({
+              outcome,
+              observerExport: jtceResearchFinalRef.current,
+              sampling: samplingDelta(
+                jtceSamplingLoopRef.current?.summary() ?? null,
+                jtceSegmentSamplingStartRef.current),
+            });
+          }
+        } catch { /* evidence only */ }
+        jtceResearchRef.current = null;
+        jtceResearchAuthRef.current = false;
+      }
+      jtceD6TerminatedOverlapRef.current = false;
+      if (preflight) {
+        setJtcePreflightSampling(
+          jtceSamplingLoopRef.current?.summary() ?? null);
+        setJtcePreflightD6Count(jtceD6TrackerRef.current.decisions);
+        if (segment.clearConsent) {
+          // Consent is one call only: ending (drop/leave/end
+          // or a teardown-only failure) clears collection
+          // consent. Cards/feedback/segments stay in memory
+          // for export; the next call needs a fresh tap.
+          if (jtcePreflightEverConsentedRef.current) {
+            jtcePreflightCollectionEndedRef.current = true;
+            setJtcePreflightCollectionEnded(true);
+          }
+          jtcePreflightConsentRef.current = false;
+          setJtcePreflightConsented(false);
+          try {
+            window.sessionStorage.removeItem(PREFLIGHT_STORAGE_KEY);
+          } catch { /* ignore */ }
+        }
+      }
+    },
+    [jtceResearchPoll, jtceResearchOverlapUpdate],
+  );
   // R5.7B0 mobile one-tap diagnostic export (no dev tools):
   // downloads one bounded JSON file the founder can share from
   // Files. Metadata/categorical only — no audio/transcripts.
@@ -3910,6 +4029,10 @@ export default function Home() {
       // null when flag/auth off). Export is metadata-only.
       jtceResearch: () => jtceResearchRef.current?.snapshot()
         ?? jtceResearchFinalRef.current,
+      // Decline/withdraw latch read-back (test-only): true
+      // once legacy URL auth is blocked for this load.
+      jtceLegacyAuthBlocked: () =>
+        jtceLegacyAuthBlockedRef.current,
       jtceResearchExport: () => jtceResearchRef.current
         ? jtceResearchRef.current.exportJson({
             generatedAtMonoMs: performance.now() })
@@ -3930,6 +4053,8 @@ export default function Home() {
             d6: jtceD6TrackerRef.current.summary(),
             evidenceSegments:
               jtcePreflightSegmentsRef.current.count,
+            segmentActive:
+              jtceSegmentLifecycleRef.current.segmentActive,
             cards: { ...jtcePreflightUiRef.current.cards },
             feedback: { ...jtcePreflightUiRef.current.feedback },
           },
@@ -8703,8 +8828,15 @@ export default function Home() {
         onResearchObservation: readJtceFlag() &&
             (jtcePreflightEnabledRef.current
               ? jtcePreflightConsentRef.current
-              : parseResearchAuth(window.location.search,
-                  window.location.hostname).authorized)
+              : resolvePageResearchAuth({
+                  searchParams: window.location.search,
+                  hostname: window.location.hostname,
+                  preflightEnabled: false,
+                  inAppConsent: false,
+                  autoSessionId: null,
+                  legacyAuthBlocked:
+                    jtceLegacyAuthBlockedRef.current,
+                }).authorized)
           ? (ev) => {
               const obs = jtceResearchRef.current;
               if (!obs) return;
@@ -9611,7 +9743,8 @@ export default function Home() {
   const handleIncomingCallRef = useRef<(incoming: MediaConnection, stream: MediaStream | null) => void>(() => {});
   const dialPeerRef = useRef<(id: string, lang?: Lang | null) => void>(() => {});
   const removePeerRef = useRef<(id: string, reason: "bye" | "flap" | "left") => void>(() => {});
-  const teardownRef = useRef<() => void>(() => {});
+  const teardownRef =
+    useRef<(outcome?: string) => void>(() => {});
   // sendMode / sendFloor are defined before the group helpers, so
   // they reach the fan-out through these refs.
   const sendToAllDataConnsRef = useRef<(msg: PeerMessage) => boolean>(() => false);
@@ -11024,7 +11157,7 @@ export default function Home() {
     if (fullRef.current) return;
     fullRef.current = true;
     setError("This call is full — it already has 4 people. Try again later.");
-    teardownRef.current();
+    teardownRef.current("setup-failed");
     setScreen("home");
   }, []);
 
@@ -12811,7 +12944,16 @@ export default function Home() {
 
   wireDataConnRef.current = wireDataConn;
 
-  const teardown = useCallback(() => {
+  const teardown = useCallback((outcome = "ended") => {
+    // Central finalize FIRST, before any per-call state is
+    // cleared: teardown-only terminations (room-full,
+    // join-failure, data-connection error, setup errors,
+    // cancel, new-call) stop the sampling loop, finalize
+    // the segment and clear its consent here. After endCall
+    // this is an idempotent no-op (no double segment) and
+    // never clears a reconsent tapped in the 900 ms window
+    // or a pre-call consent no segment consumed.
+    jtceFinalizeResearchSegment(outcome);
     tearingDownRef.current = true;
     // P0-3: a pending join retry must not re-join after the user
     // cancelled / the call ended.
@@ -13136,7 +13278,8 @@ export default function Home() {
     localAnalyserRef.current = null;
     lastLocalSpeechAtRef.current = 0;
     lastRemoteSpeechAtRef.current = 0;
-  }, [endLive, releaseRecordAudioSession, stopTimer]);
+  }, [endLive, releaseRecordAudioSession, stopTimer,
+    jtceFinalizeResearchSegment]);
 
   const endCall = useCallback(
     (reason: string, opts?: { quiet?: boolean; endForAll?: boolean; leave?: boolean }) => {
@@ -13162,75 +13305,16 @@ export default function Home() {
       // nulled on end, recreated fresh on the next call.
       jtceDelayRef.current = null;
       jtceLocalSpeechRef.current = null;
-      // R5.7A: finalize research session (summary retained for
-      // the export hook; observer itself dies with the call).
-      // Flush poll/overlap evidence and record a categorical
-      // outcome (never the raw reason string) before finalize.
-      // R5.7B0: stop the independent sampling loop first so its
-      // counters are final; the loop object (summary only) is
-      // retained for the one-tap export after the call.
-      jtceSamplingLoopRef.current?.stop();
-      // An overlap still open at call end is D6
-      // declined-terminated, not a completed overlap.
-      if (jtceResearchOverlapStartRef.current !== null) {
-        jtceD6TerminatedOverlapRef.current = true;
-      }
-      if (jtceResearchRef.current) {
-        try {
-          jtceResearchPoll();
-          jtceResearchLocalActiveRef.current = false;
-          jtceResearchOverlapUpdate();
-          const outcome = opts?.endForAll
-            ? "ended-for-all"
-            : reason === "The host ended the call."
-              ? "host-ended"
-              : opts?.leave ? "left"
-                : opts?.quiet ? "dropped-or-quiet-end"
-                  : "ended";
-          jtceResearchRef.current.noteOutcome(
-            performance.now(), outcome);
-          jtceResearchRef.current.finalize(performance.now());
-          jtceResearchFinalRef.current =
-            jtceResearchRef.current.exportJson({
-              generatedAtMonoMs: performance.now() });
-          if (jtcePreflightEnabledRef.current) {
-            // Preserve this segment; drop/rejoin/end segments
-            // accumulate for the whole 25-minute session export.
-            if (!jtceSegmentOverlapObservedRef.current) {
-              jtceD6TrackerRef.current.record({ overlapMs: 0 });
-            }
-            jtcePreflightSegmentsRef.current.addSegment({
-              outcome,
-              observerExport: jtceResearchFinalRef.current,
-              sampling: samplingDelta(
-                jtceSamplingLoopRef.current?.summary() ?? null,
-                jtceSegmentSamplingStartRef.current),
-            });
-          }
-        } catch { /* evidence only */ }
-        jtceResearchRef.current = null;
-        jtceResearchAuthRef.current = false;
-      }
-      jtceD6TerminatedOverlapRef.current = false;
-      if (jtcePreflightEnabledRef.current) {
-        setJtcePreflightSampling(
-          jtceSamplingLoopRef.current?.summary() ?? null);
-        setJtcePreflightD6Count(jtceD6TrackerRef.current.decisions);
-        // Consent is one call only: ending (drop/leave/end)
-        // clears collection consent. Cards/feedback/segments
-        // stay in memory for export; the next call needs a
-        // fresh consent tap.
-        if (jtcePreflightConsentRef.current ||
-            jtcePreflightEverConsentedRef.current) {
-          jtcePreflightCollectionEndedRef.current = true;
-          setJtcePreflightCollectionEnded(true);
-        }
-        jtcePreflightConsentRef.current = false;
-        setJtcePreflightConsented(false);
-        try {
-          window.sessionStorage.removeItem(PREFLIGHT_STORAGE_KEY);
-        } catch { /* ignore */ }
-      }
+      // R5.7A/R5.7B0: central finalize (shared with every
+      // teardown-only path): stop sampling, finalize the
+      // segment exactly once, clear its one-call consent.
+      // Categorical outcome only, never the raw reason. The
+      // teardown 900 ms later re-runs the helper as a no-op.
+      jtceFinalizeResearchSegment(
+        opts?.endForAll ? "ended-for-all"
+          : reason === "The host ended the call." ? "host-ended"
+            : opts?.leave ? "left"
+              : opts?.quiet ? "dropped-or-quiet-end" : "ended");
       // Dec 17: explicit End (mine, or host end-for-all)
       // clears all call state + tombstones the room so a
       // reopened link starts fresh. A dropped connection is
@@ -13306,7 +13390,7 @@ export default function Home() {
         setScreen("ended");
       }, 900); // D2: let the media-bye offers flush before destroy
     },
-    [teardown, sendToAllDataConns],
+    [teardown, sendToAllDataConns, jtceFinalizeResearchSegment],
   );
 
   teardownRef.current = teardown;
@@ -13320,6 +13404,10 @@ export default function Home() {
    * teardown here: it would clear the session just re-saved,
    * and nothing is live yet (peer registration failed). */
   const failRejoin = useCallback((message: string) => {
+    // A failed rejoin is still a termination for research
+    // collection: finalize the segment + clear its consent
+    // (the call session itself is re-saved below, untouched).
+    jtceFinalizeResearchSegment("setup-failed");
     const pending = pendingRejoinRef.current;
     pendingRejoinRef.current = null;
     setRejoining(false);
@@ -13329,7 +13417,7 @@ export default function Home() {
     }
     setError(message);
     setScreen("home");
-  }, [jtceResearchPoll, jtceResearchOverlapUpdate]);
+  }, [jtceFinalizeResearchSegment]);
 
   // ICE-flap recovery (round 5). The old code ended the call 5 s
   // after ICE "disconnected" — but consent freshness expires after
@@ -14364,7 +14452,7 @@ export default function Home() {
           return;
         }
         setError("That room code is busy — tap Create again for a new one.");
-        teardown();
+        teardown("setup-failed");
         setScreen("home");
       } else if (type === "peer-unavailable") {
         // Host side: the joiner is gone; keep waiting — but in a
@@ -14381,7 +14469,7 @@ export default function Home() {
           return;
         }
         setError("Could not reach the call server. Check your connection and try again.");
-        teardown();
+        teardown("setup-failed");
         setScreen("home");
       }
     });
@@ -14618,7 +14706,7 @@ export default function Home() {
           // path governs.
           if (micMissingRef.current) return;
           setError("Could not reach that room — check the code and try again.");
-          teardown();
+          teardown("setup-failed");
           setScreen("home");
         });
         return true;
@@ -14689,7 +14777,7 @@ export default function Home() {
             return;
           }
           setError("Could not reach that room — check the code and try again.");
-          teardown();
+          teardown("setup-failed");
           setScreen("home");
         } else if (type === "peer-unavailable") {
         // D2: if I was promoted to host, this is leave evidence
@@ -14791,7 +14879,7 @@ export default function Home() {
                   return;
                 }
                 setError("Nobody is waiting in that room yet — check the code with the other person.");
-                teardown();
+                teardown("setup-failed");
                 setScreen("home");
               }, 12000);
             }
@@ -14828,7 +14916,7 @@ export default function Home() {
           return;
         }
         setError("Nobody is waiting in that room yet — check the code with the other person.");
-        teardown();
+        teardown("setup-failed");
         setScreen("home");
       } else if (type === "network" || type === "socket-error" || type === "server-error") {
         // A dead socket mid-call is a flap, not a failure: recover
@@ -14840,7 +14928,7 @@ export default function Home() {
           return;
         }
         setError("Could not reach the call server. Check your connection and try again.");
-        teardown();
+        teardown("setup-failed");
         setScreen("home");
       }
     });
