@@ -183,6 +183,17 @@ export {
   type OffsetScenario,
 } from "./offset-recovery";
 export {
+  R56, R56_CANDIDATES, R56_CATEGORIES, PassiveDelayObserver,
+  R56Defects, classifyStop, decideBoundedReplay,
+  generateScenarios, ivFullyCovered, ivIntersect, ivMeasure,
+  ivMerge, ivSubtract, qualify, rng56, simulateR56, summarize,
+  whitelistObserved,
+  type CandidateId, type CandidateSummary, type Decision,
+  type DelayObservation, type Interval as R56Interval,
+  type ObservedState, type Qualification, type R56Result,
+  type R56Scenario, type SupportedUnit,
+} from "./delay-recovery";
+export {
   EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
   type EvidenceRung, type JtceEvent, type JtceEventKind, type JtceTraceExport,
 } from "./trace";

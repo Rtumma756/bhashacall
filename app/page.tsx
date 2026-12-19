@@ -49,7 +49,7 @@ import {
 } from "@/lib/call-webspeech";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
-  JtceObservable, parseAlignmentQuery, parseRecoverySelection, readJtceFlag, withJtceFlag,
+  JtceObservable, PassiveDelayObserver, parseAlignmentQuery, parseRecoverySelection, readJtceFlag, withJtceFlag,
   attachSourceTap, preloadSourceTap, type SourceTapHandle,
 } from "@/lib/jtce";
 import {
@@ -1548,6 +1548,11 @@ export default function Home() {
   // behaviour). In-memory/session only, no audio retained, export
   // user-initiated via the test hook. PeerJS untouched.
   const jtceRef = useRef<JtceObservable | null>(null);
+  // JTCE-R5.6 passive delay observer (?jtce=1 only; null =
+  // zero behaviour change). Records potential interventions,
+  // executes none, retains no audio.
+  const jtceDelayRef = useRef<PassiveDelayObserver | null>(null);
+  const jtceLocalSpeechRef = useRef<boolean | null>(null);
   const jtceResponseSeqRef = useRef(0);
   // JTCE-R2 provider-response track (flag-on only): finals only,
   // text length only, explicitly UNLINKED for Live (continuous
@@ -3214,6 +3219,7 @@ export default function Home() {
         }
       } catch { /* observability must never break the call */ }
       jtceRef.current = j;
+      jtceDelayRef.current = new PassiveDelayObserver(true);
     }
   }, [screen, roomCode, myLang, peerLang]);
   useEffect(() => {
@@ -3458,6 +3464,7 @@ export default function Home() {
       // + explicit user-initiated export. Nothing in the UI.
       jtce: () => jtceRef.current?.snapshot() ?? null,
       jtceExport: () => jtceRef.current?.exportTrace() ?? null,
+      jtceDelay: () => jtceDelayRef.current?.snapshot() ?? null,
       // Mode sync (user, Nov 30): a switch on either phone applies
       // on both. The transient notice the other side sees, the last
       // mode actually sent, and whether a switch is still waiting
@@ -4019,10 +4026,20 @@ export default function Home() {
     // track stays enabled and capture/STT are untouched, so
     // genuine overlapping speech still transcribes (overlap
     // rule). Playback stops -> bar back at 0.02 instantly.
-    return (
+    const active =
       Math.sqrt(sum / arr.length) >
-      localSpeechRmsThreshold(audibleVoiceOverSourcesRef.current.size > 0)
-    );
+      localSpeechRmsThreshold(audibleVoiceOverSourcesRef.current.size > 0);
+    // R5.6 passive: onset/quiet timestamps (flag-on only;
+    // observer null when off => no recording, same return).
+    if (jtceDelayRef.current &&
+        jtceLocalSpeechRef.current !== active) {
+      jtceLocalSpeechRef.current = active;
+      jtceDelayRef.current.record({
+        kind: active ? "local-speech-onset" : "local-speech-quiet",
+        monoMs: performance.now(),
+      });
+    }
+    return active;
   }, []);
 
   /**
@@ -8189,6 +8206,9 @@ export default function Home() {
         jtceGeneration: () => jtceRef.current?.lifecycle.generation ?? 0,
         onSourceLedger: readJtceFlag()
           ? (ev) => jtceRef.current?.noteSourceEvent(ev) : undefined,
+        // R5.6 passive observer injection (flag-on only).
+        onDelayObservation: readJtceFlag()
+          ? (ev) => jtceDelayRef.current?.record(ev) : undefined,
         // HIGH 3: real per-peer id (see Groq wiring above).
         jtceParticipantId: peerId,
         onState: (s) => {

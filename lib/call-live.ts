@@ -57,6 +57,9 @@ import {
   type RenderedTapHandle,
 } from "./jtce/rendered-tap";
 import {
+  classifyStop, type DelayObservation,
+} from "./jtce/delay-recovery";
+import {
   attachSourceTap, preloadSourceTap, type SourceTapHandle,
 } from "./jtce/source-tap";
 import {
@@ -331,6 +334,10 @@ export interface CallLiveCallbacks {
    * rendered-range segment evidence from the actual playback path. */
   onRenderedSegment?: (ev: RenderedSegmentEvent) => void;
   jtceGeneration?: () => number;
+  /** JTCE-R5.6 (?jtce=1 only; absent = zero behaviour change):
+   * passive delay-budget observer. Records metadata only,
+   * executes no intervention, retains no audio. */
+  onDelayObservation?: (ev: DelayObservation) => void;
   /** JTCE-R2 (?jtce=1 only; absent = no source tap/marks,
    * unchanged behaviour): source capture/submission evidence. */
   onSourceLedger?: (ev: SourceLedgerEvent) => void;
@@ -686,6 +693,7 @@ export class CallLiveSession {
     });
   }
   private playCursor = 0;
+  private jtceNativePcmSamples = 0; // R5.6 24kHz coords
   private resumptionHandle: string | null = null;
   private state: CallLiveState = "connecting";
   private ended = false;
@@ -2542,6 +2550,15 @@ export class CallLiveSession {
       this.pauseCheckTimer = null;
     }
     this.queuedPlaybackActive = true;
+    // R5.6 passive: queued-speech play point (metadata only).
+    if (this.opts.callbacks.onDelayObservation) {
+      try {
+        this.opts.callbacks.onDelayObservation({
+          kind: "queued-speech-play", monoMs: performance.now(),
+          queueDepth: this.queuedSpeech.length,
+        });
+      } catch { /* evidence only */ }
+    }
     this.playedTurnCount++;
     this.notePlayedText(turn.text);
     this.setState("speaking");
@@ -3032,6 +3049,19 @@ export class CallLiveSession {
       return;
     }
     if (!pcm.length) return;
+    // R5.6 passive: PCM reception metadata (24 kHz native
+    // coords, separate from AudioContext graph frames).
+    if (this.opts.callbacks.onDelayObservation) {
+      try {
+        this.opts.callbacks.onDelayObservation({
+          kind: "pcm-received", monoMs: performance.now(),
+          nativeStartSample: this.jtceNativePcmSamples,
+          nativeSamples: pcm.length, nativeRate: LIVE_OUTPUT_RATE,
+          queueDepth: this.playSources.size,
+        });
+      } catch { /* evidence only */ }
+      this.jtceNativePcmSamples += pcm.length;
+    }
     this.lastPlaybackStopReason = null;
     const buffer = ctx.createBuffer(1, pcm.length, LIVE_OUTPUT_RATE);
     const channel = buffer.getChannelData(0);
@@ -3104,6 +3134,21 @@ export class CallLiveSession {
     }
     this.playSources.add(src);
     this.playSourceWindows.set(src, { startAt, endAt: startAt + buffer.duration });
+    // R5.6 passive: scheduled window + rendered-tap presence.
+    if (this.opts.callbacks.onDelayObservation) {
+      try {
+        this.opts.callbacks.onDelayObservation({
+          kind: jtceSeg?.handle ? "rendered-tap" : "scheduled",
+          monoMs: performance.now(),
+          graphStartFrame: Math.round(startAt * ctx.sampleRate),
+          graphFrames: Math.round(buffer.duration * ctx.sampleRate),
+          graphRate: ctx.sampleRate,
+          segmentId: jtceSeg?.segmentId,
+          attemptId: jtceSeg ? `${jtceSeg.segmentId}-a1` : undefined,
+          queueDepth: this.playSources.size,
+        });
+      } catch { /* evidence only */ }
+    }
     this.debug();
     src.onended = () => {
       const seg = this.jtceTaps.get(src);
@@ -3169,6 +3214,18 @@ export class CallLiveSession {
    * later out of order. (Bug 2: the queued turn is dropped here
    * too — stopPlayback is the one stop site for every path.) */
   private stopPlayback(reason: "interrupt" | null = null) {
+    // R5.6 passive: distinguish temporary-recovery stops
+    // (interrupt) from terminal cancel. Record only — R5.6
+    // never issues a destructive queue reset for recovery.
+    if (this.opts.callbacks.onDelayObservation) {
+      try {
+        this.opts.callbacks.onDelayObservation({
+          kind: "stop-playback", monoMs: performance.now(),
+          stopClass: classifyStop(reason),
+          queueDepth: this.playSources.size,
+        });
+      } catch { /* evidence only */ }
+    }
     // H2: an interrupted/stopped turn's later chunks must pass
     // the gate again — release never carries over a stop.
     this.streamReleased = false;
