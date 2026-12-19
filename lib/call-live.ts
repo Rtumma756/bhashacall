@@ -370,6 +370,10 @@ export interface ResearchObservation {
   sampleRate?: number;
   durationMs?: number;
   provenance?: string;
+  /** Boundary/revision evidence scope (chunk-edge/chunk
+   * here — never complete-unit/source-turn). */
+  scope?: "chunk-edge" | "source-turn" | "complete-unit"
+    | "chunk" | "superseded-after-render" | "unspecified";
   available?: boolean;
   stale?: boolean;
   evidence?: string;
@@ -3238,12 +3242,13 @@ export class CallLiveSession {
           this.opts.callbacks.onResearchObservation({
             kind: "boundary", monoMs: performance.now(),
             segmentId, durationMs: (totalSamples / ctx.sampleRate) * 1000,
+            scope: "chunk-edge",
             provenance: "live-chunk-scheduled-boundary",
             available: true, sampleRate: ctx.sampleRate,
           });
           this.opts.callbacks.onResearchObservation({
             kind: "revision", monoMs: performance.now(),
-            segmentId, stale: false,
+            segmentId, stale: false, scope: "chunk",
             provenance: "live-chunk-revision-at-scheduling",
           });
         } catch { /* evidence only */ }

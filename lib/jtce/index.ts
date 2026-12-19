@@ -194,12 +194,14 @@ export {
   type R56Scenario, type StopClass, type SupportedUnit,
 } from "./delay-recovery";
 export {
-  COALESCED_KINDS, OBSERVER_SCHEMA_VERSION, PRODUCTION_HOSTS,
-  ResearchObserver, isPseudonymousSessionId,
+  COALESCED_KINDS, MAX_PROVENANCE_KEYS, OBSERVER_SCHEMA_VERSION,
+  PRODUCTION_HOSTS, ResearchObserver, boundaryScopeOf,
+  isPseudonymousSessionId, revisionScopeOf,
   DECLINE_CODES, DECLINE_PRIORITY, DECLINE_TAXONOMY, HARD_DECLINES,
   evaluateShadow, mapDeclineReasons, parseResearchAuth,
-  type DeclineCode, type ObserverDescriptor, type ObserverEventKind,
-  type ObserverSessionMeta, type RangeClassification, type ResearchAuth,
+  type BoundaryScope, type DeclineCode, type ObserverDescriptor,
+  type ObserverEventKind, type ObserverSessionMeta,
+  type RangeClassification, type ResearchAuth, type RevisionScope,
   type ShadowDecision, type ShadowInput,
 } from "./observer";
 export {

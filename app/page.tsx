@@ -1649,6 +1649,7 @@ export default function Home() {
               t.sampleRate) * 1000 : undefined;
         obs.noteBoundary({ monoMs: now,
           ...(dur !== undefined ? { durationMs: dur } : {}),
+          scope: "source-turn",
           provenance: `source-turn:${t.provenance}:${t.boundaryMethod}`,
           available: t.state === "anchored" });
       }
@@ -1658,6 +1659,7 @@ export default function Home() {
         if (jtceResearchSeenRevisionRef.current.has(key)) continue;
         jtceResearchSeenRevisionRef.current.add(key);
         obs.noteRevision({ monoMs: now, stale: true,
+          scope: "superseded-after-render",
           provenance: "superseded-after-render" });
       }
     } catch { /* evidence only */ }
@@ -8398,11 +8400,19 @@ export default function Home() {
                 } else if (ev.kind === "boundary") {
                   obs.noteBoundary({ monoMs: ev.monoMs,
                     durationMs: ev.durationMs,
+                    scope: ev.scope === "chunk-edge" ||
+                        ev.scope === "source-turn" ||
+                        ev.scope === "complete-unit"
+                      ? ev.scope : undefined,
                     provenance: ev.provenance,
                     available: ev.available });
                 } else if (ev.kind === "revision") {
                   obs.noteRevision({ monoMs: ev.monoMs,
-                    stale: ev.stale, provenance: ev.provenance });
+                    stale: ev.stale, provenance: ev.provenance,
+                    scope: ev.scope === "chunk" ||
+                        ev.scope === "superseded-after-render" ||
+                        ev.scope === "source-turn"
+                      ? ev.scope : undefined });
                 } else if (ev.kind === "evidence-unavailable") {
                   obs.noteUnavailable(ev.monoMs,
                     ev.evidence ?? "unknown-field", ev.provenance);

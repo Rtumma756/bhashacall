@@ -52,6 +52,16 @@ export function parseResearchAuth(
   let p: URLSearchParams | null = null;
   try { p = new URLSearchParams(searchParams ?? ""); } catch { p = null; }
   const get = (k: string) => (p ? p.get(k) : null);
+  // Duplicate auth parameters deny outright (never first- or
+  // last-wins): ?jtce=1&jtce=0 must not authorize on the
+  // first value, and ?jtce=0&jtce=1 must not on the last.
+  for (const [k, reason] of [
+    ["jtce", "duplicate-jtce-param-denied"],
+    [RESEARCH_PARAM, "duplicate-research-param-denied"],
+    [CONSENT_PARAM, "duplicate-consent-param-denied"],
+  ] as const) {
+    if (p && p.getAll(k).length > 1) reasons.push(reason);
+  }
   if (get("jtce") !== "1" && get("jtce") !== "true") {
     reasons.push("jtce-flag-not-on");
   }
@@ -67,6 +77,16 @@ export function parseResearchAuth(
   if (!host) {
     // Empty/null host never authorizes (no silent default).
     reasons.push("host-missing");
+  } else if (host.includes(":")) {
+    // host:port denied outright: window.location.hostname
+    // never carries a port, and "production:443" must not
+    // bypass the production-host check.
+    reasons.push("host-port-denied");
+    if (PRODUCTION_HOSTS.includes(host.split(":")[0])) {
+      reasons.push("production-host-never-authorizes");
+    }
+  } else if (/[^a-z0-9.-]/.test(host)) {
+    reasons.push("host-invalid-denied");
   } else if (host.endsWith(".")) {
     // Trailing-dot host denied outright: it must not bypass
     // the production-host check (bhashacall-one.vercel.app.).
@@ -292,6 +312,17 @@ export interface ObserverSessionMeta {
   languagePair?: string;
   deviceClass?: string;
 }
+/** Boundary evidence scope. A scheduled chunk edge is NOT a
+ * source-turn boundary and NOT a complete-unit boundary;
+ * the three are aggregated separately, never conflated. */
+export type BoundaryScope =
+  | "chunk-edge" | "source-turn" | "complete-unit" | "unspecified";
+/** Revision evidence scope. Chunk currency at scheduling is
+ * NOT source-turn / superseded-after-render revision
+ * evidence; aggregated separately, never conflated. */
+export type RevisionScope =
+  | "chunk" | "superseded-after-render" | "source-turn"
+  | "unspecified";
 export type ObserverEventKind =
   | "speech-frame" | "speech-onset" | "speech-quiet"
   | "overlap" | "queue" | "ring-coverage" | "boundary"
@@ -327,6 +358,7 @@ export interface ObserverDescriptor {
   evictedMs?: number;
   discontinuity?: boolean;
   provenance?: string;
+  scope?: BoundaryScope | RevisionScope;
   available?: boolean;
   stale?: boolean;
   uncertaintyMs?: number;
@@ -345,21 +377,62 @@ const DESCRIPTOR_KEYS = new Set([
   "startMs", "endMs", "nativeStartSample", "nativeEndSample",
   "nativeRate", "queueDepth", "queueAgeMs", "queueGapMs",
   "coverageMs", "capacityMs", "evictedMs", "discontinuity",
-  "provenance", "available", "stale", "uncertaintyMs",
+  "provenance", "scope", "available", "stale", "uncertaintyMs",
   "rangeId", "startSample", "endSample", "sampleRate",
   "codes", "primary", "outcome", "seq", "evidence",
 ]);
 /** Kinds aggregated incrementally and NOT retained as
- * descriptors (coalesced into counters/ranges/histograms).
- * A 10-minute session emits tens of thousands of speech
- * frames / rendered quanta / PCM chunks / clock polls;
- * retaining them would guarantee descriptor eviction.
+ * descriptors (coalesced into counters/ranges/histograms;
+ * zero retained samples per kind). A live session emits,
+ * per scheduled chunk, a boundary + revision +
+ * scheduled-range + chunk-end-ack (+ queue events) on top
+ * of rendered quanta / PCM / speech frames / clock polls:
+ * at 1,400 segments that is 5,600+ retained descriptors
+ * against capacity 5,000, guaranteeing eviction and an
+ * incomplete completeness verdict for a healthy session.
  * Coalescing is exact aggregation, not loss: counts,
- * histograms, ranges and availability stay complete. */
+ * histograms, ranges, per-scope boundary/revision
+ * availability and queue/scheduled/ack aggregates stay
+ * complete (see summary().aggregates). */
 export const COALESCED_KINDS: ReadonlySet<ObserverEventKind> = new Set([
   "speech-frame", "rendered-quantum", "pcm-received",
   "clock", "evidence-unavailable",
+  "boundary", "revision", "queue",
+  "scheduled-range", "chunk-end-ack",
 ]);
+/** Provenance breakdowns are bounded: at most this many
+ * distinct provenance strings per kind are retained as
+ * counters; further distinct strings count exactly into
+ * provenanceOverflow (totals stay exact, retention bounded). */
+export const MAX_PROVENANCE_KEYS = 16;
+const BOUNDARY_SCOPES: readonly BoundaryScope[] = [
+  "chunk-edge", "source-turn", "complete-unit", "unspecified"];
+const REVISION_SCOPES: readonly RevisionScope[] = [
+  "chunk", "superseded-after-render", "source-turn", "unspecified"];
+/** Classify boundary scope. Known provenance wins over a
+ * caller-supplied scope (a chunk edge cannot relabel itself
+ * a complete unit); explicit scope applies otherwise. */
+export function boundaryScopeOf(
+  provenance?: string, scope?: string,
+): BoundaryScope {
+  const prov = (provenance ?? "").toLowerCase();
+  if (prov.includes("chunk")) return "chunk-edge";
+  if (prov.startsWith("source-turn")) return "source-turn";
+  if (prov.includes("complete-unit") ||
+      prov.includes("complete-supported-unit")) return "complete-unit";
+  return (BOUNDARY_SCOPES as readonly string[]).includes(scope ?? "")
+    ? scope as BoundaryScope : "unspecified";
+}
+export function revisionScopeOf(
+  provenance?: string, scope?: string,
+): RevisionScope {
+  const prov = (provenance ?? "").toLowerCase();
+  if (prov.includes("chunk")) return "chunk";
+  if (prov.includes("superseded")) return "superseded-after-render";
+  if (prov.startsWith("source-turn")) return "source-turn";
+  return (REVISION_SCOPES as readonly string[]).includes(scope ?? "")
+    ? scope as RevisionScope : "unspecified";
+}
 const trunc = (v: unknown, max: number): string | undefined =>
   typeof v === "string" ? v.slice(0, max) : undefined;
 const clampOpt = (v: number | undefined, dflt: number,
@@ -433,6 +506,43 @@ export class ResearchObserver {
   private availCounts: Record<string,
     { available: number; unavailable: number }> = {};
   private coalescedCounts: Record<string, number> = {};
+  // Exact coalesced aggregates for the per-chunk live mix
+  // (boundary/revision/queue/scheduled-range/chunk-end-ack):
+  // counters + availability only, zero retained samples.
+  private boundaryAgg: Record<BoundaryScope, {
+    total: number; available: number; unavailable: number;
+    durationCount: number; durationSumMs: number;
+    durationMaxMs: number;
+  }> = {
+    "chunk-edge": { total: 0, available: 0, unavailable: 0,
+      durationCount: 0, durationSumMs: 0, durationMaxMs: 0 },
+    "source-turn": { total: 0, available: 0, unavailable: 0,
+      durationCount: 0, durationSumMs: 0, durationMaxMs: 0 },
+    "complete-unit": { total: 0, available: 0, unavailable: 0,
+      durationCount: 0, durationSumMs: 0, durationMaxMs: 0 },
+    unspecified: { total: 0, available: 0, unavailable: 0,
+      durationCount: 0, durationSumMs: 0, durationMaxMs: 0 },
+  };
+  private revisionAgg: Record<RevisionScope, {
+    total: number; stale: number; current: number; unknown: number;
+  }> = {
+    chunk: { total: 0, stale: 0, current: 0, unknown: 0 },
+    "superseded-after-render":
+      { total: 0, stale: 0, current: 0, unknown: 0 },
+    "source-turn": { total: 0, stale: 0, current: 0, unknown: 0 },
+    unspecified: { total: 0, stale: 0, current: 0, unknown: 0 },
+  };
+  /** Complete-unit boundary evidence from shadow decisions
+   * (kept apart from boundary events so denominators are
+   * auditable; availability merges both sources). */
+  private completeUnitShadow = { available: 0, unavailable: 0 };
+  private queueAgg = { total: 0, depthSum: 0, depthMax: 0,
+    depthLast: 0, ageCount: 0, ageSumMs: 0, ageMaxMs: 0,
+    gapCount: 0, gapSumMs: 0, gapMaxMs: 0 };
+  private scheduledAgg = { total: 0, samples: 0 };
+  private ackAgg = { total: 0 };
+  private provenanceCounts: Record<string, Record<string, number>> = {};
+  private provenanceOverflow: Record<string, number> = {};
   renderedQuanta = 0;
   renderedQuantumSamples = 0;
   pcmChunks = 0;
@@ -447,6 +557,9 @@ export class ResearchObserver {
   totalGapMs = 0;
   strippedFields = 0;
   unauthorizedAttempts = 0;
+  /** Mutator attempts after finalize: collect nothing,
+   * counted exactly; the finalized dataset is unchanged. */
+  postFinalizeAttempts = 0;
   speechOnsets = 0;
   speechQuiets = 0;
   totalSpeechMs = 0;
@@ -501,20 +614,61 @@ export class ResearchObserver {
     this.unauthorizedAttempts++;
     return true;
   }
+  /** Mutator guard: unauthorized OR post-finalize collects
+   * nothing (no counts, descriptors, ranges, availability,
+   * missing-metadata or outcome change); the attempt is
+   * counted in exactly one of unauthorizedAttempts /
+   * postFinalizeAttempts. Read-only summary/snapshot/
+   * export/classify stay available after finalize. */
+  private denyMutator(): boolean {
+    if (this.deny()) return true;
+    if (this.finalized) { this.postFinalizeAttempts++; return true; }
+    return false;
+  }
+  private noteProvenance(kind: string, provenance?: string): void {
+    if (!provenance) return;
+    const map = this.provenanceCounts[kind] ??
+      (this.provenanceCounts[kind] = {});
+    if (map[provenance] !== undefined) { map[provenance]++; return; }
+    if (Object.keys(map).length < MAX_PROVENANCE_KEYS) {
+      map[provenance] = 1; return;
+    }
+    this.provenanceOverflow[kind] =
+      (this.provenanceOverflow[kind] ?? 0) + 1;
+  }
   private noteAvail(field: string, available: boolean): void {
     const a = this.availCounts[field] ??
       (this.availCounts[field] = { available: 0, unavailable: 0 });
     if (available) a.available++; else a.unavailable++;
   }
   availability(): Record<string, {
-    available: number; unavailable: number; rate: number | null;
+    available: number; unavailable: number;
+    rate: number | null; unavailableRate: number | null;
   }> {
     const out: Record<string, {
-      available: number; unavailable: number; rate: number | null;
+      available: number; unavailable: number;
+      rate: number | null; unavailableRate: number | null;
     }> = {};
+    // Separated boundary/revision availability is ALWAYS
+    // explicit (0/0 with null rates when no evidence of that
+    // scope arrived) — chunk-edge availability can never
+    // mask the complete-unit unavailable rate, and chunk
+    // revision currency can never mask decision/superseded
+    // revision evidence. There is deliberately NO generic
+    // "boundary"/"revision" availability aggregate.
+    for (const k of ["chunkEdgeBoundary", "sourceTurnBoundary",
+      "completeUnitBoundary", "unspecifiedBoundary",
+      "chunkRevision", "supersededRevision",
+      "sourceTurnRevision", "unspecifiedRevision",
+      "decisionRevision"]) {
+      out[k] = { available: 0, unavailable: 0,
+        rate: null, unavailableRate: null };
+    }
     for (const [k, v] of Object.entries(this.availCounts)) {
       const n = v.available + v.unavailable;
-      out[k] = { ...v, rate: n ? v.available / n : null };
+      out[k] = { ...v,
+        rate: n ? v.available / n : null,
+        unavailableRate: n ? v.unavailable / n : null };
     }
     return out;
   }
@@ -523,7 +677,7 @@ export class ResearchObserver {
    * silently omitted. Coalesced descriptor. */
   noteUnavailable(monoMs: number, field: string,
     reason?: string): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     const f = trunc(field, 64) ?? "unknown-field";
     this.noteAvail(f, false);
     return this.ingest({ kind: "evidence-unavailable", monoMs,
@@ -531,12 +685,13 @@ export class ResearchObserver {
       ...(reason ? { provenance: trunc(reason, 96) } : {}) });
   }
 
-  /** Core ingest. Returns false (counted) when unauthorized.
+  /** Core ingest. Returns false (counted) when unauthorized
+   * or post-finalize (collects nothing either way).
    * Non-monotonic timestamps are clamped + counted; sequence
    * gaps increment missingEvents; observer gaps over threshold
    * are recorded as gap events. */
   ingest(raw: Record<string, unknown> & { kind: ObserverEventKind; monoMs: number }): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     const clean: Record<string, unknown> = {};
     for (const k of Object.keys(raw)) {
       if (DESCRIPTOR_KEYS.has(k)) clean[k] = raw[k];
@@ -555,6 +710,12 @@ export class ResearchObserver {
       clean.codes = clean.codes.filter((c) =>
         (DECLINE_CODES as string[]).includes(c as string));
     } else if (clean.codes !== undefined) delete clean.codes;
+    if (clean.scope !== undefined &&
+        ![...BOUNDARY_SCOPES, ...REVISION_SCOPES]
+          .includes(clean.scope as never)) {
+      delete clean.scope; // invalid scope => unspecified
+      this.strippedFields++;
+    }
     if (clean.primary !== undefined && clean.primary !== null &&
         !(DECLINE_CODES as string[]).includes(clean.primary as string)) {
       clean.primary = null;
@@ -673,6 +834,82 @@ export class ResearchObserver {
       this.primaryCounts[d.primary] =
         (this.primaryCounts[d.primary] ?? 0) + 1;
     }
+    // Coalesced live-mix aggregates (exact, zero retained
+    // samples). Centralized here so direct ingest() and the
+    // note* wrappers count identically, exactly once.
+    if (d.kind === "boundary") {
+      const scope = boundaryScopeOf(d.provenance, d.scope);
+      const a = this.boundaryAgg[scope];
+      a.total++;
+      if (d.available === true) a.available++; else a.unavailable++;
+      if (d.durationMs !== undefined &&
+          Number.isFinite(d.durationMs)) {
+        a.durationCount++;
+        a.durationSumMs += Math.max(0, d.durationMs);
+        a.durationMaxMs = Math.max(a.durationMaxMs, d.durationMs);
+      }
+      if (!d.provenance) this.noteMissing("boundaryProvenance");
+      if (d.available === undefined) {
+        this.noteMissing("boundaryAvailability");
+      }
+      this.noteProvenance("boundary", d.provenance);
+      // Separated availability: chunk-edge / source-turn /
+      // complete-unit / unspecified never merge.
+      this.noteAvail({
+        "chunk-edge": "chunkEdgeBoundary",
+        "source-turn": "sourceTurnBoundary",
+        "complete-unit": "completeUnitBoundary",
+        unspecified: "unspecifiedBoundary",
+      }[scope], d.available === true);
+    } else if (d.kind === "revision") {
+      const scope = revisionScopeOf(d.provenance, d.scope);
+      const a = this.revisionAgg[scope];
+      a.total++;
+      if (d.stale === true) a.stale++;
+      else if (d.stale === false) a.current++;
+      else { a.unknown++; this.noteMissing("revisionStaleFlag"); }
+      this.noteProvenance("revision", d.provenance);
+      // Availability = stale-flag known, per scope; stale
+      // rate itself is in aggregates.revision.byScope.
+      this.noteAvail({
+        chunk: "chunkRevision",
+        "superseded-after-render": "supersededRevision",
+        "source-turn": "sourceTurnRevision",
+        unspecified: "unspecifiedRevision",
+      }[scope], d.stale !== undefined);
+    } else if (d.kind === "queue") {
+      const a = this.queueAgg;
+      a.total++;
+      if (d.queueDepth !== undefined &&
+          Number.isFinite(d.queueDepth)) {
+        a.depthSum += d.queueDepth;
+        a.depthMax = Math.max(a.depthMax, d.queueDepth);
+        a.depthLast = d.queueDepth;
+      }
+      if (d.queueAgeMs !== undefined &&
+          Number.isFinite(d.queueAgeMs)) {
+        a.ageCount++;
+        a.ageSumMs += Math.max(0, d.queueAgeMs);
+        a.ageMaxMs = Math.max(a.ageMaxMs, d.queueAgeMs);
+      } else this.noteMissing("queueAgeMs");
+      this.noteAvail("queueAge", d.queueAgeMs !== undefined);
+      if (d.queueGapMs !== undefined &&
+          Number.isFinite(d.queueGapMs)) {
+        a.gapCount++;
+        a.gapSumMs += Math.max(0, d.queueGapMs);
+        a.gapMaxMs = Math.max(a.gapMaxMs, d.queueGapMs);
+      }
+    } else if (d.kind === "scheduled-range") {
+      this.scheduledAgg.total++;
+      if (d.startSample !== undefined && d.endSample !== undefined) {
+        this.scheduledAgg.samples +=
+          Math.max(0, d.endSample - d.startSample);
+      }
+      this.noteAvail("scheduledRange", true);
+    } else if (d.kind === "chunk-end-ack") {
+      this.ackAgg.total++;
+      this.noteAvail("chunkEndAck", true);
+    }
   }
 
   /** Continuous bounded speech observation: frames are ingested
@@ -681,7 +918,7 @@ export class ResearchObserver {
   ingestSpeechFrame(f: {
     monoMs: number; active: boolean; confidence?: number; seq?: number;
   }): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     const monoMs = Number.isFinite(f.monoMs)
       ? f.monoMs : (this.lastMono ?? 0);
     const prevFrame = this.lastFrameMono;
@@ -719,7 +956,7 @@ export class ResearchObserver {
     nativeStartSample?: number; nativeEndSample?: number;
     nativeRate?: number; confidence?: number;
   }): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     this.overlapEvents++;
     const overlapDur = Number.isFinite(o.endMs - o.startMs)
       ? Math.max(0, o.endMs - o.startMs) : 0;
@@ -731,45 +968,45 @@ export class ResearchObserver {
     return this.ingest({ kind: "overlap", ...o,
       durationMs: overlapDur });
   }
+  /** Coalesced: exact queue aggregate, no descriptor. */
   noteQueue(q: { monoMs: number; queueDepth: number;
     queueAgeMs?: number; queueGapMs?: number }): boolean {
-    if (this.deny()) return false;
-    if (q.queueAgeMs === undefined) this.noteMissing("queueAgeMs");
-    this.noteAvail("queueAge", q.queueAgeMs !== undefined);
+    if (this.denyMutator()) return false;
     return this.ingest({ kind: "queue", ...q });
   }
   noteRingCoverage(r: { monoMs: number; coverageMs: number;
     capacityMs?: number; evictedMs?: number;
     discontinuity?: boolean }): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     this.noteAvail("ringCoverage", true);
     return this.ingest({ kind: "ring-coverage", ...r });
   }
+  /** Coalesced: exact per-scope boundary aggregate, no
+   * descriptor. Scope separates chunk-edge from source-turn
+   * from complete-unit evidence (see BoundaryScope). */
   noteBoundary(b: { monoMs: number; durationMs?: number;
-    provenance?: string; confidence?: number;
-    available?: boolean }): boolean {
-    if (this.deny()) return false;
-    if (!b.provenance) this.noteMissing("boundaryProvenance");
-    if (b.available === undefined) this.noteMissing("boundaryAvailability");
-    this.noteAvail("boundary", b.available === true);
+    provenance?: string; scope?: BoundaryScope;
+    confidence?: number; available?: boolean }): boolean {
+    if (this.denyMutator()) return false;
     return this.ingest({ kind: "boundary", ...b });
   }
+  /** Coalesced: exact per-scope revision aggregate, no
+   * descriptor. Chunk currency never merges with
+   * superseded-after-render / source-turn revision. */
   noteRevision(r: { monoMs: number; stale?: boolean;
-    provenance?: string }): boolean {
-    if (this.deny()) return false;
-    if (r.stale === undefined) this.noteMissing("revisionStaleFlag");
-    this.noteAvail("revision", r.stale !== undefined);
+    provenance?: string; scope?: RevisionScope }): boolean {
+    if (this.denyMutator()) return false;
     return this.ingest({ kind: "revision", ...r });
   }
   noteClock(c: { monoMs: number; uncertaintyMs?: number }): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     if (c.uncertaintyMs === undefined) this.noteMissing("clockUncertaintyMs");
     this.noteAvail("clock", c.uncertaintyMs !== undefined);
     return this.ingest({ kind: "clock", ...c });
   }
   noteShadowDecision(monoMs: number, input: ShadowInput): ShadowDecision {
     const decision = evaluateShadow(input);
-    if (this.deny()) return decision; // counted, collects nothing
+    if (this.denyMutator()) return decision; // counted, collects nothing
     this.shadowDecisions++;
     if (decision.mechanicallyEligible) this.shadowEligible++;
     // Availability of the evidence the decision needed —
@@ -777,19 +1014,25 @@ export class ResearchObserver {
     this.noteAvail("shadowDecision", true);
     this.noteAvail("completeUnitBoundary",
       input?.boundaryAvailable === true);
+    if (input?.boundaryAvailable === true) {
+      this.completeUnitShadow.available++;
+    } else this.completeUnitShadow.unavailable++;
     this.noteAvail("criticality",
       input?.criticalityAvailable === true);
     this.noteAvail("ringCoverage",
       input?.pcmCoverageMs !== undefined);
     this.noteAvail("clock",
       input?.clockUncertaintyMs !== undefined);
-    this.noteAvail("revision", input?.revisionStale !== undefined);
+    // Decision-input revision evidence, separate from chunk
+    // revision currency at scheduling time.
+    this.noteAvail("decisionRevision",
+      input?.revisionStale !== undefined);
     this.ingest({ kind: "shadow-decision", monoMs,
       codes: decision.codes, primary: decision.primary });
     return decision;
   }
   noteOutcome(monoMs: number, outcome = "unknown"): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     const value = trunc(outcome, 64) ?? "unknown";
     this.outcomeValue = value;
     this.noteAvail("outcome", value !== "unknown");
@@ -800,7 +1043,7 @@ export class ResearchObserver {
   notePcmReceived(o: { monoMs: number; nativeStartSample: number;
     nativeSamples: number; nativeRate?: number;
     queueDepth?: number }): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     this.pcmChunks++;
     const nativeSamples = Number.isFinite(o.nativeSamples)
       ? Math.max(0, o.nativeSamples) : 0;
@@ -832,7 +1075,7 @@ export class ResearchObserver {
   }
   noteScheduledRange(monoMs: number, rangeId: string,
     startSample: number, endSample: number, sampleRate?: number): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     rangeId = trunc(rangeId, 128) ?? "range";
     const t = this.rangeTrack(rangeId);
     t.scheduled = ivMerge([...t.scheduled, [startSample, endSample]]);
@@ -842,7 +1085,7 @@ export class ResearchObserver {
   }
   noteRenderedQuantum(monoMs: number, rangeId: string,
     startSample: number, endSample: number): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     rangeId = trunc(rangeId, 128) ?? "range";
     // Quanta coalesce into the range's merged intervals +
     // counters; no descriptor is retained per quantum.
@@ -856,14 +1099,14 @@ export class ResearchObserver {
   }
   /** Chunk-end ack ALONE does not prove contiguous rendering. */
   noteChunkEndAck(monoMs: number, rangeId: string): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     rangeId = trunc(rangeId, 128) ?? "range";
     this.rangeTrack(rangeId).acked = true;
     return this.ingest({ kind: "chunk-end-ack", monoMs, rangeId });
   }
   noteCancelledRange(monoMs: number, rangeId: string,
     startSample: number, endSample: number): boolean {
-    if (this.deny()) return false;
+    if (this.denyMutator()) return false;
     rangeId = trunc(rangeId, 128) ?? "range";
     this.noteAvail("cancelledRange", true);
     const t = this.rangeTrack(rangeId);
@@ -919,7 +1162,7 @@ export class ResearchObserver {
   }
 
   checkpoint(monoMs: number): void {
-    if (this.deny()) return;
+    if (this.denyMutator()) return;
     this.checkpointInternal(monoMs);
   }
   private checkpointInternal(monoMs: number): void {
@@ -937,7 +1180,7 @@ export class ResearchObserver {
 
   /** Mark ended WITHOUT finalize => incomplete classification. */
   noteEnded(): void {
-    if (this.deny()) return;
+    if (this.denyMutator()) return;
     this.ended = true;
   }
 
@@ -966,10 +1209,79 @@ export class ResearchObserver {
 
   finalize(monoMs: number): Record<string, unknown> {
     if (this.deny()) return this.summary();
+    if (this.finalized) {
+      // Re-finalize collects nothing (no extra checkpoint).
+      this.postFinalizeAttempts++;
+      return this.summary();
+    }
     this.finalized = true;
     this.ended = true;
     this.checkpointInternal(monoMs);
     return this.summary();
+  }
+
+  /** Exact coalesced aggregates for the per-chunk live mix.
+   * Zero retained samples per kind; provenance breakdowns
+   * bounded (MAX_PROVENANCE_KEYS + exact overflow). */
+  aggregates(): Record<string, unknown> {
+    const rate = (n: number, d: number) => d ? n / d : null;
+    const boundaryByScope: Record<string, unknown> = {};
+    for (const scope of BOUNDARY_SCOPES) {
+      const a = this.boundaryAgg[scope];
+      boundaryByScope[scope] = { ...a,
+        availabilityRate: rate(a.available, a.total),
+        unavailableRate: rate(a.unavailable, a.total) };
+    }
+    const revisionByScope: Record<string, unknown> = {};
+    for (const scope of REVISION_SCOPES) {
+      const a = this.revisionAgg[scope];
+      const known = a.stale + a.current;
+      revisionByScope[scope] = { ...a,
+        knownRate: rate(known, a.total),
+        unavailableRate: rate(a.unknown, a.total),
+        staleRate: rate(a.stale, known) };
+    }
+    let ackedRangesTracked = 0;
+    for (const t of this.ranges.values()) if (t.acked) ackedRangesTracked++;
+    return {
+      boundary: {
+        total: this.counts.boundary ?? 0, retainedSamples: 0,
+        byScope: boundaryByScope,
+        // Complete-unit denominator auditable by source:
+        // boundary events vs shadow-decision opportunities.
+        completeUnitSources: {
+          boundaryEvents: this.boundaryAgg["complete-unit"].total,
+          shadowDecisions: this.completeUnitShadow.available +
+            this.completeUnitShadow.unavailable,
+          shadowAvailable: this.completeUnitShadow.available,
+          shadowUnavailable: this.completeUnitShadow.unavailable,
+        },
+        provenanceCounts: { ...(this.provenanceCounts.boundary ?? {}) },
+        provenanceOverflow: this.provenanceOverflow.boundary ?? 0,
+      },
+      revision: {
+        total: this.counts.revision ?? 0, retainedSamples: 0,
+        byScope: revisionByScope,
+        provenanceCounts: { ...(this.provenanceCounts.revision ?? {}) },
+        provenanceOverflow: this.provenanceOverflow.revision ?? 0,
+      },
+      queue: {
+        ...this.queueAgg, retainedSamples: 0,
+        depthHistogram: [...this.queueDepthHist],
+        depthMean: rate(this.queueAgg.depthSum, this.queueAgg.total),
+        ageMeanMs: rate(this.queueAgg.ageSumMs, this.queueAgg.ageCount),
+        gapMeanMs: rate(this.queueAgg.gapSumMs, this.queueAgg.gapCount),
+      },
+      "scheduled-range": {
+        ...this.scheduledAgg, retainedSamples: 0,
+        rangesTracked: this.ranges.size,
+      },
+      "chunk-end-ack": {
+        ...this.ackAgg, retainedSamples: 0, ackedRangesTracked,
+        // An ack alone never proves contiguous rendering.
+        ackAloneProvesRendered: false,
+      },
+    };
   }
 
   summary(): Record<string, unknown> {
@@ -984,7 +1296,8 @@ export class ResearchObserver {
         label: "mechanical-not-semantic; passive-not-heard",
         executedInterventions: 0, providerCalls: 0,
         mediaBytesRetained: 0, totalEvents: 0, counts: {},
-        counters: { unauthorizedAttempts: this.unauthorizedAttempts },
+        counters: { unauthorizedAttempts: this.unauthorizedAttempts,
+          postFinalizeAttempts: this.postFinalizeAttempts },
         missing: [], availability: {},
         descriptorsRetained: 0, rangesTracked: 0,
       };
@@ -1033,11 +1346,14 @@ export class ResearchObserver {
         gapCount: this.gapCount, totalGapMs: this.totalGapMs,
         strippedFields: this.strippedFields,
         unauthorizedAttempts: this.unauthorizedAttempts,
+        postFinalizeAttempts: this.postFinalizeAttempts,
       },
       missing: Object.entries(this.missingCounts)
         .map(([field, count]) => ({ field, count })),
       availability: this.availability(),
+      aggregates: this.aggregates(),
       coalesced: { ...this.coalescedCounts },
+      coalescedRetainedSamples: 0,
       renderedQuanta: this.renderedQuanta,
       renderedQuantumSamples: this.renderedQuantumSamples,
       nativeChunks: { chunks: this.pcmChunks,

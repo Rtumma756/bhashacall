@@ -705,6 +705,14 @@ const authDenyCases = [
   ["phone-shaped session id denied", "?jtce=1&jtce-research=4155551234&jtce-consent=1", "x.vercel.app"],
   ["phone-grouped session id denied", "?jtce=1&jtce-research=415-555-1234&jtce-consent=1", "x.vercel.app"],
   ["embedded phone run denied", "?jtce=1&jtce-research=sess-4155551234&jtce-consent=1", "x.vercel.app"],
+  ["host:port denied (preview)", AUTH_OK, "preview.vercel.app:443"],
+  ["host:port denied (production bypass)", AUTH_OK, "bhashacall-one.vercel.app:443"],
+  ["host:port denied (localhost)", AUTH_OK, "localhost:3000"],
+  ["duplicate jtce 1 then 0 denied", "?jtce=1&jtce=0&jtce-research=sess-57001-a&jtce-consent=1", "x.vercel.app"],
+  ["duplicate jtce 0 then 1 denied", "?jtce=0&jtce=1&jtce-research=sess-57001-a&jtce-consent=1", "x.vercel.app"],
+  ["duplicate jtce 1 and 1 denied", "?jtce=1&jtce=1&jtce-research=sess-57001-a&jtce-consent=1", "x.vercel.app"],
+  ["duplicate consent denied", "?jtce=1&jtce-research=sess-57001-a&jtce-consent=1&jtce-consent=0", "x.vercel.app"],
+  ["duplicate research denied", "?jtce=1&jtce-research=sess-57001-a&jtce-research=sess-57001-b&jtce-consent=1", "x.vercel.app"],
 ];
 for (const [name, search, host] of authDenyCases) {
   check(`auth regression: ${name}`, () => {
@@ -714,6 +722,18 @@ for (const [name, search, host] of authDenyCases) {
     assert.ok(a.reasons.length > 0);
   });
 }
+check("auth minor reasons named: host-port + duplicate jtce", () => {
+  const a = J.parseResearchAuth(AUTH_OK,
+    "bhashacall-one.vercel.app:443");
+  assert.equal(a.authorized, false);
+  assert.ok(a.reasons.includes("host-port-denied"));
+  assert.ok(a.reasons.includes("production-host-never-authorizes"));
+  const b = J.parseResearchAuth(
+    "?jtce=1&jtce=0&jtce-research=sess-57001-a&jtce-consent=1",
+    "x.vercel.app");
+  assert.equal(b.authorized, false);
+  assert.ok(b.reasons.includes("duplicate-jtce-param-denied"));
+});
 check("phone-shaped session id cannot authorize observer", () => {
   const o = new J.ResearchObserver({ sessionId: "4155551234" },
     { authorized: true });
@@ -920,6 +940,276 @@ check("28k quanta + speech frames coalesced, completeness reachable", () => {
   assert.equal(s.completeness, "complete",
     JSON.stringify(s.incompleteReasons));
   assert.equal(o.classifyRange("seg-1399").classification, "rendered");
+});
+
+check("live mix 1400 seg/28k quanta/queue: 0 evictions, complete", () => {
+  // Exact live per-chunk mix (re-QA HIGH): per segment PCM +
+  // scheduled-range + chunk-edge boundary + chunk revision +
+  // 20 rendered quanta + chunk-end-ack + queue event.
+  // Previously boundary+revision+scheduled+ack retained
+  // 4 descriptors/segment = 5,600 > capacity 5,000 =>
+  // 600 evictions, completeness incomplete. All five kinds
+  // now coalesce into exact aggregates (0 retained samples).
+  for (const k of ["boundary", "revision", "queue",
+      "scheduled-range", "chunk-end-ack"]) {
+    assert.ok(J.COALESCED_KINDS.has(k), k);
+  }
+  const o = mkObs({ capacity: 5000, maxRanges: 10000,
+    checkpointEvery: 500, maxCheckpoints: 100, gapThresholdMs: 2500 });
+  for (let seg = 0; seg < 1400; seg++) {
+    const mono = seg * 10;
+    const id = `seg-${seg}`;
+    o.notePcmReceived({ monoMs: mono,
+      nativeStartSample: seg * 4800, nativeSamples: 4800,
+      nativeRate: 24000 });
+    o.noteScheduledRange(mono, id, seg * 9600, seg * 9600 + 9600, 48000);
+    o.noteBoundary({ monoMs: mono, durationMs: 200,
+      scope: "chunk-edge", available: true,
+      provenance: "live-chunk-scheduled-boundary" });
+    o.noteRevision({ monoMs: mono, stale: false, scope: "chunk",
+      provenance: "live-chunk-revision-at-scheduling" });
+    for (let q = 0; q < 20; q++) {
+      o.noteRenderedQuantum(mono, id,
+        seg * 9600 + q * 480, seg * 9600 + (q + 1) * 480);
+    }
+    o.noteChunkEndAck(mono, id);
+    o.noteQueue({ monoMs: mono, queueDepth: seg % 4,
+      queueAgeMs: seg % 50, queueGapMs: 5 });
+  }
+  // Separated evidence: source-turn boundaries, superseded
+  // revisions, shadow decisions with complete-unit boundary
+  // and decision revision genuinely unavailable live.
+  for (let i = 0; i < 7; i++) {
+    o.noteBoundary({ monoMs: 14000 + i, durationMs: 300,
+      scope: "source-turn", available: i < 5,
+      provenance: "source-turn:derived:vad" });
+  }
+  for (let i = 0; i < 3; i++) {
+    o.noteRevision({ monoMs: 14010 + i, stale: true,
+      scope: "superseded-after-render",
+      provenance: "superseded-after-render" });
+  }
+  for (let i = 0; i < 10; i++) {
+    o.noteShadowDecision(14020 + i, { overlapMs: 100,
+      boundaryAvailable: false, criticalityAvailable: false });
+  }
+  const s = o.finalize(14100);
+  assert.equal(s.counts["scheduled-range"], 1400);
+  assert.equal(s.counts.boundary, 1407);
+  assert.equal(s.counts.revision, 1403);
+  assert.equal(s.counts.queue, 1400);
+  assert.equal(s.counts["chunk-end-ack"], 1400);
+  assert.equal(s.counts["rendered-quantum"], 28000);
+  assert.equal(s.counts["pcm-received"], 1400);
+  assert.equal(s.renderedQuanta, 28000);
+  for (const k of ["boundary", "revision", "queue",
+      "scheduled-range", "chunk-end-ack", "rendered-quantum",
+      "pcm-received"]) {
+    assert.equal(s.coalesced[k], s.counts[k], k);
+  }
+  assert.equal(s.coalescedRetainedSamples, 0);
+  assert.equal(s.descriptorsRetained, 10); // shadow only
+  assert.equal(s.counters.evictions, 0);
+  assert.equal(s.counters.checkpointEvictions, 0);
+  assert.equal(s.counters.rangeEvictions, 0);
+  assert.equal(s.completeness, "complete",
+    JSON.stringify(s.incompleteReasons));
+  assert.equal(o.classifyRange("seg-1399").classification, "rendered");
+  // Boundary separation: chunk-edge rate 1 must NOT mask
+  // source-turn 5/7 or complete-unit 0/10 unavailable.
+  const ba = s.aggregates.boundary;
+  assert.equal(ba.total, 1407);
+  assert.equal(ba.retainedSamples, 0);
+  assert.equal(ba.byScope["chunk-edge"].total, 1400);
+  assert.equal(ba.byScope["chunk-edge"].available, 1400);
+  assert.equal(ba.byScope["chunk-edge"].unavailableRate, 0);
+  assert.equal(ba.byScope["source-turn"].total, 7);
+  assert.equal(ba.byScope["source-turn"].available, 5);
+  assert.equal(ba.byScope["source-turn"].unavailable, 2);
+  assert.equal(ba.byScope["complete-unit"].total, 0);
+  assert.deepEqual(ba.completeUnitSources, {
+    boundaryEvents: 0, shadowDecisions: 10,
+    shadowAvailable: 0, shadowUnavailable: 10 });
+  const av = s.availability;
+  assert.equal(av.chunkEdgeBoundary.available, 1400);
+  assert.equal(av.chunkEdgeBoundary.rate, 1);
+  assert.equal(av.sourceTurnBoundary.available, 5);
+  assert.equal(av.sourceTurnBoundary.unavailable, 2);
+  assert.equal(av.completeUnitBoundary.available, 0);
+  assert.equal(av.completeUnitBoundary.unavailable, 10);
+  assert.equal(av.completeUnitBoundary.rate, 0);
+  assert.equal(av.completeUnitBoundary.unavailableRate, 1);
+  assert.equal(av.boundary, undefined); // no merged aggregate
+  assert.equal(av.revision, undefined);
+  // Revision separation: chunk currency must NOT mask
+  // superseded stale or decision-revision unavailable.
+  const ra = s.aggregates.revision;
+  assert.equal(ra.total, 1403);
+  assert.equal(ra.retainedSamples, 0);
+  assert.equal(ra.byScope.chunk.total, 1400);
+  assert.equal(ra.byScope.chunk.current, 1400);
+  assert.equal(ra.byScope.chunk.stale, 0);
+  assert.equal(ra.byScope.chunk.staleRate, 0);
+  assert.equal(ra.byScope["superseded-after-render"].total, 3);
+  assert.equal(ra.byScope["superseded-after-render"].stale, 3);
+  assert.equal(ra.byScope["superseded-after-render"].staleRate, 1);
+  assert.equal(av.chunkRevision.available, 1400);
+  assert.equal(av.supersededRevision.available, 3);
+  assert.equal(av.decisionRevision.available, 0);
+  assert.equal(av.decisionRevision.unavailable, 10);
+  assert.equal(av.decisionRevision.unavailableRate, 1);
+  // Queue / scheduled / ack exact aggregates.
+  const qa = s.aggregates.queue;
+  assert.equal(qa.total, 1400);
+  assert.equal(qa.retainedSamples, 0);
+  assert.equal(qa.depthMax, 3);
+  assert.equal(qa.depthMean, 1.5);
+  assert.equal(qa.depthHistogram.reduce((a, b) => a + b, 0), 1400);
+  assert.equal(qa.ageCount, 1400);
+  assert.equal(qa.ageSumMs, 34300);
+  assert.equal(qa.ageMaxMs, 49);
+  assert.equal(qa.gapCount, 1400);
+  assert.equal(av.queueAge.available, 1400);
+  assert.equal(s.aggregates["scheduled-range"].total, 1400);
+  assert.equal(s.aggregates["scheduled-range"].samples, 1400 * 9600);
+  assert.equal(s.aggregates["scheduled-range"].rangesTracked, 1400);
+  assert.equal(s.aggregates["chunk-end-ack"].total, 1400);
+  assert.equal(s.aggregates["chunk-end-ack"].ackedRangesTracked, 1400);
+  assert.equal(s.aggregates["chunk-end-ack"].ackAloneProvesRendered,
+    false);
+  const ex = o.exportJson({ generatedAtMonoMs: 14200, maxBytes: 65536 });
+  assert.ok(new TextEncoder().encode(JSON.stringify(ex)).length <= 65536);
+  assert.equal(ex.summary.aggregates.boundary.total, 1407);
+});
+check("chunk provenance cannot relabel as complete-unit", () => {
+  const o = mkObs();
+  o.noteBoundary({ monoMs: 0, scope: "complete-unit",
+    available: true, provenance: "live-chunk-scheduled-boundary" });
+  o.noteRevision({ monoMs: 1, scope: "superseded-after-render",
+    stale: false, provenance: "live-chunk-revision-at-scheduling" });
+  const s = o.summary();
+  assert.equal(s.aggregates.boundary.byScope["chunk-edge"].total, 1);
+  assert.equal(s.aggregates.boundary.byScope["complete-unit"].total, 0);
+  assert.equal(s.availability.completeUnitBoundary.available, 0);
+  assert.equal(s.availability.completeUnitBoundary.rate, null);
+  assert.equal(s.availability.completeUnitBoundary.unavailableRate,
+    null); // explicit field, no fabricated denominator
+  assert.equal(s.aggregates.revision.byScope.chunk.total, 1);
+  assert.equal(
+    s.aggregates.revision.byScope["superseded-after-render"].total, 0);
+  assert.equal(J.boundaryScopeOf("source-turn:x", "chunk-edge"),
+    "source-turn");
+  assert.equal(J.revisionScopeOf(undefined, "chunk"), "chunk");
+  assert.equal(J.boundaryScopeOf("derived", undefined), "unspecified");
+});
+check("coalesced provenance bounded, totals exact, direct ingest too", () => {
+  const o = mkObs({ capacity: 10 });
+  for (let i = 0; i < 100; i++) {
+    o.noteBoundary({ monoMs: i, scope: "complete-unit",
+      available: i % 2 === 0, provenance: `prov-${i}` });
+  }
+  o.ingest({ kind: "revision", monoMs: 100, stale: true,
+    provenance: "superseded-after-render" });
+  o.ingest({ kind: "queue", monoMs: 101, queueDepth: 2, queueAgeMs: 9 });
+  o.ingest({ kind: "scheduled-range", monoMs: 102, rangeId: "rx",
+    startSample: 0, endSample: 480 });
+  o.ingest({ kind: "chunk-end-ack", monoMs: 103, rangeId: "rx" });
+  const s = o.summary();
+  assert.equal(s.descriptorsRetained, 0);
+  assert.equal(s.counters.evictions, 0);
+  assert.equal(s.aggregates.boundary.total, 100);
+  assert.equal(
+    s.aggregates.boundary.byScope["complete-unit"].available, 50);
+  assert.equal(
+    s.aggregates.boundary.byScope["complete-unit"].unavailableRate,
+    0.5);
+  assert.equal(Object.keys(
+    s.aggregates.boundary.provenanceCounts).length,
+    J.MAX_PROVENANCE_KEYS);
+  assert.equal(s.aggregates.boundary.provenanceOverflow,
+    100 - J.MAX_PROVENANCE_KEYS);
+  assert.equal(s.availability.completeUnitBoundary.unavailableRate, 0.5);
+  assert.equal(s.aggregates.revision.byScope[
+    "superseded-after-render"].stale, 1);
+  assert.equal(s.aggregates.queue.total, 1);
+  assert.equal(s.aggregates["scheduled-range"].samples, 480);
+  assert.equal(s.aggregates["chunk-end-ack"].total, 1);
+});
+check("post-finalize ingest collects nothing, attempts counted", () => {
+  const o = mkObs();
+  o.ingestSpeechFrame({ monoMs: 0, active: true, confidence: 0.9 });
+  o.ingestSpeechFrame({ monoMs: 100, active: false, confidence: 0.9 });
+  o.noteScheduledRange(110, "r1", 0, 960, 48000);
+  o.noteRenderedQuantum(120, "r1", 0, 960);
+  o.noteChunkEndAck(130, "r1");
+  o.noteBoundary({ monoMs: 140, scope: "chunk-edge",
+    available: true, provenance: "live-chunk-scheduled-boundary" });
+  o.noteOutcome(150, "ended");
+  const before = o.finalize(200);
+  assert.equal(before.completeness, "complete");
+  const frozen = JSON.stringify({
+    totalEvents: before.totalEvents, counts: before.counts,
+    availability: before.availability,
+    aggregates: before.aggregates, missing: before.missing,
+    descriptorsRetained: before.descriptorsRetained,
+    rangesTracked: before.rangesTracked,
+    checkpoints: before.checkpoints, outcome: before.outcome,
+    completeness: before.completeness });
+  let attempts = 0;
+  const mutators = [
+    () => assert.equal(o.ingest({ kind: "generic", monoMs: 300,
+      transcript: "x" }), false),
+    () => assert.equal(o.ingestSpeechFrame(
+      { monoMs: 301, active: true }), false),
+    () => assert.equal(o.noteOverlap(
+      { monoMs: 302, startMs: 0, endMs: 10 }), false),
+    () => assert.equal(o.noteQueue(
+      { monoMs: 303, queueDepth: 1, queueAgeMs: 1 }), false),
+    () => assert.equal(o.noteRingCoverage(
+      { monoMs: 304, coverageMs: 1 }), false),
+    () => assert.equal(o.noteBoundary({ monoMs: 305,
+      provenance: "x", available: true }), false),
+    () => assert.equal(o.noteRevision(
+      { monoMs: 306, stale: true }), false),
+    () => assert.equal(o.noteClock(
+      { monoMs: 307, uncertaintyMs: 1 }), false),
+    () => o.noteShadowDecision(308, { overlapMs: 10 }),
+    () => assert.equal(o.noteOutcome(309, "changed"), false),
+    () => assert.equal(o.notePcmReceived({ monoMs: 310,
+      nativeStartSample: 0, nativeSamples: 10 }), false),
+    () => assert.equal(o.noteScheduledRange(311, "r2", 0, 100), false),
+    () => assert.equal(o.noteRenderedQuantum(312, "r1", 0, 100), false),
+    () => assert.equal(o.noteChunkEndAck(313, "r2"), false),
+    () => assert.equal(o.noteCancelledRange(314, "r1", 0, 100), false),
+    () => assert.equal(o.noteUnavailable(315, "ringCoverage"), false),
+    () => o.checkpoint(316),
+    () => o.noteEnded(),
+    () => o.finalize(317),
+  ];
+  for (const fn of mutators) { fn(); attempts++; }
+  const after = o.summary();
+  assert.equal(after.counters.postFinalizeAttempts, attempts);
+  assert.equal(JSON.stringify({
+    totalEvents: after.totalEvents, counts: after.counts,
+    availability: after.availability,
+    aggregates: after.aggregates, missing: after.missing,
+    descriptorsRetained: after.descriptorsRetained,
+    rangesTracked: after.rangesTracked,
+    checkpoints: after.checkpoints, outcome: after.outcome,
+    completeness: after.completeness }), frozen);
+  assert.equal(o.classifyRange("r2").classification, "unknown");
+  assert.equal(o.classifyRange("r1").classification, "rendered");
+  // Read-only paths stay available and do not count attempts.
+  o.snapshot(); o.availability(); o.aggregates(); o.completeness();
+  const ex = o.exportJson({ generatedAtMonoMs: 400, maxBytes: 65536 });
+  assert.equal(ex.summary.counters.postFinalizeAttempts, attempts);
+  assert.equal(o.summary().counters.postFinalizeAttempts, attempts);
+});
+check("wiring passes explicit boundary/revision scopes", () => {
+  assert.match(live, /scope: "chunk-edge"/);
+  assert.match(live, /scope: "chunk"/);
+  assert.match(page, /scope: "source-turn"/);
+  assert.match(page, /scope: "superseded-after-render"/);
 });
 check("export HARD bound incl ranges/intervals/strings, omitted counted", () => {
   const o = new J.ResearchObserver({
