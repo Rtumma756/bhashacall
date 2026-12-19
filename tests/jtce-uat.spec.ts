@@ -4,12 +4,32 @@
 import { test, expect } from "@playwright/test";
 import { hook, waitForHook } from "./helpers";
 
+
+async function expectPanelReallyVisible(page: any) {
+  const panel = page.getByTestId("jtce-trace-panel");
+  await expect(panel).toBeVisible();
+  const box = await panel.boundingBox();
+  const vp = page.viewportSize();
+  expect(box).not.toBeNull();
+  expect(box.y).toBeGreaterThanOrEqual(0);
+  expect(box.y).toBeLessThan(vp.height);
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  // Topmost at its centre — not covered by hero/overlay.
+  const top = await page.evaluate(() => {
+    const el = document.querySelector('[data-testid="jtce-trace-panel"]')!;
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + Math.min(20, r.height / 2));
+    return !!hit && (hit === el || el.contains(hit));
+  });
+  expect(top).toBe(true);
+}
+
 test("jtce=1 persists through create, guest link carries it, panel visible, Leave vs End", async ({ browser }) => {
   test.setTimeout(240_000);
   const host = await (await browser.newContext()).newPage();
   const guest = await (await browser.newContext()).newPage();
   await host.goto("/?jtce=1");
-  await expect(host.getByTestId("jtce-trace-panel")).toBeVisible();
+  await expectPanelReallyVisible(host);
   await host.getByTestId("your-lang-btn").click();
   await host.getByTestId("lang-te").click();
   await host.getByTestId("create-btn").click();
@@ -22,13 +42,13 @@ test("jtce=1 persists through create, guest link carries it, panel visible, Leav
   expect(link).toContain("jtce=1");
 
   await guest.goto(link);
-  await expect(guest.getByTestId("jtce-trace-panel")).toBeVisible();
+  await expectPanelReallyVisible(guest);
   await guest.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
   await guest.getByTestId("joiner-lang-en").click();
   await waitForHook(host, (h) => h.screen === "calling" && h.peerCount >= 2, 45_000);
   await waitForHook(guest, (h) => h.screen === "calling" && h.peerCount >= 2, 45_000);
-  await expect(host.getByTestId("jtce-trace-panel")).toBeVisible();
-  await expect(guest.getByTestId("jtce-trace-panel")).toBeVisible();
+  await expectPanelReallyVisible(host);
+  await expectPanelReallyVisible(guest);
   // Labels clear: Leave for both, End for everyone host-only.
   await expect(guest.getByTestId("end-btn")).toContainText("Leave");
   await expect(guest.getByTestId("host-end-all-btn")).toHaveCount(0);
@@ -39,7 +59,7 @@ test("jtce=1 persists through create, guest link carries it, panel visible, Leav
   await guest.getByTestId("end-btn").click();
   await waitForHook(guest, (h) => h.screen === "ended", 15_000);
   await waitForHook(host, (h) => h.screen === "waiting", 30_000);
-  await expect(host.getByTestId("jtce-trace-panel")).toBeVisible();
+  await expectPanelReallyVisible(host);
 
   // Guest rejoins same link, host Ends for everyone: both ended.
   await guest.goto(link);
@@ -47,9 +67,14 @@ test("jtce=1 persists through create, guest link carries it, panel visible, Leav
   await guest.getByTestId("joiner-lang-en").click();
   await waitForHook(host, (h) => h.screen === "calling" && h.peerCount >= 2, 45_000);
   await waitForHook(guest, (h) => h.screen === "calling" && h.peerCount >= 2, 45_000);
+  await expect(host.getByTestId("jtce-trace-panel")).toContainText("other:present", { timeout: 15_000 });
+  await expect(host.getByTestId("jtce-trace-panel")).not.toContainText("other:left");
+  await expectPanelReallyVisible(host);
   await host.getByTestId("host-end-all-btn").click();
   await waitForHook(host, (h) => h.screen === "ended", 15_000);
   await waitForHook(guest, (h) => h.screen === "ended", 30_000);
+  await expectPanelReallyVisible(host);
+  await expectPanelReallyVisible(guest);
   await host.context().close();
   await guest.context().close();
 });

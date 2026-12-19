@@ -9042,6 +9042,10 @@ export default function Home() {
         };
       });
     setParticipants(list);
+    // JTCE re-UAT: roster presence must follow rejoin — a peer
+    // back in the participants list is present again (deduped
+    // in notePresent), never stale "other:left".
+    if (!jtceRef.current?.generationFinished && list.some((p) => !p.isMe && !departedIdsRef.current.has(p.id))) jtceRef.current?.notePresent("other");
   }, []);
 
   // Speaking indicator (Dec 1): apply a peer's speaking signal
@@ -15077,10 +15081,14 @@ export default function Home() {
         data-testid="jtce-trace-panel"
         aria-label="JTCE trace"
         style={{
-          margin: "8px auto", maxWidth: 720, padding: "10px 12px",
-          border: "1px solid #7c5cff", borderRadius: 12,
-          background: "rgba(124,92,255,0.10)", fontSize: 13,
+          position: "fixed", top: "max(8px, env(safe-area-inset-top))",
+          left: 8, right: 8, margin: "0 auto", maxWidth: 720,
+          maxHeight: "38vh", overflowY: "auto", padding: "10px 12px",
+          border: "2px solid #7c5cff", borderRadius: 12,
+          background: "rgba(24,16,48,0.96)", color: "#fff", fontSize: 13,
           lineHeight: 1.5, wordBreak: "break-word",
+          zIndex: 2147483000, pointerEvents: "auto",
+          boxShadow: "0 8px 32px rgba(0,0,0,0.45)",
         }}
       >
         <strong>JTCE trace</strong> · flag on (?jtce=1)
