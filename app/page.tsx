@@ -4031,7 +4031,9 @@ export default function Home() {
       localSpeechRmsThreshold(audibleVoiceOverSourcesRef.current.size > 0);
     // R5.6 passive: onset/quiet timestamps (flag-on only;
     // observer null when off => no recording, same return).
-    if (jtceDelayRef.current &&
+    // Flag rechecked here so a stale observer never records
+    // after the flag is off (QA MED-6).
+    if (jtceDelayRef.current && readJtceFlag() &&
         jtceLocalSpeechRef.current !== active) {
       jtceLocalSpeechRef.current = active;
       jtceDelayRef.current.record({
@@ -12609,6 +12611,10 @@ export default function Home() {
       // and ANY endCall finishes the generation so the next
       // call spawns a fresh one.
       jtceRef.current?.noteEndCall(reason, opts);
+      // R5.6 passive observer dies with the call (QA MED-6):
+      // nulled on end, recreated fresh on the next call.
+      jtceDelayRef.current = null;
+      jtceLocalSpeechRef.current = null;
       // Dec 17: explicit End (mine, or host end-for-all)
       // clears all call state + tombstones the room so a
       // reopened link starts fresh. A dropped connection is

@@ -3090,26 +3090,60 @@ export class CallLiveSession {
     // JTCE-R1: flag-on only, route through the rendered-range tap
     // worklet; tap unavailable => direct + unknown evidence.
     let jtceSeg: { handle: RenderedTapHandle | null; segmentId: string; startAt: number; totalSamples: number } | null = null;
-    if (this.opts.callbacks.onRenderedSegment) {
+    // R5.6 QA: real unique attempt identity per scheduled
+    // chunk attempt (one seq per AudioBufferSourceNode),
+    // allocated whenever either JTCE observer is wired.
+    let jtceAttemptId: string | undefined;
+    let jtceSegmentId: string | undefined;
+    if (this.opts.callbacks.onRenderedSegment ||
+        this.opts.callbacks.onDelayObservation) {
       const seq = ++this.jtceSegmentSeq;
       const segmentId = `live-${this.jtceSessionTag}-seg-${seq}`;
+      jtceSegmentId = segmentId;
+      jtceAttemptId = `live-${this.jtceSessionTag}-attempt-${seq}`;
       const revisionId = `live-${this.jtceSessionTag}-chunk-${seq}`;
       const generation = this.opts.callbacks.jtceGeneration?.() ?? 0;
       const totalSamples = Math.round(buffer.duration * ctx.sampleRate);
       const startFrame = Math.round(startAt * ctx.sampleRate);
-      const handle = createRenderedTap(ctx, { segmentId, revisionId, generation },
-        (ack) => this.opts.callbacks.onRenderedSegment?.({ type: "quantum", ack }),
-        { startFrame, endFrame: startFrame + totalSamples });
+      const endFrame = startFrame + totalSamples;
+      let ackSent = false;
+      const handle = this.opts.callbacks.onRenderedSegment
+        ? createRenderedTap(ctx, { segmentId, revisionId, generation },
+          (ack) => {
+            this.opts.callbacks.onRenderedSegment?.({ type: "quantum", ack });
+            // R5.6: exact-attempt ack from the rendered tap,
+            // once, when rendered frames reach the chunk end.
+            // No tap / stopped early => no ack is claimed.
+            if (!ackSent && ack.graphEnd >= endFrame &&
+                this.opts.callbacks.onDelayObservation) {
+              ackSent = true;
+              try {
+                this.opts.callbacks.onDelayObservation({
+                  kind: "rendered-ack", monoMs: performance.now(),
+                  segmentId, attemptId: jtceAttemptId,
+                  graphStartFrame: ack.graphStart,
+                  graphFrames: ack.graphEnd - ack.graphStart,
+                  graphRate: ctx.sampleRate,
+                  sourcePresent: ack.sourcePresent,
+                  sourceNonZeroFrames: ack.sourceNonZeroFrames,
+                });
+              } catch { /* evidence only */ }
+            }
+          },
+          { startFrame, endFrame: startFrame + totalSamples })
+        : null;
       jtceSeg = { handle, segmentId, startAt, totalSamples };
-      this.jtceTaps.set(src, jtceSeg);
-      try {
-        this.opts.callbacks.onRenderedSegment({
-          type: "scheduled", source: "live", segmentId, revisionId,
-          generation, totalSamples, sampleRate: ctx.sampleRate,
-          scheduledStartFrame: Math.round(startAt * ctx.sampleRate),
-          tapInserted: handle !== null,
-        });
-      } catch { /* evidence only */ }
+      if (this.opts.callbacks.onRenderedSegment) {
+        this.jtceTaps.set(src, jtceSeg);
+        try {
+          this.opts.callbacks.onRenderedSegment({
+            type: "scheduled", source: "live", segmentId, revisionId,
+            generation, totalSamples, sampleRate: ctx.sampleRate,
+            scheduledStartFrame: startFrame,
+            tapInserted: handle !== null,
+          });
+        } catch { /* evidence only */ }
+      }
       if (handle) { src.connect(handle.node); handle.node.connect(ctx.destination); }
       else src.connect(ctx.destination);
     } else {
@@ -3143,8 +3177,8 @@ export class CallLiveSession {
           graphStartFrame: Math.round(startAt * ctx.sampleRate),
           graphFrames: Math.round(buffer.duration * ctx.sampleRate),
           graphRate: ctx.sampleRate,
-          segmentId: jtceSeg?.segmentId,
-          attemptId: jtceSeg ? `${jtceSeg.segmentId}-a1` : undefined,
+          segmentId: jtceSegmentId,
+          attemptId: jtceAttemptId,
           queueDepth: this.playSources.size,
         });
       } catch { /* evidence only */ }
@@ -3214,9 +3248,10 @@ export class CallLiveSession {
    * later out of order. (Bug 2: the queued turn is dropped here
    * too — stopPlayback is the one stop site for every path.) */
   private stopPlayback(reason: "interrupt" | null = null) {
-    // R5.6 passive: distinguish temporary-recovery stops
-    // (interrupt) from terminal cancel. Record only — R5.6
-    // never issues a destructive queue reset for recovery.
+    // R5.6 passive: stopPlayback destructively clears
+    // pending/queued audio on every path; classifyStop labels
+    // it interrupt/terminal-destructive-clear, never
+    // temporary-recovery. Record only.
     if (this.opts.callbacks.onDelayObservation) {
       try {
         this.opts.callbacks.onDelayObservation({

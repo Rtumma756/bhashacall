@@ -30,8 +30,7 @@ const baseSc = (over = {}) => ({
   units: [{ id: "u", startMs: 990, endMs: 1160, supported: true }],
   interruptions: [{ onsetMs: 1020, durationMs: 600 }],
   ringIntervals: [[0, 3000]], downstreamGaps: [],
-  terminationMs: null, revisionOk: true, sampleRate: 24000,
-  chunkMs: 40, arrivalJitterMs: 0,
+  terminationMs: null, revisionOk: true,
   acousticEligible: true, acousticBoundaryErrorMs: 0, ...over,
 });
 
@@ -73,7 +72,7 @@ check("future-info: poisoned duration/end/future-gap getters never read", () => 
   const poison = (v) => ({ enumerable: true,
     get() { reads++; throw new Error("future info read"); } });
   const observed = {
-    nowMs: 1120, onsetMs: 1020, segmentMs: 3000,
+    nowMs: 1120, onsetMs: 1020, contaminatedIntervals: [[1020, 1620]], segmentMs: 3000,
     critical: [1000, 1150],
     units: [{ id: "u", startMs: 990, endMs: 1160, supported: true }],
     ringIntervals: [[0, 3000]], demonstratedGapMs: 0,
@@ -84,13 +83,16 @@ check("future-info: poisoned duration/end/future-gap getters never read", () => 
     futureGaps: poison(), durationMs: poison(), endMs: poison(),
   });
   const d = J.decideBoundedReplay(observed);
-  assert.equal(d.action, "duck-replay");
+  // Unit ends 1160 > now 1120: incomplete at confirm time,
+  // so eligibility abstains (future end never used).
+  assert.equal(d.action, "abstain");
+  assert.equal(d.reason, "unit-incomplete-at-decision-time");
   assert.equal(reads, 0);
 });
 check("future-info: Proxy access tracking shows whitelist only", () => {
   const accessed = [];
   const target = {
-    nowMs: 1120, onsetMs: 1020, segmentMs: 3000,
+    nowMs: 1120, onsetMs: 1020, contaminatedIntervals: [[1020, 1620]], segmentMs: 3000,
     critical: [1000, 1150],
     units: [{ id: "u", startMs: 990, endMs: 1160, supported: true }],
     ringIntervals: [[0, 3000]], demonstratedGapMs: 0,
@@ -100,7 +102,7 @@ check("future-info: Proxy access tracking shows whitelist only", () => {
     get(t, k) { accessed.push(String(k)); return t[k]; },
   });
   J.decideBoundedReplay(proxy);
-  const allowed = new Set(["nowMs", "onsetMs", "segmentMs",
+  const allowed = new Set(["nowMs", "onsetMs", "contaminatedIntervals", "segmentMs",
     "critical", "units", "ringIntervals", "demonstratedGapMs",
     "revisionOk"]);
   assert.ok(accessed.every((k) => allowed.has(k)),
@@ -167,14 +169,35 @@ check("original lateness separate from downstream delay", () => {
 });
 
 /* --- D4 gaps: demonstrated only --- */
-check("D4 absorbs only demonstrated gaps, never future gaps", () => {
-  const gap = (demonstrated) => baseSc({ downstreamGaps: [
-    { startMs: 200, durationMs: 170, demonstrated }] });
-  const d3 = J.simulateR56(gap(true), "D3");
-  const d4 = J.simulateR56(gap(true), "D4");
-  const d4future = J.simulateR56(gap(false), "D4");
-  assert.ok(d4.completionDelayMs < d3.completionDelayMs);
-  assert.equal(d4future.completionDelayMs, d3.completionDelayMs);
+check("D4 absorbs only downstream demonstrated gaps (HIGH-1)", () => {
+  const gap = (gaps) => baseSc({ downstreamGaps: gaps });
+  const d3 = J.simulateR56(gap([]), "D3");
+  // Downstream gap (insertion = segment end 3000): absorbs.
+  const down = [{ startMs: 3100, durationMs: 170, demonstrated: true }];
+  assert.equal(J.simulateR56(gap(down), "D4").completionDelayMs, 0);
+  assert.ok(d3.completionDelayMs > 0);
+  // Not demonstrated: never absorbs.
+  assert.equal(J.simulateR56(gap([{ ...down[0], demonstrated: false }]), "D4")
+    .completionDelayMs, d3.completionDelayMs);
+  // OLD upstream-gap fixture (startMs 200) encoded the leak:
+  // upstream gaps absorb nothing, D4 == D3 exactly.
+  const up = [{ startMs: 200, durationMs: 170, demonstrated: true }];
+  assert.equal(J.simulateR56(gap(up), "D4").completionDelayMs,
+    d3.completionDelayMs);
+  assert.equal(J.absorbableGapMs(up, 3000, 1500), 0);
+  // Identical gaps deduped / overlapping merged once.
+  assert.equal(J.absorbableGapMs([down[0], { ...down[0] }], 3000, 1500), 170);
+  assert.equal(J.simulateR56(gap([down[0], { ...down[0] }]), "D4")
+    .completionDelayMs, 0);
+  // Beyond downstream window: nothing; partial overlap only.
+  assert.equal(J.absorbableGapMs(
+    [{ startMs: 4600, durationMs: 170, demonstrated: true }], 3000, 1500), 0);
+  assert.equal(J.absorbableGapMs(
+    [{ startMs: 4400, durationMs: 400, demonstrated: true }], 3000, 1500), 100);
+  // Gap starting before insertion never counts, even if it
+  // extends into the downstream window.
+  assert.equal(J.absorbableGapMs(
+    [{ startMs: 2900, durationMs: 400, demonstrated: true }], 3000, 1500), 0);
 });
 check("D5 accel rates modelled, quality not assumed (labelled)", () => {
   for (const rate of [1.05, 1.1, 1.15]) {
@@ -202,7 +225,7 @@ check("defect counters real via fault injection", () => {
   assert.equal(d.persistentPcmWrites, 1);
   d.noteDestructiveReset("temporary-recovery");
   assert.equal(d.destructiveResetsInTempRecovery, 1);
-  d.noteDestructiveReset("terminal-cancel");
+  d.noteDestructiveReset("terminal-destructive-clear");
   assert.equal(d.destructiveResetsInTempRecovery, 1);
   // unavailable-PCM blocked path increments blocked counter
   const d2 = new J.R56Defects();
@@ -238,8 +261,9 @@ check("observer bounded + disabled = no-op (flag-off)", () => {
   off.record({ kind: "local-speech-onset", monoMs: 1 });
   assert.equal(off.snapshot().observations, 0);
   assert.equal(off.snapshot().potentialInterventions, 0);
-  assert.equal(J.classifyStop("interrupt"), "temporary-recovery");
-  assert.equal(J.classifyStop(null), "terminal-cancel");
+  // Destructive queue clear is never temporary-recovery.
+  assert.equal(J.classifyStop("interrupt"), "interrupt-destructive-clear");
+  assert.equal(J.classifyStop(null), "terminal-destructive-clear");
 });
 
 /* --- flag-off guards in live code (grep) --- */
@@ -250,11 +274,151 @@ check("flag-off: hooks guarded, no destructive reset for recovery", () => {
   // every emit site is inside a presence guard
   for (const m of live.matchAll(/callbacks\.onDelayObservation\?\.\(|callbacks\.onDelayObservation\(/g)) {
     const before = live.slice(Math.max(0, m.index - 200), m.index);
-    assert.match(before, /if \(this\.opts\.callbacks\.onDelayObservation\)/);
+    assert.match(before, /this\.opts\.callbacks\.onDelayObservation/);
   }
   assert.match(page, /onDelayObservation: readJtceFlag\(\)/);
   assert.match(page, /jtceDelayRef\.current/);
   assert.doesNotMatch(mod, /localStorage|indexedDB|fetch\(/);
+  // MED-6: real unique per-chunk attempt ids, rendered-tap
+  // ack wiring, observer nulled on end, flag recheck.
+  assert.match(live, /-attempt-\$\{seq\}/);
+  assert.doesNotMatch(live, /-a1`/);
+  assert.match(live, /kind: "rendered-ack"/);
+  assert.match(live, /ack\.graphEnd >= endFrame/);
+  assert.match(page, /jtceDelayRef\.current = null/);
+  assert.match(page, /jtceDelayRef\.current && readJtceFlag\(\)/);
+  assert.doesNotMatch(live, /stopClass: "temporary-recovery"/);
+});
+
+
+/* --- QA fix round: HIGH-2/3, MED-4/5, LOW-7 --- */
+check("HIGH-2 semantic: ring-to-now abstains at confirm, passes at scheduling", () => {
+  const at = (nowMs, ringIntervals, segmentMs = 3000) =>
+    J.decideBoundedReplay({
+      nowMs, onsetMs: 1020, contaminatedIntervals: [[1020, 1620]], segmentMs, critical: [1000, 1150],
+      units: [{ id: "u", startMs: 990, endMs: 1160, supported: true }],
+      ringIntervals, demonstratedGapMs: 0, revisionOk: true });
+  // Confirm 1120, ring retained only to now: unit incomplete.
+  const confirm = at(1120, [[0, 1120]]);
+  assert.equal(confirm.action, "abstain");
+  assert.equal(confirm.decidedAtMs, 1120);
+  // Even a ring extending beyond now cannot pass at confirm.
+  assert.equal(at(1120, [[0, 9999]]).action, "abstain");
+  // Scheduling 3000: unit complete, ring retained to replay.
+  const sched = at(3000, [[0, 3000]]);
+  assert.equal(sched.action, "duck-replay");
+  assert.equal(sched.completeness, "complete-unit");
+  // Segment duration beyond now never changes the decision.
+  assert.equal(at(1120, [[0, 1120]], 99999).action, confirm.action);
+  assert.equal(at(3000, [[0, 3000]], 99999).action, "duck-replay");
+  // Simulator models both timestamps.
+  const r = J.simulateR56(baseSc(), "D3");
+  assert.equal(r.confirmAtMs, 1120);
+  assert.equal(r.schedulingAtMs, 3000);
+  assert.equal(r.intervened, true);
+});
+check("HIGH-3 ring capacity 4000 eviction by replay time", () => {
+  // Segment 4800, unit [390,560], replay at 4800: retained
+  // window starts 800, unit evicted => must not intervene.
+  const sc = baseSc({ segmentMs: 4800, critical: [400, 540],
+    units: [{ id: "u", startMs: 390, endMs: 560, supported: true }],
+    interruptions: [{ onsetMs: 420, durationMs: 600 }],
+    ringIntervals: [[0, 4800]] });
+  const r = J.simulateR56(sc, "D3");
+  assert.equal(r.intervened, false);
+  assert.equal(r.abstained, true);
+  assert.equal(r.decisionReason, "ring-not-fully-covering");
+  assert.deepEqual(J.retainedRingAt([[0, 4800]], 4800), [[800, 4800]]);
+  // Same unit replayed within capacity passes.
+  const ok = J.decideBoundedReplay({
+    nowMs: 4000, onsetMs: 420, contaminatedIntervals: [[420, 1020]], segmentMs: 4800,
+    critical: [400, 540],
+    units: [{ id: "u", startMs: 390, endMs: 560, supported: true }],
+    ringIntervals: [[0, 4800]], demonstratedGapMs: 0,
+    revisionOk: true });
+  assert.equal(ok.action, "duck-replay");
+});
+check("MED-4 unresolved single-count, >=1 when missed remains", () => {
+  for (const c of ["D0", "D1", "D2", "D3", "D4", "D5", "ACOUSTIC"]) {
+    const r = J.simulateR56(baseSc(), c, c === "D5" ? 1.1 : null);
+    assert.ok(r.unresolved === 0 || r.unresolved === 1, c);
+    if (r.missedCriticalMs > 0) assert.equal(r.unresolved, 1, c);
+    else assert.equal(r.unresolved, 0, c);
+  }
+  // Partial recovery (acoustic boundary shift) still unresolved.
+  const partial = J.simulateR56(
+    baseSc({ acousticBoundaryErrorMs: 60 }), "ACOUSTIC");
+  assert.equal(partial.completeness, "partial-acoustic-boundary");
+  assert.ok(partial.missedCriticalMs > 0);
+  assert.equal(partial.unresolved, 1);
+});
+check("MED-5 termination censoring, no intervention after term", () => {
+  // Clean credit censored: termination mid-critical, D0.
+  const cens = J.simulateR56(baseSc({
+    interruptions: [], terminationMs: 1075 }), "D0");
+  assert.equal(cens.cleanCriticalMs, 75); // 1000..1075 only
+  assert.equal(cens.missedCriticalMs, 75);
+  assert.equal(cens.unresolved, 1);
+  assert.equal(cens.fullyClean, false);
+  // Termination before confirm: no intervention, no events after.
+  const early = J.simulateR56(baseSc({ terminationMs: 1100 }), "D3");
+  assert.equal(early.intervened, false);
+  assert.ok(early.events.every((e) => e.tMs <= 1100));
+  assert.equal(early.unresolved, 1);
+  // Termination before scheduling (replay 3000): no replay.
+  const mid = J.simulateR56(baseSc({ terminationMs: 2500 }), "D3");
+  assert.equal(mid.intervened, false);
+  assert.equal(mid.decisionReason, "termination-before-scheduling");
+  assert.ok(!mid.events.some((e) => e.kind === "replay-start"));
+  // Unfinished replay: intervened but zero replay credit.
+  const unfin = J.simulateR56(baseSc({ terminationMs: 3050 }), "D3");
+  assert.equal(unfin.intervened, true);
+  assert.equal(unfin.missedCriticalMs,
+    J.simulateR56(baseSc(), "D0").missedCriticalMs);
+  // D1 pause after termination: no intervention.
+  const d1 = J.simulateR56(baseSc({ terminationMs: 1050 }), "D1");
+  assert.equal(d1.intervened, false);
+});
+check("MED-6 observer maps bounded/evicted + rendered-ack record", () => {
+  const o = new J.PassiveDelayObserver(true, 5);
+  for (let i = 0; i < 20; i++) {
+    o.record({ kind: "scheduled", monoMs: i,
+      segmentId: `s${i}`, attemptId: `a${i}` });
+    o.record({ kind: "rendered-ack", monoMs: i,
+      segmentId: `s${i}`, attemptId: `a${i}`,
+      sourcePresent: true, sourceNonZeroFrames: 10 });
+  }
+  const snap = o.snapshot();
+  assert.ok(snap.attemptsTracked <= 5);
+  assert.ok(snap.ackedTracked <= 5);
+  assert.equal(snap.renderedAcks, 20);
+  // Evicted attempt acks as stale, counted.
+  assert.equal(o.ack("a0", "s0", true, 10), false);
+  assert.ok(o.defects.staleAck >= 1);
+});
+check("LOW-7 cap-declined planned delay reported; cosmetic params gone", () => {
+  // Long interruption: replay lands long after downstream,
+  // predicted delay breaches cap => cap-declined, planned kept.
+  const sc = baseSc({ interruptions: [{ onsetMs: 1020, durationMs: 3800 }] });
+  const r = J.simulateR56(sc, "D3");
+  assert.equal(r.capDeclined, true);
+  assert.equal(r.intervened, false);
+  assert.equal(r.plannedDelayMs, 220);
+  assert.equal(r.unresolved, 1);
+  assert.doesNotMatch(mod, /sampleRate: pick|arrivalJitterMs/);
+  const scs = J.generateScenarios(2, 0x5600);
+  assert.ok(scs.every((x) => !("sampleRate" in x) &&
+    !("chunkMs" in x) && !("arrivalJitterMs" in x)));
+  // Gap fixtures downstream of insertion.
+  const gaps = J.generateScenarios(40, 0x5600)
+    .filter((x) => x.category === "gaps");
+  assert.ok(gaps.every((x) =>
+    x.downstreamGaps[0].startMs >= x.segmentMs));
+  // Ring fixtures capacity-truncated.
+  assert.ok(J.generateScenarios(40, 0x5600).every((x) =>
+    x.ringIntervals.every(([a]) =>
+      a >= x.segmentMs - J.R56.ringCapacityMs - 1e-9 ||
+      x.category === "network-scheduling-impairments")));
 });
 
 /* --- evaluator: 400 scenarios, gates asserted --- */
@@ -306,6 +470,18 @@ check("gates asserted: defects 0, endpoints, determinism 400/400", () => {
   // clean calls do not conceal: conditional p95 reported
   assert.ok(summaries.D4.completionP95InterruptedMs >= 0);
   assert.equal(summaries.D0.cleanMissedMs, 0);
+  // LOW-7 denominators labelled: 400 and contaminated subset.
+  for (const c of ["D3", "D4", "D5", "ACOUSTIC"]) {
+    assert.equal(summaries[c].eligibilityDenominator, 400, c);
+    assert.ok(summaries[c].contaminatedScenarios > 0, c);
+    assert.ok(summaries[c].contaminatedScenarios < 400, c);
+    // Bounded candidates only eligible on contaminated critical.
+    assert.equal(summaries[c].eligibleContaminatedCount,
+      summaries[c].eligibleCount, c);
+    assert.ok(summaries[c].eligibilityPctContaminated >=
+      summaries[c].eligibilityPct, c);
+    assert.ok(summaries[c].unresolved <= 400, c);
+  }
 });
 check("qualification measured honestly (asserted pass or expected-fail)", () => {
   for (const c of ["D3", "D4", "D5", "D1", "ACOUSTIC"]) {
@@ -357,6 +533,14 @@ check("50,000 randomized scenarios: gates hold", () => {
       if (r4.completionDelayMs > maxDelay4) maxDelay4 = r4.completionDelayMs;
       assert.ok(r4.missedCriticalMs <= sc.critical[1] - sc.critical[0] + 1e-9);
       assert.ok(r4.cleanCriticalMs >= 0);
+      // MED-4 distribution: single-count, never double.
+      assert.ok(r4.unresolved === 0 || r4.unresolved === 1);
+      assert.equal(r4.unresolved, r4.missedCriticalMs > 1e-9 ? 1 : 0);
+      // MED-5: no replay starts at/after termination.
+      if (sc.terminationMs !== null) {
+        assert.ok(r4.events.every((e) =>
+          e.kind !== "replay-start" || e.tMs < sc.terminationMs));
+      }
     }
   }
   assert.ok(n >= 50000, `n=${n}`);
