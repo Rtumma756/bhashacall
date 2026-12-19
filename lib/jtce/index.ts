@@ -1260,21 +1260,37 @@ export class JtceObservable {
   /** JTCE-R5: explicit policy selection. Active only when the
    * gate passes (Preview + ?jtce=1 + harness + explicit
    * policy); production ignores overrides. Returns the gate
-   * result; never drives live call audio. */
+   * result; never drives live call audio.
+   *
+   * Selection rule (fix round 2 R1, decided + documented):
+   * the FIRST ACCEPTED policy selection wins for the life of
+   * this facade — an active P0–P4 selection or a P5
+   * logging-only selection, symmetrically (P5-then-P2 is
+   * refused exactly like P2-then-P5). Once a policy is
+   * established, ANY subsequent selection call is refused
+   * and honoured as a refusal regardless of its gate shape:
+   * different policy, same policy, P5, invalid policy, null
+   * explicit policy, production, local/unknown deployment,
+   * flag-off, or no harness — none of them overwrites the
+   * stored gate, the registry, the snapshot, or what the
+   * harness runs; the caller gets an explicit
+   * `recovery-policy-already-active:<first>` refusal echoing
+   * the attempted inputs. An inactive/refused shape BEFORE
+   * any accepted selection (e.g. a production selection on
+   * a fresh facade) establishes no policy: it stores that
+   * gate, counts as refused, blocks the harness, and a
+   * later valid selection can still establish the first
+   * policy. There is no re-selection or policy switching
+   * within a facade generation. */
   selectRecovery(input: RecoveryGateInput): RecoveryGateResult | null {
     if (!this.enabled) return null;
     try {
       const gate = recoveryGate({ ...input, jtceFlag: input.jtceFlag && this.enabled });
-      // One active policy per listener (D4): if the registry
-      // rejects a different policy, the facade honours the
-      // rejection — the stored gate stays the first policy,
-      // the harness keeps running it, and the caller gets an
-      // explicit refusal. Same for a P5 logging selection or
-      // an invalid policy while a policy is already active.
-      const existing = this.recoveryRegistry?.policyFor("me") ?? null;
-      if (existing && gate.policy !== existing &&
-          (gate.loggingOnly ||
-           gate.reason === "invalid-policy-selection")) {
+      const stored = this.recoveryGateResult;
+      const existing = this.recoveryRegistry?.policyFor("me") ??
+        (stored && (stored.active || stored.loggingOnly)
+          ? stored.policy : null);
+      if (existing) {
         this.recoveryRefused++;
         return { active: false, loggingOnly: false, policy: existing,
           reason: `recovery-policy-already-active:${existing}`,
@@ -1282,7 +1298,10 @@ export class JtceObservable {
           testHarnessSession: gate.testHarnessSession,
           explicitPolicy: gate.explicitPolicy };
       }
-      if (gate.active && gate.policy) {
+      if ((gate.active || gate.loggingOnly) && gate.policy) {
+        // Register P5 too: the registry/snapshot must show
+        // the established logging-only policy, so a later
+        // active selection is refused against it (R1).
         this.recoveryRegistry ??= new RecoveryExecutorRegistry();
         if (!this.recoveryRegistry.register("me", gate.policy)) {
           this.recoveryRefused++;
@@ -1314,8 +1333,9 @@ export class JtceObservable {
         this.recoveryRefused++;
         return null;
       }
-      if (gate.active &&
-          this.recoveryRegistry?.policyFor("me") !== gate.policy) {
+      // Registry must agree with the stored gate for active
+      // AND P5 logging-only selections alike (R1).
+      if (this.recoveryRegistry?.policyFor("me") !== gate.policy) {
         this.recoveryRefused++;
         return null;
       }

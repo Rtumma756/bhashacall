@@ -40,6 +40,18 @@
  * include the playing segment and overload exposes
  * unresolved; P1 duckUntil is maxed. P1 ducks acks too —
  * spec-silent, left as-is and noted in the increment doc.
+ *
+ * Fix round 2 (re-QA NO SHIP on R1–R3 only): facade
+ * first-accepted-policy-selection wins (see index.ts);
+ * P5 is logging-only in behaviour too — excluded from
+ * backlog duplicate suppression and prioritization, so
+ * P5 = P0 + stale sweep + decision logging only (gap
+ * timing is baseline queue behaviour shared with P0,
+ * never a P5-specific backlog action); validateDecision
+ * re-checks phrase-replay eligibility (reliable boundary
+ * + explicit/derived alignment + replayable + resume
+ * exactly at phrase start) and rejects continue /
+ * fallback-continue on terminal or stale segments.
  */
 
 export type RecoveryPolicyId = "P0" | "P1" | "P2" | "P3" | "P4" | "P5";
@@ -391,6 +403,15 @@ const POLICY_ACTIONS: Record<RecoveryPolicyId, readonly RecoveryAction[]> = {
   P5: ["defer-log"],
 };
 
+/** Runtime states that are terminal for decision purposes.
+ * A decision naming one of these is rejected even if the
+ * caller forgot to set segmentTerminal (defense in depth). */
+const TERMINAL_SEGMENT_STATES: ReadonlySet<string> = new Set([
+  "completed", "partial", "cancelled", "superseded",
+  "suppressed-duplicate", "undelivered-overflow",
+  "rejected-duplicate", "unknown", "terminal",
+]);
+
 export interface ValidateDecisionState {
   listenerId: string;
   /** The segment the decision acts on. For supersede-pending
@@ -415,9 +436,13 @@ export interface ValidateDecisionState {
 /** Executor-side validation. Returns rejection reason or null.
  * Validates policy/action pairing, segment identity + state,
  * offset/rewind consistency + finiteness + range, gain range,
- * and correction kind/verified/target state. Unsupported
- * supersession executed must be 0, including replay-forced
- * decisions. */
+ * correction kind/verified/target state, phrase-replay
+ * eligibility evidence (fix round 2 R3: reliable boundary +
+ * explicit/derived alignment + replayable + resume exactly
+ * at the phrase start — the policy's own eligibility check
+ * is never trusted), and continue / fallback-continue
+ * terminal/stale state. Unsupported supersession executed
+ * must be 0, including replay-forced decisions. */
 export function validateDecision(
   d: RecoveryDecision,
   state: ValidateDecisionState,
@@ -483,16 +508,45 @@ export function validateDecision(
       d.action !== "defer-log")
     return "replaces-id-not-allowed-for-action";
 
+  // Fix round 2 R3 (defense in depth; unreachable through the
+  // executor's own paths, which stop stale segments before
+  // asking and never ask about terminal ones): continue and
+  // fallback-continue on a terminal or stale/superseded
+  // segment are rejected, never silently accepted. This
+  // covers every policy — P0's stale queue rendering is
+  // executor baseline behaviour, not a validated recovery
+  // decision, and rejecting the decision does not alter it.
+  const segmentTerminal = state.segmentTerminal ||
+    (state.segmentState !== undefined &&
+     TERMINAL_SEGMENT_STATES.has(state.segmentState));
+  if (d.action === "continue" || d.action === "fallback-continue") {
+    if (state.segmentSuperseded)
+      return `${d.action}-stale-or-superseded`;
+    if (segmentTerminal) return `${d.action}-terminal-segment`;
+    if (state.segmentArrived === false)
+      return `${d.action}-segment-not-arrived`;
+    if (d.action === "fallback-continue" &&
+        state.segmentState !== undefined &&
+        state.segmentState !== "playing")
+      return "fallback-continue-segment-not-playing";
+    if (d.action === "continue" && state.segmentState !== undefined &&
+        state.segmentState !== "playing" &&
+        state.segmentState !== "pending" &&
+        state.segmentState !== "paused")
+      return "continue-segment-not-live";
+    if (d.resumeOffsetMs !== undefined || d.rewindMs !== undefined)
+      return `${d.action}-must-not-resume-or-rewind`;
+  }
   if (d.action === "duck") {
     if (state.segmentSuperseded) return "duck-stale-or-superseded";
-    if (state.segmentTerminal) return "duck-terminal-segment";
+    if (segmentTerminal) return "duck-terminal-segment";
     if (state.segmentState !== undefined &&
         state.segmentState !== "playing")
       return "duck-segment-not-playing";
   }
   if (d.action === "pause-offset" || d.action === "phrase-replay") {
     if (state.segmentSuperseded) return "resume-stale-or-superseded";
-    if (state.segmentTerminal) return "resume-terminal-segment";
+    if (segmentTerminal) return "resume-terminal-segment";
     if (state.segmentState !== undefined &&
         state.segmentState !== "playing")
       return "resume-segment-not-playing";
@@ -515,6 +569,28 @@ export function validateDecision(
           d.rewindMs < 0)
         return "rewind-invalid";
       if (d.rewindMs > R5.maxRewindMs) return "rewind-over-800";
+      // Fix round 2 R3: phrase eligibility is re-checked
+      // here, never trusted from the policy. Absent evidence
+      // is ineligible (strict, like positionVerified): no
+      // reliable boundary, alignment absent/"none", or not
+      // replayable all reject; alignment is never inferred
+      // from provider chunk boundaries.
+      const seg = state.segment;
+      if (seg.boundaryReliable !== true)
+        return "phrase-replay-boundary-unreliable";
+      if (seg.alignment !== "explicit" && seg.alignment !== "derived")
+        return "phrase-replay-no-alignment";
+      if (seg.replayable !== true)
+        return "phrase-replay-not-replayable";
+      if (typeof seg.phraseStartOffsetMs !== "number" ||
+          !Number.isFinite(seg.phraseStartOffsetMs) ||
+          seg.phraseStartOffsetMs < 0 ||
+          seg.phraseStartOffsetMs >= dur)
+        return "phrase-replay-no-phrase-start";
+      // Resume must be exactly the phrase start — a resume
+      // anywhere else is not a phrase replay.
+      if (Math.abs(d.resumeOffsetMs - seg.phraseStartOffsetMs) > 0.001)
+        return "phrase-replay-resume-not-phrase-start";
       // Implied current offset must be inside the segment:
       // resume-at-end / skip-ahead shapes are rejected.
       const impliedOffset = d.resumeOffsetMs + d.rewindMs;
@@ -724,6 +800,17 @@ export function runRecovery(
     gapsRemovedMs: 0, completionMs: null, executedActions: 0,
   };
   m.criticalTotal = scenario.segments.filter(isCriticalSegment).length;
+  // Fix round 2 R2: backlog recovery actions (confirmed-
+  // duplicate suppression, corrections/critical
+  // prioritization) belong to P1–P4 only. P5 is logging-only
+  // in behaviour too: P5 = P0 + stale sweep + decision
+  // logging, so it must not suppress, prioritize, or
+  // otherwise reorder/remove backlog content. Gap timing
+  // below is baseline queue behaviour shared identically
+  // with P0 (wait in the normal band, gap removed above it)
+  // — never a P5-specific backlog action — so P5
+  // gapsRemovedMs equals P0's on identical input.
+  const backlogRecoveryPolicy = policy !== "P0" && policy !== "P5";
 
   const pending: Runtime[] = [];
   const arrivalOrder = [...runtimes.values()]
@@ -1032,8 +1119,9 @@ export function runRecovery(
       if (band === "overload") { m.overloadEvents++; }
       // Suppress confirmed duplicates only above 1500 ms
       // backlog, and never critical/negation/number/date/
-      // condition/unknown content.
-      if (policy !== "P0" &&
+      // condition/unknown content. P1–P4 only: P0 baseline
+      // and P5 logging-only never suppress (R2).
+      if (backlogRecoveryPolicy &&
           (band === "prioritize-recovery" || band === "corrections-critical" ||
            band === "overload")) {
         for (let i = pending.length - 1; i >= 0; i--) {
@@ -1046,7 +1134,9 @@ export function runRecovery(
       }
       if (!pending.length) continue;
       let idx = 0;
-      if (policy !== "P0" &&
+      // Prioritization is P1–P4 backlog behaviour only;
+      // P5 keeps P0 queue order exactly (R2).
+      if (backlogRecoveryPolicy &&
           (band === "corrections-critical" || band === "overload")) {
         // Corrections / critical first — only segments flagged
         // independent or corrections; never reorder dependent
@@ -1065,6 +1155,11 @@ export function runRecovery(
         continue;
       }
       pending.splice(idx, 1);
+      // Gap timing is baseline queue behaviour, identical
+      // for P0 and P5 (R2): wait out the gap in the normal
+      // band, remove it above the normal band. P5 gets no
+      // gap removal beyond P0's, and no gap wait beyond
+      // P0's either — P5 gapsRemovedMs == P0's.
       const gap = rt.seg.gapBeforeMs ?? 0;
       if (gap > 0 && band === "normal") { gapWaitUntil = t + gap; pending.unshift(rt); continue; }
       if (gap > 0) m.gapsRemovedMs += gap;

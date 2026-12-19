@@ -190,6 +190,26 @@ check("200 fixtures x P0-P4 = 1000 executions, identical inputs, invariants", ()
   assert.ok(p0Wins > 0, "fixtures include P0-wins cases");
   assert.ok(p4Harms > 0, "fixtures include P4-harms cases");
   assert.ok(noRecovery > 0, "fixtures include no-recovery cases");
+  // Headline pin (fix round 2): the 200x5 comparison must
+  // not drift silently — R1/R2/R3 change no P0–P4 headline
+  // number. Any change here is a reported headline change.
+  const pin = (p, crit, heard, overlapped, ducked, repeated,
+    delay, stale) => {
+    assert.equal(summary[p].criticalFullyHeard, crit, `${p} critical`);
+    assert.equal(summary[p].heardMs, heard, `${p} heardMs`);
+    assert.equal(summary[p].overlappedMs, overlapped, `${p} overlappedMs`);
+    assert.equal(summary[p].duckedMs, ducked, `${p} duckedMs`);
+    assert.equal(summary[p].repeatedMs, repeated, `${p} repeatedMs`);
+    assert.equal(summary[p].addedDelayMs, delay, `${p} addedDelayMs`);
+    assert.equal(summary[p].stalePlayed, stale, `${p} stalePlayed`);
+  };
+  pin("P0", 85, 637675, 170575, 0, 0, 0, 10);
+  pin("P1", 85, 562855, 0, 211395, 0, 0, 0);
+  pin("P2", 85, 687025, 82125, 0, 0, 125600, 0);
+  pin("P3", 138, 731545, 82125, 0, 8000, 178100, 0);
+  pin("P4", 70, 581175, 170575, 0, 0, 0, 0);
+  assert.equal(p0Wins, 147); assert.equal(p4Harms, 3);
+  assert.equal(noRecovery, 85);
   console.log("SUMMARY_JSON " + JSON.stringify(
     { summary, byCat, p0Wins, p4Harms, noRecovery, executions }));
 });
@@ -398,7 +418,10 @@ check("D2 absent positionVerified is uncertain, never verified", () => {
 });
 
 check("D3 executor validation: pairing/identity/offset/gain/correction", () => {
-  const s = seg("a");
+  // Eligible phrase evidence (R3): reliable boundary +
+  // alignment + replayable + phrase start at the resume point.
+  const s = seg("a", { boundaryReliable: true, alignment: "explicit",
+    replayable: true, phraseStartOffsetMs: 900 });
   const st = { listenerId: "me", segment: s, segmentSuperseded: false,
     segmentTerminal: false, segmentState: "playing", segmentArrived: true,
     offsetMs: 1500 };
@@ -499,10 +522,19 @@ check("D4/D5 facade one-policy + gate enum + forged gate", () => {
   assert.equal(sel("PX").active, false);
   assert.equal(on.runRecoveryHarness(sc, "active-preview").policy, "P2",
     "invalid selection does not displace active policy");
-  on.selectRecovery({ deployment: "production", jtceFlag: true,
-    testHarnessSession: true, explicitPolicy: "P4" });
-  assert.equal(on.runRecoveryHarness(sc), null,
-    "production selection blocks harness");
+  // Fix round 2 R1 supersedes the round-1 expectation here:
+  // a production selection AFTER an active policy is refused
+  // like any second selection and does not block/displace
+  // the first policy. (Production on a FRESH facade still
+  // blocks the harness — pinned in the R1 check below and
+  // the flag-off check above.)
+  const gProd = on.selectRecovery({ deployment: "production",
+    jtceFlag: true, testHarnessSession: true, explicitPolicy: "P4" });
+  assert.equal(gProd.active, false);
+  assert.equal(gProd.reason, "recovery-policy-already-active:P2");
+  assert.equal(on.recoverySnapshot().gate.policy, "P2");
+  assert.equal(on.runRecoveryHarness(sc, "active-preview").policy, "P2",
+    "production second selection does not displace active policy");
 });
 
 check("D6 P4 position-only + no-op supersessions rejected/preserved", () => {
@@ -591,6 +623,220 @@ check("D8 P1 duckUntil maxed, second interruption cannot release early", () => {
   assert.equal(r.metrics.criticalFullyHeard, 0);
 });
 
+check("R1 first accepted selection wins, any second shape refused", () => {
+  const sc = { id: "r1", listenerId: "me", segments: [seg("a")],
+    interruptions: [intr("i1")] };
+  const valid = (policy) => ({ deployment: "preview", jtceFlag: true,
+    testHarnessSession: true, explicitPolicy: policy });
+  // After active P2, EVERY second-selection shape is refused
+  // and honoured: stored gate, registry, snapshot and
+  // harness all keep P2 (round-1 bug: inactive shapes
+  // overwrote the gate and the harness returned null).
+  const shapes = [
+    ["different active policy", valid("P3")],
+    ["same active policy", valid("P2")],
+    ["P5 logging", valid("P5")],
+    ["invalid policy", valid("PX")],
+    ["null policy", valid(null)],
+    ["production", { ...valid("P4"), deployment: "production" }],
+    ["local", { ...valid("P4"), deployment: "local" }],
+    ["unknown deployment", { ...valid("P4"), deployment: "unknown" }],
+    ["flag off", { ...valid("P4"), jtceFlag: false }],
+    ["no harness", { ...valid("P4"), testHarnessSession: false }],
+    ["production null", { deployment: "production", jtceFlag: true,
+      testHarnessSession: true, explicitPolicy: null }],
+  ];
+  for (const [name, input] of shapes) {
+    const on = new J.JtceObservable(true, { roomId: null });
+    assert.equal(on.selectRecovery(valid("P2")).active, true, name);
+    const refusedBefore = on.recoverySnapshot().refused;
+    const g = on.selectRecovery(input);
+    assert.equal(g.active, false, `${name}: second selection refused`);
+    assert.equal(g.loggingOnly, false, `${name}: refusal is explicit`);
+    assert.equal(g.policy, "P2", `${name}: refusal names first policy`);
+    assert.equal(g.reason, "recovery-policy-already-active:P2", name);
+    const snap = on.recoverySnapshot();
+    assert.equal(snap.gate.policy, "P2", `${name}: stored gate kept`);
+    assert.equal(snap.gate.active, true, `${name}: stored gate active`);
+    assert.equal(snap.gate.reason, "preview-harness-explicit-policy", name);
+    assert.equal(snap.registry.active.me, "P2", `${name}: registry kept`);
+    assert.equal(snap.refused, refusedBefore + 1, `${name}: refusal counted`);
+    assert.equal(on.runRecoveryHarness(sc, "active-preview").policy, "P2",
+      `${name}: harness still runs first policy`);
+  }
+  // Symmetric P5 ordering: P5 logging first wins; a later
+  // active P2 (any shape) is refused and the harness keeps
+  // running P5 logging-only.
+  for (const [name, input] of shapes) {
+    const on = new J.JtceObservable(true, { roomId: null });
+    const first = on.selectRecovery(valid("P5"));
+    assert.ok(!first.active && first.loggingOnly, name);
+    const g = on.selectRecovery(input);
+    assert.equal(g.active, false, `P5-first ${name}: refused`);
+    assert.equal(g.policy, "P5", `P5-first ${name}: names P5`);
+    assert.equal(g.reason, "recovery-policy-already-active:P5", name);
+    const snap = on.recoverySnapshot();
+    assert.equal(snap.gate.policy, "P5", `P5-first ${name}: gate kept`);
+    assert.equal(snap.gate.loggingOnly, true, name);
+    assert.equal(snap.registry.active.me, "P5",
+      `P5-first ${name}: registry shows P5`);
+    const run = on.runRecoveryHarness(sc);
+    assert.equal(run.policy, "P5", `P5-first ${name}: harness runs P5`);
+    assert.ok(run.metrics.deferLogged > 0 &&
+      run.metrics.deferExecuted === 0, name);
+  }
+  // Inactive shape on a FRESH facade establishes no policy:
+  // gate stored, harness blocked, later valid selection
+  // still establishes the first policy.
+  for (const input of [
+    { ...valid("P4"), deployment: "production" },
+    { ...valid("P4"), testHarnessSession: false },
+    valid(null), valid("PX"),
+  ]) {
+    const on = new J.JtceObservable(true, { roomId: null });
+    assert.equal(on.selectRecovery(input).active, false);
+    assert.equal(on.runRecoveryHarness(sc), null,
+      "inactive first selection blocks harness");
+    assert.equal(on.selectRecovery(valid("P2")).active, true,
+      "valid selection after inactive shape establishes policy");
+    assert.equal(on.runRecoveryHarness(sc, "active-preview").policy, "P2");
+  }
+});
+
+check("R2 P5 logging-only behaviour = P0 + stale sweep + logging", () => {
+  // Backlog probe: duplicate + independent critical + gaps
+  // above the suppression/prioritization bands. P1–P4
+  // suppress/prioritize; P5 must match P0 exactly (order,
+  // gaps, outcomes) apart from defer logging.
+  const backlog = { id: "r2-backlog", listenerId: "me", segments: [
+      seg("first", { durationMs: 1000 }),
+      seg("dup", { arriveMs: 10, durationMs: 1200, gapBeforeMs: 300,
+        duplicateOfConfirmedId: "first" }),
+      seg("mid", { arriveMs: 20, durationMs: 1200, gapBeforeMs: 300 }),
+      seg("crit", { arriveMs: 30, durationMs: 1200, gapBeforeMs: 300,
+        tags: ["critical"], independent: true }),
+      seg("tail", { arriveMs: 40, durationMs: 1200, gapBeforeMs: 300 })],
+    interruptions: [] };
+  const p0 = J.runRecovery(backlog, "P0");
+  const p5 = J.runRecovery(backlog, "P5");
+  assert.equal(p5.metrics.suppressedDuplicates, 0, "P5 never suppresses");
+  assert.ok(J.runRecovery(backlog, "P2").metrics.suppressedDuplicates > 0,
+    "probe actually exercises suppression under P2");
+  assert.equal(p5.metrics.gapsRemovedMs, p0.metrics.gapsRemovedMs,
+    "P5 gap removal identical to P0, none beyond baseline");
+  assert.deepEqual(p5.outcomes, p0.outcomes,
+    "P5 backlog outcomes/order identical to P0");
+  for (const k of Object.keys(p0.metrics))
+    if (k !== "deferLogged" && k !== "deferExecuted")
+      assert.equal(p5.metrics[k], p0.metrics[k], `P5 backlog metric ${k}`);
+  // Full fixture recompute: P5 differs from P0 ONLY where
+  // the sanctioned stale sweep applies (duplicate-stale
+  // category, 10/200; round-1 diff was 30/200 with 20
+  // backlog scenarios differing through suppression).
+  let diff = 0; const diffCats = {};
+  const totals = { P0: {}, P5: {} };
+  for (const { cat, scenario } of fixtures) {
+    const a = J.runRecovery(scenario, "P0");
+    const b = J.runRecovery(scenario, "P5");
+    for (const [p, r] of [["P0", a], ["P5", b]])
+      for (const k of Object.keys(r.metrics))
+        if (typeof r.metrics[k] === "number")
+          totals[p][k] = (totals[p][k] ?? 0) + r.metrics[k];
+    const metricDiff = Object.keys(a.metrics).some((k) =>
+      k !== "deferLogged" && k !== "deferExecuted" &&
+      a.metrics[k] !== b.metrics[k]);
+    if (metricDiff || JSON.stringify(a.outcomes) !==
+        JSON.stringify(b.outcomes)) {
+      diff++; diffCats[cat] = (diffCats[cat] ?? 0) + 1;
+      assert.equal(cat, "duplicate-stale",
+        `P5/P0 diff outside stale sweep: ${cat} ${scenario.id}`);
+      assert.equal(b.metrics.stalePlayed, 0, "P5 stale sweep");
+      assert.ok(a.metrics.stalePlayed > 0, "diff is the stale sweep");
+    }
+    assert.equal(b.metrics.suppressedDuplicates, 0,
+      `P5 suppressed a duplicate in ${scenario.id}`);
+    assert.equal(b.metrics.deferExecuted, 0);
+  }
+  assert.equal(diff, 10, "P5 differs from P0 in 10/200, stale only");
+  assert.deepEqual(diffCats, { "duplicate-stale": 10 });
+  assert.equal(totals.P5.suppressedDuplicates, 0);
+  assert.equal(totals.P5.gapsRemovedMs, totals.P0.gapsRemovedMs,
+    "P5 gapsRemovedMs total equals P0");
+  assert.equal(totals.P5.stalePlayed, 0);
+  assert.equal(totals.P0.stalePlayed, 10);
+  assert.equal(totals.P5.superseded, 10, "stale sweep count");
+  assert.equal(totals.P5.criticalFullyHeard,
+    totals.P0.criticalFullyHeard, "P5 critical heard = P0");
+  console.log("P5_JSON " + JSON.stringify({ diff, diffCats,
+    p5: totals.P5, p0: totals.P0 }));
+});
+
+check("R3 validateDecision phrase eligibility + continue/fallback state", () => {
+  const eligible = seg("a", { boundaryReliable: true,
+    alignment: "explicit", replayable: true, phraseStartOffsetMs: 900 });
+  const st = { listenerId: "me", segment: eligible,
+    segmentSuperseded: false, segmentTerminal: false,
+    segmentState: "playing", segmentArrived: true, offsetMs: 1500 };
+  const phrase = { policy: "P3", action: "phrase-replay",
+    listenerId: "me", segmentId: "a", atMs: 1500, reason: "x",
+    resumeOffsetMs: 900, rewindMs: 600, playbackRate: 1 };
+  assert.equal(J.validateDecision(phrase, st), null, "eligible phrase");
+  assert.equal(J.validateDecision(phrase,
+    { ...st, segment: { ...eligible, alignment: "derived" } }), null,
+    "derived alignment eligible");
+  const ineligible = [
+    ["no alignment", { ...eligible, alignment: undefined }],
+    ["alignment none", { ...eligible, alignment: "none" }],
+    ["not replayable", { ...eligible, replayable: false }],
+    ["replayable absent", { ...eligible, replayable: undefined }],
+    ["boundary unreliable", { ...eligible, boundaryReliable: false }],
+    ["boundary absent", { ...eligible, boundaryReliable: undefined }],
+    ["no phrase start", { ...eligible, phraseStartOffsetMs: undefined }],
+    ["phrase start NaN", { ...eligible, phraseStartOffsetMs: NaN }],
+  ];
+  for (const [name, segment] of ineligible)
+    assert.notEqual(J.validateDecision(phrase, { ...st, segment }), null,
+      `phrase-replay rejected: ${name}`);
+  assert.equal(J.validateDecision(
+    { ...phrase, resumeOffsetMs: 1000, rewindMs: 500 }, st),
+    "phrase-replay-resume-not-phrase-start",
+    "resume must equal phrase start");
+  assert.equal(J.validateDecision(
+    { ...phrase, resumeOffsetMs: 800, rewindMs: 700 }, st),
+    "phrase-replay-resume-not-phrase-start");
+  // Continue / fallback-continue on terminal or stale state
+  // (defense in depth; unreachable via executor paths).
+  const cont = { policy: "P2", action: "continue", listenerId: "me",
+    segmentId: "a", atMs: 0, reason: "x", gain: 1, playbackRate: 1 };
+  const fallback = { ...cont, action: "fallback-continue" };
+  assert.equal(J.validateDecision(cont, st), null, "legit continue");
+  assert.equal(J.validateDecision(fallback, st), null, "legit fallback");
+  assert.equal(J.validateDecision(cont,
+    { ...st, segmentState: "pending", offsetMs: 0 }), null,
+    "correction-queue continue on pending segment legit");
+  for (const d of [cont, fallback,
+      { ...cont, policy: "P0" }, { ...cont, policy: "P4" }]) {
+    assert.notEqual(J.validateDecision(d,
+      { ...st, segmentTerminal: true }), null,
+      `${d.policy}/${d.action} on terminal rejected`);
+    assert.notEqual(J.validateDecision(d,
+      { ...st, segmentState: "completed" }), null,
+      `${d.policy}/${d.action} on completed state rejected`);
+    assert.notEqual(J.validateDecision(d,
+      { ...st, segmentState: "cancelled" }), null,
+      `${d.policy}/${d.action} on cancelled state rejected`);
+    assert.notEqual(J.validateDecision(d,
+      { ...st, segmentSuperseded: true }), null,
+      `${d.policy}/${d.action} on stale rejected`);
+    assert.notEqual(J.validateDecision(d,
+      { ...st, segmentArrived: false }), null,
+      `${d.policy}/${d.action} before arrival rejected`);
+  }
+  assert.notEqual(J.validateDecision(fallback,
+    { ...st, segmentState: "pending" }), null,
+    "fallback on pending rejected");
+});
+
 check("lows: duplicate id counted, End unresolved, shadow P0, repeatedMs", () => {
   const dup = J.runRecovery({ id: "dupid", listenerId: "me",
     segments: [seg("a"), seg("a", { arriveMs: 100 })],
@@ -671,11 +917,19 @@ check("randomized lifecycle >=30,000 iterations invariants", () => {
     const scenario = { id: `rnd-${iter}`, listenerId: "me", segments,
       interruptions, horizonMs: 6000,
       ...(R() < 0.1 ? { endAtMs: 500 + Math.floor(R() * 2000) } : {}) };
-    const policy = POLICIES[Math.floor(R() * POLICIES.length)];
+    // P5 included in the randomized pool (fix round 2 R2):
+    // logging-only behaviour must hold under random backlog/
+    // stale/correction shapes too, not only in fixtures.
+    const pool = [...POLICIES, "P5"];
+    const policy = pool[Math.floor(R() * pool.length)];
     const r = J.runRecovery(scenario, policy);
     iterations++;
     assert.equal(r.outcomes.length, nSeg); invariantChecks++;
     if (policy !== "P0") { assert.equal(r.metrics.stalePlayed, 0); invariantChecks++; }
+    if (policy === "P0" || policy === "P5") {
+      assert.equal(r.metrics.suppressedDuplicates, 0,
+        `${policy} never suppresses duplicates`); invariantChecks++;
+    }
     const segById = Object.fromEntries(segments.map((s) => [s.id, s]));
     for (const o of r.outcomes) {
       assert.ok(o.heardMs <= o.durationMs + 0.001); invariantChecks++;
@@ -699,6 +953,16 @@ check("randomized lifecycle >=30,000 iterations invariants", () => {
       if (d.action === "pause-offset" || d.action === "phrase-replay") {
         // Unknown/absent position evidence never verified (D2).
         assert.equal(segById[d.segmentId].positionVerified, true);
+        invariantChecks++;
+      }
+      if (d.action === "phrase-replay") {
+        // R3: executed phrase replays always carry full
+        // eligibility evidence and resume at phrase start.
+        const s = segById[d.segmentId];
+        assert.equal(s.boundaryReliable, true);
+        assert.ok(s.alignment === "explicit" || s.alignment === "derived");
+        assert.equal(s.replayable, true);
+        assert.equal(d.resumeOffsetMs, s.phraseStartOffsetMs);
         invariantChecks++;
       }
     }
