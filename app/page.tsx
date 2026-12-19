@@ -3091,10 +3091,16 @@ export default function Home() {
     }
     if (screen === "calling") diagRef.current?.noteMeta({ peerLang });
     // JTCE Week 1: create the observable only when flagged on.
-    if (screen === "calling" && readJtceFlag() &&
+    // QA H2: never spawn a fresh generation inside the teardown
+    // window — endCall's 900 ms bye-flush keeps screen="calling"
+    // while the old generation finishes; spawning there would
+    // resurrect/overwrite it mid-teardown.
+    if (screen === "calling" && !tearingDownRef.current && readJtceFlag() &&
         (!jtceRef.current || jtceRef.current.generationFinished)) {
-      // New call after End/Leave = new generation (never resurrect
-      // the tombstoned one); a disconnect/rejoin keeps its trace.
+      // New call after ANY endCall = new generation (never
+      // resurrect the finished one); a disconnect/rejoin keeps
+      // its trace. Evidence rung defaults SIMULATED (QA H1) —
+      // no physicalPhone claim is made here.
       const gen = (jtceRef.current?.lifecycle.generation ?? 0) + 1;
       const j = new JtceObservable(true, { roomId: roomCode || null, generation: gen });
       j.start("me");
@@ -5002,8 +5008,13 @@ export default function Home() {
   const setVoiceOverSource = useCallback((source: string, playing: boolean) => {
     // JTCE-003 playback evidence (flag-on only): aggregate source
     // start/stop evidences E2 at most — stop closes unknown,
-    // never completed, heard never inferred.
-    jtceRef.current?.noteVoiceOverSource(source, playing);
+    // never completed, heard never inferred. Translation
+    // voice-over is critical; foreground is plumbed for the
+    // Gate A foreground unknown share (QA H3/M7).
+    jtceRef.current?.noteVoiceOverSource(source, playing, "me", {
+      critical: true,
+      foreground: typeof document === "undefined" || document.visibilityState === "visible",
+    });
     if (voiceOverUnmuteTimerRef.current) {
       clearTimeout(voiceOverUnmuteTimerRef.current);
       voiceOverUnmuteTimerRef.current = null;
@@ -5048,6 +5059,9 @@ export default function Home() {
   // translated↔moderated keeps live sessions (and their
   // in-flight utterances) running.
   const clearVoiceOverSources = useCallback(() => {
+    // QA H3: clearing sources closes the JTCE deliveries as
+    // interrupted/accounted — never left dangling as playing.
+    jtceRef.current?.noteClearVoiceOverSources();
     if (voiceOverUnmuteTimerRef.current) {
       clearTimeout(voiceOverUnmuteTimerRef.current);
       voiceOverUnmuteTimerRef.current = null;
@@ -12295,16 +12309,14 @@ export default function Home() {
       // fire-and-forget so it can never delay the hangup.
       diagRef.current?.finalize(reason);
       diagRef.current = null;
-      // JTCE-004 lifecycle (flag-on only): End-for-all / host-end
-      // tombstones the generation; my own hang-up is a Leave;
-      // a drop/other departure is a disconnect. Distinct, always.
-      if (jtceRef.current) {
-        if (opts?.endForAll || reason === "The host ended the call.")
-          jtceRef.current.noteEnd("me", reason);
-        else if (/^You ended/.test(reason))
-          jtceRef.current.noteLeave("me", reason);
-        else jtceRef.current.noteDisconnect("me", reason);
-      }
+      // JTCE-004 lifecycle (flag-on only, QA H2): the reason
+      // maps to the correct participant/outcome inside
+      // noteEndCall — other-left is the OTHER participant
+      // leaving (not me disconnecting), a drop is a disconnect,
+      // host/end-for-all tombstone, my hang-up is my Leave —
+      // and ANY endCall finishes the generation so the next
+      // call spawns a fresh one.
+      jtceRef.current?.noteEndCall(reason, opts);
       // Dec 17: explicit End (mine, or host end-for-all)
       // clears all call state + tombstones the room so a
       // reopened link starts fresh. A dropped connection is

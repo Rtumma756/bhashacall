@@ -35,7 +35,13 @@ export class SessionLifecycle {
   readonly generation: number;
   private participants = new Map<string, Participant>();
   rejected: RejectedCallback[] = [];
+  /** Rejections dropped at the bound — counted (QA M6). */
+  droppedRejected = 0;
   private providerGeneration = 0;
+  /** QA M7: true only once a real provider session generation
+   * has been wired in via nextProviderGeneration(). Until then
+   * the provider-generation guard is vacuous and labelled so. */
+  providerGenerationWired = false;
 
   constructor(generation = 1) {
     if (!Number.isInteger(generation) || generation < 1)
@@ -53,13 +59,33 @@ export class SessionLifecycle {
    * (reconnect/resume) bumps the generation; callbacks carrying
    * an older one are stale. */
   nextProviderGeneration(): number {
+    this.providerGenerationWired = true;
     return ++this.providerGeneration;
+  }
+
+  /** Bounded rejection log (QA M6). */
+  private logRejected(r: RejectedCallback): void {
+    this.rejected.push(r);
+    if (this.rejected.length > 200) {
+      this.rejected.shift();
+      this.droppedRejected += 1;
+    }
+  }
+
+  /** Log a facade-level rejection (QA H2 guard). */
+  noteRejected(reason: string, detail: string | null): void {
+    this.logRejected({
+      reason,
+      roomGeneration: this.generation,
+      providerSessionGeneration: this.providerGeneration || null,
+      detail,
+    });
   }
   get currentProviderGeneration(): number { return this.providerGeneration; }
 
   join(id: string): Participant {
     if (this.state === "ended") {
-      this.rejected.push({
+      this.logRejected({
         reason: "join-after-end-tombstone",
         roomGeneration: this.generation,
         providerSessionGeneration: null,
@@ -143,7 +169,7 @@ export class SessionLifecycle {
     detail?: string | null;
   }): boolean {
     const reject = (reason: string): boolean => {
-      this.rejected.push({
+      this.logRejected({
         reason,
         roomGeneration: input.roomGeneration,
         providerSessionGeneration: input.providerSessionGeneration ?? null,

@@ -9,6 +9,22 @@
  * End are recorded distinctly with generation + tombstone and
  * late-callback rejection. In-memory/session only; export is
  * explicit and user-initiated. PeerJS is untouched.
+ *
+ * QA fix round (H1–L8) summary:
+ *  - H1 evidence rung defaults SIMULATED; LIVE/HUMAN-EVALUATED
+ *    only with explicit physicalPhone. Source boundaries from
+ *    the page's RMS threshold + 3 s peak-hold are derived
+ *    provenance with the peak-hold stated. Clock uncertainty
+ *    is asserted-unmeasured; latency claims disallowed.
+ *  - H2 every facade entry after Leave/End (or any endCall)
+ *    is rejected AND logged; endCall reasons map to the
+ *    correct participant/outcome; ANY endCall finishes the
+ *    generation so the next call spawns a fresh one.
+ *  - H3 clearVoiceOverSources closes JTCE deliveries;
+ *    duplicate voice-over starts are blocked + counted.
+ *  - M6/M7 snapshot carries dropped/invalid counters, deep
+ *    copies, bounded arrays, provider-generation wiring label
+ *    (vacuous until wired), and the critical flag.
  */
 import { browserClock, JtceClock, type ClockAnchor } from "./clock";
 import { SessionLifecycle } from "./lifecycle";
@@ -20,34 +36,81 @@ import { TraceRecorder, type EvidenceRung, type JtceEventKind, type JtceTraceExp
 // Explicit re-exports (Turbopack does not statically resolve
 // `export *` through .js-extension paths).
 export {
-  CLOCK_MAX_UNCERTAINTY_MS, CLOCK_TARGET_UNCERTAINTY_MS, JtceClock,
+  CLOCK_DOMAINS, CLOCK_MAX_UNCERTAINTY_MS, CLOCK_TARGET_UNCERTAINTY_MS,
+  JtceClock, OFFSET_METHODS, UNCERTAINTY_BASES,
   browserClock, clockSuitability, combinedUncertaintyMs,
   latencyClaimAllowed, msToSamples, samplesToMs,
   type ClockAnchor, type ClockDomain, type ClockSources, type ClockSuitability,
+  type OffsetMethod, type UncertaintyBasis,
 } from "./clock";
 export {
-  JTCE_FLAG_PARAM, JTCE_FLAG_STORAGE_KEY, readJtceFlag, resolveJtceFlag,
+  JTCE_FLAG_PARAM, JTCE_FLAG_STORAGE_KEY, jtceFlagParam, readJtceFlag, resolveJtceFlag,
 } from "./flag";
 export {
   SessionLifecycle,
   type Participant, type PresenceState, type RejectedCallback, type SessionState,
 } from "./lifecycle";
 export {
-  PlaybackDelivery, mergeRanges, rangeCoverage,
+  MIN_PARTIAL_COVERAGE, PlaybackDelivery, mergeRanges, rangeCoverage,
   type EvidenceLevel, type PlaybackState, type SampleRange,
 } from "./playback";
 export {
-  DeliveryLedger, accountedOutcome, deliveryIdFor, reconcile,
-  type AccountedOutcome, type ReconciliationReport,
+  DeliveryLedger, accountedOutcome, deliveryIdFor, isAddressed, reconcile,
+  type AccountedOutcome, type ReconciliationReport, type ShareSlice,
 } from "./reconciliation";
 export {
   SourceAnchorTracker,
   type SampleProvenance, type SourceTurnAnchor,
 } from "./source-anchor";
 export {
-  JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent,
+  EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
   type EvidenceRung, type JtceEvent, type JtceEventKind, type JtceTraceExport,
 } from "./trace";
+
+/** Page speaking boundary: RMS threshold + 3 s peak-hold (H1). */
+export const SPEAKING_PEAK_HOLD_MS = 3000;
+export const SPEAKING_BOUNDARY_METHOD = "rms-threshold+peak-hold";
+
+export type EndCallAction =
+  | "end-for-all" | "host-ended" | "leave" | "other-left"
+  | "dropped" | "replaced-by-other-tab" | "setup-failed" | "unknown-ended";
+
+export interface EndCallMapping {
+  action: EndCallAction;
+  /** Whose outcome this is — never defaulted to "me" (QA H2). */
+  participantId: string;
+  outcome: "ended" | "left" | "disconnected";
+}
+
+/**
+ * QA H2: map every page endCall reason to the correct
+ * participant and outcome. "The other person left" is the
+ * OTHER participant leaving — not me disconnecting; a drop is
+ * the other side/connection disconnecting; only my own hang-up
+ * is my Leave; host/end-for-all tombstone the generation.
+ */
+export function mapEndCallReason(
+  reason: string,
+  opts?: { quiet?: boolean; endForAll?: boolean },
+): EndCallMapping {
+  if (opts?.endForAll || /^You ended the call for everyone/.test(reason))
+    return { action: "end-for-all", participantId: "me", outcome: "ended" };
+  if (reason === "The host ended the call.")
+    return { action: "host-ended", participantId: "host", outcome: "ended" };
+  if (/^You ended/.test(reason))
+    return { action: "leave", participantId: "me", outcome: "left" };
+  if (reason === "The other person left the call.")
+    return { action: "other-left", participantId: "other", outcome: "left" };
+  if (reason === "This call moved to another tab.")
+    return { action: "replaced-by-other-tab", participantId: "me", outcome: "disconnected" };
+  if (/^The call dropped/.test(reason))
+    return { action: "dropped", participantId: "other", outcome: "disconnected" };
+  if (/^Couldn't connect/.test(reason))
+    return { action: "setup-failed", participantId: "me", outcome: "disconnected" };
+  return { action: "unknown-ended", participantId: "unknown", outcome: "disconnected" };
+}
+
+const SNAPSHOT_ARRAY_CAP = 500;
 
 export class JtceObservable {
   readonly lifecycle: SessionLifecycle;
@@ -57,6 +120,16 @@ export class JtceObservable {
   private openSourceTurn = new Map<string, string>(); // participant -> utteranceId
   private activePlayback = new Map<string, PlaybackDelivery>(); // source -> delivery
   private playbackSeq = 0;
+  private started = false;
+  /** ANY endCall finishes this generation locally (QA H2). */
+  private localCallEnded = false;
+  private endCallAction: EndCallAction | null = null;
+  readonly evidenceRung: EvidenceRung;
+  readonly physicalPhone: boolean;
+  // Counted, never silent (QA H3/L8/M6).
+  dedupedDisconnects = 0;
+  duplicateStops = 0;
+  rejectedEntries = 0;
 
   constructor(
     readonly enabled: boolean,
@@ -64,14 +137,22 @@ export class JtceObservable {
       roomId: string | null;
       generation?: number;
       evidenceRung?: EvidenceRung;
+      /** QA H1: LIVE/HUMAN-EVALUATED require an explicit
+       * physical-phone run; default rung is SIMULATED. */
+      physicalPhone?: boolean;
       clock?: JtceClock;
     },
   ) {
     this.lifecycle = new SessionLifecycle(opts.generation ?? 1);
+    this.physicalPhone = opts.physicalPhone === true;
+    this.evidenceRung = this.physicalPhone
+      ? (opts.evidenceRung ?? "LIVE")
+      : (opts.evidenceRung === "RECORDED" ? "RECORDED" : "SIMULATED");
     this.trace = new TraceRecorder({
       roomId: opts.roomId,
       roomGeneration: this.lifecycle.generation,
-      evidenceRung: opts.evidenceRung ?? "LIVE",
+      evidenceRung: this.evidenceRung,
+      physicalPhone: this.physicalPhone,
     });
     this.clock = opts.clock ?? browserClock();
   }
@@ -80,8 +161,8 @@ export class JtceObservable {
   private anchor(samplePosition?: number | null, sampleRate?: number | null): ClockAnchor {
     return this.clock.anchor({
       domain: samplePosition != null ? "audio-context" : "performance",
-      samplePosition: samplePosition ?? null,
-      sampleRate: sampleRate ?? null,
+      samplePosition: samplePosition != null ? Math.round(samplePosition) : null,
+      sampleRate: sampleRate != null ? Math.round(sampleRate) : null,
     });
   }
 
@@ -102,7 +183,10 @@ export class JtceObservable {
         utteranceId: extra?.utteranceId ?? null,
         revisionId: extra?.revisionId ?? null,
         deliveryId: extra?.deliveryId ?? null,
-        providerSessionGeneration: this.lifecycle.currentProviderGeneration || null,
+        // QA M7: null until a provider generation is wired.
+        providerSessionGeneration: this.lifecycle.providerGenerationWired
+          ? this.lifecycle.currentProviderGeneration
+          : null,
         clock: this.anchor(extra?.samplePosition, extra?.sampleRate),
         sampleRange: extra?.sampleRange ?? null,
         evidenceLevel: extra?.evidenceLevel ?? null,
@@ -113,10 +197,56 @@ export class JtceObservable {
     }
   }
 
+  /** True when this observable's generation is finished (End
+   * tombstone, the local participant left, or ANY endCall) — a
+   * new call in the same tab must start a NEW generation, never
+   * resurrect this one. A mere disconnect returns false. */
+  get generationFinished(): boolean {
+    if (!this.enabled) return false;
+    if (this.lifecycle.tombstoned || this.localCallEnded) return true;
+    const me = this.lifecycle.participant("me");
+    return me?.presence === "left" || me?.presence === "ended";
+  }
+
+  /**
+   * QA H2 guard: every mutating facade entry after Leave/End/
+   * endCall is rejected AND logged (lifecycle rejection log +
+   * trace event), never silently applied to a dead generation.
+   * Returns true when the entry must not proceed.
+   */
+  private guard(entry: string): boolean {
+    if (!this.generationFinished) return false;
+    this.rejectedEntries += 1;
+    const reason = this.lifecycle.tombstoned
+      ? "entry-after-end-tombstone"
+      : "entry-after-leave-or-endcall";
+    this.lifecycle.noteRejected(reason, entry);
+    this.record("callback.rejected-late", { detail: `${entry}:${reason}` });
+    return true;
+  }
+
+  private ensurePresent(participantId: string): void {
+    const p = this.lifecycle.participant(participantId);
+    if (!p) {
+      this.lifecycle.join(participantId);
+      this.lifecycle.markPresent(participantId);
+    } else if (p.presence === "joining" || p.presence === "disconnected") {
+      this.lifecycle.markPresent(participantId);
+    }
+  }
+
   /** Call screen opened (flag on only). */
   start(participantId: string): void {
     if (!this.enabled) return;
     try {
+      if (this.guard("start")) return;
+      if (this.started) {
+        this.rejectedEntries += 1;
+        this.lifecycle.noteRejected("duplicate-start", participantId);
+        this.record("transition.rejected", { participantId, detail: "duplicate-start" });
+        return;
+      }
+      this.started = true;
       this.lifecycle.activate();
       this.lifecycle.join(participantId);
       this.lifecycle.markPresent(participantId);
@@ -126,7 +256,10 @@ export class JtceObservable {
     } catch { /* never break the call */ }
   }
 
-  /** Capture point: local speaking transition (source anchor). */
+  /** Capture point: local speaking transition (source anchor).
+   * QA H1: the boundary is RMS-threshold + 3 s peak-hold, so
+   * provenance is derived with the peak-hold stated — the
+   * AudioContext position does not make it measured. */
   noteSpeaking(
     participantId: string,
     speaking: boolean,
@@ -134,28 +267,43 @@ export class JtceObservable {
   ): void {
     if (!this.enabled) return;
     try {
+      if (this.guard(`noteSpeaking:${speaking ? "start" : "stop"}`)) return;
       if (speaking) {
-        if (this.openSourceTurn.has(participantId)) return;
+        if (this.openSourceTurn.has(participantId)) {
+          this.record("transition.rejected", {
+            participantId, detail: "duplicate-speaking-start",
+          });
+          return;
+        }
         const turn = this.source.beginTurn({
           participantId,
           clock: this.anchor(audio?.samplePosition, audio?.sampleRate),
+          boundaryMethod: SPEAKING_BOUNDARY_METHOD,
+          peakHoldMs: SPEAKING_PEAK_HOLD_MS,
         });
         this.openSourceTurn.set(participantId, turn.utteranceId);
         this.record("source.turn-started", {
           participantId, utteranceId: turn.utteranceId,
           samplePosition: audio?.samplePosition, sampleRate: audio?.sampleRate,
-          detail: `provenance=${turn.provenance}`,
+          detail: `provenance=${turn.provenance};boundary=${SPEAKING_BOUNDARY_METHOD};peakHoldMs=${SPEAKING_PEAK_HOLD_MS}`,
         });
       } else {
         const id = this.openSourceTurn.get(participantId);
-        if (!id) return;
+        if (!id) {
+          this.duplicateStops += 1;
+          this.record("transition.rejected", {
+            participantId, detail: "speaking-stop-without-open-turn",
+          });
+          return;
+        }
         this.openSourceTurn.delete(participantId);
         const turn = this.source.endTurn(id, this.anchor(audio?.samplePosition, audio?.sampleRate));
         this.record(turn.state === "anchored" ? "source.turn-ended" : "source.turn-unknown", {
           participantId, utteranceId: id,
           sampleRange: turn.sampleRange ?? undefined,
           samplePosition: audio?.samplePosition, sampleRate: audio?.sampleRate,
-          detail: `provenance=${turn.provenance};audioRetained=false`,
+          detail: `provenance=${turn.provenance};boundary=${SPEAKING_BOUNDARY_METHOD};peakHoldMs=${SPEAKING_PEAK_HOLD_MS};audioRetained=false` +
+            (turn.unknownReason ? `;unknownReason=${turn.unknownReason}` : ""),
         });
       }
     } catch { /* never break the call */ }
@@ -166,25 +314,35 @@ export class JtceObservable {
    * phone. The aggregate browser signal evidences start (E2)
    * only — no rendered sample ranges — so stop closes the
    * delivery `unknown`, never `completed`, and heard is never
-   * inferred. A start arriving after End is a late callback:
-   * rejected + logged, page behaviour unchanged.
+   * inferred. Duplicate starts are blocked + counted (H3),
+   * never merged silently; stops with no active delivery are
+   * counted too. `critical` (translation voice-over) and
+   * `foreground` are plumbed through to reconciliation (M7/H3).
    */
-  noteVoiceOverSource(source: string, playing: boolean, listenerId = "me"): void {
+  noteVoiceOverSource(
+    source: string,
+    playing: boolean,
+    listenerId = "me",
+    opts?: { critical?: boolean; foreground?: boolean },
+  ): void {
     if (!this.enabled) return;
     try {
+      if (this.guard(`noteVoiceOverSource:${source}:${playing ? "start" : "stop"}`)) return;
       if (playing) {
-        if (!this.lifecycle.acceptCallback({
-          roomGeneration: this.lifecycle.generation,
-          detail: `voice-over-start:${source}`,
-        })) {
-          this.record("callback.rejected-late", { detail: `voice-over-start:${source}` });
+        if (this.activePlayback.has(source)) {
+          // QA H3: duplicate start blocked + counted + logged.
+          this.ledger.noteBlockedDuplicate();
+          this.record("delivery.duplicate-blocked", {
+            detail: `duplicate-start:${source}`,
+          });
           return;
         }
-        if (this.activePlayback.has(source)) return;
         const revisionId = `vo-${source}-${++this.playbackSeq}`;
         const d = new PlaybackDelivery(
           deliveryIdFor(this.lifecycle.generation, revisionId, listenerId),
           revisionId, listenerId, null, null,
+          opts?.critical ?? true,
+          opts?.foreground ?? true,
         );
         const { duplicate } = this.ledger.register(d);
         if (duplicate) {
@@ -198,7 +356,13 @@ export class JtceObservable {
         this.record("playback.started", { deliveryId: d.deliveryId, revisionId, evidenceLevel: "E2" });
       } else {
         const d = this.activePlayback.get(source);
-        if (!d) return;
+        if (!d) {
+          this.duplicateStops += 1;
+          this.record("transition.rejected", {
+            detail: `voice-over-stop-without-active:${source}`,
+          });
+          return;
+        }
         this.activePlayback.delete(source);
         const outcome = d.finish(); // ended alone ⇒ unknown (no ranges)
         this.record(outcome === "completed" ? "playback.completed" : "playback.unknown", {
@@ -211,71 +375,191 @@ export class JtceObservable {
     } catch { /* never break the call */ }
   }
 
-  /** Back in foreground after a disconnect: same identity/epoch. */
+  /**
+   * QA H3: clearVoiceOverSources (mode switch / synthesis
+   * cancel) closes every active JTCE delivery as interrupted
+   * (partial if ranges were evidenced) — accounted, never left
+   * dangling as playing. Returns how many were closed.
+   */
+  noteClearVoiceOverSources(reason = "voice-over-sources-cleared"): number {
+    if (!this.enabled) return 0;
+    try {
+      if (this.guard("noteClearVoiceOverSources")) return 0;
+      let closed = 0;
+      for (const [source, d] of [...this.activePlayback]) {
+        this.activePlayback.delete(source);
+        if (d.terminal) continue;
+        d.interrupt(reason);
+        closed += 1;
+        this.record("playback.interrupted", {
+          deliveryId: d.deliveryId, revisionId: d.revisionId,
+          evidenceLevel: d.evidence,
+          detail: `${reason};source=${source};outcome=${d.state}`,
+        });
+        this.record("delivery.accounted", { deliveryId: d.deliveryId, detail: d.state });
+      }
+      return closed;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** E5 human confirmation — only from rendered/completed
+   * evidence (QA H3); ineligible confirmations are rejected
+   * and logged, returning false. */
+  noteHumanConfirm(deliveryId: string): boolean {
+    if (!this.enabled) return false;
+    try {
+      if (this.guard("noteHumanConfirm")) return false;
+      const d = this.ledger.get(deliveryId);
+      if (!d) {
+        this.record("transition.rejected", { deliveryId, detail: "human-confirm-unknown-delivery" });
+        return false;
+      }
+      d.humanConfirm(); // throws unless rendered/completed
+      this.record("playback.human-confirmed", {
+        deliveryId, revisionId: d.revisionId, evidenceLevel: "E5",
+      });
+      return true;
+    } catch {
+      this.record("transition.rejected", { deliveryId, detail: "human-confirm-without-render-evidence" });
+      return false;
+    }
+  }
+
+  /** QA M7: wire a real provider session generation. Until
+   * this is called the snapshot labels the guard vacuous. */
+  noteProviderSessionStarted(): number | null {
+    if (!this.enabled) return null;
+    if (this.guard("noteProviderSessionStarted")) return null;
+    return this.lifecycle.nextProviderGeneration();
+  }
+
+  /** Back in foreground after a disconnect: same identity/epoch.
+   * After a Leave, a return is a rejoin in a new epoch — but
+   * only for other participants; my own Leave finished this
+   * generation and the guard rejects it (QA H2). */
   notePresent(participantId: string): void {
     if (!this.enabled) return;
     try {
+      if (this.guard("notePresent")) return;
       const p = this.lifecycle.participant(participantId);
+      if (p?.presence === "present") return; // deduped return
       if (!p) { this.lifecycle.join(participantId); this.lifecycle.markPresent(participantId); }
-      else if (p.presence === "disconnected" || p.presence === "joining")
+      else if (p.presence === "left") {
+        this.lifecycle.join(participantId); // new epoch
+        this.lifecycle.markPresent(participantId);
+        this.record("participant.present", { participantId, detail: "rejoin-new-epoch" });
+        return;
+      } else if (p.presence === "disconnected" || p.presence === "joining")
         this.lifecycle.markPresent(participantId);
       else return;
       this.record("participant.present", { participantId, detail: "returned" });
     } catch { /* never break the call */ }
   }
 
-  /** True when this observable's generation is finished (End
-   * tombstone, or the local participant left) — a new call in
-   * the same tab must start a NEW generation, never resurrect
-   * this one. A mere disconnect returns false (rejoin resumes). */
-  get generationFinished(): boolean {
-    if (!this.enabled) return false;
-    if (this.lifecycle.tombstoned) return true;
-    const me = this.lifecycle.participant("me");
-    return me?.presence === "left" || me?.presence === "ended";
-  }
-
-  /** Presence lost, intent unknown — call continues. */
+  /** Presence lost, intent unknown — call continues.
+   * QA L8: repeat disconnects are deduped (visibilitychange +
+   * pagehide double-fire) and counted, not re-recorded. */
   noteDisconnect(participantId: string, detail?: string): void {
     if (!this.enabled) return;
     try {
-      if (!this.lifecycle.participant(participantId)) {
-        this.lifecycle.join(participantId);
-        this.lifecycle.markPresent(participantId);
+      if (this.guard("noteDisconnect")) return;
+      const p = this.lifecycle.participant(participantId);
+      if (p?.presence === "disconnected") {
+        this.dedupedDisconnects += 1;
+        return;
       }
+      if (p && (p.presence === "left" || p.presence === "ended")) {
+        this.rejectedEntries += 1;
+        this.lifecycle.noteRejected("disconnect-after-leave-or-end", participantId);
+        this.record("transition.rejected", { participantId, detail: "disconnect-after-leave-or-end" });
+        return;
+      }
+      if (!p) this.ensurePresent(participantId);
       this.lifecycle.disconnect(participantId);
       this.record("participant.disconnected", { participantId, detail });
     } catch { /* never break the call */ }
   }
 
   /** Intentional departure of one participant; call continues
-   * for everyone else. Pending deliveries accounted. */
+   * for everyone else. My own Leave finishes this generation
+   * locally and accounts pending deliveries; another
+   * participant's Leave does not close mine (QA H2). */
   noteLeave(participantId: string, detail?: string): void {
     if (!this.enabled) return;
     try {
-      if (!this.lifecycle.participant(participantId)) {
-        this.lifecycle.join(participantId);
-        this.lifecycle.markPresent(participantId);
+      if (this.guard("noteLeave")) return;
+      const p = this.lifecycle.participant(participantId);
+      if (p?.presence === "left") {
+        this.record("transition.rejected", { participantId, detail: "duplicate-leave" });
+        return;
       }
+      if (!p) this.ensurePresent(participantId);
       this.lifecycle.leave(participantId);
       this.record("participant.left", { participantId, detail });
-      this.closePending("leave");
+      if (participantId === "me") {
+        this.localCallEnded = true;
+        this.closePending("leave");
+      }
     } catch { /* never break the call */ }
   }
 
-  /** End for all: tombstones the generation. Idempotent. */
+  /** End for all: tombstones the generation. A repeat End is
+   * rejected + logged by the guard (QA H2), not silent. */
   noteEnd(participantId: string, detail?: string): void {
     if (!this.enabled) return;
     try {
+      if (this.guard("noteEnd")) return;
+      this.ensurePresent(participantId);
       const first = this.lifecycle.end();
       if (!first) return;
+      this.localCallEnded = true;
       this.record("session.ended", { participantId, detail });
       this.closePending("end");
     } catch { /* never break the call */ }
   }
 
-  private closePending(reason: "leave" | "end"): void {
-    for (const turn of this.source.closeAllUnknown(this.anchor())) {
+  /**
+   * QA H2: the page's single endCall entry. Maps the reason to
+   * the correct participant/outcome, accounts everything
+   * pending, and finishes the generation for ANY reason — the
+   * next call in this tab always spawns a fresh generation.
+   */
+  noteEndCall(reason: string, opts?: { quiet?: boolean; endForAll?: boolean }): void {
+    if (!this.enabled) return;
+    try {
+      if (this.guard("noteEndCall")) return;
+      const m = mapEndCallReason(reason, opts);
+      this.endCallAction = m.action;
+      this.ensurePresent(m.participantId);
+      if (m.outcome === "ended") {
+        this.lifecycle.end();
+        this.localCallEnded = true;
+        this.record("session.ended", {
+          participantId: m.participantId, detail: `${m.action}:${reason}`,
+        });
+        this.closePending("end");
+      } else if (m.outcome === "left") {
+        this.lifecycle.leave(m.participantId);
+        this.record("participant.left", {
+          participantId: m.participantId, detail: `${m.action}:${reason}`,
+        });
+        this.localCallEnded = true;
+        this.closePending(m.participantId === "me" ? "leave" : "close");
+      } else {
+        this.lifecycle.disconnect(m.participantId);
+        this.record("participant.disconnected", {
+          participantId: m.participantId, detail: `${m.action}:${reason}`,
+        });
+        this.localCallEnded = true;
+        this.closePending("close");
+      }
+    } catch { /* never break the call */ }
+  }
+
+  private closePending(reason: "leave" | "end" | "close"): void {
+    for (const turn of this.source.closeAllUnknown(this.anchor(), `closed-at-${reason}`)) {
       this.record("source.turn-unknown", {
         participantId: turn.participantId, utteranceId: turn.utteranceId,
         detail: `closed-at-${reason}`,
@@ -294,30 +578,74 @@ export class JtceObservable {
     if (!this.enabled) return null;
     return reconcile(this.ledger.all(), {
       blockedDuplicateAttempts: this.ledger.blockedDuplicateAttempts,
+      droppedDeliveries: this.ledger.droppedDeliveries,
     });
   }
 
   snapshot(): object | null {
     if (!this.enabled) return null;
+    const deliveries = this.ledger.all();
+    const turns = this.source.turns();
     return {
       schema: "jtce-trace/1",
       enabled: true,
+      evidenceRung: this.evidenceRung,
+      physicalPhone: this.physicalPhone,
+      // QA H1: asserted until measured; no latency claims.
+      clockUncertaintyBasis: "asserted-unmeasured",
+      latencyClaimsAllowed: false,
       generation: this.lifecycle.generation,
       sessionState: this.lifecycle.state,
       tombstoned: this.lifecycle.tombstoned,
+      generationFinished: this.generationFinished,
+      localCallEnded: this.localCallEnded,
+      endCallAction: this.endCallAction,
+      // QA M7: wired or explicitly vacuous, never implied.
+      providerGeneration: {
+        current: this.lifecycle.providerGenerationWired
+          ? this.lifecycle.currentProviderGeneration
+          : null,
+        wired: this.lifecycle.providerGenerationWired,
+        label: this.lifecycle.providerGenerationWired
+          ? "wired"
+          : "vacuous-not-wired",
+      },
       roster: this.lifecycle.roster(),
-      sourceTurns: this.source.turns().map((t) => ({
+      sourceTurnsTotal: turns.length,
+      sourceTurns: turns.slice(-SNAPSHOT_ARRAY_CAP).map((t) => ({
         utteranceId: t.utteranceId, participantId: t.participantId,
-        state: t.state, sampleRange: t.sampleRange,
+        state: t.state,
+        sampleRange: t.sampleRange ? { ...t.sampleRange } : null,
         sampleRate: t.sampleRate, provenance: t.provenance,
+        boundaryMethod: t.boundaryMethod, peakHoldMs: t.peakHoldMs,
+        unknownReason: t.unknownReason,
         audioRetained: t.audioRetained,
       })),
-      deliveries: this.ledger.all().map((d) => ({
-        deliveryId: d.deliveryId, state: d.state, evidence: d.evidence,
+      deliveriesTotal: deliveries.length,
+      deliveries: deliveries.slice(-SNAPSHOT_ARRAY_CAP).map((d) => ({
+        deliveryId: d.deliveryId, revisionId: d.revisionId,
+        listenerId: d.listenerId, state: d.state, evidence: d.evidence,
         heardConfirmed: d.heardConfirmed,
+        critical: d.critical, foreground: d.foreground,
+        coverage: d.coverage, deliveredEvidenced: d.deliveredEvidenced,
+        supersededAfterRender: d.supersededAfterRender,
+        overshootClampedSamples: d.overshootClampedSamples,
+        totalRange: d.totalRange ? { ...d.totalRange } : null,
+        renderedRanges: d.renderedRanges.map((r) => ({ ...r })),
       })),
       reconciliation: this.reconciliation(),
-      rejectedCallbacks: this.lifecycle.rejected,
+      blockedDuplicateAttempts: this.ledger.blockedDuplicateAttempts,
+      dedupedDisconnects: this.dedupedDisconnects,
+      duplicateStops: this.duplicateStops,
+      rejectedEntries: this.rejectedEntries,
+      // QA M6: every drop/invalid is in the snapshot.
+      droppedEvents: this.trace.droppedEvents,
+      invalidEvents: this.trace.invalidEvents,
+      droppedTurns: this.source.droppedTurns,
+      droppedDeliveries: this.ledger.droppedDeliveries,
+      droppedRejected: this.lifecycle.droppedRejected,
+      rejectedCallbacks: this.lifecycle.rejected
+        .slice(-SNAPSHOT_ARRAY_CAP).map((r) => ({ ...r })),
       events: this.trace.snapshot(),
     };
   }
