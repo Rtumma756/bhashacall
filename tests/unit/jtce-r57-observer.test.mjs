@@ -1,0 +1,703 @@
+/** JTCE-R5.7A ResearchObserver + D7/D8/D9/D6. Simulation /
+ * passive only; gates asserted honestly (qualification FAILS
+ * are expected-fail with numbers, never tuned to pass). */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync, rmSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const outDir = join(ROOT, ".unit-tmp", "jtce-r57");
+rmSync(outDir, { recursive: true, force: true });
+execFileSync("npx", ["tsc", "lib/jtce/index.ts", "--outDir", outDir,
+  "--module", "commonjs", "--target", "es2022",
+  "--moduleResolution", "node10", "--skipLibCheck"],
+  { cwd: ROOT, stdio: "pipe" });
+const J = createRequire(import.meta.url)(join(outDir, "index.js"));
+const page = readFileSync(join(ROOT, "app/page.tsx"), "utf8");
+const live = readFileSync(join(ROOT, "lib/call-live.ts"), "utf8");
+
+let passed = 0;
+const check = (name, fn) => { fn(); passed++; console.log(`ok: ${name}`); };
+const META = { sessionId: "sess-57001-a", buildCommit: "04f8d77",
+  languagePair: "hi-en", deviceClass: "ios" };
+const mkObs = (opts = {}) => new J.ResearchObserver(META,
+  { authorized: true, ...opts });
+const scanKeys = (v, bad = []) => {
+  if (Array.isArray(v)) v.forEach((x) => scanKeys(x, bad));
+  else if (v && typeof v === "object") {
+    for (const [k, x] of Object.entries(v)) {
+      if (/audio|transcript|pcm|utteranceText|rawText/i.test(k)) bad.push(k);
+      scanKeys(x, bad);
+    }
+  }
+  return bad;
+};
+
+/* --- research authorization --- */
+const AUTH_OK = "?jtce=1&jtce-research=sess-57001-a&jtce-consent=1";
+const authCases = [
+  ["full auth on preview host authorized", AUTH_OK, "bhashacall-x.vercel.app", true],
+  ["jtce=1 alone NEVER authorizes", "?jtce=1", "bhashacall-x.vercel.app", false],
+  ["no params denied", "", "bhashacall-x.vercel.app", false],
+  ["missing consent denied", "?jtce=1&jtce-research=sess-57001-a", "x.vercel.app", false],
+  ["consent=0 denied", "?jtce=1&jtce-research=sess-57001-a&jtce-consent=0", "x.vercel.app", false],
+  ["missing session denied", "?jtce=1&jtce-consent=1", "x.vercel.app", false],
+  ["short session id denied", "?jtce=1&jtce-research=abc&jtce-consent=1", "x.vercel.app", false],
+  ["email-like session id denied (PII shape)", "?jtce=1&jtce-research=a@b.com-1234&jtce-consent=1", "x.vercel.app", false],
+  ["jtce=0 denied even with research+consent", "?jtce=0&jtce-research=sess-57001-a&jtce-consent=1", "x.vercel.app", false],
+  ["production host NEVER authorizes", AUTH_OK, "bhashacall-one.vercel.app", false],
+  ["production host case-insensitive", AUTH_OK, "BHASHACALL-ONE.VERCEL.APP", false],
+  ["localhost authorized with full auth", AUTH_OK, "localhost", true],
+  ["null search denied", null, "x.vercel.app", false],
+  ["jtce=true variant authorized", "?jtce=true&jtce-research=sess-57001-a&jtce-consent=true", "x.vercel.app", true],
+];
+for (const [name, search, host, want] of authCases) {
+  check(`auth: ${name}`, () => {
+    const a = J.parseResearchAuth(search, host);
+    assert.equal(a.authorized, want);
+    if (!want) assert.ok(a.reasons.length > 0);
+    if (want) assert.equal(a.sessionId, "sess-57001-a");
+    else assert.equal(a.sessionId, null);
+  });
+}
+check("auth: denial reasons name each missing piece", () => {
+  const a = J.parseResearchAuth("?jtce=1", "bhashacall-one.vercel.app");
+  assert.ok(a.reasons.includes("research-session-missing"));
+  assert.ok(a.reasons.includes("explicit-consent-missing"));
+  assert.ok(a.reasons.includes("production-host-never-authorizes"));
+});
+
+/* --- taxonomy E01-E16 --- */
+const EXPECTED_LABELS = {
+  E01: "no overlap", E02: "outside unit", E03: "over budget",
+  E04: "no boundary", E05: "incomplete unit", E06: "PCM insufficient",
+  E07: "stale revision", E08: "terminated", E09: "delay cap",
+  E10: "too late", E11: "uncertain position", E12: "unsafe partial",
+  E13: "clock uncertainty", E14: "replay interrupted",
+  E15: "criticality unavailable", E16: "echo/false speech",
+};
+for (const [code, label] of Object.entries(EXPECTED_LABELS)) {
+  check(`taxonomy ${code} = ${label}`, () => {
+    assert.equal(J.DECLINE_TAXONOMY[code], label);
+  });
+}
+check("taxonomy has exactly 16 codes", () =>
+  assert.equal(J.DECLINE_CODES.length, 16));
+check("priority order covers all 16 exactly once", () => {
+  assert.equal(J.DECLINE_PRIORITY.length, 16);
+  assert.equal(new Set(J.DECLINE_PRIORITY).size, 16);
+});
+check("E07-E12 are hard declines, others are not", () => {
+  for (const c of ["E07", "E08", "E09", "E10", "E11", "E12"]) {
+    assert.ok(J.HARD_DECLINES.has(c), c);
+  }
+  for (const c of ["E01", "E03", "E13", "E16"]) {
+    assert.ok(!J.HARD_DECLINES.has(c), c);
+  }
+});
+const REASON_CASES = [
+  ["critical-unaffected-so-far", "E01"], ["outside-unit", "E02"],
+  ["unit-over-replay-budget", "E03"], ["no-complete-supported-unit", "E04"],
+  ["unit-incomplete-at-decision-time", "E05"], ["ring-not-fully-covering", "E06"],
+  ["stale-revision", "E07"], ["termination-before-scheduling", "E08"],
+  ["cap-declined-at-scheduling", "E09"], ["too-late", "E10"],
+  ["uncertain-position", "E11"], ["acoustic-ineligible-hazard", "E12"],
+  ["clock-uncertainty", "E13"], ["replay-interrupted", "E14"],
+  ["criticality-unavailable", "E15"], ["echo", "E16"],
+];
+for (const [reason, code] of REASON_CASES) {
+  check(`map reason ${reason} -> ${code}`, () => {
+    const m = J.mapDeclineReasons([reason]);
+    assert.deepEqual(m.codes, [code]);
+    assert.equal(m.primary, code);
+    assert.deepEqual(m.unmapped, []);
+  });
+}
+check("mapping preserves ALL applicable codes", () => {
+  const m = J.mapDeclineReasons(["stale-revision",
+    "unit-over-replay-budget", "ring-not-fully-covering", "echo"]);
+  assert.deepEqual(new Set(m.codes), new Set(["E07", "E03", "E06", "E16"]));
+  assert.equal(m.primary, "E07"); // hard decline wins priority
+});
+check("unknown reason reported unmapped, never ignored", () => {
+  const m = J.mapDeclineReasons(["mystery-reason"]);
+  assert.deepEqual(m.unmapped, ["mystery-reason"]);
+  assert.deepEqual(m.codes, []);
+});
+
+/* --- shadow evaluator: each E-code trigger --- */
+const SHADOW_TRIGGERS = [
+  ["E01", { overlapMs: 0 }], ["E02", { criticalInsideUnit: false }],
+  ["E03", { replayMs: 300, budgetMs: 175 }],
+  ["E04", { boundaryAvailable: false }], ["E05", { unitComplete: false }],
+  ["E06", { pcmCoverageMs: 100, pcmNeededMs: 175 }],
+  ["E07", { revisionStale: true }], ["E08", { terminated: true }],
+  ["E09", { predictedDelayMs: 400, delayCapMs: 300 }],
+  ["E10", { latenessMs: 2000, lateLimitMs: 1500 }],
+  ["E11", { positionUncertain: true }], ["E12", { unsafePartial: true }],
+  ["E13", { clockUncertaintyMs: 200, clockLimitMs: 60 }],
+  ["E14", { replayInterrupted: true }],
+  ["E15", { criticalityAvailable: false }],
+  ["E16", { echoOrFalseSpeech: true }],
+];
+for (const [code, input] of SHADOW_TRIGGERS) {
+  check(`shadow trigger ${code}`, () => {
+    const d = J.evaluateShadow({ overlapMs: 100, ...input });
+    assert.ok(d.codes.includes(code), JSON.stringify(d));
+    assert.equal(d.mechanicallyEligible, false);
+    assert.equal(d.executed, false);
+    assert.equal(d.label, "mechanical-not-semantic");
+  });
+}
+check("shadow clean input mechanically eligible (not semantic)", () => {
+  const d = J.evaluateShadow({ overlapMs: 100, replayMs: 100,
+    budgetMs: 175, unitComplete: true, boundaryAvailable: true,
+    criticalInsideUnit: true, pcmCoverageMs: 200, pcmNeededMs: 100,
+    criticalityAvailable: true });
+  assert.equal(d.mechanicallyEligible, true);
+  assert.deepEqual(d.codes, []);
+  assert.equal(d.primary, null);
+});
+check("shadow preserves all + deterministic primary + hard flag", () => {
+  const d = J.evaluateShadow({ overlapMs: 0, revisionStale: true,
+    terminated: true, replayMs: 999, budgetMs: 175,
+    echoOrFalseSpeech: true });
+  assert.deepEqual(new Set(d.codes),
+    new Set(["E01", "E07", "E08", "E03", "E16"]));
+  assert.equal(d.primary, "E08");
+  assert.equal(d.hardDecline, true);
+});
+
+/* --- observer core --- */
+check("unauthorized observer collects nothing, counts attempts", () => {
+  const o = new J.ResearchObserver(META, { authorized: false });
+  assert.equal(o.ingest({ kind: "generic", monoMs: 1 }), false);
+  assert.equal(o.ingestSpeechFrame({ monoMs: 2, active: true }), false);
+  const s = o.summary();
+  assert.equal(s.totalEvents, 0);
+  assert.equal(s.counters.unauthorizedAttempts, 2);
+  assert.equal(s.completeness, "incomplete");
+});
+check("non-pseudonymous session id cannot authorize", () => {
+  const o = new J.ResearchObserver({ sessionId: "a@b.com" },
+    { authorized: true });
+  assert.equal(o.authorized, false);
+});
+check("continuous speech frames derive onset/quiet/duration", () => {
+  const o = mkObs();
+  o.ingestSpeechFrame({ monoMs: 0, active: false, confidence: 0.9 });
+  o.ingestSpeechFrame({ monoMs: 100, active: true, confidence: 0.8 });
+  o.ingestSpeechFrame({ monoMs: 200, active: true, confidence: 0.85 });
+  o.ingestSpeechFrame({ monoMs: 600, active: false, confidence: 0.9 });
+  const s = o.summary();
+  assert.equal(s.speech.onsets, 1);
+  assert.equal(s.speech.quiets, 1);
+  assert.equal(s.speech.totalSpeechMs, 500);
+  assert.equal(s.counts["speech-frame"], 4);
+});
+check("non-monotonic timestamp clamped + counted", () => {
+  const o = mkObs();
+  o.ingest({ kind: "generic", monoMs: 1000 });
+  o.ingest({ kind: "generic", monoMs: 500 });
+  const s = o.summary();
+  assert.equal(s.counters.nonMonotonic, 1);
+  assert.ok(s.incompleteReasons.includes("non-monotonic-timestamps"));
+  const recent = o.snapshot().recent;
+  assert.equal(recent[1].monoMs, 1000);
+  assert.equal(recent[1].clamped, true);
+});
+check("observer gap over threshold recorded as gap event", () => {
+  const o = mkObs({ gapThresholdMs: 1000 });
+  o.ingest({ kind: "generic", monoMs: 0 });
+  o.ingest({ kind: "generic", monoMs: 2500 });
+  const s = o.summary();
+  assert.equal(s.counters.gapCount, 1);
+  assert.equal(s.counters.totalGapMs, 2500);
+  assert.equal(s.counts["observer-gap"], 1);
+  assert.ok(s.incompleteReasons.includes("observer-gaps"));
+});
+check("sequence gaps counted as missing events", () => {
+  const o = mkObs();
+  o.ingest({ kind: "generic", monoMs: 0, seq: 10 });
+  o.ingest({ kind: "generic", monoMs: 10, seq: 14 });
+  o.ingest({ kind: "generic", monoMs: 20, seq: 14 });
+  const s = o.summary();
+  assert.equal(s.counters.missingEvents, 3);
+  assert.equal(s.counters.duplicateSeq, 1);
+  assert.ok(s.incompleteReasons.includes("missing-events"));
+});
+check("bounded descriptor ring evicts + counts", () => {
+  const o = mkObs({ capacity: 10 });
+  for (let i = 0; i < 25; i++) o.ingest({ kind: "generic", monoMs: i });
+  const s = o.summary();
+  assert.equal(s.descriptorsRetained, 10);
+  assert.equal(s.counters.evictions, 15);
+  assert.equal(s.totalEvents, 25); // aggregates survive eviction
+});
+check("incremental histograms update per event", () => {
+  const o = mkObs();
+  o.noteQueue({ monoMs: 0, queueDepth: 0, queueAgeMs: 5 });
+  o.noteQueue({ monoMs: 1, queueDepth: 4, queueAgeMs: 50 });
+  o.noteClock({ monoMs: 2, uncertaintyMs: 200 });
+  o.ingest({ kind: "generic", monoMs: 3, durationMs: 300, confidence: 0.6 });
+  const h = o.summary().histograms;
+  assert.equal(h.queueDepth.reduce((a, b) => a + b, 0), 2);
+  assert.equal(h.uncertaintyMs.reduce((a, b) => a + b, 0), 1);
+  assert.equal(h.durationMs.reduce((a, b) => a + b, 0), 1);
+  assert.equal(h.confidence.reduce((a, b) => a + b, 0), 1);
+});
+check("bounded checkpoints capped + evictions counted", () => {
+  const o = mkObs({ checkpointEvery: 5, maxCheckpoints: 3 });
+  for (let i = 0; i < 100; i++) o.ingest({ kind: "generic", monoMs: i });
+  const s = o.summary();
+  assert.ok(s.checkpoints <= 3);
+  assert.ok(s.counters.checkpointEvictions > 0);
+});
+check("overlap timing + native sample coords recorded", () => {
+  const o = mkObs();
+  o.noteOverlap({ monoMs: 100, startMs: 100, endMs: 450,
+    nativeStartSample: 2400, nativeEndSample: 10800,
+    nativeRate: 24000, confidence: 0.7 });
+  const s = o.summary();
+  assert.equal(s.overlap.events, 1);
+  assert.equal(s.overlap.totalMs, 350);
+  const d = o.snapshot().recent[0];
+  assert.equal(d.nativeRate, 24000);
+  assert.equal(d.nativeEndSample, 10800);
+});
+check("queue/ring/boundary/revision/clock metadata recorded", () => {
+  const o = mkObs();
+  o.noteQueue({ monoMs: 0, queueDepth: 2, queueAgeMs: 120, queueGapMs: 30 });
+  o.noteRingCoverage({ monoMs: 1, coverageMs: 3000, capacityMs: 4000,
+    evictedMs: 100, discontinuity: true });
+  o.noteBoundary({ monoMs: 2, durationMs: 150, provenance: "derived",
+    confidence: 0.8, available: true });
+  o.noteRevision({ monoMs: 3, stale: false });
+  o.noteClock({ monoMs: 4, uncertaintyMs: 25 });
+  const s = o.summary();
+  assert.equal(s.counts.queue, 1);
+  assert.equal(s.counts["ring-coverage"], 1);
+  assert.equal(s.counts.boundary, 1);
+  assert.equal(s.counts.revision, 1);
+  assert.equal(s.counts.clock, 1);
+});
+check("missing metadata explicitly listed, never silent", () => {
+  const o = new J.ResearchObserver({ sessionId: "sess-57001-a" },
+    { authorized: true });
+  o.noteBoundary({ monoMs: 0 });
+  o.noteClock({ monoMs: 1 });
+  const fields = o.summary().missing.map((m) => m.field);
+  for (const f of ["buildCommit", "languagePair", "deviceClass",
+    "boundaryProvenance", "clockUncertaintyMs"]) {
+    assert.ok(fields.includes(f), f);
+  }
+});
+check("shadow decision counts codes + primary, executes none", () => {
+  const o = mkObs();
+  const d = o.noteShadowDecision(0, { overlapMs: 0, revisionStale: true });
+  assert.equal(d.primary, "E07");
+  o.noteShadowDecision(1, { overlapMs: 50 });
+  const s = o.summary();
+  assert.equal(s.shadow.decisions, 2);
+  assert.equal(s.shadow.mechanicallyEligible, 1);
+  assert.equal(s.declineCounts.E01, 1);
+  assert.equal(s.declineCounts.E07, 1);
+  assert.equal(s.primaryCounts.E07, 1);
+  assert.equal(s.executedInterventions, 0);
+  assert.equal(s.providerCalls, 0);
+});
+check("outcome defaults to unknown", () => {
+  assert.equal(mkObs().summary().outcome, "unknown");
+});
+check("complete session: finalize with no defects = complete", () => {
+  const o = mkObs();
+  o.ingestSpeechFrame({ monoMs: 0, active: true, confidence: 0.9 });
+  o.ingestSpeechFrame({ monoMs: 100, active: false, confidence: 0.9 });
+  const s = o.finalize(200);
+  assert.equal(s.completeness, "complete");
+  assert.deepEqual(s.incompleteReasons, []);
+});
+check("ended without finalize = incomplete with reason", () => {
+  const o = mkObs();
+  o.ingest({ kind: "generic", monoMs: 0 });
+  o.noteEnded();
+  const s = o.summary();
+  assert.equal(s.completeness, "incomplete");
+  assert.ok(s.incompleteReasons.includes("ended-without-finalize"));
+});
+check("unknown/forbidden fields stripped + counted, never stored", () => {
+  const o = mkObs();
+  o.ingest({ kind: "generic", monoMs: 0, audio: [1, 2],
+    transcript: "hello", pcm: [0.1], text: "hi" });
+  const s = o.summary();
+  assert.equal(s.counters.strippedFields, 4);
+  assert.deepEqual(scanKeys(o.exportJson({ generatedAtMonoMs: 1 })), []);
+});
+
+/* --- contiguous rendered-range evidence --- */
+check("chunk-end ack alone does NOT prove contiguous rendering", () => {
+  const o = mkObs();
+  o.noteScheduledRange(0, "r1", 0, 24000, 24000);
+  o.noteChunkEndAck(10, "r1");
+  const c = o.classifyRange("r1");
+  assert.equal(c.chunkEndAcked, true);
+  assert.equal(c.contiguousSamples, 0);
+  assert.equal(c.classification, "unknown");
+  assert.deepEqual(c.unknown, [[0, 24000]]);
+});
+check("contiguous quanta from start prove rendered range", () => {
+  const o = mkObs();
+  o.noteScheduledRange(0, "r1", 0, 1000, 48000);
+  o.noteRenderedQuantum(1, "r1", 0, 512);
+  o.noteRenderedQuantum(2, "r1", 512, 1000);
+  const c = o.classifyRange("r1");
+  assert.equal(c.classification, "rendered");
+  assert.equal(c.contiguousSamples, 1000);
+  assert.deepEqual(c.unknown, []);
+});
+check("hole in quanta => unknown range, partial-unknown", () => {
+  const o = mkObs();
+  o.noteScheduledRange(0, "r1", 0, 1000, 48000);
+  o.noteRenderedQuantum(1, "r1", 0, 400);
+  o.noteRenderedQuantum(2, "r1", 600, 1000);
+  const c = o.classifyRange("r1");
+  assert.equal(c.classification, "partial-unknown");
+  assert.equal(c.contiguousSamples, 400);
+  assert.deepEqual(c.unknown, [[400, 600]]);
+  assert.deepEqual(c.holes, [[400, 1000]]);
+});
+check("quanta not starting at scheduled start are not contiguous", () => {
+  const o = mkObs();
+  o.noteScheduledRange(0, "r1", 1000, 2000, 48000);
+  o.noteRenderedQuantum(1, "r1", 1500, 2000);
+  const c = o.classifyRange("r1");
+  assert.equal(c.contiguousSamples, 0);
+  assert.deepEqual(c.unknown, [[1000, 1500]]);
+});
+check("cancelled range classified, not unknown", () => {
+  const o = mkObs();
+  o.noteScheduledRange(0, "r1", 0, 1000, 48000);
+  o.noteCancelledRange(1, "r1", 0, 1000);
+  const c = o.classifyRange("r1");
+  assert.equal(c.classification, "cancelled");
+  assert.deepEqual(c.unknown, []);
+});
+check("range tracking bounded + evictions counted", () => {
+  const o = mkObs({ maxRanges: 3 });
+  for (let i = 0; i < 6; i++) o.noteScheduledRange(i, `r${i}`, 0, 100);
+  assert.equal(o.summary().rangesTracked, 3);
+  assert.equal(o.summary().counters.rangeEvictions, 3);
+});
+
+/* --- export --- */
+check("export provenance + completeness + missing listed", () => {
+  const o = new J.ResearchObserver({ sessionId: "sess-57001-a" },
+    { authorized: true });
+  o.ingest({ kind: "generic", monoMs: 5 });
+  const ex = o.exportJson({ generatedAtMonoMs: 99 });
+  assert.equal(ex.provenance.schemaVersion, J.OBSERVER_SCHEMA_VERSION);
+  assert.equal(ex.provenance.generatedAtMonoMs, 99);
+  assert.equal(ex.provenance.completeness, "incomplete");
+  assert.ok(ex.summary.missing.length > 0);
+  assert.match(ex.provenance.label, /mechanical-not-semantic/);
+  assert.match(ex.provenance.label, /not-live-or-heard/);
+});
+check("export bounded by maxBytes, omissions counted", () => {
+  const o = mkObs({ capacity: 5000 });
+  for (let i = 0; i < 2000; i++) {
+    o.ingest({ kind: "generic", monoMs: i, durationMs: 100,
+      confidence: 0.5, queueDepth: 3 });
+  }
+  const ex = o.exportJson({ generatedAtMonoMs: 1, maxBytes: 8192 });
+  assert.ok(JSON.stringify(ex).length <= 8192,
+    String(JSON.stringify(ex).length));
+  assert.ok(ex.descriptorsOmitted > 0);
+  assert.equal(ex.summary.totalEvents, 2000);
+});
+check("export has no audio/transcript keys by construction", () => {
+  const o = mkObs();
+  o.noteScheduledRange(0, "r1", 0, 100, 24000);
+  o.noteShadowDecision(1, { overlapMs: 0 });
+  assert.deepEqual(scanKeys(o.exportJson({ generatedAtMonoMs: 2 })), []);
+  assert.deepEqual(scanKeys(o.snapshot()), []);
+});
+
+/* --- D7/D8/D9/D6 on same 400 (R56 seed retained) --- */
+const cmp = J.compareR57();
+check("R56 regression seed: D3/D4 numbers unchanged", () => {
+  assert.equal(cmp.r56Summaries.d3.missedCriticalMs, 28924);
+  assert.equal(cmp.r56Summaries.d4.missedCriticalMs, 28924);
+  assert.equal(cmp.d3.missedCriticalMs, 28924);
+  assert.equal(cmp.d4.missedCriticalMs, 28924);
+  assert.equal(cmp.d0.missedCriticalMs, 35687);
+  assert.equal(cmp.d3.latenessP95Ms, 3226);
+});
+check("D3-equivalent v2 simulator reproduces D3 exactly", () => {
+  const sc = J.generateScenarios(40, 0x5600);
+  let diffs = 0;
+  for (const s of sc) {
+    const a = J.simulateR56(s, "D3");
+    const b = J.simulateV2(s, J.D3_EQUIV_CONFIG);
+    if (Math.abs(a.missedCriticalMs - b.missedCriticalMs) > 1e-9 ||
+        a.intervened !== b.intervened || a.eligible !== b.eligible ||
+        Math.abs(a.completionDelayMs - b.completionDelayMs) > 1e-9) diffs++;
+  }
+  assert.equal(diffs, 0);
+});
+check("D7 caps prespecified 175/200/225/250 as separate variants", () => {
+  assert.deepEqual([...J.D7_CAPS], [175, 200, 225, 250]);
+  assert.deepEqual(cmp.d7.map((s) => s.candidate),
+    ["D7@175", "D7@200", "D7@225", "D7@250"]);
+});
+check("D7 budget = min(cap, 175+demonstrated slack) per scenario", () => {
+  const sc = J.generateScenarios(40, 0x5600);
+  for (const s of sc) {
+    const r = J.simulateV2(s, J.d7Config(225));
+    assert.equal(r.budgetMs, Math.min(225, 175 + r.slackMs));
+    assert.ok(r.budgetMs >= 175 && r.budgetMs <= 225);
+  }
+});
+check("D7 missed critical monotone non-increasing in cap", () => {
+  const m = cmp.d7.map((s) => s.missedCriticalMs);
+  for (let i = 1; i < m.length; i++) assert.ok(m[i] <= m[i - 1]);
+  assert.equal(m[3], 28135);
+});
+check("D7@250 rel cut passes 20% on 400 but lateness fails", () => {
+  const q = cmp.qualifications.find((x) => x.candidate === "D7@250");
+  assert.ok(q.relCutPct >= 20, String(q.relCutPct));
+  assert.equal(q.pass, false);
+  assert.ok(q.gates.some((g) => g.name === "lateness-p95-provisional" && !g.pass));
+});
+check("D8 earliest: lateness p95 below D4 3226, still >1500 provisional", () => {
+  assert.equal(cmp.d8.latenessP95Ms, 2456);
+  assert.ok(cmp.d8.latenessP95Ms < cmp.d4.latenessP95Ms);
+  assert.ok(cmp.d8.latenessP95Ms > 1500);
+  const q = cmp.qualifications.find((x) => x.candidate === "D8");
+  assert.equal(q.pass, false);
+});
+check("D8 replay starts earlier than D3 scheduling (median)", () => {
+  const sc = J.generateScenarios(40, 0x5600);
+  const starts = (fn) => sc.map(fn).filter((x) => x !== null)
+    .sort((a, b) => a - b);
+  const d8 = starts((s) => J.simulateV2(s, J.D8_CONFIG).replayStartMs);
+  const d3 = starts((s) => {
+    const r = J.simulateR56(s, "D3");
+    return r.intervened ? r.schedulingAtMs : null;
+  });
+  assert.ok(d8[Math.floor(d8.length / 2)] < d3[Math.floor(d3.length / 2)]);
+});
+check("D8 attempted-eligible success >=95% gate passes", () => {
+  assert.ok(cmp.d8.attemptedEligibleSuccessPct >= 95,
+    String(cmp.d8.attemptedEligibleSuccessPct));
+});
+check("D3/D4 attempted-eligible success <95% (honest fail)", () => {
+  assert.ok(cmp.d3.attemptedEligibleSuccessPct < 95);
+  assert.ok(cmp.d4.attemptedEligibleSuccessPct < 95);
+});
+check("D9 exploratory only, never qualification candidate", () => {
+  assert.equal(cmp.d9.exploratory, true);
+  assert.match(cmp.d9.candidate, /exploratory/);
+  const q = cmp.qualifications.find((x) => x.candidate === cmp.d9.candidate);
+  assert.equal(q.pass, false);
+  assert.equal(q.exploratory, true);
+});
+check("D6 clarification shadow: estimate only, executed 0", () => {
+  assert.equal(cmp.d6.executed, 0);
+  assert.equal(cmp.d6.label, "shadow-estimate-only-never-activated");
+  assert.equal(cmp.d6.eligibleForClarification, 239);
+  assert.equal(cmp.d6.contaminatedScenarios, 313);
+});
+check("all candidates corruption 0 and clean missed 0 on 400", () => {
+  for (const s of [cmp.d3, cmp.d4, ...cmp.d7, cmp.d8, cmp.d9]) {
+    assert.equal(s.corruption, 0, s.candidate);
+    assert.equal(s.cleanMissedMs, 0, s.candidate);
+  }
+});
+check("completion/downstream/intervened p95 <=300 all candidates", () => {
+  for (const s of [cmp.d3, cmp.d4, ...cmp.d7, cmp.d8]) {
+    assert.ok(s.completionP95Ms <= 300, s.candidate);
+    assert.ok(s.downstreamP95Ms <= 300, s.candidate);
+    assert.ok(s.intervenedP95Ms <= 300, s.candidate);
+  }
+});
+check("no candidate qualifies on 400 (honest overall FAIL)", () => {
+  assert.ok(cmp.qualifications.every((q) => !q.pass));
+});
+check("decline codes preserved in v2 results", () => {
+  const sc = J.generateScenarios(40, 0x5600);
+  let withCodes = 0;
+  for (const s of sc) {
+    const r = J.simulateV2(s, J.d7Config(250));
+    const m = J.mapDeclineReasons(r.declineReasons);
+    assert.deepEqual(r.declineCodes, m.codes);
+    assert.equal(r.primaryDecline, m.primary);
+    if (r.declineCodes.length) withCodes++;
+  }
+  assert.ok(withCodes > 100, String(withCodes));
+});
+
+/* --- seed robustness: 30 precommitted seeds --- */
+const rob = J.seedRobustness();
+check("30 precommitted seeds 57001..57030 listed", () => {
+  assert.equal(rob.seeds.length, 30);
+  assert.equal(rob.seeds[0], 57001);
+  assert.equal(rob.seeds[29], 57030);
+  assert.equal(rob.devSeeds.length, 10);
+  assert.equal(rob.heldOutSeeds.length, 20);
+});
+check("D7 cap selected on dev seeds only (250), rule prespecified", () => {
+  assert.equal(rob.d7SelectedCapMs, 250);
+  assert.match(rob.selectionRule, /dev-seeds-only/);
+  assert.match(rob.selectionRule, /held-out/);
+});
+check("per-seed qualify counts reported, all below 27/30 gate", () => {
+  assert.equal(rob.perSeed.length, 30);
+  for (const [n, c] of Object.entries(rob.qualifyCounts)) {
+    assert.ok(c < 27, `${n}=${c}`);
+    assert.equal(c, 0, n); // lateness gate fails every seed
+  }
+  assert.equal(rob.seedGateMin, 27);
+});
+check("held-out pooled: D7@250 rel cut >=20, still fails gates", () => {
+  const q = rob.heldOutQualifications["D7@250"];
+  assert.ok(q.relCutPct >= 20, String(q.relCutPct));
+  assert.equal(q.pass, false);
+  assert.ok(q.gates.some((g) => !g.pass &&
+    g.name === "lateness-p95-provisional"));
+});
+check("held-out pooled: D8 rel cut <20 and lateness >1500", () => {
+  const q = rob.heldOutQualifications.D8;
+  assert.ok(q.relCutPct < 20, String(q.relCutPct));
+  assert.ok(rob.pooledHeldOut.D8.latenessP95Ms > 1500);
+  assert.ok(rob.pooledHeldOut.D8.latenessP95Ms <
+    rob.pooledHeldOut.D4.latenessP95Ms);
+});
+check("cluster bootstrap by seed CI deterministic + ordered", () => {
+  for (const [n, ci] of Object.entries(rob.clusterBootstrapRelCutCi)) {
+    assert.equal(ci.cluster, "seed", n);
+    assert.equal(ci.reps, 1000, n);
+    assert.ok(ci.lo <= ci.hi, n);
+  }
+  const again = J.seedRobustness();
+  assert.deepEqual(again.clusterBootstrapRelCutCi,
+    rob.clusterBootstrapRelCutCi);
+  assert.deepEqual(again.qualifyCounts, rob.qualifyCounts);
+});
+check("pooled 30-seed scenarios = 12000 each candidate", () => {
+  for (const s of Object.values(rob.pooledAll)) {
+    assert.equal(s.scenarios, 12000, s.candidate);
+  }
+  for (const s of Object.values(rob.pooledHeldOut)) {
+    assert.equal(s.scenarios, 8000, s.candidate);
+  }
+});
+
+/* --- wiring guards (grep-assertable) --- */
+check("page wires research observer flag+auth gated only", () => {
+  assert.match(page, /parseResearchAuth\(/);
+  assert.match(page, /jtceResearchRef\.current = researchAuth\.authorized/);
+  assert.match(page, /onResearchObservation: readJtceFlag\(\) &&/);
+  assert.match(page, /jtceResearchExport:/);
+  assert.match(page, /ingestSpeechFrame/);
+});
+check("call-live research callback absent = zero change guards", () => {
+  assert.match(live, /onResearchObservation\?:/);
+  const guards = live.match(/if \(this\.opts\.callbacks\.onResearchObservation\)/g);
+  assert.ok(guards && guards.length >= 5, String(guards?.length));
+});
+check("observer executes no recovery anywhere in wiring", () => {
+  assert.doesNotMatch(page, /jtceResearchRef\.current\?\.(execute|recover|replay)/);
+  assert.equal(mkObs().summary().executedInterventions, 0);
+});
+
+/* --- randomized observer sequences >=30k --- */
+check("30k randomized observer sequences: invariants hold", () => {
+  const R = J.rng56(57057);
+  const KINDS = ["generic", "queue", "clock", "boundary", "revision"];
+  let sequences = 0;
+  let declinePreserved = 0;
+  for (let seqI = 0; seqI < 30000; seqI++) {
+    const cap = 5 + Math.floor(R() * 45);
+    const o = mkObs({ capacity: cap, checkpointEvery: 100000,
+      gapThresholdMs: 500 });
+    let mono = 0;
+    let lastSeq = 0;
+    let expectedMissing = 0;
+    const n = 3 + Math.floor(R() * 12);
+    for (let i = 0; i < n; i++) {
+      mono += Math.floor(R() * 300) - (R() < 0.15 ? 400 : 0);
+      const useSeq = R() < 0.7;
+      const ev = { kind: KINDS[Math.floor(R() * KINDS.length)],
+        monoMs: mono };
+      if (useSeq) {
+        const jump = 1 + Math.floor(R() * 3);
+        if (lastSeq > 0) expectedMissing += jump - 1;
+        lastSeq += jump;
+        ev.seq = lastSeq;
+      }
+      if (R() < 0.3) ev.confidence = R();
+      if (R() < 0.3) ev.durationMs = R() * 1000;
+      if (R() < 0.2) { ev.audio = [1]; ev.transcript = "x"; }
+      o.ingest(ev);
+    }
+    // Shadow decline preservation, independently recomputed.
+    const input = {
+      overlapMs: R() < 0.3 ? 0 : 100,
+      revisionStale: R() < 0.3, terminated: R() < 0.2,
+      replayMs: R() < 0.5 ? 300 : 100, budgetMs: 175,
+      unitComplete: R() >= 0.3, boundaryAvailable: R() >= 0.2,
+      echoOrFalseSpeech: R() < 0.2,
+      criticalityAvailable: R() >= 0.2,
+      positionUncertain: R() < 0.2, unsafePartial: R() < 0.2,
+    };
+    const want = new Set();
+    if (input.overlapMs <= 0) want.add("E01");
+    if (input.replayMs > input.budgetMs) want.add("E03");
+    if (!input.boundaryAvailable) want.add("E04");
+    if (!input.unitComplete) want.add("E05");
+    if (input.revisionStale) want.add("E07");
+    if (input.terminated) want.add("E08");
+    if (input.positionUncertain) want.add("E11");
+    if (input.unsafePartial) want.add("E12");
+    if (!input.criticalityAvailable) want.add("E15");
+    if (input.echoOrFalseSpeech) want.add("E16");
+    const d = o.noteShadowDecision(mono + 10000, input);
+    assert.deepEqual(new Set(d.codes), want);
+    declinePreserved++;
+    const s = o.summary();
+    assert.ok(s.descriptorsRetained <= cap);
+    assert.equal(s.counters.missingEvents, expectedMissing);
+    assert.equal(s.executedInterventions, 0);
+    assert.equal(s.providerCalls, 0);
+    assert.equal(s.mediaBytesRetained, 0);
+    // Retained descriptors monotonic (clamped) + no bad keys.
+    if (seqI % 100 === 0) {
+      const ex = o.exportJson({ generatedAtMonoMs: mono + 20000,
+        maxBytes: 1 << 20 });
+      assert.deepEqual(scanKeys(ex), []);
+      let prev = -Infinity;
+      for (const dsc of ex.descriptors) {
+        assert.ok(dsc.monoMs >= prev, "monotonic retained");
+        prev = dsc.monoMs;
+      }
+    }
+    sequences++;
+  }
+  assert.equal(sequences, 30000);
+  assert.equal(declinePreserved, 30000);
+  console.log(`randomized observer sequences: ${sequences}, ` +
+    `decline preservation: ${declinePreserved}/${sequences}`);
+});
+
+assert.ok(passed >= 120, `only ${passed} checks`);
+console.log(`jtce-r57-observer: ${passed} checks passed`);
+console.log("D7/D8 vs D3/D4 (400, R56 seed): " +
+  [cmp.d3, cmp.d4, ...cmp.d7, cmp.d8].map((s) =>
+    `${s.candidate} missed=${s.missedCriticalMs} elig=${s.eligible} ` +
+    `compP95=${s.completionP95Ms} lateP95=${s.latenessP95Ms} ` +
+    `succ=${s.attemptedEligibleSuccessPct?.toFixed(1)}%`).join(" | "));
+console.log(`seed qualify counts (gate >=27/30): ` +
+  JSON.stringify(rob.qualifyCounts));

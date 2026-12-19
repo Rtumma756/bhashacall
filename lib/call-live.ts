@@ -338,6 +338,11 @@ export interface CallLiveCallbacks {
    * passive delay-budget observer. Records metadata only,
    * executes no intervention, retains no audio. */
   onDelayObservation?: (ev: DelayObservation) => void;
+  /** JTCE-R5.7A (?jtce=1 + explicit research auth + consent
+   * only; absent = zero behaviour change): ResearchObserver
+   * metadata. Records only, executes no recovery, retains
+   * no audio/transcripts. */
+  onResearchObservation?: (ev: ResearchObservation) => void;
   /** JTCE-R2 (?jtce=1 only; absent = no source tap/marks,
    * unchanged behaviour): source capture/submission evidence. */
   onSourceLedger?: (ev: SourceLedgerEvent) => void;
@@ -346,6 +351,20 @@ export interface CallLiveCallbacks {
    * fallback id, never a shared "other" (two peers on the same
    * provider must not supersede each other's capture session). */
   jtceParticipantId?: string;
+}
+
+export interface ResearchObservation {
+  kind: "queue" | "pcm-received" | "scheduled-range"
+    | "rendered-quantum" | "chunk-end-ack" | "stop-playback";
+  monoMs: number;
+  queueDepth?: number;
+  nativeStartSample?: number;
+  nativeSamples?: number;
+  nativeRate?: number;
+  segmentId?: string;
+  startSample?: number;
+  endSample?: number;
+  sampleRate?: number;
 }
 
 export interface CallLiveFetchTokenResult {
@@ -2559,6 +2578,14 @@ export class CallLiveSession {
         });
       } catch { /* evidence only */ }
     }
+    if (this.opts.callbacks.onResearchObservation) {
+      try {
+        this.opts.callbacks.onResearchObservation({
+          kind: "queue", monoMs: performance.now(),
+          queueDepth: this.queuedSpeech.length,
+        });
+      } catch { /* evidence only */ }
+    }
     this.playedTurnCount++;
     this.notePlayedText(turn.text);
     this.setState("speaking");
@@ -3062,6 +3089,16 @@ export class CallLiveSession {
       } catch { /* evidence only */ }
       this.jtceNativePcmSamples += pcm.length;
     }
+    if (this.opts.callbacks.onResearchObservation) {
+      try {
+        this.opts.callbacks.onResearchObservation({
+          kind: "pcm-received", monoMs: performance.now(),
+          nativeStartSample: this.jtceNativePcmSamples,
+          nativeSamples: pcm.length, nativeRate: LIVE_OUTPUT_RATE,
+          queueDepth: this.playSources.size,
+        });
+      } catch { /* evidence only */ }
+    }
     this.lastPlaybackStopReason = null;
     const buffer = ctx.createBuffer(1, pcm.length, LIVE_OUTPUT_RATE);
     const channel = buffer.getChannelData(0);
@@ -3096,7 +3133,8 @@ export class CallLiveSession {
     let jtceAttemptId: string | undefined;
     let jtceSegmentId: string | undefined;
     if (this.opts.callbacks.onRenderedSegment ||
-        this.opts.callbacks.onDelayObservation) {
+        this.opts.callbacks.onDelayObservation ||
+        this.opts.callbacks.onResearchObservation) {
       const seq = ++this.jtceSegmentSeq;
       const segmentId = `live-${this.jtceSessionTag}-seg-${seq}`;
       jtceSegmentId = segmentId;
@@ -3111,14 +3149,24 @@ export class CallLiveSession {
         ? createRenderedTap(ctx, { segmentId, revisionId, generation },
           (ack) => {
             this.opts.callbacks.onRenderedSegment?.({ type: "quantum", ack });
+            if (this.opts.callbacks.onResearchObservation) {
+              try {
+                this.opts.callbacks.onResearchObservation({
+                  kind: "rendered-quantum", monoMs: performance.now(),
+                  segmentId, startSample: ack.graphStart,
+                  endSample: ack.graphEnd, sampleRate: ctx.sampleRate,
+                });
+              } catch { /* evidence only */ }
+            }
             // R5.6: exact-attempt ack from the rendered tap,
             // once, when rendered frames reach the chunk end.
             // No tap / stopped early => no ack is claimed.
             if (!ackSent && ack.graphEnd >= endFrame &&
-                this.opts.callbacks.onDelayObservation) {
+                (this.opts.callbacks.onDelayObservation ||
+                 this.opts.callbacks.onResearchObservation)) {
               ackSent = true;
               try {
-                this.opts.callbacks.onDelayObservation({
+                this.opts.callbacks.onDelayObservation?.({
                   kind: "rendered-ack", monoMs: performance.now(),
                   segmentId, attemptId: jtceAttemptId,
                   graphStartFrame: ack.graphStart,
@@ -3128,11 +3176,29 @@ export class CallLiveSession {
                   sourceNonZeroFrames: ack.sourceNonZeroFrames,
                 });
               } catch { /* evidence only */ }
+              if (this.opts.callbacks.onResearchObservation) {
+                try {
+                  this.opts.callbacks.onResearchObservation({
+                    kind: "chunk-end-ack", monoMs: performance.now(),
+                    segmentId, startSample: startFrame,
+                    endSample: endFrame, sampleRate: ctx.sampleRate,
+                  });
+                } catch { /* evidence only */ }
+              }
             }
           },
           { startFrame, endFrame: startFrame + totalSamples })
         : null;
       jtceSeg = { handle, segmentId, startAt, totalSamples };
+      if (this.opts.callbacks.onResearchObservation) {
+        try {
+          this.opts.callbacks.onResearchObservation({
+            kind: "scheduled-range", monoMs: performance.now(),
+            segmentId, startSample: startFrame, endSample: endFrame,
+            sampleRate: ctx.sampleRate,
+          });
+        } catch { /* evidence only */ }
+      }
       if (this.opts.callbacks.onRenderedSegment) {
         this.jtceTaps.set(src, jtceSeg);
         try {
@@ -3257,6 +3323,14 @@ export class CallLiveSession {
         this.opts.callbacks.onDelayObservation({
           kind: "stop-playback", monoMs: performance.now(),
           stopClass: classifyStop(reason),
+          queueDepth: this.playSources.size,
+        });
+      } catch { /* evidence only */ }
+    }
+    if (this.opts.callbacks.onResearchObservation) {
+      try {
+        this.opts.callbacks.onResearchObservation({
+          kind: "stop-playback", monoMs: performance.now(),
           queueDepth: this.playSources.size,
         });
       } catch { /* evidence only */ }

@@ -49,7 +49,7 @@ import {
 } from "@/lib/call-webspeech";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
-  JtceObservable, PassiveDelayObserver, parseAlignmentQuery, parseRecoverySelection, readJtceFlag, withJtceFlag,
+  JtceObservable, PassiveDelayObserver, ResearchObserver, parseAlignmentQuery, parseRecoverySelection, parseResearchAuth, readJtceFlag, withJtceFlag,
   attachSourceTap, preloadSourceTap, type SourceTapHandle,
 } from "@/lib/jtce";
 import {
@@ -1552,6 +1552,12 @@ export default function Home() {
   // zero behaviour change). Records potential interventions,
   // executes none, retains no audio.
   const jtceDelayRef = useRef<PassiveDelayObserver | null>(null);
+  // JTCE-R5.7A ResearchObserver: created ONLY with ?jtce=1 AND
+  // explicit research session + consent on a non-production
+  // host (parseResearchAuth); otherwise null = zero behaviour
+  // change. Records metadata only, executes no recovery.
+  const jtceResearchRef = useRef<ResearchObserver | null>(null);
+  const jtceResearchFinalRef = useRef<Record<string, unknown> | null>(null);
   const jtceLocalSpeechRef = useRef<boolean | null>(null);
   const jtceResponseSeqRef = useRef(0);
   // JTCE-R2 provider-response track (flag-on only): finals only,
@@ -3220,6 +3226,21 @@ export default function Home() {
       } catch { /* observability must never break the call */ }
       jtceRef.current = j;
       jtceDelayRef.current = new PassiveDelayObserver(true);
+      // R5.7A: research collection requires explicit auth
+      // beyond ?jtce=1; production host never authorizes.
+      const researchAuth = parseResearchAuth(
+        window.location.search, window.location.hostname);
+      jtceResearchRef.current = researchAuth.authorized &&
+          researchAuth.sessionId
+        ? new ResearchObserver({
+            sessionId: researchAuth.sessionId,
+            languagePair: `${myLang}-${peerLang}`,
+            deviceClass: /iPhone|iPad/.test(navigator.userAgent)
+              ? "ios" : /Android/.test(navigator.userAgent)
+                ? "android" : "desktop",
+          }, { authorized: true, capacity: 5000 })
+        : null;
+      jtceResearchFinalRef.current = null;
     }
   }, [screen, roomCode, myLang, peerLang]);
   useEffect(() => {
@@ -3465,6 +3486,14 @@ export default function Home() {
       jtce: () => jtceRef.current?.snapshot() ?? null,
       jtceExport: () => jtceRef.current?.exportTrace() ?? null,
       jtceDelay: () => jtceDelayRef.current?.snapshot() ?? null,
+      // R5.7A snapshot/export test hook (auth-gated observer;
+      // null when flag/auth off). Export is metadata-only.
+      jtceResearch: () => jtceResearchRef.current?.snapshot()
+        ?? jtceResearchFinalRef.current,
+      jtceResearchExport: () => jtceResearchRef.current
+        ? jtceResearchRef.current.exportJson({
+            generatedAtMonoMs: performance.now() })
+        : jtceResearchFinalRef.current,
       // Mode sync (user, Nov 30): a switch on either phone applies
       // on both. The transient notice the other side sees, the last
       // mode actually sent, and whether a switch is still waiting
@@ -4039,6 +4068,15 @@ export default function Home() {
       jtceDelayRef.current.record({
         kind: active ? "local-speech-onset" : "local-speech-quiet",
         monoMs: performance.now(),
+      });
+    }
+    // R5.7A continuous speech frames (flag+research-auth
+    // gated; observer null otherwise = zero change).
+    if (jtceResearchRef.current && readJtceFlag() &&
+        parseResearchAuth(window.location.search,
+          window.location.hostname).authorized) {
+      jtceResearchRef.current.ingestSpeechFrame({
+        monoMs: performance.now(), active,
       });
     }
     return active;
@@ -8211,6 +8249,42 @@ export default function Home() {
         // R5.6 passive observer injection (flag-on only).
         onDelayObservation: readJtceFlag()
           ? (ev) => jtceDelayRef.current?.record(ev) : undefined,
+        // R5.7A research observer injection (flag+auth only;
+        // absent callback = zero behaviour change).
+        onResearchObservation: readJtceFlag() &&
+            parseResearchAuth(window.location.search,
+              window.location.hostname).authorized
+          ? (ev) => {
+              const obs = jtceResearchRef.current;
+              if (!obs) return;
+              try {
+                if (ev.kind === "scheduled-range" && ev.segmentId) {
+                  obs.noteScheduledRange(ev.monoMs, ev.segmentId,
+                    ev.startSample ?? 0, ev.endSample ?? 0,
+                    ev.sampleRate);
+                } else if (ev.kind === "rendered-quantum" && ev.segmentId) {
+                  obs.noteRenderedQuantum(ev.monoMs, ev.segmentId,
+                    ev.startSample ?? 0, ev.endSample ?? 0);
+                } else if (ev.kind === "chunk-end-ack" && ev.segmentId) {
+                  // Ack alone never proves contiguous rendering.
+                  obs.noteChunkEndAck(ev.monoMs, ev.segmentId);
+                } else if (ev.kind === "queue") {
+                  obs.noteQueue({ monoMs: ev.monoMs,
+                    queueDepth: ev.queueDepth ?? 0 });
+                } else {
+                  obs.ingest({ kind: "generic", monoMs: ev.monoMs,
+                    ...(ev.queueDepth !== undefined
+                      ? { queueDepth: ev.queueDepth } : {}),
+                    ...(ev.nativeStartSample !== undefined
+                      ? { nativeStartSample: ev.nativeStartSample,
+                          nativeEndSample: ev.nativeStartSample +
+                            (ev.nativeSamples ?? 0),
+                          nativeRate: ev.nativeRate } : {}),
+                  });
+                }
+              } catch { /* evidence only */ }
+            }
+          : undefined,
         // HIGH 3: real per-peer id (see Groq wiring above).
         jtceParticipantId: peerId,
         onState: (s) => {
@@ -12615,6 +12689,17 @@ export default function Home() {
       // nulled on end, recreated fresh on the next call.
       jtceDelayRef.current = null;
       jtceLocalSpeechRef.current = null;
+      // R5.7A: finalize research session (summary retained for
+      // the export hook; observer itself dies with the call).
+      if (jtceResearchRef.current) {
+        try {
+          jtceResearchRef.current.finalize(performance.now());
+          jtceResearchFinalRef.current =
+            jtceResearchRef.current.exportJson({
+              generatedAtMonoMs: performance.now() });
+        } catch { /* evidence only */ }
+        jtceResearchRef.current = null;
+      }
       // Dec 17: explicit End (mine, or host end-for-all)
       // clears all call state + tombstones the room so a
       // reopened link starts fresh. A dropped connection is

@@ -194,6 +194,23 @@ export {
   type R56Scenario, type StopClass, type SupportedUnit,
 } from "./delay-recovery";
 export {
+  OBSERVER_SCHEMA_VERSION, PRODUCTION_HOSTS, ResearchObserver,
+  DECLINE_CODES, DECLINE_PRIORITY, DECLINE_TAXONOMY, HARD_DECLINES,
+  evaluateShadow, mapDeclineReasons, parseResearchAuth,
+  type DeclineCode, type ObserverDescriptor, type ObserverEventKind,
+  type ObserverSessionMeta, type RangeClassification, type ResearchAuth,
+  type ShadowDecision, type ShadowInput,
+} from "./observer";
+export {
+  D3_EQUIV_CONFIG, D7_CAPS, D8_CONFIG, D8_QUIET_CONFIRM_MS, D9_CONFIG,
+  R57_DEV_SEEDS, R57_GATES, R57_HELDOUT_SEEDS, R57_SEEDS,
+  adaptR56, clarificationShadow, compareR57, d7Config, qualifyR57,
+  seedRobustness, selectD7CapOnDev, simulateV2, summarizeV2,
+  summarizeV2Results,
+  type GateResult, type R57Comparison, type R57Qualification,
+  type SeedRobustness, type V2Config, type V2Result, type V2Summary,
+} from "./delay-budget-v2";
+export {
   EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
   type EvidenceRung, type JtceEvent, type JtceEventKind, type JtceTraceExport,
 } from "./trace";
