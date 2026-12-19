@@ -48,7 +48,10 @@ import {
   type WebSpeechFailureKind,
 } from "@/lib/call-webspeech";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
-import { JtceObservable, readJtceFlag, withJtceFlag } from "@/lib/jtce";
+import {
+  JtceObservable, readJtceFlag, withJtceFlag,
+  attachSourceTap, preloadSourceTap, type SourceTapHandle,
+} from "@/lib/jtce";
 import {
   applyTranscriptTurnPatch,
   enrichSyncPatch,
@@ -1545,6 +1548,28 @@ export default function Home() {
   // behaviour). In-memory/session only, no audio retained, export
   // user-initiated via the test hook. PeerJS untouched.
   const jtceRef = useRef<JtceObservable | null>(null);
+  const jtceResponseSeqRef = useRef(0);
+  // JTCE-R2 provider-response track (flag-on only): finals only,
+  // text length only, explicitly UNLINKED for Live (continuous
+  // stream — no per-range association is inferred; R3). Groq
+  // emits its own turnId-linked response first; the ledger
+  // dedupes this page copy by responseId.
+  const jtceNoteResponse = useCallback((
+    provider: string, kind: "heard" | "translated",
+    text: string, isFinal: boolean, turnId?: string,
+  ) => {
+    if (!isFinal || !jtceRef.current) return;
+    jtceRef.current.noteSourceEvent({
+      type: "response",
+      response: {
+        responseId: turnId
+          ? `${provider}-${turnId}-${kind}`
+          : `${provider}-resp-${++jtceResponseSeqRef.current}-${kind}`,
+        provider, monoMs: performance.now(), kind,
+        textLength: text.length, linkedSpanIds: [],
+      },
+    });
+  }, []);
   useEffect(() => {
     if (!jtceEnabled) return;
     const tick = () =>
@@ -3779,8 +3804,75 @@ export default function Home() {
    * must never play back to the speaker; the analyser still pulls
    * levels from the live source.
    */
+  // JTCE-R2 outgoing-mic tap (flag-on only): side branch off the
+  // local analyser source, before any app VAD/suppression. The
+  // provider submission for my speech happens on the peer's
+  // device (or inside WebSpeech) — recorded unavailable/unknown
+  // here, never assumed. No audio retained.
+  const jtceMicTapRef = useRef<SourceTapHandle | null>(null);
+  const jtceMicSessionRef = useRef<string | null>(null);
+  const jtceMicPendingSinceRef = useRef(0);
+  const jtceMicMutedRef = useRef<boolean | null>(null);
+  const maybeAttachJtceMicTap = useCallback(() => {
+    if (!readJtceFlag() || jtceMicSessionRef.current) return;
+    const ctx = sharedAudioCtxRef.current;
+    const src = localAnalyserSourceRef.current;
+    const jtce = jtceRef.current;
+    if (!ctx || !src || !jtce || jtce.generationFinished) return;
+    preloadSourceTap(ctx);
+    const sessionId = `mic-${jtce.lifecycle.generation}-${Date.now().toString(36)}`;
+    const handle = attachSourceTap(ctx, src, (q) =>
+      jtceRef.current?.noteSourceEvent({ type: "quantum", sessionId, quantum: q }));
+    if (!handle) {
+      // Module still loading: retry on later meter ticks; only
+      // after 6 s record tapInserted=false (evidence unknown).
+      if (!jtceMicPendingSinceRef.current) jtceMicPendingSinceRef.current = Date.now();
+      if (Date.now() - jtceMicPendingSinceRef.current < 6000) return;
+    }
+    jtceMicPendingSinceRef.current = 0;
+    jtceMicTapRef.current = handle;
+    jtceMicSessionRef.current = sessionId;
+    jtce.noteSourceEvent({
+      type: "session-started",
+      meta: {
+        sessionId, roomId: null, participantId: "me",
+        generation: jtce.lifecycle.generation, kind: "local-mic",
+        provider: null, sampleRate: ctx.sampleRate,
+        monoMs: performance.now(), tapInserted: handle !== null,
+      },
+    });
+    jtce.noteSourceEvent({
+      type: "mark", sessionId, outcome: "unavailable",
+      reason: "provider-submission-on-peer-device-or-webspeech-internal",
+      provider: null, monoMs: performance.now(),
+      monoStartMs: performance.now(), monoEndMs: performance.now(),
+    });
+    const onCtxState = () => {
+      if (jtceMicSessionRef.current !== sessionId) return;
+      jtceRef.current?.noteSourceEvent({
+        type: "lifecycle", sessionId,
+        kind: ctx.state === "suspended" ? "suspend" : "resume",
+        monoMs: performance.now(), detail: `audiocontext-${ctx.state}`,
+      });
+    };
+    ctx.addEventListener("statechange", onCtxState);
+  }, []);
+  const detachJtceMicTap = useCallback((endSession: boolean) => {
+    jtceMicTapRef.current?.flushAndDetach();
+    jtceMicTapRef.current = null;
+    if (endSession && jtceMicSessionRef.current) {
+      jtceRef.current?.noteSourceEvent({
+        type: "lifecycle", sessionId: jtceMicSessionRef.current,
+        kind: "end", monoMs: performance.now(), detail: "mic-stream-replaced-or-teardown",
+      });
+    }
+    jtceMicSessionRef.current = null;
+    jtceMicMutedRef.current = null;
+    jtceMicPendingSinceRef.current = 0;
+  }, []);
+
   const ensureLocalAnalyser = useCallback(() => {
-    if (localAnalyserRef.current) return;
+    if (localAnalyserRef.current) { maybeAttachJtceMicTap(); return; }
     if (!localStreamRef.current || !sharedAudioCtxRef.current) return;
     try {
       const ctx = sharedAudioCtxRef.current;
@@ -3799,10 +3891,11 @@ export default function Home() {
       sink.connect(ctx.destination);
       localAnalyserRef.current = an;
       localAnalyserSourceRef.current = src;
+      maybeAttachJtceMicTap();
     } catch {
       /* analyser unavailable — the meter reads "—" */
     }
-  }, []);
+  }, [maybeAttachJtceMicTap]);
 
   /**
    * Remote-stream level meter for one peer (the speaking dot +
@@ -4998,6 +5091,17 @@ export default function Home() {
         floor: f,
         voiceOverPlaying: voiceOverSourcesRef.current.size > 0,
       });
+      // JTCE-R2 mute interval evidence (flag-on session only).
+      if (jtceMicSessionRef.current &&
+          jtceMicMutedRef.current !== !track.enabled) {
+        jtceMicMutedRef.current = !track.enabled;
+        jtceRef.current?.noteSourceEvent({
+          type: "lifecycle", sessionId: jtceMicSessionRef.current,
+          kind: track.enabled ? "unmute" : "mute",
+          monoMs: performance.now(),
+          detail: mutedRef.current ? "user-muted" : "moderated-floor-held",
+        });
+      }
     }
     // Every peer's session gets the same gates (the receiver-side
     // gate drops a waiting peer's frames; the voice-over gate
@@ -7243,7 +7347,12 @@ export default function Home() {
           onRenderedSegment: readJtceFlag()
             ? (ev) => jtceRef.current?.noteRenderedSegment(ev) : undefined,
           jtceGeneration: () => jtceRef.current?.lifecycle.generation ?? 0,
+          onSourceLedger: readJtceFlag()
+            ? (ev) => jtceRef.current?.noteSourceEvent(ev) : undefined,
+          jtceSpanIdsInWindow: (sid, a, b) =>
+            jtceRef.current?.sourceSpanIdsInWindow(sid, a, b) ?? [],
           onHeardText: (text, isFinal, meta) => {
+            jtceNoteResponse("groq", "heard", text, isFinal === true, meta?.turnId);
             if (from && heardTextDroppedByScriptGuard(text, { engine: "groq" })) return;
             // Dec 6 UAT: "." / "00" is no speech, not a turn —
             // drop it before the diag counts it or the transcript
@@ -7281,6 +7390,7 @@ export default function Home() {
             sendTurnSync(peerId, meta, { heard: text, heardFinal: isFinal === true });
           },
           onTranslatedText: (text, isFinal, meta) => {
+            jtceNoteResponse("groq", "translated", text, isFinal === true, meta?.turnId);
             if (translatedIsEchoTurn(peerId, meta)) return;
             if (text.trim() && isFinal === true) setSpokeAny(true);
             if (text.trim()) {
@@ -8016,6 +8126,8 @@ export default function Home() {
         onRenderedSegment: readJtceFlag()
           ? (ev) => jtceRef.current?.noteRenderedSegment(ev) : undefined,
         jtceGeneration: () => jtceRef.current?.lifecycle.generation ?? 0,
+        onSourceLedger: readJtceFlag()
+          ? (ev) => jtceRef.current?.noteSourceEvent(ev) : undefined,
         onState: (s) => {
           // Moderated handover signal: a turn's voice-over just
           // drained while I was waiting — the speaker's turn is
@@ -8089,6 +8201,7 @@ export default function Home() {
           aggregateLiveStateRef.current();
         },
         onHeardText: (text, isFinal, meta) => {
+          jtceNoteResponse("live", "heard", text, isFinal === true, meta?.turnId);
           const fromLang = rec.lang;
           // Dec 12 hero: a non-core peer speaks a script outside
           // the core four by definition — the guard below would
@@ -8190,6 +8303,7 @@ export default function Home() {
           }
         },
         onTranslatedText: (text, isFinal, meta) => {
+          jtceNoteResponse("live", "translated", text, isFinal === true, meta?.turnId);
           if (translatedIsEchoTurn(peerId, meta)) return;
           // Dec 16 Gemini 4 parity: coverage/transliteration
           // guard on the FINAL (invented number/name/negation,
@@ -12325,6 +12439,7 @@ export default function Home() {
     pendingModeRef.current = null;
     lastModeSentRef.current = null;
     modeStampRef.current = 0;
+    detachJtceMicTap(true);
     if (localAnalyserSourceRef.current) {
       try {
         localAnalyserSourceRef.current.disconnect();
@@ -13135,6 +13250,7 @@ export default function Home() {
         localStreamRef.current = next;
         // The local level meter reads from the old stream — rebuild
         // it from the new one on the next tick.
+        detachJtceMicTap(true);
         if (localAnalyserSourceRef.current) {
           try {
             localAnalyserSourceRef.current.disconnect();
@@ -15162,6 +15278,10 @@ export default function Home() {
             Replay audit: {snap.replay ? `${snap.replay.accountingClean ? "clean" : `${snap.replay.violations.length} violation(s)`} · unaccounted ${snap.replay.deliveries.unaccounted.length} · ${snap.replay.replayId}` : "—"}
             <br />
             Rendered segments: {snap.renderedSegments ? `${snap.renderedSegments.total} · completed ${snap.renderedSegments.byOutcome.completed} · partial ${snap.renderedSegments.byOutcome.partial} · unknown ${snap.renderedSegments.byOutcome.unknown} · cancelled ${snap.renderedSegments.byOutcome.cancelled} · graph-rendered claim ${snap.renderedSegments.byClaim["graph-rendered"]} · estimated ${snap.renderedSegments.byClaim.estimated} · false-completed ${snap.renderedSegments.falseCompleted} · stale-gen acks ${snap.renderedSegments.staleGenerationAcks}` : "—"}
+            <br />
+            Source ledger (R2): {snap.sourceLedger ? (() => { const sm = snap.sourceLedger.summary; return `sessions ${sm.sessions} · spans ${sm.spans} (speech ${sm.byClass.speech} quiet ${sm.byClass.quiet} silence ${sm.byClass.silence} muted ${sm.byClass.muted}) · submitted ${sm.byState.submitted} recognized ${sm.byState.recognized} unrecognized ${sm.byState.unrecognized} unknown ${sm.byState.unknown} · suppressed ${sm.suppressedSpans} lost ${sm.lostSpans} · submitted-unanswered ${sm.submittedUnansweredSpeechSpans} · responses ${sm.responses} (unlinked ${sm.unlinkedResponses}) · gaps ${sm.gaps} · rejected-after-end ${sm.rejectedAfterEnd} · overflow spans ${sm.overflow.spans}`; })() : "—"}
+            <br />
+            Four tracks: capture {snap.fourTracks?.capture?.length ?? 0} · submission {snap.fourTracks?.submission?.length ?? 0} · response {snap.fourTracks?.response?.length ?? 0} · rendered {snap.fourTracks?.rendered?.length ?? 0} · unlinked responses {snap.fourTracks?.unlinked?.responses?.length ?? 0} (semantic alignment = R3, not inferred) · captured evidence ≠ semantic ground truth · no audio retained
             <br />
             <button
               type="button"

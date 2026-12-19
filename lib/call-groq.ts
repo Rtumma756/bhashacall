@@ -42,10 +42,13 @@
  */
 
 import { LANG_BCP47, hasSpeechText, isFillerOnly, sttResultUsable, type Lang } from "./peer";
-import type { RenderedSegmentEvent } from "./jtce/index";
+import type { RenderedSegmentEvent, SourceLedgerEvent } from "./jtce/index";
 import {
   createRenderedTap, outputTimestampEstimate, preloadRenderedTap,
 } from "./jtce/rendered-tap";
+import {
+  attachSourceTap, preloadSourceTap, type SourceTapHandle,
+} from "./jtce/source-tap";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
 import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from "./v5-lid";
@@ -97,6 +100,10 @@ export interface GroqSessionCallbacks {
   /** JTCE-R1 (?jtce=1 only; absent = direct destination, unchanged). */
   onRenderedSegment?(ev: RenderedSegmentEvent): void;
   jtceGeneration?(): number;
+  /** JTCE-R2 (?jtce=1 only; absent = no source tap/marks). */
+  onSourceLedger?(ev: SourceLedgerEvent): void;
+  /** JTCE-R2 explicit turn-window span linking (code-level). */
+  jtceSpanIdsInWindow?(sessionId: string, monoStartMs: number, monoEndMs: number): string[];
 }
 
 export interface CallGroqSessionOpts {
@@ -295,6 +302,41 @@ export class CallGroqSession {
     this.callbacks = opts.callbacks;
     this.fetchFn = opts.fetchFn ?? fetch.bind(window);
     if (this.callbacks.onRenderedSegment) preloadRenderedTap(this.audioCtx);
+    if (this.callbacks.onSourceLedger) preloadSourceTap(this.audioCtx);
+  }
+  private jtceSourceTap: SourceTapHandle | null = null;
+  private jtceSourceSessionId: string | null = null;
+  private jtceTurnWindows = new Map<string, { startMono: number; endMono: number }>();
+  private jtceSource(ev: SourceLedgerEvent): void {
+    try { this.callbacks.onSourceLedger?.(ev); } catch { /* evidence only */ }
+  }
+  private jtceSourceEnded = false;
+  private jtceSourceSeq = 0;
+  private jtceMarkWindow(outcome: "selected" | "submitted" | "suppressed" | "lost",
+    reason: string, provider: string,
+    win: { startMono: number; endMono: number } | null): void {
+    if (!this.callbacks.onSourceLedger || !this.jtceSourceSessionId) return;
+    this.jtceSource({
+      type: "mark", sessionId: this.jtceSourceSessionId, outcome, reason,
+      provider, monoMs: performance.now(),
+      ...(win ? { monoStartMs: win.startMono, monoEndMs: win.endMono } : {}),
+    });
+  }
+  private jtceResponse(turnId: string, kind: "heard" | "empty" | "error",
+    textLength: number): void {
+    if (!this.jtceSourceSessionId) return;
+    const win = this.jtceTurnWindows.get(turnId);
+    const linked = win
+      ? (this.callbacks.jtceSpanIdsInWindow?.(
+          this.jtceSourceSessionId, win.startMono, win.endMono) ?? [])
+      : [];
+    this.jtceSource({
+      type: "response",
+      response: {
+        responseId: `groq-${turnId}-heard`, provider: "groq-transcribe",
+        monoMs: performance.now(), kind, textLength, linkedSpanIds: linked,
+      },
+    });
   }
   private jtceSegmentSeq = 0;
   private readonly jtceSessionTag =
@@ -370,6 +412,11 @@ export class CallGroqSession {
   end(_reason: string): void {
     if (this.ended) return;
     this.ended = true;
+    if (this.jtceSourceSessionId) this.jtceSource({
+      type: "lifecycle", sessionId: this.jtceSourceSessionId, kind: "end",
+      monoMs: performance.now(), detail: "groq-end",
+    });
+    this.jtceSourceEnded = true;
     this.stopCapture();
     this.processChain = Promise.resolve();
     // Dec 10 (Item 2): an in-flight speechSynthesis voice-over
@@ -441,6 +488,36 @@ export class CallGroqSession {
     source.connect(analyser);
     this.analyser = analyser;
     this.analyserSource = source;
+    // JTCE-R2: side-branch tap before VAD/selection/submission.
+    if (this.callbacks.onSourceLedger) {
+      if (!this.jtceSourceSessionId || this.jtceSourceEnded) {
+        this.jtceSourceEnded = false;
+        const sessionId = `groq-${this.jtceSessionTag}-src-${++this.jtceSourceSeq}`;
+        this.jtceSourceSessionId = sessionId;
+        this.jtceSourceTap = attachSourceTap(this.audioCtx, source, (q) =>
+          this.jtceSource({ type: "quantum", sessionId, quantum: q }));
+        this.jtceSource({
+          type: "session-started",
+          meta: {
+            sessionId, roomId: null, participantId: "other",
+            generation: this.callbacks.jtceGeneration?.() ?? 0,
+            kind: "engine-input", provider: "groq-transcribe",
+            sampleRate: this.audioCtx.sampleRate, monoMs: performance.now(),
+            tapInserted: this.jtceSourceTap !== null,
+          },
+        });
+      } else {
+        // Retarget restart: same session, new epoch.
+        this.jtceSource({
+          type: "lifecycle", sessionId: this.jtceSourceSessionId,
+          kind: "reconnect", monoMs: performance.now(),
+          detail: "capture-restarted-new-stream",
+        });
+        const sessionId = this.jtceSourceSessionId;
+        this.jtceSourceTap = attachSourceTap(this.audioCtx, source, (q) =>
+          this.jtceSource({ type: "quantum", sessionId, quantum: q }));
+      }
+    }
     this.analyserData = new Float32Array(analyser.fftSize);
 
     // Mime-type fallbacks (AGENTS.md): iOS Safari records
@@ -492,6 +569,14 @@ export class CallGroqSession {
       } else if (this.silentMs >= silenceMs || turnAgeMs >= maxTurnMs) {
         // Silent window is not a turn — roll it, burn no leg
         // calls on silence (214 no-speech segments in 3 min).
+        // JTCE-R2: quiet/VAD-rejected ranges stay in the ledger
+        // with this intentional-suppression mark over the window.
+        {
+          const nowMono = performance.now();
+          this.jtceMarkWindow("suppressed", "silence-window-roll-vad",
+            "groq-transcribe",
+            { startMono: nowMono - turnAgeMs, endMono: nowMono });
+        }
         this.turnBlobs = [];
         this.turnRmsPeak = 0;
         this.turnStartedAt = Date.now();
@@ -536,6 +621,8 @@ export class CallGroqSession {
   }
 
   private stopCapture(): void {
+    this.jtceSourceTap?.flushAndDetach();
+    this.jtceSourceTap = null;
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
@@ -591,6 +678,18 @@ export class CallGroqSession {
     // Dec 9: every turn carries its engine id + RMS so the page
     // attaches by id and the bleed guard can judge the energy.
     const turnId = engineTurnId("groq", this.turnEpoch, ++this.turnSeq);
+    if (this.callbacks.onSourceLedger) {
+      const endMono = performance.now();
+      const win = {
+        startMono: endMono - (Date.now() - windowStartedAt), endMono,
+      };
+      this.jtceTurnWindows.set(turnId, win);
+      if (this.jtceTurnWindows.size > 64) {
+        const oldest = this.jtceTurnWindows.keys().next().value;
+        if (oldest !== undefined) this.jtceTurnWindows.delete(oldest);
+      }
+      this.jtceMarkWindow("selected", "turn-selected", "groq-transcribe", win);
+    }
     const turnRms = this.turnRmsPeak;
     this.turnRmsPeak = 0;
     // A turn that is only a few hundred ms of audio is noise —
@@ -621,8 +720,11 @@ export class CallGroqSession {
 
   private async processTurn(audio: Blob, turnId: string, turnRms: number): Promise<void> {
     if (this.ended || this.failed) return;
-    const heard = await this.transcribe(audio);
-    if (heard === null) return; // session already failed inside transcribe
+    const heard = await this.transcribe(audio, turnId);
+    if (heard === null) {
+      this.jtceResponse(turnId, "error", 0);
+      return; // session already failed inside transcribe
+    }
     // Dec 6 UAT (room 6yec32): Whisper returns " ." and Gemini
     // "00" for silence/tone/noise — the old `!heard.trim()`
     // guard let both through, so the transcript filled with
@@ -635,7 +737,13 @@ export class CallGroqSession {
     // fillers and empty is starvation failure), so it must never
     // reach translate either. Same narrow lexicon as the V4
     // engine (lib/peer.ts isFillerOnly).
-    if (!hasSpeechText(heard) || isFillerOnly(heard)) return;
+    if (!hasSpeechText(heard) || isFillerOnly(heard)) {
+      // Submitted range with no recognized speech: unrecognized,
+      // explicitly linked by turn id — never silently vanished.
+      this.jtceResponse(turnId, "empty", heard.length);
+      return;
+    }
+    this.jtceResponse(turnId, "heard", heard.length);
     if (this.ended || this.failed) return;
     // Dec 9: LID-tag the heard text — the feed label reads the
     // detected language, never the peer's declared language.
@@ -694,7 +802,7 @@ export class CallGroqSession {
     this.consecutiveTurnFailures = 0;
   }
 
-  private async transcribe(audio: Blob): Promise<string | null> {
+  private async transcribe(audio: Blob, turnId?: string): Promise<string | null> {
     // Leg 1: Groq Whisper. Leg 2 (Dec 6): Gemini Flash on the
     // same turn audio — a separate provider, so a Groq outage
     // (the Dec 6 502s) no longer kills the turn. A fresh
@@ -721,6 +829,8 @@ export class CallGroqSession {
       }
     }
     if (!wav) {
+      this.jtceMarkWindow("lost", "turn-audio-not-decodable", "groq-transcribe",
+        turnId ? this.jtceTurnWindows.get(turnId) ?? null : null);
       this.callbacks.onDiagEvent?.(
         "quiet-note",
         "groq transcribe unavailable — turn audio not decodable to WAV, raw container never sent",
@@ -732,6 +842,9 @@ export class CallGroqSession {
       groqStatus = "cooling-down";
     } else try {
       const form = buildSttFormData("groq-whisper", wav, undefined, this.sourceLang);
+      // JTCE-R2: submitted at the actual provider hand-off (POST).
+      this.jtceMarkWindow("submitted", "transcribe-post", "groq-whisper",
+        turnId ? this.jtceTurnWindows.get(turnId) ?? null : null);
       const res = await fetchWithTimeout(this.fetchFn, "/api/groq-transcribe", { method: "POST", body: form }, timeoutMs);
       if (res === null) {
         groqStatus = "timeout";
@@ -775,6 +888,8 @@ export class CallGroqSession {
     let geminiStatus: number | "network" | "timeout" | "cooling-down" | "unusable-script" | null = null;
     try {
       const form2 = buildSttFormData("gemini-transcribe", wav, undefined, this.sourceLang);
+      this.jtceMarkWindow("submitted", "transcribe-post-fallback", "gemini-transcribe",
+        turnId ? this.jtceTurnWindows.get(turnId) ?? null : null);
       const res = await fetchWithTimeout(this.fetchFn, "/api/gemini-transcribe", { method: "POST", body: form2 }, timeoutMs);
       if (res === null) {
         geminiStatus = "timeout";
@@ -1142,6 +1257,11 @@ export class CallGroqSession {
   private fail(kind: GroqFailureKind, detail: string, step?: GroqFailedStep): void {
     if (this.failed || this.ended) return;
     this.failed = true;
+    if (this.jtceSourceSessionId) this.jtceSource({
+      type: "lifecycle", sessionId: this.jtceSourceSessionId, kind: "end",
+      monoMs: performance.now(), detail: `groq-failed-${kind}`,
+    });
+    this.jtceSourceEnded = true;
     this.stopCapture();
     this.setState("failed");
     this.callbacks.onDiagEvent?.("groq-failed", detail);

@@ -51,11 +51,14 @@ import {
   streamVoiceGateOpen,
 } from "./gemini4-live-translate";
 import { echoSimilarity, echoShouldSuppress } from "./echo-guard";
-import type { RenderedSegmentEvent } from "./jtce/index";
+import type { RenderedSegmentEvent, SourceLedgerEvent } from "./jtce/index";
 import {
   createRenderedTap, outputTimestampEstimate, preloadRenderedTap,
   type RenderedTapHandle,
 } from "./jtce/rendered-tap";
+import {
+  attachSourceTap, preloadSourceTap, type SourceTapHandle,
+} from "./jtce/source-tap";
 import {
   captureWorkletSource,
   appendFinalSegment,
@@ -328,6 +331,9 @@ export interface CallLiveCallbacks {
    * rendered-range segment evidence from the actual playback path. */
   onRenderedSegment?: (ev: RenderedSegmentEvent) => void;
   jtceGeneration?: () => number;
+  /** JTCE-R2 (?jtce=1 only; absent = no source tap/marks,
+   * unchanged behaviour): source capture/submission evidence. */
+  onSourceLedger?: (ev: SourceLedgerEvent) => void;
 }
 
 export interface CallLiveFetchTokenResult {
@@ -648,6 +654,25 @@ export class CallLiveSession {
   private readonly jtceSessionTag =
     `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   private jtceTaps = new Map<AudioBufferSourceNode, { handle: RenderedTapHandle | null; segmentId: string; startAt: number; totalSamples: number }>();
+  private jtceSourceTap: SourceTapHandle | null = null;
+  private jtceSourceSessionId: string | null = null;
+  /** JTCE-R2 emit; no-op unless the page wired the callback. */
+  private jtceSource(ev: SourceLedgerEvent): void {
+    try { this.opts.callbacks.onSourceLedger?.(ev); } catch { /* evidence only */ }
+  }
+  private jtceSourceEnded = false;
+  private jtceSourceSeq = 0;
+  private jtceMark(outcome: "selected" | "submitted" | "suppressed" | "lost",
+    reason: string, pcmSamples: number, windowKnown = true): void {
+    if (!this.opts.callbacks.onSourceLedger || !this.jtceSourceSessionId) return;
+    const now = performance.now();
+    const durMs = (pcmSamples / LIVE_INPUT_RATE) * 1000;
+    this.jtceSource({
+      type: "mark", sessionId: this.jtceSourceSessionId, outcome, reason,
+      provider: this.isGemini4 ? "gemini4-live" : "gemini-live", monoMs: now,
+      ...(windowKnown ? { monoStartMs: now - durMs, monoEndMs: now } : {}),
+    });
+  }
   private playCursor = 0;
   private resumptionHandle: string | null = null;
   private state: CallLiveState = "connecting";
@@ -1278,24 +1303,40 @@ export class CallLiveSession {
       gateTailActive: Date.now() < this.gateUntil,
       sessionLive: this.session !== null,
     });
-    if (decision === "drop") return;
+    if (decision === "drop") {
+      // JTCE-R2: intentional suppression, range preserved in ledger.
+      this.jtceMark("suppressed",
+        this.ended ? "session-ended" : "moderated-floor-gate", pcm.length);
+      return;
+    }
     if (decision === "buffer") {
+      this.jtceMark("selected",
+        this.session ? "buffered-gate-closed" : "buffered-no-session", pcm.length);
       this.bufferInput(pcm);
       return;
     }
     // Gate open: flush anything held first (ordering), then send live.
+    this.jtceMark("selected", "gate-open", pcm.length);
     this.flushInputBuffer();
     this.sendPcm(pcm);
   }
 
   /** Send one PCM chunk to the Live session (the session must be live). */
-  private sendPcm(pcm: Int16Array) {
+  private sendPcm(pcm: Int16Array, windowKnown = true) {
     if (!this.session || !pcm.length) return;
     try {
       this.session.sendRealtimeInput({
         audio: { data: pcmToBase64(pcm), mimeType: `audio/pcm;rate=${LIVE_INPUT_RATE}` },
       });
+      // JTCE-R2: submitted ONLY here, at the actual hand-off.
+      // Buffered-flush pieces pass windowKnown=false: their
+      // position in the capture timeline is unresolved, and the
+      // mark says so instead of painting the wrong spans.
+      this.jtceMark("submitted",
+        windowKnown ? "send-realtime-input" : "buffered-flush-send",
+        pcm.length, windowKnown);
     } catch {
+      this.jtceMark("lost", "send-realtime-input-threw", pcm.length, windowKnown);
       /* session closing */
     }
   }
@@ -1311,6 +1352,7 @@ export class CallLiveSession {
       const dropped = this.inputBuffer.shift();
       this.inputBufferSamples -= dropped ? dropped.length : 0;
       if (dropped) {
+        this.jtceMark("lost", "input-buffer-overflow", dropped.length, false);
         // M7: cap overflow is SURFACED, never silent — diag event
         // with the cumulative loss, a session counter on the
         // debug/snapshot hooks, and a page callback that lands
@@ -1363,9 +1405,12 @@ export class CallLiveSession {
         sum += s * s;
       }
       const rms = Math.sqrt(sum / piece.length);
-      if (rms < INPUT_BUFFER_FLUSH_RMS) continue;
+      if (rms < INPUT_BUFFER_FLUSH_RMS) {
+        this.jtceMark("suppressed", "flush-silence-floor", piece.length, false);
+        continue;
+      }
       this.inputFlushedFrames++;
-      this.sendPcm(piece);
+      this.sendPcm(piece, false);
     }
     this.debug();
   }
@@ -1574,6 +1619,7 @@ export class CallLiveSession {
     }
     // JTCE-R1: preload tap module early (flag-on callback only).
     if (this.opts.callbacks.onRenderedSegment) preloadRenderedTap(this.audioCtx);
+    if (this.opts.callbacks.onSourceLedger) preloadSourceTap(this.audioCtx);
     if (this.audioCtx.state === "suspended") {
       try {
         await this.audioCtx.resume();
@@ -2813,6 +2859,28 @@ export class CallLiveSession {
       }
     }
     const source = ctx.createMediaStreamSource(stream);
+    // JTCE-R2: non-blocking side-branch tap on the source path,
+    // before VAD/suppression/submission. Flag-on callback only;
+    // module not ready => tapInserted=false, graph untouched.
+    if (this.opts.callbacks.onSourceLedger &&
+        (!this.jtceSourceSessionId || this.jtceSourceEnded)) {
+      this.jtceSourceEnded = false;
+      const sessionId = `live-${this.jtceSessionTag}-src-${++this.jtceSourceSeq}`;
+      this.jtceSourceSessionId = sessionId;
+      this.jtceSourceTap = attachSourceTap(ctx, source, (q) =>
+        this.jtceSource({ type: "quantum", sessionId, quantum: q }));
+      this.jtceSource({
+        type: "session-started",
+        meta: {
+          sessionId, roomId: null, participantId: "other",
+          generation: this.opts.callbacks.jtceGeneration?.() ?? 0,
+          kind: "engine-input",
+          provider: this.isGemini4 ? "gemini4-live" : "gemini-live",
+          sampleRate: ctx.sampleRate, monoMs: performance.now(),
+          tapInserted: this.jtceSourceTap !== null,
+        },
+      });
+    }
     let node: AudioWorkletNode | ScriptProcessorNode | null = null;
     try {
       const blob = new Blob([CAPTURE_WORKLET], { type: "application/javascript" });
@@ -2910,6 +2978,17 @@ export class CallLiveSession {
       const source = this.audioCtx.createMediaStreamSource(newStream);
       source.connect(this.captureNode);
       this.captureSource = source;
+      if (this.jtceSourceSessionId) {
+        this.jtceSourceTap?.detach();
+        this.jtceSource({
+          type: "lifecycle", sessionId: this.jtceSourceSessionId,
+          kind: "reconnect", monoMs: performance.now(),
+          detail: "input-retargeted-new-stream",
+        });
+        const sessionId = this.jtceSourceSessionId;
+        this.jtceSourceTap = attachSourceTap(this.audioCtx, source, (q) =>
+          this.jtceSource({ type: "quantum", sessionId, quantum: q }));
+      }
     } catch {
       return false;
     }
@@ -3168,7 +3247,11 @@ export class CallLiveSession {
           const v = piece[n] / 32768;
           sum += v * v;
         }
-        if (Math.sqrt(sum / piece.length) < INPUT_BUFFER_FLUSH_RMS) continue;
+        if (Math.sqrt(sum / piece.length) < INPUT_BUFFER_FLUSH_RMS) {
+          this.jtceMark("suppressed", "rescue-silence-floor", piece.length, false);
+          continue;
+        }
+        this.jtceMark("selected", "held-input-rescued-to-fallback", piece.length, false);
         rescued.push(piece);
       }
       if (rescued.length > 0) {
@@ -3192,6 +3275,15 @@ export class CallLiveSession {
       return;
     }
     this.ended = true;
+    if (this.jtceSourceSessionId) {
+      this.jtceSource({
+        type: "lifecycle", sessionId: this.jtceSourceSessionId,
+        kind: "end", monoMs: performance.now(), detail: `live-end-${_reason}`,
+      });
+      this.jtceSourceTap?.flushAndDetach();
+      this.jtceSourceTap = null;
+      this.jtceSourceEnded = true;
+    }
     this.clearConnectTimeout();
     if (this.maxSessionTimer) {
       clearTimeout(this.maxSessionTimer);

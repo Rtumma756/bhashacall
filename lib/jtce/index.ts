@@ -37,6 +37,11 @@ import {
   type GraphQuantumAck, type OutputTimestampEstimate,
 } from "./rendered-range";
 import { TraceRecorder, type EvidenceRung, type JtceEventKind, type JtceTraceExport } from "./trace";
+import {
+  SourceLedger, type CaptureSessionMeta, type MarkOutcome,
+  type ProviderResponse, type SourceLifecycleKind, type SourceQuantum,
+  type SourceRange,
+} from "./source-ledger";
 export {
   replayIdFor, replayJtceTrace,
   type ReplayReport, type ReplayViolation,
@@ -81,6 +86,19 @@ export {
   outputTimestampEstimate, preloadRenderedTap, renderedTapReady,
   type RenderedTapHandle,
 } from "./rendered-tap";
+export {
+  SourceLedger,
+  type CaptureSessionMeta, type LedgerMarker, type MarkAssociation,
+  type MarkOutcome, type ProviderResponse, type SourceCaptureKind,
+  type SourceLifecycleKind, type SourceQuantum, type SourceRange,
+  type SourceSpan, type SpanClass, type SpanSubmission,
+  type SubmissionDisposition, type SubmissionMark, type SubmissionState,
+} from "./source-ledger";
+export {
+  SOURCE_TAP_PROCESSOR, SOURCE_TAP_WORKLET, attachSourceTap,
+  preloadSourceTap, sourceTapReady,
+  type SourceTapHandle, type SourceTapQuantum,
+} from "./source-tap";
 export {
   EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
   type EvidenceRung, type JtceEvent, type JtceEventKind, type JtceTraceExport,
@@ -147,6 +165,23 @@ export type RenderedSegmentEvent =
       stopFrame?: number | null;
       estimate?: OutputTimestampEstimate | null };
 
+/** JTCE-R2 source-ledger events (flag-on only; absent callback
+ * in engines = no tap, no marks, unchanged behaviour). */
+export type SourceLedgerEvent =
+  | { type: "session-started"; meta: CaptureSessionMeta }
+  | { type: "quantum"; sessionId: string; quantum: SourceQuantum }
+  | { type: "lifecycle"; sessionId: string; kind: SourceLifecycleKind;
+      monoMs: number; sampleRate?: number; detail?: string }
+  | { type: "mark"; sessionId: string; outcome: MarkOutcome; reason: string;
+      provider?: string | null; monoMs: number;
+      range?: SourceRange; monoStartMs?: number; monoEndMs?: number }
+  | { type: "response"; response: {
+      responseId: string; provider: string; monoMs: number;
+      kind: ProviderResponse["kind"]; textLength: number;
+      linkedSpanIds?: string[]; annotation?: string | null } }
+  | { type: "annotate"; responseId: string; linkedSpanIds: string[];
+      annotation?: string | null };
+
 export class JtceObservable {
   readonly lifecycle: SessionLifecycle;
   private trace: TraceRecorder;
@@ -163,6 +198,8 @@ export class JtceObservable {
   readonly physicalPhone: boolean;
   // Counted, never silent (QA H3/L8/M6).
   private segments = new Map<string, RenderedSegment>();
+  private sourceLedger = new SourceLedger();
+  staleSourceEvents = 0;
   private segmentTraceMarks = new Map<string, number>();
   private segmentStartedTraced = new Set<string>();
   staleSegmentEvents = 0;
@@ -565,6 +602,66 @@ export class JtceObservable {
     } catch { /* observability must never break the call */ }
   }
 
+  /**
+   * JTCE-R2: source capture / submission / response evidence.
+   * Generation must match this observable (stale rejected +
+   * counted); after Leave/End the guard rejects new capture
+   * sessions/quanta, while in-flight submission marks and
+   * provider responses still resolve against the ledger.
+   */
+  noteSourceEvent(ev: SourceLedgerEvent): void {
+    if (!this.enabled) return;
+    try {
+      if (ev.type === "session-started") {
+        if (this.guard("noteSourceEvent:session-started")) return;
+        if (ev.meta.generation !== this.lifecycle.generation) {
+          this.staleSourceEvents += 1;
+          this.record("callback.rejected-late", {
+            detail: `source-stale-generation:${ev.meta.sessionId}:g${ev.meta.generation}!=g${this.lifecycle.generation}`,
+          });
+          return;
+        }
+        this.sourceLedger.beginSession({
+          ...ev.meta, roomId: ev.meta.roomId ?? this.opts.roomId,
+        });
+        return;
+      }
+      if (ev.type === "quantum") {
+        if (this.generationFinished) { this.staleSourceEvents += 1; return; }
+        this.sourceLedger.noteQuantum(ev.sessionId, ev.quantum);
+        return;
+      }
+      if (ev.type === "lifecycle") {
+        this.sourceLedger.noteLifecycle(ev.sessionId, ev.kind, {
+          monoMs: ev.monoMs, sampleRate: ev.sampleRate, detail: ev.detail,
+        });
+        return;
+      }
+      if (ev.type === "mark") {
+        this.sourceLedger.markRange(ev.sessionId, {
+          outcome: ev.outcome, reason: ev.reason, provider: ev.provider,
+          monoMs: ev.monoMs, range: ev.range,
+          monoStartMs: ev.monoStartMs, monoEndMs: ev.monoEndMs,
+        });
+        return;
+      }
+      if (ev.type === "response") {
+        this.sourceLedger.noteResponse(ev.response);
+        return;
+      }
+      this.sourceLedger.annotateResponse(ev.responseId, {
+        linkedSpanIds: ev.linkedSpanIds, annotation: ev.annotation,
+      });
+    } catch { /* observability must never break the call */ }
+  }
+
+  /** Span ids for a code-level turn window (explicit linking). */
+  sourceSpanIdsInWindow(sessionId: string, monoStartMs: number, monoEndMs: number): string[] {
+    if (!this.enabled) return [];
+    try { return this.sourceLedger.spanIdsInWindow(sessionId, monoStartMs, monoEndMs); }
+    catch { return []; }
+  }
+
   /** E5 human confirmation — only from rendered/completed
    * evidence (QA H3); ineligible confirmations are rejected
    * and logged, returning false. */
@@ -735,6 +832,14 @@ export class JtceObservable {
   }
 
   private closePending(reason: "leave" | "end" | "close"): void {
+    // JTCE-R2: capture sessions end with the generation; later
+    // quanta are rejected+counted by the ledger, never appended.
+    try {
+      this.sourceLedger.endAll(
+        typeof performance !== "undefined" ? performance.now() : Date.now(),
+        `closed-at-${reason}`,
+      );
+    } catch { /* never break teardown */ }
     for (const turn of this.source.closeAllUnknown(this.anchor(), `closed-at-${reason}`)) {
       this.record("source.turn-unknown", {
         participantId: turn.participantId, utteranceId: turn.utteranceId,
@@ -818,6 +923,11 @@ export class JtceObservable {
       })),
       reconciliation: this.reconciliation(),
       renderedSegments: summarizeSegments([...this.segments.values()]),
+      sourceLedger: this.sourceLedger.snapshot(),
+      fourTracks: this.sourceLedger.fourTracks(
+        [...this.segments.values()].slice(-SNAPSHOT_ARRAY_CAP).map((s) => s.snapshot()),
+      ),
+      staleSourceEvents: this.staleSourceEvents,
       renderedSegmentList: [...this.segments.values()]
         .slice(-SNAPSHOT_ARRAY_CAP).map((s) => s.snapshot()),
       staleSegmentEvents: this.staleSegmentEvents,
