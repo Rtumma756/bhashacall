@@ -62,6 +62,10 @@ import {
   type BoundaryCandidate,
 } from "./alignment";
 import {
+  compareOffsetPolicies, simulateOffset,
+  type OffsetPolicyId, type OffsetScenario,
+} from "./offset-recovery";
+import {
   SourceLedger, type CaptureSessionMeta, type MarkOutcome,
   type ProviderResponse, type SourceLifecycleKind, type SourceQuantum,
   type SourceRange,
@@ -74,11 +78,11 @@ export {
 // Explicit re-exports (Turbopack does not statically resolve
 // `export *` through .js-extension paths).
 export {
-  CLOCK_DOMAINS, CLOCK_MAX_UNCERTAINTY_MS, CLOCK_TARGET_UNCERTAINTY_MS,
+  CLOCK_BENCHMARK_UNCERTAINTY_MS, CLOCK_DOMAINS, CLOCK_MAX_UNCERTAINTY_MS, CLOCK_TARGET_UNCERTAINTY_MS,
   JtceClock, OFFSET_METHODS, UNCERTAINTY_BASES,
-  browserClock, clockSuitability, combinedUncertaintyMs,
+  browserClock, clockBenchmarkEligibility, clockSuitability, combinedUncertaintyMs,
   latencyClaimAllowed, msToSamples, samplesToMs,
-  type ClockAnchor, type ClockDomain, type ClockSources, type ClockSuitability,
+  type ClockAnchor, type ClockBenchmarkEligibility, type ClockDomain, type ClockSources, type ClockSuitability,
   type OffsetMethod, type UncertaintyBasis,
 } from "./clock";
 export {
@@ -145,7 +149,8 @@ export {
 export {
   P0_BASELINE, P0_FINGERPRINT, R5, RECOVERY_POLICIES,
   RecoveryExecutorRegistry,
-  backlogBand, decideCorrection, decideRecovery, fnv1a,
+  backlogBand, compareRecoveryPolicies, decideCorrection, decideRecovery, fnv1a,
+  onlineInterruption,
   isCriticalSegment, isRecoveryPolicy, parseRecoverySelection,
   recoveryGate, recoverySnapshot, replayRecovery,
   revalidateRecoveryGate, runRecovery,
@@ -172,6 +177,11 @@ export {
   type BoundaryCandidate, type BoundaryScore, type FrameStats,
   type TranscriptHazard,
 } from "./alignment";
+export {
+  OFFSET_POLICIES, PcmRing, R55B, compareOffsetPolicies, simulateOffset,
+  type OffsetComparison, type OffsetPolicyId, type OffsetResult,
+  type OffsetScenario,
+} from "./offset-recovery";
 export {
   EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
   type EvidenceRung, type JtceEvent, type JtceEventKind, type JtceTraceExport,
@@ -230,7 +240,11 @@ export type RenderedSegmentEvent =
   | { type: "scheduled"; source: string; segmentId: string;
       revisionId: string; generation: number; totalSamples: number;
       sampleRate: number; scheduledStartFrame: number | null;
-      tapInserted: boolean }
+      tapInserted: boolean;
+      /** Playback-attempt identity (R5.5A). */
+      logicalSegmentId?: string; playbackAttemptId?: string;
+      attemptSampleRange?: { start: number; end: number };
+      attemptReason?: string }
   | { type: "quantum"; ack: GraphQuantumAck }
   | { type: "finished"; segmentId: string;
       estimate?: OutputTimestampEstimate | null }
@@ -631,19 +645,29 @@ export class JtceObservable {
           });
           return;
         }
-        if (this.segments.has(ev.segmentId)) {
+        // Attempt identity: same logical segment with a NEW
+        // playbackAttemptId is a distinct attempt, not a
+        // duplicate. Same attempt id re-scheduled is blocked.
+        const attemptKey = ev.playbackAttemptId
+          ? `${ev.logicalSegmentId ?? ev.segmentId}#${ev.playbackAttemptId}`
+          : ev.segmentId;
+        if (this.segments.has(attemptKey)) {
           this.ledger.noteBlockedDuplicate();
           this.record("delivery.duplicate-blocked", { deliveryId: ev.segmentId });
           return;
         }
         const seg = new RenderedSegment({
-          segmentId: ev.segmentId, revisionId: ev.revisionId,
+          segmentId: attemptKey, revisionId: ev.revisionId,
+          logicalSegmentId: ev.logicalSegmentId ?? ev.segmentId,
+          playbackAttemptId: ev.playbackAttemptId,
+          attemptSampleRange: ev.attemptSampleRange,
+          attemptReason: ev.attemptReason,
           generation: ev.generation, listenerId: "me", source: ev.source,
           totalSamples: ev.totalSamples, sampleRate: ev.sampleRate,
           scheduledStartFrame: ev.scheduledStartFrame,
           tapInserted: ev.tapInserted,
         });
-        this.segments.set(ev.segmentId, seg);
+        this.segments.set(attemptKey, seg);
         // JTCE-R3: output segment node. A Groq chunk revision id
         // "<turnId>-chunk-<seq>" is a code-level turn reference
         // (derived); Live local-seq revisions link to no turn.
@@ -1430,9 +1454,27 @@ export class JtceObservable {
     cand: BoundaryCandidate, ctx: AlignmentGateContext,
   ): object | null {
     if (!this.enabled) return null;
-    const gate = revalidateAlignmentGate(this.alignmentGateResult);
-    if (!gate?.active) { this.alignmentRefused++; return null; }
-    return evaluateAlignmentCandidate(cand, ctx);
+    try {
+      const gate = revalidateAlignmentGate(this.alignmentGateResult);
+      if (!gate?.active || !this.alignmentAnalyzer) {
+        this.alignmentRefused++; return null;
+      }
+      // Provenance + variant binding (QA H1): only candidates
+      // this analyzer issued, in the current epoch, under the
+      // gated variant, may be evaluated through the facade.
+      if (!cand || cand.variant !== gate.variant ||
+          !this.alignmentAnalyzer.hasIssued(cand.id, cand.epoch)) {
+        this.alignmentRefused++;
+        return { accepted: false, fallbackPolicy: "P0",
+          reasons: ["candidate-not-issued-by-analyzer"],
+          rewindMs: null, evidenceClass: cand?.evidenceClass ?? "acoustic",
+          acousticConfidence: cand?.acousticConfidence ?? 0,
+          semanticConfidence: null, transcriptVetoed: false,
+          transcriptConfirmed: false };
+      }
+      return evaluateAlignmentCandidate(cand,
+        { ...ctx, epoch: this.alignmentAnalyzer.currentEpoch });
+    } catch { this.alignmentRefused++; return null; }
   }
 
   alignmentSnapshot(): object | null {

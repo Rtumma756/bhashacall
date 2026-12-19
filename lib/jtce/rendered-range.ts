@@ -34,6 +34,14 @@ export type SegmentOutcome =
 
 export interface SegmentMeta {
   segmentId: string;
+  /** Playback-attempt identity (R5.5A): a logical segment may
+   * be attempted more than once (replay/recovery); each
+   * attempt is distinct evidence, never a duplicate block. */
+  logicalSegmentId?: string;
+  playbackAttemptId?: string;
+  /** Segment-local sample range this attempt covers. */
+  attemptSampleRange?: { start: number; end: number };
+  attemptReason?: string;
   revisionId: string;
   generation: number;
   listenerId: string;
@@ -57,6 +65,13 @@ export interface GraphQuantumAck {
   /** Graph frames [start, end) the worklet rendered. */
   graphStart: number;
   graphEnd: number;
+  /** Source-backed validation (R5.5A): frames in this batch
+   * whose input source was present and non-silent. A batch
+   * rendered from absent/zero input is graph-clock passage,
+   * not rendering evidence. Absent = unvalidated legacy ack,
+   * rejected for new evidence (never rounded up). */
+  sourceNonZeroFrames?: number;
+  sourcePresent?: boolean;
 }
 
 export interface OutputTimestampEstimate {
@@ -73,6 +88,7 @@ export class RenderedSegment {
   claim: ClaimLevel = "scheduled";
   renderedRanges: SampleRange[] = []; // segment-local [0,total)
   rejectedAcks = 0;
+  zeroSourceAcks = 0;
   staleGenerationAcks = 0;
   unmappedAcks = 0;
   cancelReason: string | null = null;
@@ -145,6 +161,12 @@ export class RenderedSegment {
     }
     if (ack.segmentId !== this.meta.segmentId || ack.revisionId !== this.meta.revisionId) {
       this.rejectedAcks += 1; return null;
+    }
+    if (ack.sourcePresent !== true ||
+        typeof ack.sourceNonZeroFrames !== "number" ||
+        !Number.isFinite(ack.sourceNonZeroFrames) ||
+        ack.sourceNonZeroFrames <= 0) {
+      this.zeroSourceAcks++; this.rejectedAcks++; return null;
     }
     if (!Number.isInteger(ack.graphStart) || !Number.isInteger(ack.graphEnd) ||
         ack.graphStart < 0 || ack.graphEnd <= ack.graphStart) {

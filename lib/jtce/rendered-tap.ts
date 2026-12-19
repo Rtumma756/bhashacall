@@ -31,13 +31,16 @@ class JtceRenderedTap extends AudioWorkletProcessor {
     this.endFrame = Number.isInteger(o.endFrame) ? o.endFrame : Infinity;
     this.batchStart = null;
     this.quanta = 0;
+    this.sourceNonZero = 0;
+    this.sourcePresent = false;
     this.port.onmessage = (e) => {
       if (e.data && e.data.type === "flush") {
         // Disarm FIRST: post-flush silence quanta must never report.
         this.endFrame = Math.min(currentFrame, this.endFrame);
         if (this.batchStart !== null && this.endFrame > this.batchStart)
-          this.port.postMessage({ type: "quantum", graphStart: this.batchStart, graphEnd: this.endFrame });
+          this.port.postMessage({ type: "quantum", graphStart: this.batchStart, graphEnd: this.endFrame, sourceNonZeroFrames: this.sourceNonZero, sourcePresent: this.sourcePresent });
         this.batchStart = null; this.quanta = 0;
+        this.sourceNonZero = 0; this.sourcePresent = false;
       }
     };
   }
@@ -48,6 +51,13 @@ class JtceRenderedTap extends AudioWorkletProcessor {
       if (src) output[ch].set(src); else output[ch].fill(0);
     }
     const frames = output[0] ? output[0].length : 128;
+    // Source-backed validation: count non-silent source
+    // frames; absent/zero input is not rendering evidence.
+    if (input[0]) {
+      this.sourcePresent = true;
+      for (let i = 0; i < input[0].length; i++)
+        if (input[0][i] !== 0) this.sourceNonZero++;
+    }
     const qStart = Math.max(currentFrame, this.startFrame);
     const qEnd = Math.min(currentFrame + frames, this.endFrame);
     if (qEnd <= qStart) return true; // outside armed window: silence
@@ -56,8 +66,9 @@ class JtceRenderedTap extends AudioWorkletProcessor {
     // Batch ~8 quanta (~21 ms @48k) to bound message rate; ranges
     // are clamped to the armed segment window.
     if (this.quanta >= 8 || qEnd >= this.endFrame) {
-      this.port.postMessage({ type: "quantum", graphStart: this.batchStart, graphEnd: qEnd });
+      this.port.postMessage({ type: "quantum", graphStart: this.batchStart, graphEnd: qEnd, sourceNonZeroFrames: this.sourceNonZero, sourcePresent: this.sourcePresent });
       this.batchStart = null; this.quanta = 0;
+      this.sourceNonZero = 0; this.sourcePresent = false;
     }
     return true;
   }
@@ -128,7 +139,7 @@ export function createRenderedTap(
       processorOptions: window ?? {},
     });
     node.port.onmessage = (e: MessageEvent) => {
-      const d = e.data as { type?: string; graphStart?: number; graphEnd?: number };
+      const d = e.data as { type?: string; graphStart?: number; graphEnd?: number; sourceNonZeroFrames?: number; sourcePresent?: boolean };
       if (d?.type === "quantum" &&
           Number.isInteger(d.graphStart) && Number.isInteger(d.graphEnd)) {
         try {
@@ -136,6 +147,8 @@ export function createRenderedTap(
             ...identity,
             graphStart: d.graphStart as number,
             graphEnd: d.graphEnd as number,
+            sourceNonZeroFrames: d.sourceNonZeroFrames,
+            sourcePresent: d.sourcePresent,
           });
         } catch { /* evidence must never break playback */ }
       }

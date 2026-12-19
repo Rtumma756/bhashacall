@@ -29,7 +29,9 @@ const meta = (over = {}) => ({
 });
 const ack = (start, end, over = {}) => ({
   segmentId: "seg-1", revisionId: "rev-1", generation: 2,
-  graphStart: 100000 + start, graphEnd: 100000 + end, ...over,
+  graphStart: 100000 + start, graphEnd: 100000 + end,
+  sourcePresent: true, sourceNonZeroFrames: Math.max(1, end - start),
+  ...over,
 });
 
 check("full contiguous quanta => completed, graph-rendered (not acoustic/understood)", () => {
@@ -227,7 +229,8 @@ check("QA B1r: facade cancelled zero-render + partial replay clean, no started o
     scheduledStartFrame: 100000, tapInserted: true });
   j.noteRenderedSegment({ type: "quantum", ack: {
     segmentId: "mid", revisionId: "m1", generation: 1,
-    graphStart: 100000, graphEnd: 104800 } });
+    graphStart: 100000, graphEnd: 104800,
+    sourcePresent: true, sourceNonZeroFrames: 4800 } });
   j.noteRenderedSegment({ type: "cancelled", segmentId: "mid",
     reason: "interrupt", stopFrame: 101200 });
   const snap = j.snapshot();

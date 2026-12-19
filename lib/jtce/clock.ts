@@ -61,6 +61,24 @@ export interface ClockAnchor {
 
 export const CLOCK_TARGET_UNCERTAINTY_MS = 80;
 export const CLOCK_MAX_UNCERTAINTY_MS = 100;
+/** R4 is authoritative for benchmark eligibility (R5.5A):
+ * combined uncertainty <=80 ms is benchmark-eligible,
+ * 80-100 diagnostic only, >100 unsuitable. The 100 ms figure
+ * is a diagnostic ceiling, never a claim threshold. */
+export const CLOCK_BENCHMARK_UNCERTAINTY_MS = 80;
+export type ClockBenchmarkEligibility =
+  | "benchmark" | "diagnostic" | "unsuitable";
+export function clockBenchmarkEligibility(
+  combinedUncertaintyMs: number,
+): ClockBenchmarkEligibility {
+  if (!Number.isFinite(combinedUncertaintyMs) ||
+      combinedUncertaintyMs <= 0) return "unsuitable";
+  if (combinedUncertaintyMs <= CLOCK_BENCHMARK_UNCERTAINTY_MS)
+    return "benchmark";
+  if (combinedUncertaintyMs <= CLOCK_MAX_UNCERTAINTY_MS)
+    return "diagnostic";
+  return "unsuitable";
+}
 
 export type ClockSuitability = "ok" | "marginal" | "unsuitable";
 
@@ -89,7 +107,7 @@ export function combinedUncertaintyMs(a: ClockAnchor, b: ClockAnchor): number {
 export function latencyClaimAllowed(a: ClockAnchor, b: ClockAnchor): boolean {
   if (a.uncertaintyBasis !== "measured" || b.uncertaintyBasis !== "measured")
     return false;
-  return clockSuitability(combinedUncertaintyMs(a, b)) !== "unsuitable";
+  return clockBenchmarkEligibility(combinedUncertaintyMs(a, b)) === "benchmark";
 }
 
 export function samplesToMs(samples: number, sampleRate: number): number {

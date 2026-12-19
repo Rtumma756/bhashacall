@@ -170,6 +170,14 @@ export interface BoundaryCandidate {
   revisionId: string;
   /** Resumable phrase-start offset, ms from stream start. */
   offsetMs: number;
+  /** Stream epoch: incremented on discontinuity/background/
+   * identity change. Prior-epoch candidates are stale even
+   * under identical stream/revision ids (QA H2). */
+  epoch: number;
+  /** When this boundary became available to a decision
+   * (onset detection time, stream ms). A boundary cannot be
+   * used before it exists. */
+  availableAtMs: number;
   variant: AlignmentVariant;
   evidenceClass: AlignmentEvidenceClass;
   /** DSP confidence 0..1. NOT semantic confidence. */
@@ -214,7 +222,11 @@ export interface AlignmentSnapshot {
   disabled: boolean;
   disableReason: string | null;
   /** Always 0 by construction; asserted in tests. */
-  rawAudioRetainedBytes: 0;
+  /** Transient pending PCM bytes (tail awaiting frames).
+   * Measured, not hardcoded (QA H3). No PCM is stored
+   * beyond the pending tail; history is features only. */
+  rawAudioRetainedBytes: number;
+  epoch: number;
   providerCalls: 0;
 }
 
@@ -251,6 +263,10 @@ export class AlignmentAnalyzer {
   private preQuietSpectral = 0;
   private seenSpeech = false;
   private candidateSeq = 0;
+  private epoch = 1;
+  private frameSeq = 0;
+  private issuedIds = new Set<string>();
+  private recentRunMs: number[] = [];
 
   constructor(
     variant: AlignmentVariant,
@@ -268,6 +284,13 @@ export class AlignmentAnalyzer {
    * never reused across discontinuity/revision/background. */
   reset(_reason: string): void {
     this.resets++;
+    this.epoch++;
+    this.noiseFloor = 0.004;
+    this.frameSeq = 0;
+    this.preQuietZcr = 0;
+    this.preQuietSpectral = 0;
+    this.recentRunMs = [];
+    this.issuedIds.clear();
     this.pending = new Float32Array(0);
     this.streamSamples = 0;
     this.nextFrameSample = 0;
@@ -300,6 +323,15 @@ export class AlignmentAnalyzer {
    */
   pushPcm(pcm: Float32Array, meta: AlignmentPushMeta): BoundaryCandidate[] {
     if (this.disabled) return [];
+    // QA H3: invalid sample rate made hop=0 (infinite loop)
+    // or retained unbounded PCM. Validate + cap, disable to
+    // P0 fallback on abuse instead of hanging/retaining.
+    if (!Number.isFinite(meta.sampleRate) ||
+        meta.sampleRate < 8000 || meta.sampleRate > 96000 ||
+        !pcm || pcm.length > (1 << 20)) {
+      this.disable("invalid-sample-rate-or-oversize-chunk");
+      return [];
+    }
     if (meta.backgrounded) { this.invalidate("backgrounded"); return []; }
     if (this.streamId === null) {
       this.streamId = meta.streamId;
@@ -319,6 +351,17 @@ export class AlignmentAnalyzer {
       this.sampleRate = meta.sampleRate;
     }
     this.invalidated = false;
+    // Large chunks are consumed in slices so pending PCM
+    // stays bounded regardless of caller chunking (QA H3).
+    if (pcm.length > meta.sampleRate) {
+      const out: BoundaryCandidate[] = [];
+      const slice = Math.floor(meta.sampleRate / 2);
+      for (let off = 0; off < pcm.length; off += slice) {
+        out.push(...this.pushPcm(pcm.subarray(off, off + slice), meta));
+        if (this.disabled) break;
+      }
+      return out;
+    }
     const merged = new Float32Array(this.pending.length + pcm.length);
     merged.set(this.pending);
     merged.set(pcm, this.pending.length);
@@ -335,8 +378,8 @@ export class AlignmentAnalyzer {
       const tMs = (this.nextFrameSample / sr) * 1000;
       const stats = computeFrameStats(
         frame, sr, tMs, this.noiseFloor,
-        this.withPitch && this.framesProcessed % 3 === 0);
-      this.framesProcessed++;
+        this.withPitch && this.frameSeq % 3 === 0);
+      this.framesProcessed++; this.frameSeq++;
       this.onFrame(stats, emitted, frame);
       this.nextFrameSample += hop;
     }
@@ -346,7 +389,9 @@ export class AlignmentAnalyzer {
       this.pending = this.pending.slice(keepFrom);
       this.streamSamples = this.nextFrameSample;
     }
-    return emitted;
+    // Copies: mutating a returned candidate must not rewrite
+    // retained state (QA H1).
+    return emitted.map((c) => ({ ...c, features: { ...c.features } }));
   }
 
   private onFrame(
@@ -397,7 +442,11 @@ export class AlignmentAnalyzer {
             pitchDeclinationHz: pitchDeclination(this.preQuietPitch),
             pitchResetHz: pitchReset(this.preQuietPitch, f.pitchHz),
             shortBurstHazard:
-              this.preQuietSpeechRunMs < R55.shortBurstMs,
+              this.preQuietSpeechRunMs < R55.shortBurstMs ||
+              // Digit/item sequences with longer bursts:
+              // >=3 consecutive short-ish runs = sequence hazard.
+              (this.recentRunMs.length >= 3 &&
+               this.recentRunMs.slice(-3).every((r) => r < 450)),
             initialOnset: false,
             zcrChange: Math.abs(f.zcr - this.preQuietZcr),
             spectralChange: Math.abs(f.spectralProxy - this.preQuietSpectral),
@@ -410,6 +459,8 @@ export class AlignmentAnalyzer {
       this.lastSpeechEndMs = f.tMs;
       this.quietStartMs = f.tMs;
       this.preQuietSpeechRunMs = f.tMs - this.speechRunStartMs;
+      this.recentRunMs.push(this.preQuietSpeechRunMs);
+      if (this.recentRunMs.length > 6) this.recentRunMs.shift();
       const recent = this.history.filter(
         (h) => h.speech && h.tMs >= f.tMs - 300);
       const pitchWindow = this.history.filter(
@@ -436,6 +487,8 @@ export class AlignmentAnalyzer {
       streamId: this.streamId ?? "",
       revisionId: this.revisionId ?? "",
       offsetMs: Math.round(f.tMs),
+      epoch: this.epoch,
+      availableAtMs: Math.round(f.tMs),
       variant: this.variant,
       evidenceClass: this.variant === "C2-A" ? "acoustic"
         : this.variant === "C2-B" ? "acoustic+prosody"
@@ -445,6 +498,7 @@ export class AlignmentAnalyzer {
       features,
       eligibleAtEmission: !this.invalidated && !this.disabled,
     };
+    this.issuedIds.add(cand.id);
     this.candidates.push(cand);
     if (this.candidates.length > R55.candidateCap) {
       this.candidates.splice(0, this.candidates.length - R55.candidateCap);
@@ -482,6 +536,13 @@ export class AlignmentAnalyzer {
     return Math.max(0, Math.min(0.99, c));
   }
 
+  /** Provenance: was this candidate emitted by this analyzer
+   * in the current epoch? (QA H1 forged-candidate check.) */
+  hasIssued(candidateId: string, epoch: number): boolean {
+    return epoch === this.epoch && this.issuedIds.has(candidateId);
+  }
+  get currentEpoch(): number { return this.epoch; }
+
   candidatesList(): BoundaryCandidate[] {
     return this.candidates.map((c) => ({ ...c, features: { ...c.features } }));
   }
@@ -498,7 +559,8 @@ export class AlignmentAnalyzer {
       invalidated: this.invalidated,
       disabled: this.disabled,
       disableReason: this.disableReason,
-      rawAudioRetainedBytes: 0,
+      rawAudioRetainedBytes: this.pending.length * 4,
+      epoch: this.epoch,
       providerCalls: 0,
     };
   }
@@ -537,7 +599,7 @@ const NUMBER_WORDS = new Set([
 ]);
 const NEGATION_WORDS = new Set([
   "not","no","never","none","without","dont","don't","cannot","can't",
-  "nahi","nahin","mat","kadu","kaadu","ledu","vaddu",
+  "nahi","nahin","mat","kadu","kaadu","ledu","vaddu","cant",
 ]);
 const CORRECTION_WORDS = new Set([
   "sorry","instead","actually","correction","rather","meant",
@@ -555,7 +617,8 @@ export interface TranscriptHazard {
 export function analyzeTranscriptHazard(text: string): TranscriptHazard {
   const tokens = text.toLowerCase().split(/[^a-z0-9']+/).filter(Boolean);
   const hasNumber = tokens.some(
-    (t) => /^\d+$/.test(t) || NUMBER_WORDS.has(t));
+    (t) => /^\p{Nd}+$/u.test(t) || /^\d+(st|nd|rd|th)$/.test(t) ||
+      NUMBER_WORDS.has(t)) || /\p{Nd}/u.test(text);
   const hasNegation = tokens.some((t) => NEGATION_WORDS.has(t));
   const hasCorrection = tokens.some((t) => CORRECTION_WORDS.has(t));
   return {
@@ -583,6 +646,8 @@ export interface AlignmentGateContext {
   terminal?: boolean;
   backgrounded?: boolean;
   workerLagging?: boolean;
+  /** Expected stream epoch; mismatch = stale candidate. */
+  epoch?: number;
 }
 
 export interface AlignmentDecision {
@@ -612,6 +677,20 @@ export function evaluateAlignmentCandidate(
   let transcriptConfirmed = false;
   const rewindMs = ctx.interruptionMs - cand.offsetMs;
 
+  // QA H1: malformed/forged numerics must never accept.
+  if (!Number.isFinite(cand.acousticConfidence) ||
+      cand.acousticConfidence < 0 || cand.acousticConfidence > 1) {
+    reasons.push("confidence-invalid");
+  }
+  if (!Number.isFinite(cand.offsetMs) || cand.offsetMs < 0) {
+    reasons.push("offset-invalid");
+  }
+  if (ctx.epoch !== undefined && cand.epoch !== ctx.epoch) {
+    reasons.push("stale-epoch");
+  }
+  if (cand.availableAtMs > ctx.interruptionMs) {
+    reasons.push("boundary-not-yet-available");
+  }
   if (cand.streamId !== ctx.streamId) reasons.push("wrong-stream");
   if (cand.revisionId !== ctx.revisionId) reasons.push("wrong-revision");
   if (!cand.eligibleAtEmission) reasons.push("ineligible-at-emission");
@@ -620,6 +699,8 @@ export function evaluateAlignmentCandidate(
   if (ctx.workerLagging) reasons.push("worker-lagging");
   if (ctx.audioAvailableFromMs === null ||
       ctx.audioAvailableToMs === null ||
+      !Number.isFinite(ctx.audioAvailableFromMs) ||
+      !Number.isFinite(ctx.audioAvailableToMs) ||
       cand.offsetMs < ctx.audioAvailableFromMs ||
       ctx.interruptionMs > ctx.audioAvailableToMs) {
     reasons.push("audio-unavailable");
@@ -627,6 +708,8 @@ export function evaluateAlignmentCandidate(
   if (ctx.renderingPositionMs === null ||
       !Number.isFinite(ctx.renderingPositionMs)) {
     reasons.push("rendering-position-not-established");
+  } else if (ctx.renderingPositionMs < cand.offsetMs) {
+    reasons.push("rendering-position-before-boundary");
   }
   if (!Number.isFinite(rewindMs) || rewindMs < 0) {
     reasons.push("rewind-negative-or-invalid");
@@ -637,6 +720,10 @@ export function evaluateAlignmentCandidate(
   if (ctx.hazardTags?.length) reasons.push("critical-hazard-tag");
   if (cand.acousticConfidence < R55.acceptConfidence) {
     reasons.push("below-accept-confidence");
+  }
+  if (cand.variant === "C2-C" && !ctx.transcript &&
+      cand.features.shortBurstHazard) {
+    reasons.push("transcript-missing-hazard-unresolved");
   }
   if (cand.variant === "C2-C" && ctx.transcript) {
     const hz = analyzeTranscriptHazard(ctx.transcript);
@@ -649,7 +736,7 @@ export function evaluateAlignmentCandidate(
       // frozen threshold — eligibility gain without inventing
       // any timing. It cannot override any hard reason above.
       const idx = reasons.indexOf("below-accept-confidence");
-      if (idx >= 0 && cand.acousticConfidence >= R55.acceptConfidence - 0.08) {
+      if (idx >= 0 && cand.acousticConfidence >= R55.acceptConfidence - 0.08 - 1e-9) {
         reasons.splice(idx, 1);
       }
     }

@@ -288,11 +288,29 @@ export interface RecoveryDecision {
   replacesId?: string;
 }
 
+/** Online view of an interruption: what is knowable at
+ * decision time. Duration/end are FUTURE information and are
+ * deliberately absent (Astra R5.5 correction A) — a policy
+ * must never decide using how long the interruption will
+ * last. The executor (environment) observes the end when it
+ * happens and only then schedules resume/duck-release. */
+export interface OnlineInterruption {
+  id: string;
+  speakerId: string;
+  startMs: number;
+  kind: "ack" | "interruption" | "simultaneous";
+}
+export const onlineInterruption = (
+  i: RecoveryInterruptionInput,
+): OnlineInterruption => ({
+  id: i.id, speakerId: i.speakerId, startMs: i.startMs, kind: i.kind,
+});
+
 export interface DecisionContext {
   listenerId: string;
   segment: RecoverySegmentInput;
   offsetMs: number;
-  interruption: RecoveryInterruptionInput;
+  interruption: OnlineInterruption;
   /** ms the interruption has persisted so far (observed,
    * never future knowledge). */
   persistedMs: number;
@@ -326,9 +344,8 @@ export function decideRecovery(
     case "P3": {
       if (ctx.persistedMs < R5.pauseThresholdMs)
         return { ...base, action: "continue", gain: 1, playbackRate: 1,
-          reason: ctx.interruption.kind === "ack" ||
-            ctx.interruption.durationMs < R5.ackContinueMs
-            ? "ack-under-350-continue" : "below-500-threshold-continue" };
+          reason: ctx.interruption.kind === "ack"
+            ? "ack-continue" : "below-500-threshold-continue" };
       // Strict evidence: only positionVerified === true is
       // verified. Absent/unknown is uncertain, never treated
       // as verified (same strictness as P3 alignment).
@@ -628,7 +645,11 @@ export interface SegmentOutcome {
   id: string;
   state: SegmentOutcomeState;
   critical: boolean;
-  heardMs: number;        // full-gain, non-overlapped, unique, non-stale
+  /** Clean rendered coverage: full-gain, non-overlapped,
+   * unique, non-stale. NOT heard/understood by a human. */
+  cleanRenderedMs: number;
+  /** Historical alias of cleanRenderedMs (pre-R5.5 name). */
+  heardMs: number;
   renderedMs: number;
   duckedMs: number;       // tracked, NOT counted heard
   overlappedMs: number;   // rendered under overlap, not heard
@@ -653,9 +674,18 @@ export interface RecoveryRunResult {
     completed: number; partial: number; cancelled: number;
     superseded: number; suppressedDuplicates: number;
     overflowUndelivered: number; unknown: number;
+    /** Clean rendered coverage (renamed from heardMs, R5.5A);
+     * heardMs kept as labelled historical alias. */
+    cleanRenderedMs: number;
+    criticalCleanRenderedMs: number;
+    criticalDurationMs: number;
     heardMs: number; duckedMs: number; overlappedMs: number;
     repeatedMs: number; rewindMs: number; pausedMs: number;
-    addedDelayMs: number;       // pause + full rewind rendered
+    /** Planned intervention cost: pause + full rewind as
+     * decided. NOT realized mouth-to-ear delay. */
+    plannedDelayMs: number;
+    /** Historical alias of plannedDelayMs. */
+    addedDelayMs: number;
     stalePlayed: number;        // segments with any stale render
     staleRenderedMs: number;    // total stale-rendered ms
     duplicateIdsRejected: number;
@@ -682,6 +712,7 @@ interface Runtime {
   renderedMs: number; duckedMs: number; overlappedMs: number;
   repeatedMs: number; rewindMs: number; staleRenderedMs: number;
   state: SegmentOutcomeState | "pending" | "playing" | "paused";
+  gapConsumed: boolean;
   superseded: boolean;
   arrived: boolean;
   staleCounted: boolean;
@@ -765,7 +796,7 @@ export function runRecovery(
     seg, offsetMs: 0, heard: [], renderedMs: 0, duckedMs: 0,
     overlappedMs: 0, repeatedMs: 0, rewindMs: 0, staleRenderedMs: 0,
     state: "pending", superseded: false, arrived: false,
-    staleCounted: false, overloadExposed: false });
+    staleCounted: false, overloadExposed: false, gapConsumed: false });
   for (const seg of scenario.segments) {
     // Duplicate id: counted rejection with an explicit
     // outcome, never a throw and never silent loss. The
@@ -789,9 +820,10 @@ export function runRecovery(
     criticalTotal: 0, criticalFullyHeard: 0, segmentsTotal: scenario.segments.length,
     completed: 0, partial: 0, cancelled: 0, superseded: 0,
     suppressedDuplicates: 0, overflowUndelivered: 0, unknown: 0,
+    cleanRenderedMs: 0, criticalCleanRenderedMs: 0, criticalDurationMs: 0,
     heardMs: 0, duckedMs: 0, overlappedMs: 0, repeatedMs: 0, rewindMs: 0,
     pausedMs: 0,
-    addedDelayMs: 0, stalePlayed: 0, staleRenderedMs: 0,
+    plannedDelayMs: 0, addedDelayMs: 0, stalePlayed: 0, staleRenderedMs: 0,
     duplicateIdsRejected: duplicateRuntimes.length,
     wrongCorrectionSupersededOriginal: 0,
     contradictionsPreserved: 0, criticalSuperseded: 0, unresolvedExposed: 0, uncertaintyFlags: 0,
@@ -800,6 +832,8 @@ export function runRecovery(
     gapsRemovedMs: 0, completionMs: null, executedActions: 0,
   };
   m.criticalTotal = scenario.segments.filter(isCriticalSegment).length;
+  m.criticalDurationMs = scenario.segments
+    .filter(isCriticalSegment).reduce((a, s2) => a + s2.durationMs, 0);
   // Fix round 2 R2: backlog recovery actions (confirmed-
   // duplicate suppression, corrections/critical
   // prioritization) belong to P1–P4 only. P5 is logging-only
@@ -818,6 +852,7 @@ export function runRecovery(
   let arrivalIdx = 0;
   let playing: Runtime | null = null;
   let pausedUntil = -Infinity;
+  let pauseStartedAt: number | null = null;
   let duckUntil = -Infinity;
   let gapWaitUntil = -Infinity;
   const decidedOnset = new Set<string>();
@@ -842,7 +877,7 @@ export function runRecovery(
       : 0);
 
   const applyDecision = (d: RecoveryDecision, rt: Runtime | null,
-    interruption?: RecoveryInterruptionInput): boolean => {
+    interruption?: OnlineInterruption): boolean => {
     let reject = validateDecision(d, {
       listenerId: scenario.listenerId,
       segment: rt?.seg ?? null,
@@ -866,15 +901,18 @@ export function runRecovery(
     if (d.action === "defer-log") { m.deferLogged++; return true; }
     if (d.action !== "continue") m.executedActions++;
     if (d.action === "duck" && interruption)
-      // Max, never overwrite: a second short interruption
-      // must not release the duck early (D8).
-      duckUntil = Math.max(duckUntil,
-        interruption.startMs + interruption.durationMs + R5.quietResumeMs);
+      // Online: duck until the executor OBSERVES the
+      // interruption end (+ quiet). Duration is future info
+      // and is not available here (R5.5A). Max semantics: a
+      // second interruption cannot release the duck early.
+      duckUntil = Infinity;
     if ((d.action === "pause-offset" || d.action === "phrase-replay") &&
         rt && interruption) {
       rt.state = "paused";
-      const resumeAt = interruption.startMs + interruption.durationMs + R5.quietResumeMs;
-      m.pausedMs += Math.max(0, resumeAt - d.atMs);
+      // Resume is scheduled by the executor when the end is
+      // observed; pausedMs accrues actual paused steps.
+      pausedUntil = Infinity;
+      pauseStartedAt = d.atMs;
       if (d.action === "phrase-replay") {
         const resume = d.resumeOffsetMs ?? rt.offsetMs;
         const rewind = Math.max(0, rt.offsetMs - resume);
@@ -886,7 +924,6 @@ export function runRecovery(
         rt.rewindMs += rewind; m.rewindMs += rewind;
       }
       rt.offsetMs = d.resumeOffsetMs ?? rt.offsetMs;
-      pausedUntil = resumeAt;
     }
     if (d.action === "fallback-continue") m.uncertaintyFlags++;
     if (d.reason.startsWith("p3-ineligible")) m.p3Ineligible++;
@@ -913,7 +950,8 @@ export function runRecovery(
       state !== "superseded";
     if (state === "completed" && !fullyHeard) state = "partial";
     foldedOutcomes.push({ id: rt.seg.id, state,
-      critical: isCriticalSegment(rt.seg), heardMs: heard,
+      critical: isCriticalSegment(rt.seg),
+      cleanRenderedMs: heard, heardMs: heard,
       renderedMs: rt.renderedMs, duckedMs: rt.duckedMs,
       overlappedMs: rt.overlappedMs, repeatedMs: rt.repeatedMs,
       rewindMs: rt.rewindMs, staleRenderedMs: rt.staleRenderedMs,
@@ -928,7 +966,9 @@ export function runRecovery(
     if (isCriticalSegment(rt.seg) && fullyHeard) m.criticalFullyHeard++;
     if (isCriticalSegment(rt.seg) && state === "superseded")
       m.criticalSuperseded++;
-    m.heardMs += heard; m.duckedMs += rt.duckedMs;
+    m.heardMs += heard; m.cleanRenderedMs += heard;
+    if (isCriticalSegment(rt.seg)) m.criticalCleanRenderedMs += heard;
+    m.duckedMs += rt.duckedMs;
     m.overlappedMs += rt.overlappedMs;
     if (state === "completed") m.completed++;
     else if (state === "partial") m.partial++;
@@ -1103,6 +1143,24 @@ export function runRecovery(
       }
     }
 
+    // Executor observes interruption end (environment, not
+    // policy): only now schedule resume / duck release.
+    {
+      const activeNow = scenario.interruptions.some((i) =>
+        t >= i.startMs && t < i.startMs + i.durationMs);
+      if (!activeNow) {
+        if (pausedUntil === Infinity) {
+          pausedUntil = t + R5.quietResumeMs;
+          // Planned pause cost, accounted when the end is
+          // observed (never from future duration).
+          if (pauseStartedAt !== null) {
+            m.pausedMs += Math.max(0, pausedUntil - pauseStartedAt);
+            pauseStartedAt = null;
+          }
+        }
+        if (duckUntil === Infinity) duckUntil = t + R5.quietResumeMs;
+      }
+    }
     // Resume after pause/quiet — with a stale check at the
     // resume point as defense in depth (D1).
     if (playing && playing.state === "paused" && t >= pausedUntil) {
@@ -1161,8 +1219,15 @@ export function runRecovery(
       // gap removal beyond P0's, and no gap wait beyond
       // P0's either — P5 gapsRemovedMs == P0's.
       const gap = rt.seg.gapBeforeMs ?? 0;
-      if (gap > 0 && band === "normal") { gapWaitUntil = t + gap; pending.unshift(rt); continue; }
-      if (gap > 0) m.gapsRemovedMs += gap;
+      // Gap consumed exactly once (R5.5A defect fix): the
+      // pre-fix code re-armed gapWaitUntil on every retry, so
+      // a normal-band gap deadlocked the segment to unknown
+      // with zero rendered.
+      if (gap > 0 && !rt.gapConsumed) {
+        rt.gapConsumed = true;
+        if (band === "normal") { gapWaitUntil = t + gap; pending.unshift(rt); continue; }
+        m.gapsRemovedMs += gap;
+      }
       rt.state = "playing";
       playing = rt;
       // stalePlayed is counted at the render point, once per
@@ -1186,17 +1251,17 @@ export function runRecovery(
         if (!decidedOnset.has(onsetKey)) {
           decidedOnset.add(onsetKey);
           const d = decideRecovery(policy, { listenerId: scenario.listenerId,
-            segment: rt.seg, offsetMs: rt.offsetMs, interruption: intr,
+            segment: rt.seg, offsetMs: rt.offsetMs, interruption: onlineInterruption(intr),
             persistedMs: 0, segmentSuperseded: rt.superseded });
-          applyDecision(d, rt, intr);
+          applyDecision(d, rt, onlineInterruption(intr));
         }
         if (t - intr.startMs >= R5.pauseThresholdMs &&
             !decidedThreshold.has(onsetKey) && rt.state === "playing") {
           decidedThreshold.add(onsetKey);
           const d = decideRecovery(policy, { listenerId: scenario.listenerId,
-            segment: rt.seg, offsetMs: rt.offsetMs, interruption: intr,
+            segment: rt.seg, offsetMs: rt.offsetMs, interruption: onlineInterruption(intr),
             persistedMs: t - intr.startMs, segmentSuperseded: rt.superseded });
-          applyDecision(d, rt, intr);
+          applyDecision(d, rt, onlineInterruption(intr));
         }
       }
       if (rt.state === "playing" && playing === rt) {
@@ -1234,7 +1299,8 @@ export function runRecovery(
   for (const rt of duplicateRuntimes) fold(rt);
   runtimes.clear();
   const outcomes = foldedOutcomes;
-  m.addedDelayMs = m.pausedMs + m.rewindMs;
+  m.plannedDelayMs = m.pausedMs + m.rewindMs;
+  m.addedDelayMs = m.plannedDelayMs;
   return { scenarioId: scenario.id, policy, mode,
     inputFingerprint: scenarioFingerprint(scenario),
     outcomes, decisions, metrics: m };
@@ -1297,4 +1363,95 @@ export function recoverySnapshot(
       metrics: lastRun.metrics } : null,
     note: "simulation/shadow comparison only; no recovered-meaning or live claim",
   };
+}
+
+/* ---------------- R5.5A comparison metrics ---------------- */
+
+export interface PolicyComparison {
+  policy: RecoveryPolicyId;
+  scenarios: number;
+  /** Binary historical score, labelled as such. */
+  criticalFullyCleanRendered: number;
+  criticalTotal: number;
+  /** Clean critical coverage (ms) — the metric binary hid. */
+  criticalCleanRenderedMs: number;
+  criticalDurationMs: number;
+  cleanRenderedMs: number;
+  duckedMs: number;
+  /** Scenarios where not all critical content was cleanly
+   * rendered (renamed from noRecovery: it never meant zero
+   * recovery, it meant incomplete coverage). */
+  incompleteCriticalCoverage: number;
+  /** Vs P0 on critical clean coverage, per scenario. */
+  winsVsP0: number; tiesVsP0: number; lossesVsP0: number;
+  improvedScenariosVsP0: number;
+  /** Planned intervention cost distribution. */
+  plannedDelayTotalMs: number;
+  plannedDelayAvgAllMs: number;
+  plannedDelayAffectedScenarios: number;
+  plannedDelayAvgAffectedMs: number;
+  plannedDelayP95Ms: number;
+  /** Realized delay: completion-time difference vs P0 on the
+   * identical scenario (simulation clock, not mouth-to-ear). */
+  realizedDelayAvgMs: number;
+  realizedDelayP95Ms: number;
+}
+
+const p95Of = (a: number[]): number => {
+  if (!a.length) return 0;
+  const s = [...a].sort((x, y) => x - y);
+  return s[Math.min(s.length - 1, Math.floor(0.95 * s.length))];
+};
+
+/** Identical-input policy comparison with corrected metrics.
+ * Historical binary scores are preserved and labelled; clean
+ * coverage, wins/ties/losses, planned vs realized delay are
+ * reported separately (Astra R5.5 correction A). */
+export function compareRecoveryPolicies(
+  scenarios: readonly RecoveryScenarioInput[],
+  policies: readonly RecoveryPolicyId[],
+): PolicyComparison[] {
+  const runs = new Map<string, RecoveryRunResult[]>();
+  for (const policy of policies) {
+    runs.set(policy, scenarios.map((sc) =>
+      runRecovery(sc, policy, { mode: "deterministic-sim" })));
+  }
+  const p0 = runs.get("P0") ?? scenarios.map((sc) =>
+    runRecovery(sc, "P0", { mode: "deterministic-sim" }));
+  return policies.map((policy) => {
+    const rs = runs.get(policy)!;
+    let wins = 0, ties = 0, losses = 0, incomplete = 0;
+    const planned: number[] = [], realized: number[] = [];
+    rs.forEach((r, i) => {
+      const base = p0[i].metrics.criticalCleanRenderedMs;
+      const mine = r.metrics.criticalCleanRenderedMs;
+      if (mine > base) wins++; else if (mine < base) losses++;
+      else ties++;
+      if (r.metrics.criticalFullyHeard < r.metrics.criticalTotal) incomplete++;
+      planned.push(r.metrics.plannedDelayMs);
+      realized.push((r.metrics.completionMs ?? 0) -
+        (p0[i].metrics.completionMs ?? 0));
+    });
+    const affected = planned.filter((x) => x > 0);
+    const sum = (a: number[]) => a.reduce((x, y) => x + y, 0);
+    return {
+      policy, scenarios: scenarios.length,
+      criticalFullyCleanRendered: sum(rs.map((r) => r.metrics.criticalFullyHeard)),
+      criticalTotal: sum(rs.map((r) => r.metrics.criticalTotal)),
+      criticalCleanRenderedMs: sum(rs.map((r) => r.metrics.criticalCleanRenderedMs)),
+      criticalDurationMs: sum(rs.map((r) => r.metrics.criticalDurationMs)),
+      cleanRenderedMs: sum(rs.map((r) => r.metrics.cleanRenderedMs)),
+      duckedMs: sum(rs.map((r) => r.metrics.duckedMs)),
+      incompleteCriticalCoverage: incomplete,
+      winsVsP0: wins, tiesVsP0: ties, lossesVsP0: losses,
+      improvedScenariosVsP0: wins,
+      plannedDelayTotalMs: sum(planned),
+      plannedDelayAvgAllMs: scenarios.length ? sum(planned) / scenarios.length : 0,
+      plannedDelayAffectedScenarios: affected.length,
+      plannedDelayAvgAffectedMs: affected.length ? sum(affected) / affected.length : 0,
+      plannedDelayP95Ms: p95Of(planned),
+      realizedDelayAvgMs: scenarios.length ? sum(realized) / scenarios.length : 0,
+      realizedDelayP95Ms: p95Of(realized),
+    };
+  });
 }
