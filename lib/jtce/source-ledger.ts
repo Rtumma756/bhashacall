@@ -37,6 +37,24 @@
  *    Marks after End carry a `mark-after-session-end` marker.
  *    The spec fixtures cover quanta/lifecycle rejection; this
  *    paragraph is the explicit record for marks/responses.
+ *  - Gap-tolerant coalescing (fix round 2 / HIGH 1): Live marks
+ *    are mono windows converted via the last tap quantum's
+ *    receipt anchor, so bounded receipt jitter shifts each
+ *    converted range and consecutive ranges gap on ~half the
+ *    frames. Same-key marks therefore merge across a small gap
+ *    (COALESCE_GAP_MS), BUT the mark stores the EXACT disjoint
+ *    interval list internally: the exported `range` is only the
+ *    envelope, `unionSamples` is the exact marked total, and
+ *    `bridgedGapSamples` (= envelope - union) is the jitter-gap
+ *    total that was bridged for coalescing and is NEVER counted
+ *    as selected/submitted/suppressed. Per-span accounting
+ *    unions the exact intervals, so bridging cannot overclaim
+ *    across a real gap either. A mark seals at
+ *    MAX_INTERVALS_PER_MARK intervals (next gapped range starts
+ *    a fresh mark for the key), bounding mark size, snapshot
+ *    cost and memory; the interval list itself is not exported
+ *    in snapshot/fourTracks (bounded projection, like spanCap)
+ *    — envelope + union + bridged-gap stats are.
  */
 
 export type SourceCaptureKind = "local-mic" | "engine-input";
@@ -106,11 +124,40 @@ export interface SourceSpan {
   audioRetained: false;
 }
 
+/** Gap tolerance for same-key mark coalescing (fix round 2 /
+ * HIGH 1), in ms of capture time, converted to samples via the
+ * session sampleRate. 50 ms ≈ 2.5 Live frames (20 ms) and
+ * >2 tap quanta @48 kHz (1024f ≈ 21.3 ms): it absorbs the
+ * differential receipt-anchor jitter between consecutive
+ * frames (each anchor error is bounded by tap delivery delay;
+ * QA showed even ±0.05 ms jitter defeats touch-only merging)
+ * while staying well below any semantically real suppression /
+ * loss interval. Exactness does not depend on this bound —
+ * bridged gaps are excluded from union accounting (see header)
+ * — it only decides envelope grouping. */
+export const COALESCE_GAP_MS = 50;
+/** Seal a coalesced mark once it holds this many exact
+ * intervals; the next gapped same-key range starts a fresh
+ * mark. Bounds per-mark memory/snapshot cost: at Live rate
+ * with a gap on every frame that is ~1 mark per 512 frames
+ * (~10 s) per key, far under the mark cap. */
+export const MAX_INTERVALS_PER_MARK = 512;
+/** Bound on epoch-tagged late-flush quanta accepted per flush
+ * episode (after a retarget, and again after End; LOW). A tap
+ * flush is ONE partial batch (<=1024f); 4 tolerates split
+ * batches while barring a stale tap streaming into a dead
+ * epoch indefinitely. Excess is rejected + counted + marked. */
+export const MAX_LATE_FLUSH_QUANTA = 4;
+
 export interface SubmissionMark {
   markId: string;
   sessionId: string;
   epoch: number;
-  /** Graph-frame range in the session epoch; null = unresolved. */
+  /** Envelope of the exact intervals in the session epoch
+   * (first interval start .. last interval end); null =
+   * unresolved. The envelope may span bridged jitter gaps —
+   * use unionSamples, never envelope length, as the marked
+   * total. */
   range: SourceRange | null;
   outcome: MarkOutcome;
   reason: string;
@@ -119,6 +166,22 @@ export interface SubmissionMark {
   monoMs: number;
   /** How many raw marks coalesced into this one (>= 1). */
   count: number;
+  /** Exact marked samples: union length of the mark's
+   * intervals. Bridged gaps are excluded. */
+  unionSamples: number;
+  /** Number of exact disjoint intervals coalesced here. */
+  intervalCount: number;
+  /** Gaps bridged for coalescing (receipt-jitter artifact). */
+  bridgedGapCount: number;
+  /** Samples inside bridged gaps: envelope - unionSamples.
+   * Never counted toward any outcome total. */
+  bridgedGapSamples: number;
+}
+
+/** Internal mark: exact disjoint sorted intervals behind the
+ * exported envelope. Not serialized (bounded projection). */
+interface InternalMark extends SubmissionMark {
+  intervals: SourceRange[];
 }
 
 export interface ProviderResponse {
@@ -175,6 +238,9 @@ interface SessionState extends CaptureSessionMeta {
   quantaSeen: number;
   samplesSeen: number;
   endReason: string | null;
+  /** Late-flush quanta accepted in the current flush episode
+   * (reset on retarget/End); bounded, see MAX_LATE_FLUSH_QUANTA. */
+  lateFlushUsed: number;
 }
 
 export interface SourceLedgerOpts {
@@ -206,14 +272,14 @@ function unionLength(intervals: SourceRange[]): number {
 
 interface SubmissionContext {
   /** Marks grouped `sessionId:epoch`, ranged only, sorted by start. */
-  marksByKey: Map<string, SubmissionMark[]>;
+  marksByKey: Map<string, InternalMark[]>;
   responsesBySpan: Map<string, ProviderResponse[]>;
 }
 
 export class SourceLedger {
   private sessions = new Map<string, SessionState>();
   private spans: SourceSpan[] = [];
-  private marks: SubmissionMark[] = [];
+  private marks: InternalMark[] = [];
   private responses: ProviderResponse[] = [];
   private markers: LedgerMarker[] = [];
   private seq = 0;
@@ -243,7 +309,7 @@ export class SourceLedger {
   /** Latest mark per session|epoch|outcome|reason|provider, for
    * interleaving-proof coalescing (HIGH 1). Entries are dropped
    * when their mark is evicted by the cap. */
-  private lastMarkByKey = new Map<string, SubmissionMark>();
+  private lastMarkByKey = new Map<string, InternalMark>();
 
   constructor(opts: SourceLedgerOpts = {}) {
     this.maxSpans = opts.maxSpans ?? 4000;
@@ -285,6 +351,7 @@ export class SourceLedger {
           s.kind === meta.kind && s.provider === meta.provider) {
         this.closeSpan(s, "superseded-by-rejoin");
         s.state = "ended";
+        s.lateFlushUsed = 0; // its tap flush may still land
         s.endReason = "superseded-by-rejoin";
         this.marker("session-superseded", s.sessionId, meta.monoMs,
           `replaced by ${meta.sessionId} g${meta.generation}`);
@@ -294,6 +361,7 @@ export class SourceLedger {
       ...meta, epoch: 1, state: "capturing", muted: false,
       lastGraphEnd: null, lastMonoMs: null, anchor: null,
       openSpan: null, quantaSeen: 0, samplesSeen: 0, endReason: null,
+      lateFlushUsed: 0,
     };
     this.sessions.set(meta.sessionId, s);
     this.marker("session-started", meta.sessionId, meta.monoMs,
@@ -350,6 +418,16 @@ export class SourceLedger {
         `epoch ${epoch} range ${q.graphStart}-${q.graphEnd} already covered`);
       return false;
     }
+    if (s.lateFlushUsed >= MAX_LATE_FLUSH_QUANTA) {
+      // LOW bound: one flush batch is legitimate; a stale tap
+      // streaming into a dead epoch is not.
+      if (s.state === "ended") this.rejectedAfterEnd += 1;
+      else this.rejectedInvalid += 1;
+      this.marker("late-flush-bound-exceeded", s.sessionId, q.monoMs,
+        `epoch ${epoch} range ${q.graphStart}-${q.graphEnd} rejected: ` +
+        `>${MAX_LATE_FLUSH_QUANTA} late-flush quanta in this episode`);
+      return false;
+    }
     if (last && last.spanClass === cls &&
         q.graphStart <= last.range.end && q.graphEnd > last.range.end) {
       last.range.end = q.graphEnd;
@@ -372,6 +450,7 @@ export class SourceLedger {
     }
     s.quantaSeen += 1;
     s.samplesSeen += q.graphEnd - q.graphStart;
+    s.lateFlushUsed += 1;
     this.lateFlushQuanta += 1;
     this.marker("late-flush-quantum", s.sessionId, q.monoMs,
       `epoch ${epoch} range ${q.graphStart}-${q.graphEnd} accounted after ` +
@@ -501,6 +580,7 @@ export class SourceLedger {
       case "reconnect":
         this.closeSpan(s, "reconnect");
         s.epoch += 1;
+        s.lateFlushUsed = 0; // old tap's flush episode
         s.lastGraphEnd = null;
         s.anchor = null;
         break;
@@ -511,6 +591,7 @@ export class SourceLedger {
           s.sampleRate = rate;
         }
         s.epoch += 1; // ranges restart in a new epoch, never mixed
+        s.lateFlushUsed = 0; // old tap's flush episode
         s.lastGraphEnd = null;
         s.anchor = null;
         break;
@@ -524,6 +605,7 @@ export class SourceLedger {
       case "end":
         this.closeSpan(s, "end");
         s.state = "ended";
+        s.lateFlushUsed = 0; // final flush episode
         s.endReason = opts.detail ?? "end";
         break;
     }
@@ -583,35 +665,53 @@ export class SourceLedger {
     // session epoch, NOT just against the previous mark. Live
     // alternates selected/submitted every ~20 ms frame; checking
     // only the last mark defeated coalescing (~100 marks/s, cap
-    // in ~80 s). Interleaved streams now each merge into their
-    // own key's mark when ranges overlap or touch. Unresolved
-    // marks (buffered-flush pieces) coalesce by key too, with
-    // the raw count preserved on the mark.
+    // in ~80 s). Fix round 2: merging is also gap-tolerant —
+    // mono-window ranges converted via a jittered receipt anchor
+    // gap on ~half the frames even at ±0.05 ms jitter, which
+    // re-minted ~50 marks/s/key and hit the cap in minutes.
+    // Same-key ranges merge across a gap <= COALESCE_GAP_MS
+    // (samples via sampleRate), but the EXACT intervals are
+    // stored: bridged gap samples are excluded from union
+    // accounting, so coalescing never overclaims. A mark seals
+    // at MAX_INTERVALS_PER_MARK intervals. Unresolved marks
+    // (buffered-flush pieces) coalesce by key too, raw count
+    // preserved.
     const key = `${sessionId}|${s.epoch}|${input.outcome}|${input.reason}|${provider ?? ""}`;
     const prev = this.lastMarkByKey.get(key);
     if (prev && prev.epoch === s.epoch) {
       if (!range && !prev.range) {
         prev.count += 1;
         prev.monoMs = input.monoMs;
-        return { ...prev, range: null };
+        return this.projectMark(prev);
       }
-      if (range && prev.range &&
-          range.start <= prev.range.end && range.end >= prev.range.start) {
-        prev.range = {
-          start: Math.min(prev.range.start, range.start),
-          end: Math.max(prev.range.end, range.end),
-        };
-        prev.count += 1;
-        prev.monoMs = input.monoMs;
-        if (association === "time-window-estimated") prev.association = association;
-        return { ...prev, range: { ...prev.range } };
+      if (range && prev.range) {
+        const tol = Math.round((COALESCE_GAP_MS / 1000) * s.sampleRate);
+        const gapAfter = range.start - prev.range.end;
+        const gapBefore = prev.range.start - range.end;
+        if (gapAfter <= tol && gapBefore <= tol &&
+            !(this.wouldAddInterval(prev, range) &&
+              prev.intervals.length >= MAX_INTERVALS_PER_MARK)) {
+          this.insertInterval(prev, range);
+          prev.count += 1;
+          prev.monoMs = input.monoMs;
+          if (association === "time-window-estimated") prev.association = association;
+          return this.projectMark(prev);
+        }
+        // Gap beyond tolerance (a real interval between marks)
+        // or prev sealed at the interval cap: fall through and
+        // mint a fresh mark for the key. Union accounting stays
+        // exact across marks either way.
       }
     }
-    const mark: SubmissionMark = {
+    const mark: InternalMark = {
       markId: `${sessionId}-mark-${++this.markSeq}`,
       sessionId, epoch: s.epoch, range, outcome: input.outcome,
       reason: input.reason, provider,
       association, monoMs: input.monoMs, count: 1,
+      unionSamples: range ? range.end - range.start : 0,
+      intervalCount: range ? 1 : 0,
+      bridgedGapCount: 0, bridgedGapSamples: 0,
+      intervals: range ? [{ ...range }] : [],
     };
     this.marks.push(mark);
     this.lastMarkByKey.set(key, mark);
@@ -626,13 +726,74 @@ export class SourceLedger {
       this.marker("overflow", sessionId, input.monoMs,
         `mark cap ${this.maxMarks}: evicted ${evicted} oldest mark(s), total evicted ${this.overflowMarks}`);
     }
-    return { ...mark, range: range ? { ...range } : null };
+    return this.projectMark(mark);
   }
 
-  /** LOW 5: keep only link targets that exist and — when the
-   * response's capture session is known — belong to that
-   * session (hence the same participant). Stripped links are
-   * counted + marked; the response stays, honestly unlinked. */
+  /** Exported mark shape: envelope + exact union/bridged-gap
+   * stats, without the internal interval list (bounded
+   * projection; per-span accounting uses the intervals). */
+  private projectMark(m: InternalMark): SubmissionMark {
+    return {
+      markId: m.markId, sessionId: m.sessionId, epoch: m.epoch,
+      range: m.range ? { ...m.range } : null,
+      outcome: m.outcome, reason: m.reason, provider: m.provider,
+      association: m.association, monoMs: m.monoMs, count: m.count,
+      unionSamples: m.unionSamples, intervalCount: m.intervalCount,
+      bridgedGapCount: m.bridgedGapCount,
+      bridgedGapSamples: m.bridgedGapSamples,
+    };
+  }
+
+  /** Would inserting `range` add a new disjoint interval (vs
+   * merging into / filling between existing ones)? Intervals
+   * are sorted, disjoint, non-touching (canonical form). */
+  private wouldAddInterval(mark: InternalMark, range: SourceRange): boolean {
+    const ivs = mark.intervals;
+    // First interval that could overlap/touch: end >= range.start.
+    let lo = 0, hi = ivs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (ivs[mid].end < range.start) lo = mid + 1; else hi = mid;
+    }
+    return lo >= ivs.length || ivs[lo].start > range.end;
+  }
+
+  /** Insert an exact range into a coalesced mark, merging
+   * overlapping/touching intervals (a later mark can fill a
+   * previously bridged gap). Refreshes envelope + union +
+   * bridged-gap stats from the intervals, so stats are exact
+   * by construction. O(intervals), capped by sealing. */
+  private insertInterval(mark: InternalMark, range: SourceRange): void {
+    const ivs = mark.intervals;
+    let lo = 0, hi = ivs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (ivs[mid].end < range.start) lo = mid + 1; else hi = mid;
+    }
+    let start = range.start, end = range.end, j = lo;
+    while (j < ivs.length && ivs[j].start <= end) {
+      start = Math.min(start, ivs[j].start);
+      end = Math.max(end, ivs[j].end);
+      j += 1;
+    }
+    ivs.splice(lo, j - lo, { start, end });
+    mark.range = { start: ivs[0].start, end: ivs[ivs.length - 1].end };
+    let union = 0;
+    for (const iv of ivs) union += iv.end - iv.start;
+    mark.unionSamples = union;
+    mark.intervalCount = ivs.length;
+    mark.bridgedGapCount = Math.max(0, ivs.length - 1);
+    mark.bridgedGapSamples =
+      (mark.range.end - mark.range.start) - union;
+  }
+
+  /** LOW 5 + fix round 2 LOW: keep only link targets that
+   * exist AND belong to the response's capture session (hence
+   * the same participant). A response with no sessionId links
+   * nothing — every span belongs to some session, and an
+   * unattributed link could paint another participant's span.
+   * Stripped links are counted + marked; the response stays,
+   * honestly unlinked. */
   private validLinks(sessionId: string | null, ids: string[],
     responseId: string, monoMs: number): string[] {
     if (!ids.length) return [];
@@ -640,11 +801,13 @@ export class SourceLedger {
     const kept: string[] = [];
     for (const id of ids) {
       const sp = byId.get(id);
-      if (sp && (sessionId === null || sp.sessionId === sessionId)) kept.push(id);
+      if (sp && sessionId !== null && sp.sessionId === sessionId) kept.push(id);
       else {
         this.invalidResponseLinks += 1;
         this.marker("invalid-response-link", sessionId, monoMs,
-          `${responseId} -> ${id} stripped (${sp ? `other session ${sp.sessionId}` : "nonexistent span"})`);
+          `${responseId} -> ${id} stripped (${!sp ? "nonexistent span"
+            : sessionId === null ? "response has no session"
+            : `other session ${sp.sessionId}`})`);
       }
     }
     return kept;
@@ -731,7 +894,7 @@ export class SourceLedger {
   /** HIGH 1: grouping computed ONCE per snapshot/summary, not
    * per span. Marks sorted by range start for the sweep. */
   private buildContext(): SubmissionContext {
-    const marksByKey = new Map<string, SubmissionMark[]>();
+    const marksByKey = new Map<string, InternalMark[]>();
     for (const m of this.marks) {
       if (!m.range) continue;
       const key = `${m.sessionId}:${m.epoch}`;
@@ -772,7 +935,7 @@ export class SourceLedger {
       const marks = ctx.marksByKey.get(key) ?? [];
       const sorted = [...group].sort((a, b) => a.range.start - b.range.start);
       let ptr = 0;
-      let active: SubmissionMark[] = [];
+      let active: InternalMark[] = [];
       for (const sp of sorted) {
         while (ptr < marks.length && marks[ptr].range!.start < sp.range.end) {
           active.push(marks[ptr]); ptr += 1;
@@ -785,7 +948,7 @@ export class SourceLedger {
     return out;
   }
 
-  private submissionFrom(span: SourceSpan, candidates: SubmissionMark[],
+  private submissionFrom(span: SourceSpan, candidates: InternalMark[],
       linked: ProviderResponse[]): SpanSubmission {
     const len = span.range.end - span.range.start;
     // HIGH 2: interval-union per outcome — duplicate/overlapping
@@ -797,11 +960,28 @@ export class SourceLedger {
     let reason: string | null = null;
     for (const m of candidates) {
       if (!m.range) continue;
-      const start = Math.max(span.range.start, m.range.start);
-      const end = Math.min(span.range.end, m.range.end);
-      if (end <= start) continue;
+      // Exact intervals only (fix round 2): the envelope may
+      // span bridged jitter gaps, which must never count.
+      // Binary-search to the first interval ending after the
+      // span starts, then walk only overlapping intervals —
+      // O(log n + overlaps) per mark, so a sealed 512-interval
+      // mark active across many spans stays cheap.
+      const ivs = m.intervals;
+      let lo = 0, hi = ivs.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (ivs[mid].end <= span.range.start) lo = mid + 1; else hi = mid;
+      }
+      let touched = false;
+      for (let i = lo; i < ivs.length && ivs[i].start < span.range.end; i++) {
+        const start = Math.max(span.range.start, ivs[i].start);
+        const end = Math.min(span.range.end, ivs[i].end);
+        if (end <= start) continue;
+        intervals[m.outcome].push({ start, end });
+        touched = true;
+      }
+      if (!touched) continue;
       if (m.provider) providers.add(m.provider);
-      intervals[m.outcome].push({ start, end });
       if (m.outcome === "submitted") reason = reason ?? m.reason;
       else if (m.outcome !== "selected") reason = m.reason;
     }
@@ -891,6 +1071,8 @@ export class SourceLedger {
       submittedUnansweredSpeechSpans: submittedUnanswered,
       speechSamples,
       marks: this.marks.length, unresolvedMarks: this.unresolvedMarks,
+      bridgedGaps: this.marks.reduce((a, m) => a + m.bridgedGapCount, 0),
+      bridgedGapSamples: this.marks.reduce((a, m) => a + m.bridgedGapSamples, 0),
       responses: this.responses.length,
       unlinkedResponses: this.responses.filter((r) => r.association === "unlinked").length,
       unsupportedResponses: this.responses.filter((r) => r.annotation === "unsupported-output").length,
@@ -920,9 +1102,7 @@ export class SourceLedger {
       capture: spans.map((sp) => ({
         ...sp, submission: subs.get(sp.spanId)!,
       })),
-      submission: this.marks.slice(-cap).map((m) => ({
-        ...m, range: m.range ? { ...m.range } : null,
-      })),
+      submission: this.marks.slice(-cap).map((m) => this.projectMark(m)),
       response: this.responses.slice(-cap).map((r) => ({
         ...r, linkedSpanIds: [...r.linkedSpanIds],
       })),
@@ -953,9 +1133,7 @@ export class SourceLedger {
         ...sp, submission: subs.get(sp.spanId)!,
       })),
       spansTotal: spans.length,
-      marks: this.marks.slice(-spanCap).map((m) => ({
-        ...m, range: m.range ? { ...m.range } : null,
-      })),
+      marks: this.marks.slice(-spanCap).map((m) => this.projectMark(m)),
       responses: this.responses.slice(-spanCap).map((r) => ({
         ...r, linkedSpanIds: [...r.linkedSpanIds],
       })),

@@ -87,7 +87,8 @@ export {
   type RenderedTapHandle,
 } from "./rendered-tap";
 export {
-  SourceLedger,
+  SourceLedger, COALESCE_GAP_MS, MAX_INTERVALS_PER_MARK,
+  MAX_LATE_FLUSH_QUANTA,
   type CaptureSessionMeta, type LedgerMarker, type MarkAssociation,
   type MarkOutcome, type ProviderResponse, type SourceCaptureKind,
   type SourceLifecycleKind, type SourceQuantum, type SourceRange,

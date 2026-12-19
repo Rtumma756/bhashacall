@@ -136,7 +136,7 @@ check("recognized only via explicit link; proximity never links", () => {
   const L = ledger(); const c = begin(L);
   feed(L, c, 1000, 0.05);
   L.markRange("s1", { range: { start: 0, end: 16000 }, outcome: "submitted", reason: "x", monoMs: 1000 });
-  L.noteResponse({ responseId: "r1", provider: "p", monoMs: 1001, kind: "heard", textLength: 5 });
+  L.noteResponse({ responseId: "r1", provider: "p", monoMs: 1001, kind: "heard", textLength: 5, sessionId: "s1" });
   assert.equal(sub(L, spans(L)[0]).state, "submitted"); // not recognized
   L.annotateResponse("r1", { linkedSpanIds: [spans(L)[0].spanId] });
   assert.equal(sub(L, spans(L)[0]).state, "recognized");
@@ -146,7 +146,7 @@ check("unrecognized: explicit empty response linked to submitted span", () => {
   feed(L, c, 600, 0.05);
   L.markRange("s1", { range: { start: 0, end: 9600 }, outcome: "submitted", reason: "transcribe-post", provider: "groq-whisper", monoMs: 600 });
   L.noteResponse({ responseId: "groq-t1-heard", provider: "groq-transcribe",
-    monoMs: 900, kind: "empty", textLength: 0, linkedSpanIds: [spans(L)[0].spanId] });
+    monoMs: 900, kind: "empty", textLength: 0, sessionId: "s1", linkedSpanIds: [spans(L)[0].spanId] });
   assert.equal(sub(L, spans(L)[0]).state, "unrecognized");
 });
 check("mute interval: muted spans distinct from silence", () => {
@@ -540,6 +540,199 @@ check("LOW6 by design: marks/responses after End accepted, quanta rejected", () 
   assert.equal(L.rejectedAfterEnd, 1);
 });
 
+// --- fix round 2 fixtures (QA re-check: HIGH1 jitter) --------
+// Mono-window Live path under bounded iid tap-receipt delay:
+// quanta 1024f@48k, receipt mono = true end + U[0,delayMs)
+// (seeded), frames 20 ms marked [now-20, now]. The anchor
+// jitter shifts each converted range, so consecutive ranges
+// gap on ~half the frames. Oracle ranges are recomputed from
+// the fixture's own delivery schedule (the mono->graph formula
+// is the spec), independently of ledger internals.
+function jitterStream({ minutes, delayMs, outcomes, seed }) {
+  const L = ledger();
+  begin(L, "s1", { sampleRate: 48000 });
+  let state = seed >>> 0;
+  const rnd = () => { // mulberry32, local copy (seeded)
+    state |= 0; state = (state + 0x6D2B79F5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const frames = minutes * 60 * 50; // 20 ms frames
+  const quanta = Math.ceil((frames * 960) / 1024);
+  const receipts = [];
+  for (let k = 0; k < quanta; k++)
+    receipts.push(((k + 1) * 1024) / 48 + rnd() * delayMs);
+  let q = 0, anchor = null;
+  const expected = []; // exact ranges the ledger should receive
+  const deliver = (uptoMs) => {
+    while (q < quanta && receipts[q] <= uptoMs) {
+      L.noteQuantum("s1", { graphStart: q * 1024, graphEnd: (q + 1) * 1024,
+        rms: 0.05, peak: 0.1, monoMs: receipts[q] });
+      anchor = { graphEnd: (q + 1) * 1024, monoMs: receipts[q] };
+      q++;
+    }
+  };
+  for (let f = 0; f < frames; f++) {
+    const now = (f + 1) * 20;
+    deliver(now);
+    if (anchor) {
+      const toGraph = (mono) => Math.round(
+        anchor.graphEnd + ((mono - anchor.monoMs) / 1000) * 48000);
+      const start = toGraph(now - 20);
+      expected.push({ start, end: Math.max(start, toGraph(now)) });
+    }
+    for (const [outcome, reason] of outcomes)
+      L.markRange("s1", { monoStartMs: now - 20, monoEndMs: now,
+        outcome, reason, monoMs: now });
+  }
+  deliver(Infinity);
+  L.noteLifecycle("s1", "end", { monoMs: frames * 20 });
+  const totalSamples = quanta * 1024;
+  // Oracle union, clipped to span coverage [0, totalSamples].
+  const clipped = expected
+    .map((r) => ({ start: Math.max(0, r.start), end: Math.min(totalSamples, r.end) }))
+    .filter((r) => r.end > r.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  let union = 0, cs = null, ce = null;
+  for (const r of clipped) {
+    if (cs === null || r.start > ce) {
+      if (cs !== null) union += ce - cs;
+      cs = r.start; ce = r.end;
+    } else if (r.end > ce) ce = r.end;
+  }
+  if (cs !== null) union += ce - cs;
+  return { L, frames, expectedUnion: union };
+}
+check("HIGH1 jitter: 10min alternating selected/submitted, iid receipt delay, bounded marks + exact union", () => {
+  const { L, frames, expectedUnion } = jitterStream({
+    minutes: 10, delayMs: 2, seed: 0x51AB,
+    outcomes: [["selected", "gate-open"], ["submitted", "send-realtime-input"]],
+  });
+  const snap = L.snapshot();
+  assert.ok(snap.summary.marks <= 200,
+    `marks ${snap.summary.marks} not bounded (cap 8000)`);
+  assert.equal(snap.summary.overflow.marks, 0);
+  // Exactness: per-span submitted/selected unions sum to the
+  // oracle union of the ranges actually marked — bridged
+  // receipt-jitter gaps are NOT counted as submitted.
+  let submitted = 0, selected = 0;
+  for (const sp of spans(L)) {
+    const s = sub(L, sp);
+    submitted += s.submittedSamples;
+    selected += s.selectedSamples;
+  }
+  assert.equal(submitted, expectedUnion);
+  assert.equal(selected, expectedUnion);
+  assert.ok(submitted < frames * 960, "jitter gaps must not be overclaimed");
+  const subMarks = snap.marks.filter((m) => m.outcome === "submitted" && m.range);
+  assert.ok(subMarks.length >= 1);
+  assert.equal(subMarks.reduce((a, m) => a + m.count, 0) +
+    snap.marks.filter((m) => m.outcome === "submitted" && !m.range)
+      .reduce((a, m) => a + m.count, 0), frames);
+  // Envelope honesty: union + bridged gaps == envelope, per mark.
+  let bridged = 0;
+  for (const m of subMarks) {
+    assert.equal(m.unionSamples + m.bridgedGapSamples,
+      m.range.end - m.range.start);
+    assert.ok(m.intervalCount >= 1);
+    bridged += m.bridgedGapSamples;
+  }
+  assert.ok(bridged > 0, "fixture must actually bridge jitter gaps");
+  assert.equal(subMarks.reduce((a, m) => a + m.unionSamples, 0), expectedUnion);
+});
+check("HIGH1 jitter: suppressed-only stream, stronger delay, bounded + exact", () => {
+  const { L, expectedUnion } = jitterStream({
+    minutes: 5, delayMs: 10, seed: 0xBEEF,
+    outcomes: [["suppressed", "gate-closed"]],
+  });
+  const snap = L.snapshot();
+  assert.ok(snap.summary.marks <= 200,
+    `marks ${snap.summary.marks} not bounded (cap 8000)`);
+  assert.equal(snap.summary.overflow.marks, 0);
+  let suppressed = 0, submitted = 0;
+  for (const sp of spans(L)) {
+    const s = sub(L, sp);
+    suppressed += s.suppressedSamples;
+    submitted += s.submittedSamples;
+  }
+  assert.equal(suppressed, expectedUnion);
+  assert.equal(submitted, 0);
+});
+check("HIGH1 gap-bridge exact: small gap merges, gap samples excluded from union", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 1000, 0.05); // span 0-16000 @16k, tolerance 800
+  L.markRange("s1", { range: { start: 0, end: 8000 }, outcome: "submitted", reason: "x", monoMs: 1 });
+  L.markRange("s1", { range: { start: 8100, end: 16000 }, outcome: "submitted", reason: "x", monoMs: 2 });
+  const marks = L.snapshot().marks;
+  assert.equal(marks.length, 1);
+  assert.deepEqual(marks[0].range, { start: 0, end: 16000 }); // envelope
+  assert.equal(marks[0].bridgedGapCount, 1);
+  assert.equal(marks[0].bridgedGapSamples, 100);
+  assert.equal(marks[0].unionSamples, 15900);
+  const s = sub(L, spans(L)[0]);
+  assert.equal(s.submittedSamples, 15900); // never 16000
+  assert.equal(s.partial, true);
+  // A later mark filling the bridged gap restores exact full union.
+  L.markRange("s1", { range: { start: 8000, end: 8100 }, outcome: "submitted", reason: "x", monoMs: 3 });
+  assert.equal(L.snapshot().marks.length, 1);
+  assert.equal(L.snapshot().marks[0].bridgedGapSamples, 0);
+  assert.equal(sub(L, spans(L)[0]).submittedSamples, 16000);
+  assert.equal(sub(L, spans(L)[0]).partial, false);
+});
+check("HIGH1 gap beyond tolerance does not merge (real gap stays separate)", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 1000, 0.05);
+  L.markRange("s1", { range: { start: 0, end: 8000 }, outcome: "submitted", reason: "x", monoMs: 1 });
+  L.markRange("s1", { range: { start: 12000, end: 16000 }, outcome: "submitted", reason: "x", monoMs: 2 });
+  assert.equal(L.snapshot().marks.length, 2);
+  assert.equal(sub(L, spans(L)[0]).submittedSamples, 12000);
+});
+check("HIGH1 sealing: interval cap bounds mark size, mark count stays tiny, union exact", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 125000, 0.05); // 2,000,000 samples @16k
+  for (let i = 0; i < 2000; i++) // 900 marked + 100 gap, repeating
+    L.markRange("s1", { range: { start: i * 1000, end: i * 1000 + 900 },
+      outcome: "submitted", reason: "x", monoMs: i });
+  const snap = L.snapshot();
+  assert.ok(snap.summary.marks <= 8, `marks ${snap.summary.marks}`);
+  assert.equal(snap.summary.overflow.marks, 0);
+  for (const m of snap.marks)
+    assert.ok(m.intervalCount <= J.MAX_INTERVALS_PER_MARK);
+  let submitted = 0;
+  for (const sp of spans(L)) submitted += sub(L, sp).submittedSamples;
+  assert.equal(submitted, 2000 * 900);
+});
+check("LOW late-flush bound: epoch-tagged flush after End capped, excess rejected+counted", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 500, 0.05); // 0-8000
+  L.noteLifecycle("s1", "end", { monoMs: c.mono });
+  let frame = 8000;
+  for (let i = 0; i < J.MAX_LATE_FLUSH_QUANTA; i++) {
+    assert.equal(L.noteQuantum("s1", { graphStart: frame, graphEnd: frame + 256,
+      rms: 0.05, peak: 0.1, monoMs: c.mono + i, epoch: 1 }), true);
+    frame += 256;
+  }
+  assert.equal(L.noteQuantum("s1", { graphStart: frame, graphEnd: frame + 256,
+    rms: 0.05, peak: 0.1, monoMs: c.mono + 99, epoch: 1 }), false);
+  assert.equal(spans(L)[0].range.end, frame); // excess not appended
+  assert.ok(L.snapshot().markers.some((m) => m.kind === "late-flush-bound-exceeded"));
+});
+check("LOW null-session response links rejected (session match required for any link)", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 500, 0.05);
+  const spanId = spans(L)[0].spanId;
+  const r = L.noteResponse({ responseId: "r1", provider: "p", monoMs: 600,
+    kind: "heard", textLength: 5, linkedSpanIds: [spanId] }); // no sessionId
+  assert.deepEqual(r.linkedSpanIds, []);
+  assert.equal(r.association, "unlinked");
+  assert.equal(L.invalidResponseLinks, 1);
+  assert.notEqual(sub(L, spans(L)[0]).state, "recognized");
+  L.annotateResponse("r1", { linkedSpanIds: [spanId] }); // still null session
+  assert.equal(L.invalidResponseLinks, 2);
+  assert.notEqual(sub(L, spans(L)[0]).state, "recognized");
+});
+
 // --- parameterized fixture families (each counts as a case) ---
 for (const rms of [0, 0.0001, 0.0004]) {
   check(`silence family rms=${rms} => silence span`, () => {
@@ -657,7 +850,7 @@ for (let i = 0; i < 12; i++) {
     assert.equal(sub(L, spans(L)[0]).state, "submitted");
     const kind = i % 3 === 0 ? "empty" : "heard";
     L.noteResponse({ responseId: `r${i}`, provider: "p", monoMs: 600, kind,
-      textLength: kind === "heard" ? 4 : 0, linkedSpanIds: [spans(L)[0].spanId] });
+      textLength: kind === "heard" ? 4 : 0, sessionId: "s1", linkedSpanIds: [spans(L)[0].spanId] });
     assert.equal(sub(L, spans(L)[0]).state, kind === "heard" ? "recognized" : "unrecognized");
   });
 }
@@ -701,7 +894,7 @@ for (let iter = 0; iter < ITER; iter++) {
     } else if (r < 0.9) {
       L.noteResponse({ responseId: `r-${iter}-${op}`, provider: "p",
         monoMs: c.mono, kind: rnd() < 0.5 ? "heard" : "empty",
-        textLength: Math.floor(rnd() * 20),
+        textLength: Math.floor(rnd() * 20), sessionId: c.id,
         linkedSpanIds: rnd() < 0.3 && spans(L).length ? [spans(L)[0].spanId] : [] });
     } else if (!ended) {
       L.endAll(c.mono, "rnd-end"); ended = true;
