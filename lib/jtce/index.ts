@@ -214,6 +214,18 @@ export {
   type SeedRobustness, type V2Config, type V2Result, type V2Summary,
 } from "./delay-budget-v2";
 export {
+  CONVERSATION_CARDS, D6ShadowPrepTracker, FEEDBACK_QUESTIONS,
+  PREFLIGHT_EXPORT_MAX_BYTES, PREFLIGHT_PARAM, PREFLIGHT_SCHEMA_VERSION,
+  PREFLIGHT_STORAGE_KEY, SEMANTIC_ELIGIBILITY_UNAVAILABLE,
+  SpeechSamplingLoop, buildPreflightDiagnostic,
+  evaluateD6ShadowPrep, generatePseudonymousSessionId,
+  parsePreflightMode, resolvePreflightResearchAuth,
+  sanitizeCardProgress, sanitizeFeedback,
+  type CardProgress, type ConversationCard, type D6ShadowDecision,
+  type D6ShadowState, type FeedbackAnswers, type FeedbackQuestion,
+  type PreflightMode, type SamplingSummary, type SpeechSample,
+} from "./preflight";
+export {
   EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
   type EvidenceRung, type JtceEvent, type JtceEventKind, type JtceTraceExport,
 } from "./trace";

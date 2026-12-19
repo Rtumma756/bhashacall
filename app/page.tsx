@@ -49,7 +49,8 @@ import {
 } from "@/lib/call-webspeech";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
-  JtceObservable, PassiveDelayObserver, ResearchObserver, parseAlignmentQuery, parseRecoverySelection, parseResearchAuth, readJtceFlag, withJtceFlag,
+  D6ShadowPrepTracker, JtceObservable, PREFLIGHT_STORAGE_KEY, PassiveDelayObserver, ResearchObserver, SpeechSamplingLoop, buildPreflightDiagnostic, generatePseudonymousSessionId, parseAlignmentQuery, parsePreflightMode, parseRecoverySelection, parseResearchAuth, readJtceFlag, resolvePreflightResearchAuth, withJtceFlag,
+  type CardProgress, type FeedbackAnswers, type SamplingSummary,
   attachSourceTap, preloadSourceTap, type SourceTapHandle,
 } from "@/lib/jtce";
 import {
@@ -79,6 +80,7 @@ import { ConferenceStage, InviteQr, ParticipantAvatar, type ConferenceTile } fro
 import { translationCoverageViolations, transliterationViolation } from "@/lib/translation-quality";
 import { JustTalkHero, JustTalkWaveMark, type JustTalkHeroState } from "@/components/justtalk/JustTalkHero";
 import { LanguageDropdown } from "@/components/justtalk/LanguageDropdown";
+import { JtcePreflight } from "@/components/justtalk/JtcePreflight";
 import {
   coreLangForCode,
   isCoreLanguageCode,
@@ -1037,6 +1039,20 @@ export default function Home() {
   // never covers call UI / New call controls; expand on tap.
   const [jtcePanelOpen, setJtcePanelOpen] = useState(false);
   useEffect(() => { setJtceEnabled(readJtceFlag()); }, []);
+  // JTCE-R5.7B0 preflight (Preview only, ?jtce=1&jtce-preflight=1):
+  // consent screen + auto session id + cards/feedback/one-tap
+  // export. Flag-off or no preflight param = nothing renders,
+  // nothing samples, zero behaviour change.
+  const [jtcePreflightEnabled, setJtcePreflightEnabled] = useState(false);
+  const [jtcePreflightSessionId, setJtcePreflightSessionId] =
+    useState<string | null>(null);
+  const [jtcePreflightConsented, setJtcePreflightConsented] = useState(false);
+  const [jtcePreflightDeclined, setJtcePreflightDeclined] = useState(false);
+  const [jtcePreflightSampling, setJtcePreflightSampling] =
+    useState<SamplingSummary | null>(null);
+  const [jtcePreflightD6Count, setJtcePreflightD6Count] = useState(0);
+  const [jtcePreflightExportStatus, setJtcePreflightExportStatus] =
+    useState<string | null>(null);
   const diagTapRef = useRef({ count: 0, firstAt: 0 });
   useEffect(() => {
     try {
@@ -1566,6 +1582,15 @@ export default function Home() {
   const jtceResearchClockUncertaintyRef = useRef<number | null>(null);
   const jtceResearchSeenBoundaryRef = useRef(new Set<string>());
   const jtceResearchSeenRevisionRef = useRef(new Set<string>());
+  // R5.7B0 preflight refs (mirror state for callbacks/timers).
+  const jtcePreflightEnabledRef = useRef(false);
+  const jtcePreflightConsentRef = useRef(false);
+  const jtcePreflightSessionIdRef = useRef<string | null>(null);
+  const jtceSamplingLoopRef = useRef<SpeechSamplingLoop | null>(null);
+  const jtceD6TrackerRef = useRef(new D6ShadowPrepTracker());
+  const jtcePreflightUiRef = useRef<{
+    cards: CardProgress; feedback: FeedbackAnswers;
+  }>({ cards: {}, feedback: {} });
   const jtceLocalSpeechRef = useRef<boolean | null>(null);
   const jtceResponseSeqRef = useRef(0);
   // JTCE-R2 provider-response track (flag-on only): finals only,
@@ -1668,12 +1693,55 @@ export default function Home() {
     if (!jtceEnabled) return;
     const tick = () => {
       jtceResearchPoll();
+      if (jtcePreflightEnabledRef.current) {
+        setJtcePreflightSampling(
+          jtceSamplingLoopRef.current?.summary() ?? null);
+        setJtcePreflightD6Count(jtceD6TrackerRef.current.decisions);
+      }
       setJtceSnapshot((jtceRef.current?.snapshot() as Record<string, any> | null) ?? null);
     };
     tick();
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   }, [jtceEnabled, screen, jtceResearchPoll]);
+  // R5.7B0: establish preflight mode once. URL params enable the
+  // consent UI only — collection still needs the in-app consent
+  // tap. A stored in-tab session (sessionStorage: auto-id +
+  // consent already tapped on this device) survives create/join
+  // URL rewrites that drop the preflight param. Flag-off wins
+  // over any stored session.
+  useEffect(() => {
+    try {
+      if (!readJtceFlag()) return;
+      const mode = parsePreflightMode(
+        window.location.search, window.location.hostname);
+      let stored: { sessionId?: string; consented?: boolean } | null = null;
+      try {
+        const raw = window.sessionStorage.getItem(PREFLIGHT_STORAGE_KEY);
+        if (raw) stored = JSON.parse(raw) as { sessionId?: string; consented?: boolean };
+      } catch { stored = null; }
+      if (!mode.enabled && !stored?.sessionId) return;
+      // Production host never enables preflight, stored or not.
+      if (window.location.hostname.toLowerCase() ===
+          "bhashacall-one.vercel.app") return;
+      const storedValid = stored?.sessionId &&
+        /^sess-[a-z]{12}$/.test(stored.sessionId);
+      const sessionId = storedValid && stored?.sessionId
+        ? stored.sessionId : generatePseudonymousSessionId();
+      if (!storedValid && stored) stored = { consented: false };
+      jtcePreflightEnabledRef.current = true;
+      jtcePreflightSessionIdRef.current = sessionId;
+      jtcePreflightConsentRef.current = stored?.consented === true;
+      setJtcePreflightEnabled(true);
+      setJtcePreflightSessionId(sessionId);
+      setJtcePreflightConsented(stored?.consented === true);
+      try {
+        window.sessionStorage.setItem(PREFLIGHT_STORAGE_KEY,
+          JSON.stringify({ sessionId,
+            consented: stored?.consented === true }));
+      } catch { /* storage unavailable — in-memory still works */ }
+    } catch { /* preflight must never break the call */ }
+  }, []);
   // When the current turn's translated text went final — the
   // voice-over delay is measured from here to the voice starting.
   const diagTranslatedFinalAtRef = useRef(0);
@@ -2741,8 +2809,197 @@ export default function Home() {
             ? { clockUncertaintyMs: uncertainty, clockLimitMs: 60 }
             : {}),
         });
+        // R5.7B0 D6 shadow prep: observable-evidence-only state,
+        // executed prompts 0, unsupported specific prompts 0.
+        // Semantic eligibility unavailable (boundary/criticality
+        // false above; no PCM ring claim).
+        jtceD6TrackerRef.current.record({
+          overlapMs: Math.max(0, now - startMs),
+          ...(uncertainty !== null
+            ? { clockUncertaintyMs: uncertainty, clockLimitMs: 60 }
+            : {}),
+        });
       }
     } catch { /* evidence only */ }
+  }, []);
+  // R5.7B0 independent continuous research speech sampling
+  // loop: its OWN 50 ms timer reads the local analyser boolean
+  // (+ audible playback) and forwards frames to the observer.
+  // No queue event, provider event, or engine pause-gate call
+  // is needed, so onset/quiet are observed throughout
+  // uninterrupted playback. Counters only; no audio retained.
+  const jtceStopSamplingLoop = useCallback(() => {
+    jtceSamplingLoopRef.current?.stop();
+  }, []);
+  const jtceStartSamplingLoop = useCallback(() => {
+    if (!jtcePreflightEnabledRef.current ||
+        !jtcePreflightConsentRef.current || !readJtceFlag()) return;
+    if (jtceSamplingLoopRef.current?.running) return;
+    const loop = new SpeechSamplingLoop({
+      intervalMs: 50,
+      now: () => performance.now(),
+      sample: () => {
+        const playbackActive =
+          audibleVoiceOverSourcesRef.current.size > 0;
+        const forced = (window as unknown as {
+          __BHASHACALL_TEST__?: { localSpeech?: boolean };
+        }).__BHASHACALL_TEST__?.localSpeech;
+        if (typeof forced === "boolean") {
+          return { active: forced, playbackActive };
+        }
+        const an = localAnalyserRef.current;
+        if (!an) return null; // counted unavailable, never faked
+        const arr = new Float32Array(an.fftSize);
+        an.getFloatTimeDomainData(arr);
+        let sum = 0;
+        for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
+        const active = Math.sqrt(sum / arr.length) >
+          localSpeechRmsThreshold(playbackActive);
+        return { active, playbackActive };
+      },
+      onFrame: (frame) => {
+        const obs = jtceResearchRef.current;
+        if (!obs || !jtceResearchAuthRef.current || !readJtceFlag()) return;
+        obs.ingestSpeechFrame({ monoMs: frame.monoMs, active: frame.active });
+        jtceResearchLocalActiveRef.current = frame.active;
+        jtceResearchOverlapUpdate();
+      },
+    });
+    jtceSamplingLoopRef.current = loop;
+    loop.start();
+  }, [jtceResearchOverlapUpdate]);
+  // R5.7B0 research observer creation, shared by call start and
+  // the consent tap (consent may land before or during a call).
+  // Preflight mode: URL alone is NEVER sufficient — in-app
+  // consent + auto-id required, URL session ids ignored.
+  // Legacy mode (no preflight): R5.7A URL auth unchanged.
+  const jtceCreateResearchObserver = useCallback(() => {
+    if (jtceResearchRef.current) {
+      jtceStartSamplingLoop();
+      return;
+    }
+    const preflight = jtcePreflightEnabledRef.current;
+    // Create/join rewrites may drop jtce-preflight; the mode was
+    // established at load / from the stored in-tab session, so
+    // resolve against the established mode, not the rewritten URL.
+    const search = preflight
+      ? "?jtce=1&jtce-preflight=1" : window.location.search;
+    const researchAuth = preflight
+      ? resolvePreflightResearchAuth({
+          searchParams: search,
+          hostname: window.location.hostname,
+          inAppConsent: jtcePreflightConsentRef.current,
+          autoSessionId: jtcePreflightSessionIdRef.current,
+        })
+      : parseResearchAuth(
+          window.location.search, window.location.hostname);
+    jtceResearchAuthRef.current = researchAuth.authorized;
+    jtceResearchOverlapStartRef.current = null;
+    jtceResearchLocalActiveRef.current = false;
+    jtceResearchClockUncertaintyRef.current = null;
+    jtceResearchSeenBoundaryRef.current = new Set();
+    jtceResearchSeenRevisionRef.current = new Set();
+    jtceResearchRef.current = researchAuth.authorized &&
+        researchAuth.sessionId
+      ? new ResearchObserver({
+          sessionId: researchAuth.sessionId,
+          buildCommit:
+            process.env.NEXT_PUBLIC_JTCE_BUILD_COMMIT ||
+            process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA ||
+            "unknown",
+          languagePair: `${myLang}-${peerLang}`,
+          deviceClass: /iPhone|iPad/.test(navigator.userAgent)
+            ? "ios" : /Android/.test(navigator.userAgent)
+              ? "android" : "desktop",
+        }, { authorized: true, capacity: 5000,
+          maxRanges: 10000, checkpointEvery: 500,
+          maxCheckpoints: 100, gapThresholdMs: 2500 })
+      : null;
+    if (jtceResearchRef.current) {
+      // No retained PCM ring exists live: ring coverage is
+      // explicitly unavailable, never fabricated or claimed.
+      jtceResearchRef.current.noteUnavailable(
+        performance.now(), "ringCoverage",
+        "no-retained-pcm-ring-live");
+      jtceResearchFinalRef.current = null;
+      jtceStartSamplingLoop();
+    }
+  }, [myLang, peerLang, jtceStartSamplingLoop]);
+  const jtcePreflightConsent = useCallback(() => {
+    jtcePreflightConsentRef.current = true;
+    setJtcePreflightConsented(true);
+    setJtcePreflightDeclined(false);
+    try {
+      window.sessionStorage.setItem(PREFLIGHT_STORAGE_KEY,
+        JSON.stringify({
+          sessionId: jtcePreflightSessionIdRef.current,
+          consented: true }));
+    } catch { /* in-memory consent still applies */ }
+    // If a call is already up, start collecting now; otherwise
+    // the call-start effect creates the observer + loop.
+    if (screenRef.current === "calling") jtceCreateResearchObserver();
+  }, [jtceCreateResearchObserver]);
+  const jtcePreflightDecline = useCallback(() => {
+    jtcePreflightConsentRef.current = false;
+    setJtcePreflightConsented(false);
+    setJtcePreflightDeclined(true);
+    jtceStopSamplingLoop();
+    try {
+      window.sessionStorage.removeItem(PREFLIGHT_STORAGE_KEY);
+    } catch { /* ignore */ }
+  }, [jtceStopSamplingLoop]);
+  // Consent withdrawal: stop sampling, drop the observer and
+  // any retained export for this session, hide the panel.
+  const jtcePreflightWithdraw = useCallback(() => {
+    jtcePreflightConsentRef.current = false;
+    setJtcePreflightConsented(false);
+    setJtcePreflightDeclined(true);
+    jtceStopSamplingLoop();
+    jtceSamplingLoopRef.current = null;
+    jtceResearchRef.current = null;
+    jtceResearchAuthRef.current = false;
+    jtceResearchFinalRef.current = null;
+    try {
+      window.sessionStorage.removeItem(PREFLIGHT_STORAGE_KEY);
+    } catch { /* ignore */ }
+  }, [jtceStopSamplingLoop]);
+  // R5.7B0 mobile one-tap diagnostic export (no dev tools):
+  // downloads one bounded JSON file the founder can share from
+  // Files. Metadata/categorical only — no audio/transcripts.
+  const jtcePreflightExport = useCallback(() => {
+    try {
+      const observerExport = jtceResearchRef.current
+        ? jtceResearchRef.current.exportJson({
+            generatedAtMonoMs: performance.now() })
+        : jtceResearchFinalRef.current;
+      const payload = buildPreflightDiagnostic({
+        sessionId: jtcePreflightSessionIdRef.current,
+        consented: jtcePreflightConsentRef.current,
+        buildCommit:
+          process.env.NEXT_PUBLIC_JTCE_BUILD_COMMIT ||
+          process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA || "unknown",
+        generatedAtMonoMs: performance.now(),
+        sampling: jtceSamplingLoopRef.current?.summary() ?? null,
+        cards: jtcePreflightUiRef.current.cards,
+        feedback: jtcePreflightUiRef.current.feedback,
+        d6: jtceD6TrackerRef.current.summary(),
+        observerExport,
+      });
+      const text = JSON.stringify(payload, null, 2);
+      const blob = new Blob([text], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download =
+        `jtce-preflight-${jtcePreflightSessionIdRef.current ?? "session"}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      setJtcePreflightExportStatus(
+        `Exported ${(blob.size / 1024).toFixed(1)} KB — ` +
+        "send this file for review. No audio/transcripts inside.");
+    } catch {
+      setJtcePreflightExportStatus(
+        "Export failed on this device — try again before ending.");
+    }
   }, []);
   const voiceOverUnmuteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Dec 13 echo-hardening: registry of recently played
@@ -3326,44 +3583,13 @@ export default function Home() {
       } catch { /* observability must never break the call */ }
       jtceRef.current = j;
       jtceDelayRef.current = new PassiveDelayObserver(true);
-      // R5.7A: research collection requires explicit auth
-      // beyond ?jtce=1; production host never authorizes.
-      const researchAuth = parseResearchAuth(
-        window.location.search, window.location.hostname);
-      jtceResearchAuthRef.current = researchAuth.authorized;
-      jtceResearchOverlapStartRef.current = null;
-      jtceResearchLocalActiveRef.current = false;
-      jtceResearchClockUncertaintyRef.current = null;
-      jtceResearchSeenBoundaryRef.current = new Set();
-      jtceResearchSeenRevisionRef.current = new Set();
-      jtceResearchRef.current = researchAuth.authorized &&
-          researchAuth.sessionId
-        ? new ResearchObserver({
-            sessionId: researchAuth.sessionId,
-            // Build commit from build-time env; "unknown"
-            // fallback is listed as missing metadata.
-            buildCommit:
-              process.env.NEXT_PUBLIC_JTCE_BUILD_COMMIT ||
-              process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA ||
-              "unknown",
-            languagePair: `${myLang}-${peerLang}`,
-            deviceClass: /iPhone|iPad/.test(navigator.userAgent)
-              ? "ios" : /Android/.test(navigator.userAgent)
-                ? "android" : "desktop",
-          }, { authorized: true, capacity: 5000,
-            maxRanges: 10000, checkpointEvery: 500,
-            maxCheckpoints: 100, gapThresholdMs: 2500 })
-        : null;
-      if (jtceResearchRef.current) {
-        // No retained PCM ring exists live: ring coverage is
-        // explicitly unavailable, never fabricated.
-        jtceResearchRef.current.noteUnavailable(
-          performance.now(), "ringCoverage",
-          "no-retained-pcm-ring-live");
-      }
-      jtceResearchFinalRef.current = null;
+      // R5.7A/R5.7B0: research observer via the shared creator.
+      // Legacy: explicit URL auth beyond ?jtce=1. Preflight:
+      // in-app consent + auto-id required — URL alone never
+      // authorizes. Production host never authorizes either way.
+      jtceCreateResearchObserver();
     }
-  }, [screen, roomCode, myLang, peerLang]);
+  }, [screen, roomCode, myLang, peerLang, jtceCreateResearchObserver]);
   useEffect(() => {
     if (screen === "calling") diagRef.current?.noteMode(voiceMode);
   }, [screen, voiceMode]);
@@ -3615,6 +3841,14 @@ export default function Home() {
         ? jtceResearchRef.current.exportJson({
             generatedAtMonoMs: performance.now() })
         : jtceResearchFinalRef.current,
+      // R5.7B0 preflight read-back (nulls/false when off).
+      jtcePreflight: () => ({
+        enabled: jtcePreflightEnabledRef.current,
+        consented: jtcePreflightConsentRef.current,
+        sessionId: jtcePreflightSessionIdRef.current,
+        sampling: jtceSamplingLoopRef.current?.summary() ?? null,
+        d6: jtceD6TrackerRef.current.summary(),
+      }),
       // Mode sync (user, Nov 30): a switch on either phone applies
       // on both. The transient notice the other side sees, the last
       // mode actually sent, and whether a switch is still waiting
@@ -4195,8 +4429,11 @@ export default function Home() {
     // (flag+research-auth gated; observer null otherwise =
     // zero change). Confidence genuinely unavailable from
     // the RMS threshold — not fabricated.
+    // R5.7B0: when the independent sampling loop runs it is the
+    // sole research frame source (no double-counting, and no
+    // dependence on this gate being called during playback).
     if (jtceResearchRef.current && jtceResearchAuthRef.current &&
-        readJtceFlag()) {
+        readJtceFlag() && !jtceSamplingLoopRef.current?.running) {
       jtceResearchRef.current.ingestSpeechFrame({
         monoMs: performance.now(), active,
       });
@@ -8378,8 +8615,10 @@ export default function Home() {
         // R5.7A research observer injection (flag+auth only;
         // absent callback = zero behaviour change).
         onResearchObservation: readJtceFlag() &&
-            parseResearchAuth(window.location.search,
-              window.location.hostname).authorized
+            (jtcePreflightEnabledRef.current
+              ? jtcePreflightConsentRef.current
+              : parseResearchAuth(window.location.search,
+                  window.location.hostname).authorized)
           ? (ev) => {
               const obs = jtceResearchRef.current;
               if (!obs) return;
@@ -12841,6 +13080,15 @@ export default function Home() {
       // the export hook; observer itself dies with the call).
       // Flush poll/overlap evidence and record a categorical
       // outcome (never the raw reason string) before finalize.
+      // R5.7B0: stop the independent sampling loop first so its
+      // counters are final; the loop object (summary only) is
+      // retained for the one-tap export after the call.
+      jtceSamplingLoopRef.current?.stop();
+      if (jtcePreflightEnabledRef.current) {
+        setJtcePreflightSampling(
+          jtceSamplingLoopRef.current?.summary() ?? null);
+        setJtcePreflightD6Count(jtceD6TrackerRef.current.decisions);
+      }
       if (jtceResearchRef.current) {
         try {
           jtceResearchPoll();
@@ -15755,6 +16003,22 @@ export default function Home() {
         <JustTalkHero state={heroState} speakingSide={heroSpeakingSide} variant="call" />
       )}
       {renderJtcePanel()}
+      {jtcePreflightEnabled && !jtcePreflightDeclined && (
+        <JtcePreflight
+          sessionId={jtcePreflightSessionId}
+          consented={jtcePreflightConsented}
+          onConsent={jtcePreflightConsent}
+          onDecline={jtcePreflightDecline}
+          onWithdraw={jtcePreflightWithdraw}
+          sampling={jtcePreflightSampling}
+          d6Decisions={jtcePreflightD6Count}
+          exportStatus={jtcePreflightExportStatus}
+          onExport={jtcePreflightExport}
+          onStateChange={(cards, feedback) => {
+            jtcePreflightUiRef.current = { cards, feedback };
+          }}
+        />
+      )}
 
       {screen === "home" && (!inviteHostLang || restoreSession) && (
         <>
