@@ -7239,6 +7239,10 @@ export default function Home() {
         targetLang: to,
         speakTranslation: voiceModeRef.current !== "text",
         callbacks: {
+          // JTCE-R1 flag-on only; undefined = direct playback unchanged.
+          onRenderedSegment: readJtceFlag()
+            ? (ev) => jtceRef.current?.noteRenderedSegment(ev) : undefined,
+          jtceGeneration: () => jtceRef.current?.lifecycle.generation ?? 0,
           onHeardText: (text, isFinal, meta) => {
             if (from && heardTextDroppedByScriptGuard(text, { engine: "groq" })) return;
             // Dec 6 UAT: "." / "00" is no speech, not a turn —
@@ -8009,6 +8013,9 @@ export default function Home() {
       onDiagEvent: (kind, detail) =>
         diagRef.current?.noteEngineEvent(kind, detail, shortPeerId(peerId)),
       callbacks: {
+        onRenderedSegment: readJtceFlag()
+          ? (ev) => jtceRef.current?.noteRenderedSegment(ev) : undefined,
+        jtceGeneration: () => jtceRef.current?.lifecycle.generation ?? 0,
         onState: (s) => {
           // Moderated handover signal: a turn's voice-over just
           // drained while I was waiting — the speaker's turn is
@@ -15151,6 +15158,28 @@ export default function Home() {
             {" "}· Gate A {rec ? String(rec.gateAStatus) : "—"}
             {" "}· duplicates blocked {String(snap.blockedDuplicateAttempts ?? 0)}
             {" "}· rejected entries {String(snap.rejectedEntries ?? 0)}
+            <br />
+            Replay audit: {snap.replay ? `${snap.replay.accountingClean ? "clean" : `${snap.replay.violations.length} violation(s)`} · unaccounted ${snap.replay.deliveries.unaccounted.length} · ${snap.replay.replayId}` : "—"}
+            <br />
+            Rendered segments: {snap.renderedSegments ? `${snap.renderedSegments.total} · completed ${snap.renderedSegments.byOutcome.completed} · partial ${snap.renderedSegments.byOutcome.partial} · unknown ${snap.renderedSegments.byOutcome.unknown} · cancelled ${snap.renderedSegments.byOutcome.cancelled} · graph-rendered claim ${snap.renderedSegments.byClaim["graph-rendered"]} · estimated ${snap.renderedSegments.byClaim.estimated} · false-completed ${snap.renderedSegments.falseCompleted} · stale-gen acks ${snap.renderedSegments.staleGenerationAcks}` : "—"}
+            <br />
+            <button
+              type="button"
+              data-testid="jtce-export-trace"
+              onClick={() => {
+                const t = jtceRef.current?.exportTrace();
+                if (!t) return;
+                const blob = new Blob([JSON.stringify(t, null, 2)], { type: "application/json" });
+                const a = document.createElement("a");
+                a.href = URL.createObjectURL(blob);
+                a.download = `jtce-trace-g${t.roomGeneration}.json`;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+              }}
+              style={{ padding: "2px 10px", minHeight: 32, border: "1px solid #7c5cff", borderRadius: 999, background: "transparent", color: "#fff", fontSize: 12, cursor: "pointer" }}
+            >
+              Export trace JSON
+            </button>
             <br />
             Events: {events.length}
             {events.length ? ` · last: ${events.slice(-3).map((e) => e.kind).join(", ")}` : " · none yet"}

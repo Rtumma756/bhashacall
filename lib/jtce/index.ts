@@ -31,7 +31,16 @@ import { SessionLifecycle } from "./lifecycle";
 import { PlaybackDelivery } from "./playback";
 import { DeliveryLedger, deliveryIdFor, reconcile, type ReconciliationReport } from "./reconciliation";
 import { SourceAnchorTracker } from "./source-anchor";
+import { replayJtceTrace } from "./replay";
+import {
+  RenderedSegment, summarizeSegments,
+  type GraphQuantumAck, type OutputTimestampEstimate,
+} from "./rendered-range";
 import { TraceRecorder, type EvidenceRung, type JtceEventKind, type JtceTraceExport } from "./trace";
+export {
+  replayIdFor, replayJtceTrace,
+  type ReplayReport, type ReplayViolation,
+} from "./replay";
 
 // Explicit re-exports (Turbopack does not statically resolve
 // `export *` through .js-extension paths).
@@ -62,6 +71,16 @@ export {
   SourceAnchorTracker,
   type SampleProvenance, type SourceTurnAnchor,
 } from "./source-anchor";
+export {
+  RenderedSegment, summarizeSegments,
+  type ClaimLevel, type GraphQuantumAck, type OutputTimestampEstimate,
+  type SegmentMeta, type SegmentOutcome, type SegmentSummary,
+} from "./rendered-range";
+export {
+  RENDERED_TAP_PROCESSOR, RENDERED_TAP_WORKLET, createRenderedTap,
+  outputTimestampEstimate, preloadRenderedTap, renderedTapReady,
+  type RenderedTapHandle,
+} from "./rendered-tap";
 export {
   EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
   type EvidenceRung, type JtceEvent, type JtceEventKind, type JtceTraceExport,
@@ -112,6 +131,22 @@ export function mapEndCallReason(
 
 const SNAPSHOT_ARRAY_CAP = 500;
 
+/** JTCE-R1 segment evidence events from the actual playback path
+ * (Gemini Live / Groq Orpheus buffer sources via AudioWorklet tap).
+ * speechSynthesis paths cannot be tapped: they emit nothing here
+ * and their aggregate deliveries stay unknown — honest. */
+export type RenderedSegmentEvent =
+  | { type: "scheduled"; source: string; segmentId: string;
+      revisionId: string; generation: number; totalSamples: number;
+      sampleRate: number; scheduledStartFrame: number | null;
+      tapInserted: boolean }
+  | { type: "quantum"; ack: GraphQuantumAck }
+  | { type: "finished"; segmentId: string;
+      estimate?: OutputTimestampEstimate | null }
+  | { type: "cancelled"; segmentId: string; reason?: string;
+      stopFrame?: number | null;
+      estimate?: OutputTimestampEstimate | null };
+
 export class JtceObservable {
   readonly lifecycle: SessionLifecycle;
   private trace: TraceRecorder;
@@ -127,6 +162,10 @@ export class JtceObservable {
   readonly evidenceRung: EvidenceRung;
   readonly physicalPhone: boolean;
   // Counted, never silent (QA H3/L8/M6).
+  private segments = new Map<string, RenderedSegment>();
+  private segmentTraceMarks = new Map<string, number>();
+  private segmentStartedTraced = new Set<string>();
+  staleSegmentEvents = 0;
   dedupedDisconnects = 0;
   duplicateStops = 0;
   rejectedEntries = 0;
@@ -404,6 +443,128 @@ export class JtceObservable {
     }
   }
 
+  /**
+   * JTCE-R1: listener rendered-range evidence per scheduled
+   * buffer segment. Generation must match this observable's
+   * generation — stale-generation events are rejected + counted,
+   * never applied (stale gen applied = 0). Completed only on
+   * full contiguous graph-rendered coverage; estimate-only or
+   * tap-missing segments close unknown/partial, never completed.
+   */
+  /** playback.started traced lazily at first rendered evidence or
+   * close — never at schedule time for a future chunk (QA). */
+  private traceSegmentStarted(seg: RenderedSegment): void {
+    if (this.segmentStartedTraced.has(seg.meta.segmentId)) return;
+    this.segmentStartedTraced.add(seg.meta.segmentId);
+    this.record("playback.started", {
+      deliveryId: seg.meta.segmentId, revisionId: seg.meta.revisionId,
+      evidenceLevel: "E2", sampleRate: seg.meta.sampleRate,
+      detail: "segment;first-evidence-or-close",
+    });
+  }
+
+  noteRenderedSegment(ev: RenderedSegmentEvent): void {
+    if (!this.enabled) return;
+    try {
+      if (ev.type === "scheduled") {
+        if (this.guard("noteRenderedSegment:scheduled")) return;
+        if (ev.generation !== this.lifecycle.generation) {
+          this.staleSegmentEvents += 1;
+          this.record("callback.rejected-late", {
+            detail: `segment-stale-generation:${ev.segmentId}:g${ev.generation}!=g${this.lifecycle.generation}`,
+          });
+          return;
+        }
+        if (this.segments.has(ev.segmentId)) {
+          this.ledger.noteBlockedDuplicate();
+          this.record("delivery.duplicate-blocked", { deliveryId: ev.segmentId });
+          return;
+        }
+        const seg = new RenderedSegment({
+          segmentId: ev.segmentId, revisionId: ev.revisionId,
+          generation: ev.generation, listenerId: "me", source: ev.source,
+          totalSamples: ev.totalSamples, sampleRate: ev.sampleRate,
+          scheduledStartFrame: ev.scheduledStartFrame,
+          tapInserted: ev.tapInserted,
+        });
+        this.segments.set(ev.segmentId, seg);
+        this.record("playback.scheduled", {
+          deliveryId: ev.segmentId, revisionId: ev.revisionId,
+          evidenceLevel: "E1",
+          sampleRate: ev.sampleRate,
+          detail: `segment;source=${ev.source};totalSamples=${ev.totalSamples};tap=${ev.tapInserted ? "worklet" : "none-unknown"};claim=scheduled`,
+        });
+        return;
+      }
+      const segId = ev.type === "quantum" ? ev.ack.segmentId : ev.segmentId;
+      const seg = this.segments.get(segId);
+      if (!seg) {
+        this.staleSegmentEvents += 1;
+        this.record("callback.rejected-late", {
+          detail: `segment-unknown:${segId}:${ev.type}`,
+        });
+        return;
+      }
+      if (ev.type === "quantum") {
+        const before = seg.contiguousAckSamples;
+        const range = seg.noteGraphQuantum(ev.ack);
+        if (!range) {
+          if (ev.ack.generation !== seg.meta.generation)
+            this.staleSegmentEvents += 1;
+          return;
+        }
+        // Trace at first evidence + each quarter of contiguous ack
+        // (bounded; snapshot carries exact ranges).
+        const mark = Math.floor(seg.contiguousAckSamples / Math.max(1, seg.meta.totalSamples / 4));
+        this.traceSegmentStarted(seg);
+        if (before === 0 || mark > (this.segmentTraceMarks.get(segId) ?? 0)) {
+          this.segmentTraceMarks.set(segId, mark);
+          this.record("playback.rendered", {
+            deliveryId: segId, revisionId: seg.meta.revisionId,
+            evidenceLevel: "E3", sampleRange: range,
+            sampleRate: seg.meta.sampleRate,
+            detail: `claim=graph-rendered;contiguousAck=${seg.contiguousAckSamples}/${seg.meta.totalSamples}`,
+          });
+        }
+        return;
+      }
+      if (seg.isTerminal) return;
+      if (ev.estimate) seg.noteEstimate(ev.estimate);
+      const outcome = ev.type === "cancelled"
+        ? seg.cancel(ev.reason ?? "cancelled", ev.stopFrame ?? null)
+        : seg.finish();
+      // Zero-rendered cancelled/unknown: no started/interrupted
+      // overclaim; accounted withdrawal/unknown only (replay-clean).
+      if (!seg.renderedRanges.length &&
+          (outcome === "cancelled" || outcome === "unknown")) {
+        if (outcome === "unknown") {
+          this.record("playback.unknown", {
+            deliveryId: segId, revisionId: seg.meta.revisionId,
+            evidenceLevel: "E1", sampleRate: seg.meta.sampleRate,
+            detail: `segment;outcome=unknown;claim=${seg.claim}`,
+          });
+        }
+        this.record("delivery.accounted", { deliveryId: segId, detail: outcome });
+        return;
+      }
+      this.traceSegmentStarted(seg);
+      this.record(
+        outcome === "completed" ? "playback.completed"
+          : outcome === "unknown" ? "playback.unknown"
+          : "playback.interrupted",
+        {
+          deliveryId: segId, revisionId: seg.meta.revisionId,
+          evidenceLevel: outcome === "completed" ? "E4"
+            : seg.renderedRanges.length ? "E3" : "E1",
+          sampleRate: seg.meta.sampleRate,
+          detail: `segment;outcome=${outcome};claim=${seg.claim};coverage=${seg.coverage.toFixed(3)};gaps=${seg.gaps().length}` +
+            (ev.estimate ? `;estimate=${ev.estimate.method}` : ""),
+        },
+      );
+      this.record("delivery.accounted", { deliveryId: segId, detail: outcome });
+    } catch { /* observability must never break the call */ }
+  }
+
   /** E5 human confirmation — only from rendered/completed
    * evidence (QA H3); ineligible confirmations are rejected
    * and logged, returning false. */
@@ -587,6 +748,13 @@ export class JtceObservable {
       });
     }
     this.activePlayback.clear();
+    for (const seg of this.segments.values()) {
+      if (seg.isTerminal) continue;
+      const outcome = seg.cancel(`closed-at-${reason}`);
+      this.record("delivery.accounted", {
+        deliveryId: seg.meta.segmentId, detail: `${outcome}:closed-at-${reason}`,
+      });
+    }
   }
 
   reconciliation(): ReconciliationReport | null {
@@ -649,6 +817,10 @@ export class JtceObservable {
         renderedRanges: d.renderedRanges.map((r) => ({ ...r })),
       })),
       reconciliation: this.reconciliation(),
+      renderedSegments: summarizeSegments([...this.segments.values()]),
+      renderedSegmentList: [...this.segments.values()]
+        .slice(-SNAPSHOT_ARRAY_CAP).map((s) => s.snapshot()),
+      staleSegmentEvents: this.staleSegmentEvents,
       blockedDuplicateAttempts: this.ledger.blockedDuplicateAttempts,
       dedupedDisconnects: this.dedupedDisconnects,
       duplicateStops: this.duplicateStops,
@@ -661,6 +833,7 @@ export class JtceObservable {
       droppedRejected: this.lifecycle.droppedRejected,
       rejectedCallbacks: this.lifecycle.rejected
         .slice(-SNAPSHOT_ARRAY_CAP).map((r) => ({ ...r })),
+      replay: replayJtceTrace(this.trace.exportTrace(Date.now())),
       events: this.trace.snapshot(),
     };
   }

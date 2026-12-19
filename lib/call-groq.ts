@@ -42,6 +42,10 @@
  */
 
 import { LANG_BCP47, hasSpeechText, isFillerOnly, sttResultUsable, type Lang } from "./peer";
+import type { RenderedSegmentEvent } from "./jtce/index";
+import {
+  createRenderedTap, outputTimestampEstimate, preloadRenderedTap,
+} from "./jtce/rendered-tap";
 import type { DiagEngineEventKind } from "./call-diag";
 import { speakWithSpeechSynthesis } from "./call-webspeech";
 import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from "./v5-lid";
@@ -90,6 +94,9 @@ export interface GroqSessionCallbacks {
    * for every served turn (the page only surfaces the
    * fallback legs, not the primary). */
   onLegUsed?(step: "transcribe" | "translate", leg: "groq" | "ernie" | "gemini"): void;
+  /** JTCE-R1 (?jtce=1 only; absent = direct destination, unchanged). */
+  onRenderedSegment?(ev: RenderedSegmentEvent): void;
+  jtceGeneration?(): number;
 }
 
 export interface CallGroqSessionOpts {
@@ -287,7 +294,11 @@ export class CallGroqSession {
     this.speakTranslation = opts.speakTranslation;
     this.callbacks = opts.callbacks;
     this.fetchFn = opts.fetchFn ?? fetch.bind(window);
+    if (this.callbacks.onRenderedSegment) preloadRenderedTap(this.audioCtx);
   }
+  private jtceSegmentSeq = 0;
+  private readonly jtceSessionTag =
+    `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 
   async start(): Promise<void> {
     if (this.ended || this.failed) return;
@@ -1051,7 +1062,33 @@ export class CallGroqSession {
     }
     const src = this.audioCtx.createBufferSource();
     src.buffer = buffer;
-    src.connect(this.audioCtx.destination);
+    // JTCE-R1: flag-on only tap in actual Orpheus playback path.
+    const ctx = this.audioCtx;
+    const startAt = ctx.currentTime;
+    let segId: string | null = null;
+    let tapHandle: ReturnType<typeof createRenderedTap> = null;
+    let totalSamples = 0;
+    if (this.callbacks.onRenderedSegment) {
+      const seq = ++this.jtceSegmentSeq;
+      segId = `groq-${this.jtceSessionTag}-seg-${seq}`;
+      const revisionId = turnId ? `${turnId}-chunk-${seq}` : `groq-${this.jtceSessionTag}-chunk-${seq}`;
+      const generation = this.callbacks.jtceGeneration?.() ?? 0;
+      totalSamples = Math.round(buffer.duration * ctx.sampleRate);
+      const startFrame = Math.round(startAt * ctx.sampleRate);
+      tapHandle = createRenderedTap(ctx, { segmentId: segId, revisionId, generation },
+        (ack) => this.callbacks.onRenderedSegment?.({ type: "quantum", ack }),
+        { startFrame, endFrame: startFrame + totalSamples });
+      try {
+        this.callbacks.onRenderedSegment({
+          type: "scheduled", source: "groq-orpheus", segmentId: segId,
+          revisionId, generation, totalSamples, sampleRate: ctx.sampleRate,
+          scheduledStartFrame: Math.round(startAt * ctx.sampleRate),
+          tapInserted: tapHandle !== null,
+        });
+      } catch { /* evidence only */ }
+    }
+    if (tapHandle) { src.connect(tapHandle.node); tapHandle.node.connect(ctx.destination); }
+    else src.connect(ctx.destination);
     src.start();
     this.callbacks.onDiagEvent?.("voice-over-started", `groq voice-over started${turnId ? ` — turn ${turnId}` : ""}`);
     // QA D1/D4: chunk sounding now — register + audible signal.
@@ -1061,6 +1098,24 @@ export class CallGroqSession {
     } catch { /* signal only */ }
     await new Promise<void>((resolve) => {
       src.onended = () => {
+        if (segId) {
+          const stopFrame = Math.round(ctx.currentTime * ctx.sampleRate);
+          tapHandle?.flushAndDetach();
+          const id = segId;
+          setTimeout(() => {
+            try {
+              this.callbacks.onRenderedSegment?.({
+                type: this.ended || this.failed ? "cancelled" : "finished",
+                segmentId: id,
+                ...(this.ended || this.failed
+                  ? { reason: "session-ended",
+                      stopFrame }
+                  : {}),
+                estimate: outputTimestampEstimate(ctx, startAt, totalSamples),
+              } as RenderedSegmentEvent);
+            } catch { /* evidence only */ }
+          }, 150);
+        }
         try {
           this.callbacks.onAudiblePlayback?.(false);
         } catch { /* signal only */ }

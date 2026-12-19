@@ -51,6 +51,11 @@ import {
   streamVoiceGateOpen,
 } from "./gemini4-live-translate";
 import { echoSimilarity, echoShouldSuppress } from "./echo-guard";
+import type { RenderedSegmentEvent } from "./jtce/index";
+import {
+  createRenderedTap, outputTimestampEstimate, preloadRenderedTap,
+  type RenderedTapHandle,
+} from "./jtce/rendered-tap";
 import {
   captureWorkletSource,
   appendFinalSegment,
@@ -319,6 +324,10 @@ export interface CallLiveCallbacks {
    * The page uses this for the pill ("Translation queued — speaks
    * at the next pause"). */
   onQueuedChange?: (queued: boolean) => void;
+  /** JTCE-R1 (?jtce=1 only; absent = direct destination, unchanged):
+   * rendered-range segment evidence from the actual playback path. */
+  onRenderedSegment?: (ev: RenderedSegmentEvent) => void;
+  jtceGeneration?: () => number;
 }
 
 export interface CallLiveFetchTokenResult {
@@ -635,6 +644,10 @@ export class CallLiveSession {
    * playingCount counts only sources whose window covers "now" —
    * scheduled-but-future buffers don't count). */
   private playSourceWindows = new Map<AudioBufferSourceNode, { startAt: number; endAt: number }>();
+  private jtceSegmentSeq = 0;
+  private readonly jtceSessionTag =
+    `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  private jtceTaps = new Map<AudioBufferSourceNode, { handle: RenderedTapHandle | null; segmentId: string; startAt: number; totalSamples: number }>();
   private playCursor = 0;
   private resumptionHandle: string | null = null;
   private state: CallLiveState = "connecting";
@@ -1559,6 +1572,8 @@ export class CallLiveSession {
       this.audioCtx = new AC();
       this.ownsAudioCtx = true;
     }
+    // JTCE-R1: preload tap module early (flag-on callback only).
+    if (this.opts.callbacks.onRenderedSegment) preloadRenderedTap(this.audioCtx);
     if (this.audioCtx.state === "suspended") {
       try {
         await this.audioCtx.resume();
@@ -2925,7 +2940,6 @@ export class CallLiveSession {
     for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768;
     const src = ctx.createBufferSource();
     src.buffer = buffer;
-    src.connect(ctx.destination);
     // Jitter buffer: schedule ahead of "now" so chunks arriving late
     // over a mobile link still queue smoothly. The cursor is resynced
     // ONLY at the start of a playback run (nothing scheduled yet):
@@ -2945,9 +2959,42 @@ export class CallLiveSession {
       this.playCursor = now + PLAYBACK_LEAD_S;
     }
     const startAt = this.playCursor;
+    // JTCE-R1: flag-on only, route through the rendered-range tap
+    // worklet; tap unavailable => direct + unknown evidence.
+    let jtceSeg: { handle: RenderedTapHandle | null; segmentId: string; startAt: number; totalSamples: number } | null = null;
+    if (this.opts.callbacks.onRenderedSegment) {
+      const seq = ++this.jtceSegmentSeq;
+      const segmentId = `live-${this.jtceSessionTag}-seg-${seq}`;
+      const revisionId = `live-${this.jtceSessionTag}-chunk-${seq}`;
+      const generation = this.opts.callbacks.jtceGeneration?.() ?? 0;
+      const totalSamples = Math.round(buffer.duration * ctx.sampleRate);
+      const startFrame = Math.round(startAt * ctx.sampleRate);
+      const handle = createRenderedTap(ctx, { segmentId, revisionId, generation },
+        (ack) => this.opts.callbacks.onRenderedSegment?.({ type: "quantum", ack }),
+        { startFrame, endFrame: startFrame + totalSamples });
+      jtceSeg = { handle, segmentId, startAt, totalSamples };
+      this.jtceTaps.set(src, jtceSeg);
+      try {
+        this.opts.callbacks.onRenderedSegment({
+          type: "scheduled", source: "live", segmentId, revisionId,
+          generation, totalSamples, sampleRate: ctx.sampleRate,
+          scheduledStartFrame: Math.round(startAt * ctx.sampleRate),
+          tapInserted: handle !== null,
+        });
+      } catch { /* evidence only */ }
+      if (handle) { src.connect(handle.node); handle.node.connect(ctx.destination); }
+      else src.connect(ctx.destination);
+    } else {
+      src.connect(ctx.destination);
+    }
     try {
       src.start(startAt);
     } catch {
+      if (jtceSeg) {
+        this.jtceTaps.delete(src);
+        jtceSeg.handle?.detach();
+        try { this.opts.callbacks.onRenderedSegment?.({ type: "cancelled", segmentId: jtceSeg.segmentId, reason: "start-failed" }); } catch { /* ignore */ }
+      }
       return;
     }
     this.playCursor = startAt + buffer.duration;
@@ -2961,6 +3008,23 @@ export class CallLiveSession {
     this.playSourceWindows.set(src, { startAt, endAt: startAt + buffer.duration });
     this.debug();
     src.onended = () => {
+      const seg = this.jtceTaps.get(src);
+      if (seg) {
+        this.jtceTaps.delete(src);
+        const stopFrame = this.audioCtx
+          ? Math.round(this.audioCtx.currentTime * this.audioCtx.sampleRate)
+          : null;
+        seg.handle?.flushAndDetach();
+        // Flush reply lands async; finish after it so final quanta count.
+        setTimeout(() => {
+          try {
+            this.opts.callbacks.onRenderedSegment?.({
+              type: "finished", segmentId: seg.segmentId,
+              estimate: outputTimestampEstimate(ctx, seg.startAt, seg.totalSamples),
+            });
+          } catch { /* evidence only */ }
+        }, 150);
+      }
       this.playSources.delete(src);
       this.playSourceWindows.delete(src);
       if (this.playSources.size === 0) {
@@ -3015,6 +3079,26 @@ export class CallLiveSession {
     this.queuedPlaybackActive = false;
     this.lastPlaybackStopReason = reason;
     for (const src of this.playSources) {
+      const seg = this.jtceTaps.get(src);
+      if (seg) {
+        this.jtceTaps.delete(src);
+        const stopFrame = this.audioCtx
+          ? Math.round(this.audioCtx.currentTime * this.audioCtx.sampleRate)
+          : null;
+        seg.handle?.flushAndDetach();
+        setTimeout(() => {
+          try {
+            this.opts.callbacks.onRenderedSegment?.({
+              type: "cancelled", segmentId: seg.segmentId,
+              reason: reason ?? "playback-stopped",
+              stopFrame,
+              estimate: this.audioCtx
+                ? outputTimestampEstimate(this.audioCtx, seg.startAt, seg.totalSamples)
+                : null,
+            });
+          } catch { /* evidence only */ }
+        }, 150);
+      }
       try {
         src.stop();
       } catch {
