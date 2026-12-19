@@ -25,6 +25,21 @@
  * proves recovered meaning, superiority over any provider,
  * or a live-call improvement. Physical-phone paired
  * benchmark (R6) + founder realtime verdict are still owed.
+ *
+ * Fix round 1 (independent QA NO SHIP, D1–D8 + lows):
+ * stale playing/paused segments stop immediately under
+ * P1–P5 (resume + render checks; P0 stale render counted
+ * honestly, never heard); absent position evidence is
+ * uncertain, never verified; executor validation covers
+ * policy/action pairing, identity/state, offset/rewind
+ * consistency, gain, correction evidence (incl. replay-
+ * forced); facade honours one-policy registry rejection;
+ * gate policy enum + forged-gate revalidation; P4 takes
+ * only the replaced segment's queue position and no-op
+ * supersessions are rejected/preserved; buffer caps
+ * include the playing segment and overload exposes
+ * unresolved; P1 duckUntil is maxed. P1 ducks acks too —
+ * spec-silent, left as-is and noted in the increment doc.
  */
 
 export type RecoveryPolicyId = "P0" | "P1" | "P2" | "P3" | "P4" | "P5";
@@ -152,32 +167,75 @@ export interface RecoveryGateResult {
   loggingOnly: boolean;
   policy: RecoveryPolicyId | null;
   reason: string;
+  /** Echo of the inputs this result was computed from, so a
+   * consumer (runRecovery active-preview) can recompute and
+   * revalidate instead of trusting a forged gate object. */
+  deployment?: string;
+  jtceFlag?: boolean;
+  testHarnessSession?: boolean;
+  explicitPolicy?: RecoveryPolicyId | null;
+}
+
+export const RECOVERY_POLICIES: readonly RecoveryPolicyId[] =
+  ["P0", "P1", "P2", "P3", "P4", "P5"];
+export function isRecoveryPolicy(x: unknown): x is RecoveryPolicyId {
+  return typeof x === "string" &&
+    (RECOVERY_POLICIES as readonly string[]).includes(x);
 }
 
 /** Active ONLY: Preview + ?jtce=1 + harness + explicit policy.
  * Production ignores overrides entirely. P5 is logging-only
- * even when the gate passes. */
+ * even when the gate passes. An explicit policy outside the
+ * P0–P5 enum ('PX', 'p2', '') is an invalid selection, never
+ * an active policy; flags must be exactly true. */
 export function recoveryGate(g: RecoveryGateInput): RecoveryGateResult {
+  const echo = { deployment: g.deployment, jtceFlag: g.jtceFlag,
+    testHarnessSession: g.testHarnessSession,
+    explicitPolicy: g.explicitPolicy };
   if (g.deployment === "production")
     return { active: false, loggingOnly: false, policy: null,
-      reason: "production-ignores-overrides" };
+      reason: "production-ignores-overrides", ...echo };
   if (g.deployment !== "preview")
     return { active: false, loggingOnly: false, policy: null,
-      reason: "not-preview" };
-  if (!g.jtceFlag)
+      reason: "not-preview", ...echo };
+  if (g.jtceFlag !== true)
     return { active: false, loggingOnly: false, policy: null,
-      reason: "jtce-flag-off" };
-  if (!g.testHarnessSession)
+      reason: "jtce-flag-off", ...echo };
+  if (g.testHarnessSession !== true)
     return { active: false, loggingOnly: false, policy: null,
-      reason: "no-test-harness-session" };
-  if (!g.explicitPolicy)
+      reason: "no-test-harness-session", ...echo };
+  if (g.explicitPolicy === null || g.explicitPolicy === undefined)
     return { active: false, loggingOnly: false, policy: null,
-      reason: "no-explicit-policy-selection" };
+      reason: "no-explicit-policy-selection", ...echo };
+  if (!isRecoveryPolicy(g.explicitPolicy))
+    return { active: false, loggingOnly: false, policy: null,
+      reason: "invalid-policy-selection", ...echo };
   if (g.explicitPolicy === "P5")
     return { active: false, loggingOnly: true, policy: "P5",
-      reason: "p5-defer-logging-only" };
+      reason: "p5-defer-logging-only", ...echo };
   return { active: true, loggingOnly: false, policy: g.explicitPolicy,
-    reason: "preview-harness-explicit-policy" };
+    reason: "preview-harness-explicit-policy", ...echo };
+}
+
+/** Revalidate a gate object by recomputing it from its echoed
+ * inputs. A forged {active:true} without consistent inputs
+ * fails; the object is never trusted as-is. */
+export function revalidateRecoveryGate(
+  g: RecoveryGateResult | null | undefined,
+): RecoveryGateResult | null {
+  if (!g || typeof g !== "object") return null;
+  if (g.deployment === undefined || g.jtceFlag === undefined ||
+      g.testHarnessSession === undefined ||
+      g.explicitPolicy === undefined) return null;
+  const fresh = recoveryGate({
+    deployment: g.deployment as RecoveryGateInput["deployment"],
+    jtceFlag: g.jtceFlag, testHarnessSession: g.testHarnessSession,
+    explicitPolicy: g.explicitPolicy,
+  });
+  if (fresh.active !== g.active || fresh.loggingOnly !== g.loggingOnly ||
+      fresh.policy !== g.policy || fresh.reason !== g.reason)
+    return null;
+  return fresh;
 }
 
 /** Parse explicit selection from a query string. Anything
@@ -259,7 +317,10 @@ export function decideRecovery(
           reason: ctx.interruption.kind === "ack" ||
             ctx.interruption.durationMs < R5.ackContinueMs
             ? "ack-under-350-continue" : "below-500-threshold-continue" };
-      if (ctx.segment.positionVerified === false)
+      // Strict evidence: only positionVerified === true is
+      // verified. Absent/unknown is uncertain, never treated
+      // as verified (same strictness as P3 alignment).
+      if (ctx.segment.positionVerified !== true)
         return { ...base, action: "fallback-continue", gain: 1,
           playbackRate: 1, reason: "uncertain-position-fallback-uncertainty" };
       if (policy === "P3") {
@@ -267,7 +328,9 @@ export function decideRecovery(
         const eligible = seg.boundaryReliable === true &&
           (seg.alignment === "explicit" || seg.alignment === "derived") &&
           seg.replayable === true && !ctx.segmentSuperseded &&
-          typeof seg.phraseStartOffsetMs === "number";
+          typeof seg.phraseStartOffsetMs === "number" &&
+          Number.isFinite(seg.phraseStartOffsetMs) &&
+          seg.phraseStartOffsetMs >= 0;
         if (!eligible)
           return { ...base, action: "pause-offset", playbackRate: 1,
             resumeOffsetMs: ctx.offsetMs,
@@ -285,6 +348,8 @@ export function decideRecovery(
         resumeOffsetMs: ctx.offsetMs,
         reason: "p2-pause-verified-contiguous-boundary" };
     }
+    default:
+      throw new Error(`jtce recovery: unknown policy ${String(policy)}`);
   }
 }
 
@@ -295,6 +360,8 @@ export function decideCorrection(
 ): RecoveryDecision {
   const base = { policy, listenerId, segmentId: correction.id, atMs,
     replacesId: correction.correction?.replacesId };
+  if (!isRecoveryPolicy(policy))
+    throw new Error(`jtce recovery: unknown policy ${String(policy)}`);
   if (policy === "P5")
     return { ...base, action: "defer-log", reason: "p5-defer-interface-only" };
   if (policy !== "P4")
@@ -303,37 +370,160 @@ export function decideCorrection(
   const c = correction.correction;
   // Restricted: explicit/deterministic + verified only.
   // Suspected/unverified never supersedes; history preserved.
-  if (!c || c.kind === "suspected" || !c.verified)
+  if (!c || (c.kind !== "explicit" && c.kind !== "deterministic") ||
+      c.verified !== true)
     return { ...base, action: "continue", playbackRate: 1,
       reason: "p4-suspected-or-unverified-preserve-history-queue" };
   return { ...base, action: "supersede-pending", playbackRate: 1,
     reason: "p4-verified-explicit-correction-supersedes-pending" };
 }
 
-/** Executor-side validation. Returns rejection reason or null. */
+/** Policy → actions that policy may emit. Anything else is a
+ * forged/mismatched decision (pause by P0, duck by P4,
+ * defer by P2, prioritize by anyone — backlog prioritization
+ * is executor-internal, never a policy decision). */
+const POLICY_ACTIONS: Record<RecoveryPolicyId, readonly RecoveryAction[]> = {
+  P0: ["continue"],
+  P1: ["continue", "duck"],
+  P2: ["continue", "pause-offset", "fallback-continue"],
+  P3: ["continue", "pause-offset", "phrase-replay", "fallback-continue"],
+  P4: ["continue", "supersede-pending"],
+  P5: ["defer-log"],
+};
+
+export interface ValidateDecisionState {
+  listenerId: string;
+  /** The segment the decision acts on. For supersede-pending
+   * this is the TARGET segment; the correction segment is
+   * passed separately as correctionSegment. */
+  segment: RecoverySegmentInput | null;
+  segmentSuperseded: boolean;
+  segmentTerminal: boolean;
+  /** Runtime state when known: pending/playing/paused/terminal. */
+  segmentState?: string;
+  segmentArrived?: boolean;
+  /** Current playback offset when known: pause must resume
+   * exactly here; phrase-replay rewind must be consistent. */
+  offsetMs?: number;
+  correctionSegment?: RecoverySegmentInput | null;
+  correctionArrived?: boolean;
+  /** The policy this run is executing; a decision from any
+   * other policy (e.g. cached-replay forcing) is rejected. */
+  runPolicy?: RecoveryPolicyId;
+}
+
+/** Executor-side validation. Returns rejection reason or null.
+ * Validates policy/action pairing, segment identity + state,
+ * offset/rewind consistency + finiteness + range, gain range,
+ * and correction kind/verified/target state. Unsupported
+ * supersession executed must be 0, including replay-forced
+ * decisions. */
 export function validateDecision(
   d: RecoveryDecision,
-  state: { listenerId: string; segment: RecoverySegmentInput | null;
-    segmentSuperseded: boolean; segmentTerminal: boolean },
+  state: ValidateDecisionState,
 ): string | null {
+  if (!d || typeof d !== "object") return "malformed-decision";
+  if (!isRecoveryPolicy(d.policy)) return "unknown-policy";
+  if (state.runPolicy !== undefined && d.policy !== state.runPolicy)
+    return "decision-policy-mismatch";
+  if (!POLICY_ACTIONS[d.policy].includes(d.action))
+    return `action-not-allowed-for-${d.policy.toLowerCase()}`;
   if (d.listenerId !== state.listenerId) return "cross-participant-transfer";
+  if (!Number.isFinite(d.atMs) || d.atMs < 0) return "decision-time-invalid";
   if (d.playbackRate !== undefined && d.playbackRate !== 1)
     return "playback-acceleration-forbidden";
+  if (d.gain !== undefined) {
+    if (!Number.isFinite(d.gain) || d.gain < 0 || d.gain > 1)
+      return "gain-out-of-range";
+    if (d.action === "duck" && d.gain !== R5.duckGain)
+      return "duck-gain-must-be-25pct";
+    if ((d.action === "continue" || d.action === "fallback-continue") &&
+        d.gain !== 1)
+      return "continue-gain-must-be-100pct";
+    if (d.action !== "duck" && d.action !== "continue" &&
+        d.action !== "fallback-continue")
+      return "gain-not-allowed-for-action";
+  }
   if (d.action === "duck" && d.gain !== R5.duckGain)
     return "duck-gain-must-be-25pct";
-  if ((d.action === "pause-offset" || d.action === "phrase-replay")) {
-    if (!state.segment) return "no-segment";
+
+  if (d.action === "supersede-pending") {
+    // Only P4 reaches here (pairing above).
+    const corr = state.correctionSegment ?? null;
+    const target = state.segment;
+    if (!corr || !corr.correction)
+      return "supersede-missing-correction-evidence";
+    if (d.segmentId !== corr.id) return "segment-identity-mismatch";
+    if (!target) return "supersede-target-missing";
+    if (corr.id === target.id) return "supersede-self-replacement";
+    if (d.replacesId !== target.id ||
+        corr.correction.replacesId !== target.id)
+      return "supersede-target-mismatch";
+    if (corr.correction.kind !== "explicit" &&
+        corr.correction.kind !== "deterministic")
+      return "supersede-suspected-or-unknown-kind";
+    if (corr.correction.verified !== true)
+      return "supersede-unverified-correction";
+    if (state.correctionArrived === false)
+      return "supersede-correction-not-arrived";
+    if (state.segmentTerminal) return "supersede-terminal-target";
+    if (state.segmentSuperseded) return "supersede-already-superseded-target";
+    if (state.segmentArrived === false)
+      return "supersede-target-not-arrived";
+    if (state.segmentState !== undefined &&
+        state.segmentState !== "pending")
+      return "supersede-target-not-pending";
+    return null;
+  }
+
+  // Every other action acts on state.segment itself.
+  if (!state.segment) return "no-segment";
+  if (d.segmentId !== state.segment.id) return "segment-identity-mismatch";
+  if (d.replacesId !== undefined && d.action !== "continue" &&
+      d.action !== "defer-log")
+    return "replaces-id-not-allowed-for-action";
+
+  if (d.action === "duck") {
+    if (state.segmentSuperseded) return "duck-stale-or-superseded";
+    if (state.segmentTerminal) return "duck-terminal-segment";
+    if (state.segmentState !== undefined &&
+        state.segmentState !== "playing")
+      return "duck-segment-not-playing";
+  }
+  if (d.action === "pause-offset" || d.action === "phrase-replay") {
     if (state.segmentSuperseded) return "resume-stale-or-superseded";
     if (state.segmentTerminal) return "resume-terminal-segment";
+    if (state.segmentState !== undefined &&
+        state.segmentState !== "playing")
+      return "resume-segment-not-playing";
+    // Strict position evidence, absent = uncertain (D2).
+    if (state.segment.positionVerified !== true)
+      return "resume-uncertain-position";
+    const dur = state.segment.durationMs;
     if (d.resumeOffsetMs === undefined ||
-        d.resumeOffsetMs < 0 || d.resumeOffsetMs > state.segment.durationMs)
+        !Number.isFinite(d.resumeOffsetMs) ||
+        d.resumeOffsetMs < 0 || d.resumeOffsetMs >= dur)
       return "resume-offset-out-of-range";
-    if (d.action === "phrase-replay" &&
-        (d.rewindMs === undefined || d.rewindMs > R5.maxRewindMs))
-      return "rewind-over-800";
+    if (d.action === "pause-offset") {
+      if (d.rewindMs !== undefined && d.rewindMs !== 0)
+        return "pause-offset-must-not-rewind";
+      if (state.offsetMs !== undefined &&
+          Math.abs(d.resumeOffsetMs - state.offsetMs) > 0.001)
+        return "pause-offset-not-at-current-position";
+    } else {
+      if (d.rewindMs === undefined || !Number.isFinite(d.rewindMs) ||
+          d.rewindMs < 0)
+        return "rewind-invalid";
+      if (d.rewindMs > R5.maxRewindMs) return "rewind-over-800";
+      // Implied current offset must be inside the segment:
+      // resume-at-end / skip-ahead shapes are rejected.
+      const impliedOffset = d.resumeOffsetMs + d.rewindMs;
+      if (impliedOffset > dur) return "rewind-offset-inconsistent";
+      if (state.offsetMs !== undefined &&
+          Math.abs(impliedOffset - state.offsetMs) > 0.001)
+        return "rewind-offset-inconsistent";
+    }
   }
-  if (d.action === "supersede-pending" && d.policy !== "P4")
-    return "only-p4-supersedes";
   return null;
 }
 
@@ -355,17 +545,20 @@ export function backlogBand(backlogMs: number): BacklogBand {
 
 export type SegmentOutcomeState =
   | "completed" | "partial" | "cancelled" | "superseded"
-  | "suppressed-duplicate" | "undelivered-overflow" | "unknown";
+  | "suppressed-duplicate" | "undelivered-overflow" | "unknown"
+  | "rejected-duplicate";
 
 export interface SegmentOutcome {
   id: string;
   state: SegmentOutcomeState;
   critical: boolean;
-  heardMs: number;        // full-gain, non-overlapped, unique
+  heardMs: number;        // full-gain, non-overlapped, unique, non-stale
   renderedMs: number;
   duckedMs: number;       // tracked, NOT counted heard
   overlappedMs: number;   // rendered under overlap, not heard
-  repeatedMs: number;     // intentional repetition (P3), logged
+  repeatedMs: number;     // re-rendered range already heard (P3)
+  rewindMs: number;       // full P3 rewind rendered (delay cost)
+  staleRenderedMs: number; // rendered after supersession, not heard
   durationMs: number;
   fullyHeard: boolean;
 }
@@ -385,9 +578,11 @@ export interface RecoveryRunResult {
     superseded: number; suppressedDuplicates: number;
     overflowUndelivered: number; unknown: number;
     heardMs: number; duckedMs: number; overlappedMs: number;
-    repeatedMs: number; pausedMs: number;
-    addedDelayMs: number;       // pause + intentional repeat
-    stalePlayed: number;        // superseded segment rendered
+    repeatedMs: number; rewindMs: number; pausedMs: number;
+    addedDelayMs: number;       // pause + full rewind rendered
+    stalePlayed: number;        // segments with any stale render
+    staleRenderedMs: number;    // total stale-rendered ms
+    duplicateIdsRejected: number;
     wrongCorrectionSupersededOriginal: number; // P4 harm
     contradictionsPreserved: number;
     criticalSuperseded: number; // replaced, not lost-silently
@@ -409,10 +604,26 @@ interface Runtime {
   offsetMs: number;
   heard: Array<[number, number]>;
   renderedMs: number; duckedMs: number; overlappedMs: number;
-  repeatedMs: number;
+  repeatedMs: number; rewindMs: number; staleRenderedMs: number;
   state: SegmentOutcomeState | "pending" | "playing" | "paused";
   superseded: boolean;
   arrived: boolean;
+  staleCounted: boolean;
+  overloadExposed: boolean;
+}
+
+/** Overlap of [from,to) with already-heard ranges: the part
+ * of a P3 rewind that is genuine repetition. The overlapped
+ * (never-heard) part is first hearing, not repetition. */
+function heardOverlapMs(
+  heard: Array<[number, number]>, from: number, to: number,
+): number {
+  let total = 0;
+  for (const [s, e] of heard) {
+    const lo = Math.max(s, from), hi = Math.min(e, to);
+    if (hi > lo) total += hi - lo;
+  }
+  return total;
 }
 
 function heardUniqueMs(heard: Array<[number, number]>): number {
@@ -444,17 +655,26 @@ export function runRecovery(
   opts: RunOptions = {},
 ): RecoveryRunResult {
   const mode = opts.mode ?? "deterministic-sim";
+  if (!isRecoveryPolicy(policy))
+    throw new Error(`jtce recovery: unknown policy ${String(policy)}`);
+  if (!["deterministic-sim", "cached-replay", "shadow",
+        "active-preview"].includes(mode))
+    throw new Error(`jtce recovery: unknown mode ${String(mode)}`);
   if (mode === "active-preview") {
-    const g = opts.gate;
+    // Never trust the gate object: recompute it from its
+    // echoed inputs. A forged {active:true} is refused.
+    const g = revalidateRecoveryGate(opts.gate);
     if (!g || !g.active || g.policy !== policy)
       throw new Error(
-        `jtce recovery: active-preview refused (${g?.reason ?? "no-gate"})`);
+        `jtce recovery: active-preview refused (${opts.gate?.reason ?? "no-gate"})`);
   }
-  if (mode === "shadow" && policy !== "P0") {
+  if (mode === "shadow") {
     // Executed behaviour is P0; the candidate policy runs as
     // shadow on the identical input, decisions logged only.
+    // Shadow-of-P0 is well-defined too (shadowOf = P0 metrics).
     const executed = runRecovery(scenario, "P0", { mode: "deterministic-sim" });
-    const shadow = runRecovery(scenario, policy, { mode: "deterministic-sim" });
+    const shadow = policy === "P0" ? executed
+      : runRecovery(scenario, policy, { mode: "deterministic-sim" });
     return { ...executed, policy, mode, decisions: shadow.decisions,
       shadowOf: shadow.metrics };
   }
@@ -464,12 +684,23 @@ export function runRecovery(
     Math.max(0, ...scenario.segments.map((s) => s.arriveMs + s.durationMs),
       ...scenario.interruptions.map((i) => i.startMs + i.durationMs)) + 30_000;
   const runtimes = new Map<string, Runtime>();
+  const duplicateRuntimes: Runtime[] = [];
+  const newRuntime = (seg: RecoverySegmentInput): Runtime => ({
+    seg, offsetMs: 0, heard: [], renderedMs: 0, duckedMs: 0,
+    overlappedMs: 0, repeatedMs: 0, rewindMs: 0, staleRenderedMs: 0,
+    state: "pending", superseded: false, arrived: false,
+    staleCounted: false, overloadExposed: false });
   for (const seg of scenario.segments) {
-    if (runtimes.has(seg.id))
-      throw new Error(`jtce recovery: duplicate segment id ${seg.id}`);
-    runtimes.set(seg.id, { seg, offsetMs: 0, heard: [], renderedMs: 0,
-      duckedMs: 0, overlappedMs: 0, repeatedMs: 0, state: "pending",
-      superseded: false, arrived: false });
+    // Duplicate id: counted rejection with an explicit
+    // outcome, never a throw and never silent loss. The
+    // first segment with the id wins.
+    if (runtimes.has(seg.id)) {
+      const dup = newRuntime(seg);
+      dup.state = "rejected-duplicate";
+      duplicateRuntimes.push(dup);
+      continue;
+    }
+    runtimes.set(seg.id, newRuntime(seg));
   }
   const decisions: RecoveryDecision[] = [];
   let decisionsDropped = 0;
@@ -482,8 +713,11 @@ export function runRecovery(
     criticalTotal: 0, criticalFullyHeard: 0, segmentsTotal: scenario.segments.length,
     completed: 0, partial: 0, cancelled: 0, superseded: 0,
     suppressedDuplicates: 0, overflowUndelivered: 0, unknown: 0,
-    heardMs: 0, duckedMs: 0, overlappedMs: 0, repeatedMs: 0, pausedMs: 0,
-    addedDelayMs: 0, stalePlayed: 0, wrongCorrectionSupersededOriginal: 0,
+    heardMs: 0, duckedMs: 0, overlappedMs: 0, repeatedMs: 0, rewindMs: 0,
+    pausedMs: 0,
+    addedDelayMs: 0, stalePlayed: 0, staleRenderedMs: 0,
+    duplicateIdsRejected: duplicateRuntimes.length,
+    wrongCorrectionSupersededOriginal: 0,
     contradictionsPreserved: 0, criticalSuperseded: 0, unresolvedExposed: 0, uncertaintyFlags: 0,
     p3Ineligible: 0, p3FallbackP2: 0, decisionsRejected: 0,
     deferLogged: 0, deferExecuted: 0, maxBacklogMs: 0, overloadEvents: 0,
@@ -507,31 +741,62 @@ export function runRecovery(
   let replayIdx = 0;
 
   const pendingMs = () => pending.reduce((a, r) => a + r.seg.durationMs, 0);
-  const pendingBytes = () =>
-    pending.reduce((a, r) => a + (r.seg.bytes ?? r.seg.durationMs * 32), 0);
+  const segBytes = (r: Runtime) => r.seg.bytes ?? r.seg.durationMs * 32;
+  // Buffer caps include the playing/paused segment's remaining
+  // audio — it is still buffered for this listener (D7).
+  const bufferedMs = () => pendingMs() + (playing
+    ? Math.max(0, playing.seg.durationMs - playing.offsetMs) : 0);
+  const bufferedBytes = () =>
+    pending.reduce((a, r) => a + segBytes(r), 0) + (playing
+      ? segBytes(playing) * (playing.seg.durationMs > 0
+          ? Math.max(0, playing.seg.durationMs - playing.offsetMs) /
+            playing.seg.durationMs
+          : 0)
+      : 0);
 
   const applyDecision = (d: RecoveryDecision, rt: Runtime | null,
     interruption?: RecoveryInterruptionInput): boolean => {
-    const reject = validateDecision(d, {
+    let reject = validateDecision(d, {
       listenerId: scenario.listenerId,
       segment: rt?.seg ?? null,
       segmentSuperseded: rt?.superseded ?? false,
       segmentTerminal: rt ? !["pending","playing","paused"].includes(rt.state) : false,
+      segmentState: rt?.state,
+      segmentArrived: rt?.arrived,
+      offsetMs: rt?.offsetMs,
+      runPolicy: policy,
     });
+    // Actions that need an interruption context, and
+    // supersede (handled by the correction path with full
+    // target/correction state), never execute bare.
+    if (!reject && (d.action === "duck" || d.action === "pause-offset" ||
+        d.action === "phrase-replay") && !interruption)
+      reject = "decision-missing-interruption-context";
+    if (!reject && d.action === "supersede-pending")
+      reject = "supersede-requires-correction-path";
     logDecision(d);
     if (reject) { m.decisionsRejected++; return false; }
     if (d.action === "defer-log") { m.deferLogged++; return true; }
     if (d.action !== "continue") m.executedActions++;
     if (d.action === "duck" && interruption)
-      duckUntil = interruption.startMs + interruption.durationMs + R5.quietResumeMs;
+      // Max, never overwrite: a second short interruption
+      // must not release the duck early (D8).
+      duckUntil = Math.max(duckUntil,
+        interruption.startMs + interruption.durationMs + R5.quietResumeMs);
     if ((d.action === "pause-offset" || d.action === "phrase-replay") &&
         rt && interruption) {
       rt.state = "paused";
       const resumeAt = interruption.startMs + interruption.durationMs + R5.quietResumeMs;
       m.pausedMs += Math.max(0, resumeAt - d.atMs);
       if (d.action === "phrase-replay") {
-        const repeat = Math.max(0, rt.offsetMs - (d.resumeOffsetMs ?? rt.offsetMs));
-        rt.repeatedMs += repeat; m.repeatedMs += repeat;
+        const resume = d.resumeOffsetMs ?? rt.offsetMs;
+        const rewind = Math.max(0, rt.offsetMs - resume);
+        // repeatedMs = re-rendered range already heard; the
+        // never-heard overlapped part is first hearing.
+        // rewindMs = full rewind (the delay cost).
+        const repeated = heardOverlapMs(rt.heard, resume, rt.offsetMs);
+        rt.repeatedMs += repeated; m.repeatedMs += repeated;
+        rt.rewindMs += rewind; m.rewindMs += rewind;
       }
       rt.offsetMs = d.resumeOffsetMs ?? rt.offsetMs;
       pausedUntil = resumeAt;
@@ -553,15 +818,22 @@ export function runRecovery(
         state === ("paused" as never))
       state = ended ? "cancelled" : "unknown";
     const heard = heardUniqueMs(rt.heard);
-    const fullyHeard = heard >= rt.seg.durationMs && rt.seg.durationMs > 0;
+    // Stale content is never counted heard: any stale-rendered
+    // portion (or supersession) defeats fully-heard, including
+    // critical-heard accounting (D1).
+    const fullyHeard = heard >= rt.seg.durationMs &&
+      rt.seg.durationMs > 0 && rt.staleRenderedMs === 0 &&
+      state !== "superseded";
     if (state === "completed" && !fullyHeard) state = "partial";
     foldedOutcomes.push({ id: rt.seg.id, state,
       critical: isCriticalSegment(rt.seg), heardMs: heard,
       renderedMs: rt.renderedMs, duckedMs: rt.duckedMs,
       overlappedMs: rt.overlappedMs, repeatedMs: rt.repeatedMs,
+      rewindMs: rt.rewindMs, staleRenderedMs: rt.staleRenderedMs,
       durationMs: rt.seg.durationMs, fullyHeard });
     if (foldedOutcomes.length > R5.outcomeCap) foldedOutcomes.shift();
-    terminalStates.set(rt.seg.id, state);
+    if (state !== "rejected-duplicate")
+      terminalStates.set(rt.seg.id, state);
     if (terminalStates.size > R5.outcomeCap) {
       const first = terminalStates.keys().next().value;
       if (first !== undefined) terminalStates.delete(first);
@@ -577,6 +849,7 @@ export function runRecovery(
     else if (state === "superseded") m.superseded++;
     else if (state === "suppressed-duplicate") m.suppressedDuplicates++;
     else if (state === "undelivered-overflow") m.overflowUndelivered++;
+    else if (state === "rejected-duplicate") m.unresolvedExposed++;
     else { m.unknown++; m.unresolvedExposed++; }
   };
   const pruneTerminal = (): void => {
@@ -595,9 +868,12 @@ export function runRecovery(
     // End / drop: cancel everything unfinished, expose unresolved.
     if (!ended && t >= endAt) {
       ended = true;
-      const unfinished = [...(playing ? [playing] : []), ...pending];
-      for (const rt of unfinished) {
-        if (rt.state === "playing" || rt.state === "paused" || rt.state === "pending") {
+      // Every unfinished segment is cancelled + unresolved
+      // exposed — including not-yet-arrived segments, which
+      // the old playing+pending sweep undercounted.
+      for (const rt of runtimes.values()) {
+        if (rt.state === "playing" || rt.state === "paused" ||
+            rt.state === "pending") {
           rt.state = "cancelled"; // cancelled ≠ completed, ever
           m.unresolvedExposed++;
         }
@@ -610,67 +886,145 @@ export function runRecovery(
            arrivalOrder[arrivalIdx].seg.arriveMs <= t) {
       const rt = arrivalOrder[arrivalIdx++];
       rt.arrived = true;
-      // Buffer caps: overflow is explicit undelivered/unknown,
-      // preserved in outcomes — never silently discarded,
-      // critical included.
-      if (pendingMs() + rt.seg.durationMs > R5.bufferCapMs ||
-          pendingBytes() + (rt.seg.bytes ?? rt.seg.durationMs * 32) >
-            R5.bufferByteCeiling) {
+      // Buffer caps include the playing/paused segment (D7).
+      // Overflow is explicit undelivered, preserved in
+      // outcomes — never silently discarded, critical included.
+      if (bufferedMs() + rt.seg.durationMs > R5.bufferCapMs ||
+          bufferedBytes() + segBytes(rt) > R5.bufferByteCeiling) {
         rt.state = "undelivered-overflow";
         m.unresolvedExposed++;
+        if (rt.seg.correction) {
+          // An overflowed correction cannot supersede: log
+          // the decision as rejected/not-executed and preserve
+          // the contradiction, never executed-but-no-op.
+          const d = mode === "cached-replay" && opts.replayDecisions
+            ? (opts.replayDecisions[replayIdx++] ??
+               decideCorrection(policy, scenario.listenerId, rt.seg, t))
+            : decideCorrection(policy, scenario.listenerId, rt.seg, t);
+          logDecision(d);
+          if (d.action === "supersede-pending") m.decisionsRejected++;
+          else if (d.action === "defer-log") m.deferLogged++;
+          m.contradictionsPreserved++;
+        }
         continue;
       }
       pending.push(rt);
-      // A segment naming its superseder: once the replacement
-      // has arrived the old one is stale. P0 (frozen baseline)
-      // still plays it as queued; recovery policies never do.
       if (rt.seg.correction) {
         const d = mode === "cached-replay" && opts.replayDecisions
           ? (opts.replayDecisions[replayIdx++] ?? decideCorrection(policy, scenario.listenerId, rt.seg, t))
           : decideCorrection(policy, scenario.listenerId, rt.seg, t);
         const target = runtimes.get(rt.seg.correction.replacesId);
-        // pruned target = already terminal: history preserved
-        if (d.action === "supersede-pending" && target &&
-            target.state === "pending" && target.arrived) {
-          if (applyDecision(d, target)) {
+        if (d.action === "supersede-pending") {
+          // Full executor validation incl. replay-forced
+          // decisions: correction kind/verified, target
+          // identity/state/arrival, self-replacement (D3/D6).
+          const reject = validateDecision(d, {
+            listenerId: scenario.listenerId,
+            segment: target?.seg ?? null,
+            segmentSuperseded: target?.superseded ?? false,
+            segmentTerminal: target
+              ? !["pending","playing","paused"].includes(target.state)
+              : terminalStates.has(rt.seg.correction.replacesId),
+            segmentState: target?.state ??
+              (terminalStates.has(rt.seg.correction.replacesId)
+                ? "terminal" : undefined),
+            segmentArrived: target?.arrived,
+            correctionSegment: rt.seg,
+            correctionArrived: rt.arrived,
+            runPolicy: policy,
+          });
+          logDecision(d);
+          if (reject || !target) {
+            // No-op supersession: logged rejected, NOT
+            // executed; contradiction preserved; correction
+            // queues in order and the original is kept.
+            m.decisionsRejected++;
+            m.contradictionsPreserved++;
+          } else {
+            m.executedActions++;
+            const targetIdx = pending.indexOf(target);
             target.state = "superseded"; target.superseded = true;
-            const i = pending.indexOf(target);
-            if (i >= 0) pending.splice(i, 1);
+            if (targetIdx >= 0) pending.splice(targetIdx, 1);
             // P4 harm accounting (ground truth, policy-blind):
             // superseding a true original with a wrong
             // correction loses the original critical content.
             if (rt.seg.correction.isTrue === false &&
                 isCriticalSegment(target.seg))
               m.wrongCorrectionSupersededOriginal++;
-            // Correction jumps the queue (priority), but only
-            // ahead of the segment it replaces' position —
-            // no meaning-changing reorder of others.
+            // The correction takes ONLY the replaced
+            // segment's queue position — never ahead of
+            // unrelated pending segments (no meaning reorder).
             const ci = pending.indexOf(rt);
-            if (ci > 0) { pending.splice(ci, 1); pending.unshift(rt); }
+            if (ci >= 0) pending.splice(ci, 1);
+            const insertAt = targetIdx >= 0
+              ? Math.min(targetIdx, pending.length) : pending.length;
+            pending.splice(insertAt, 0, rt);
           }
         } else {
           applyDecision(d, rt);
-          if (rt.seg.correction.kind === "suspected" ||
-              !rt.seg.correction.verified)
+          if ((rt.seg.correction.kind !== "explicit" &&
+               rt.seg.correction.kind !== "deterministic") ||
+              rt.seg.correction.verified !== true)
             m.contradictionsPreserved++;
-          else if (target && target.state !== "pending")
-            m.contradictionsPreserved++; // already played: history kept
+          else if (!target || target.state !== "pending" ||
+                   !target.arrived)
+            m.contradictionsPreserved++; // history kept / no target
         }
       }
     }
-    // Mark stale pendings whose replacement has arrived.
-    for (const rt of pending) {
-      if (rt.seg.supersededById) {
+    // Mark stale segments whose replacement has arrived —
+    // pending, playing AND paused (D1). P0 (frozen baseline)
+    // still plays stale as queued, measured honestly below;
+    // every other policy stops a stale playing/paused segment
+    // immediately, so it can never resume or render stale.
+    const refreshStale = (rt: Runtime): void => {
+      if (rt.seg.supersededById && !rt.superseded) {
         const repl = runtimes.get(rt.seg.supersededById);
         if (repl?.arrived || terminalStates.has(rt.seg.supersededById))
           rt.superseded = true;
       }
+    };
+    for (const rt of pending) refreshStale(rt);
+    if (policy !== "P0") {
+      for (let i = pending.length - 1; i >= 0; i--) {
+        if (pending[i].superseded) {
+          pending[i].state = "superseded";
+          pending.splice(i, 1);
+        }
+      }
+    }
+    if (playing) {
+      refreshStale(playing);
+      if (policy !== "P0" && playing.superseded &&
+          (playing.state === "playing" || playing.state === "paused")) {
+        playing.state = "superseded";
+        playing = null;
+      }
     }
     m.maxBacklogMs = Math.max(m.maxBacklogMs, pendingMs());
+    // Overload exposes unresolved: every pending segment in
+    // an overloaded backlog is counted once as exposed
+    // (it may later resolve by playing; exposure is honest
+    // accounting, not a loss claim) (D7).
+    if (pendingMs() > R5.backlogOverloadMs &&
+        (playing || pending.length > 1)) {
+      for (const rt of pending) {
+        if (!rt.overloadExposed) {
+          rt.overloadExposed = true;
+          m.unresolvedExposed++;
+        }
+      }
+    }
 
-    // Resume after pause/quiet.
-    if (playing && playing.state === "paused" && t >= pausedUntil)
-      playing.state = "playing";
+    // Resume after pause/quiet — with a stale check at the
+    // resume point as defense in depth (D1).
+    if (playing && playing.state === "paused" && t >= pausedUntil) {
+      refreshStale(playing);
+      if (policy !== "P0" && playing.superseded) {
+        playing.state = "superseded";
+        playing = null;
+      } else playing.state = "playing";
+    }
 
     // Start next segment when idle.
     if (!playing && pending.length && t >= gapWaitUntil) {
@@ -716,14 +1070,22 @@ export function runRecovery(
       if (gap > 0) m.gapsRemovedMs += gap;
       rt.state = "playing";
       playing = rt;
-      if (rt.superseded) m.stalePlayed++;
+      // stalePlayed is counted at the render point, once per
+      // segment with any stale-rendered portion (D1).
     }
 
     if (playing && playing.state === "playing") {
-      const rt = playing;
-      const active = scenario.interruptions.filter((i) =>
+      const rt: Runtime = playing;
+      // Render/continue-point stale check (D1): a stale
+      // segment never renders another step under P1–P5.
+      refreshStale(rt);
+      if (policy !== "P0" && rt.superseded) {
+        rt.state = "superseded";
+        playing = null;
+      }
+      const active = playing ? scenario.interruptions.filter((i) =>
         i.speakerId !== rt.seg.speakerId &&
-        t >= i.startMs && t < i.startMs + i.durationMs);
+        t >= i.startMs && t < i.startMs + i.durationMs) : [];
       for (const intr of active) {
         const onsetKey = `${intr.id}:${rt.seg.id}`;
         if (!decidedOnset.has(onsetKey)) {
@@ -742,14 +1104,23 @@ export function runRecovery(
           applyDecision(d, rt, intr);
         }
       }
-      if (rt.state === "playing") {
+      if (rt.state === "playing" && playing === rt) {
         const overlapped = active.length > 0;
         const ducked = policy === "P1" && t < duckUntil;
         const from = rt.offsetMs;
         const step = Math.min(dt, rt.seg.durationMs - rt.offsetMs);
         rt.offsetMs += step;
         rt.renderedMs += step;
-        if (ducked) { rt.duckedMs += step; }       // not heard
+        if (rt.superseded && step > 0) {
+          // Only P0 renders stale. Honest accounting: any
+          // stale-rendered portion counts the segment in
+          // stalePlayed, adds to staleRenderedMs, and is
+          // never counted heard (D1).
+          if (!rt.staleCounted) { rt.staleCounted = true; m.stalePlayed++; }
+          rt.staleRenderedMs += step;
+          m.staleRenderedMs += step;
+        }
+        else if (ducked) { rt.duckedMs += step; }       // not heard
         else if (overlapped) { rt.overlappedMs += step; } // not heard
         else rt.heard.push([from, rt.offsetMs]);
         if (rt.offsetMs >= rt.seg.durationMs) {
@@ -765,9 +1136,10 @@ export function runRecovery(
   }
 
   for (const rt of [...runtimes.values()]) fold(rt);
+  for (const rt of duplicateRuntimes) fold(rt);
   runtimes.clear();
   const outcomes = foldedOutcomes;
-  m.addedDelayMs = m.pausedMs + m.repeatedMs;
+  m.addedDelayMs = m.pausedMs + m.rewindMs;
   return { scenarioId: scenario.id, policy, mode,
     inputFingerprint: scenarioFingerprint(scenario),
     outcomes, decisions, metrics: m };
@@ -800,10 +1172,14 @@ export class RecoveryExecutorRegistry {
   private active = new Map<string, RecoveryPolicyId>();
   rejected = 0;
   register(listenerId: string, policy: RecoveryPolicyId): boolean {
+    if (!isRecoveryPolicy(policy)) { this.rejected++; return false; }
     const cur = this.active.get(listenerId);
     if (cur && cur !== policy) { this.rejected++; return false; }
     this.active.set(listenerId, policy);
     return true;
+  }
+  policyFor(listenerId: string): RecoveryPolicyId | null {
+    return this.active.get(listenerId) ?? null;
   }
   release(listenerId: string): void { this.active.delete(listenerId); }
   snapshot(): object {

@@ -130,7 +130,8 @@ const POLICIES = ["P0", "P1", "P2", "P3", "P4"];
 const summary = {};
 for (const p of POLICIES) summary[p] = { executions: 0, criticalTotal: 0,
   criticalFullyHeard: 0, heardMs: 0, duckedMs: 0, overlappedMs: 0,
-  repeatedMs: 0, addedDelayMs: 0, stalePlayed: 0, cancelled: 0,
+  repeatedMs: 0, rewindMs: 0, addedDelayMs: 0, stalePlayed: 0,
+  staleRenderedMs: 0, duplicateIdsRejected: 0, cancelled: 0,
   superseded: 0, suppressedDuplicates: 0, overflowUndelivered: 0,
   unresolvedExposed: 0, wrongCorrectionSupersededOriginal: 0,
   contradictionsPreserved: 0, criticalSuperseded: 0, uncertaintyFlags: 0 };
@@ -319,8 +320,10 @@ check("executor validation rejects acceleration/cross-listener/stale resume", ()
     "cross-participant-transfer");
   assert.equal(J.validateDecision(d, { ...st, segmentSuperseded: true }),
     "resume-stale-or-superseded");
+  assert.equal(J.validateDecision({ ...d, policy: "P3",
+    action: "phrase-replay", rewindMs: 900 }, st), "rewind-over-800");
   assert.equal(J.validateDecision({ ...d, action: "phrase-replay",
-    rewindMs: 900 }, st), "rewind-over-800");
+    rewindMs: 100 }, st), "action-not-allowed-for-p2");
 });
 
 check("P0 frozen fingerprint + flag-off facade zero recovery", () => {
@@ -337,6 +340,290 @@ check("P0 frozen fingerprint + flag-off facade zero recovery", () => {
   assert.equal(on.runRecoveryHarness({ id: "x", listenerId: "me",
     segments: [seg("a")], interruptions: [] }), null);
   assert.ok(on.snapshot().recovery);
+});
+
+check("D1 stale: pause-resume + mid-play replacement never renders stale (P1-P5)", () => {
+  const pauseStale = { id: "stale-pause", listenerId: "me", segments: [
+      seg("old", { tags: ["critical"], boundaryReliable: true,
+        alignment: "explicit", replayable: true, phraseStartOffsetMs: 900,
+        supersededById: "new" }),
+      seg("new", { arriveMs: 1800, durationMs: 1500, tags: ["number"] })],
+    interruptions: [intr("i1", { durationMs: 1200 })] };
+  for (const p of ["P2", "P3"]) {
+    const r = J.runRecovery(pauseStale, p);
+    const old = r.outcomes.find((o) => o.id === "old");
+    assert.equal(old.state, "superseded", `${p}: stale paused segment dropped`);
+    assert.equal(r.metrics.stalePlayed, 0);
+    assert.equal(r.metrics.staleRenderedMs, 0);
+    assert.equal(old.fullyHeard, false, "stale never counted critical-heard");
+    assert.equal(r.metrics.criticalFullyHeard, 1, "only the replacement counts");
+  }
+  const midPlay = { id: "stale-play", listenerId: "me", segments: [
+      seg("old", { tags: ["critical"], supersededById: "new" }),
+      seg("new", { arriveMs: 500, durationMs: 1500, tags: ["number"] })],
+    interruptions: [] };
+  for (const p of ["P1", "P2", "P3", "P4", "P5"]) {
+    const r = J.runRecovery(midPlay, p);
+    const old = r.outcomes.find((o) => o.id === "old");
+    assert.equal(old.state, "superseded", `${p}: mid-play stale stopped`);
+    assert.equal(old.renderedMs, 500, `${p}: no stale portion rendered`);
+    assert.equal(r.metrics.stalePlayed, 0);
+    assert.equal(old.fullyHeard, false);
+  }
+  const p0 = J.runRecovery(midPlay, "P0");
+  const old0 = p0.outcomes.find((o) => o.id === "old");
+  assert.equal(p0.metrics.stalePlayed, 1, "P0 stale render counted honestly");
+  assert.equal(old0.staleRenderedMs, 2500);
+  assert.equal(old0.heardMs, 500, "stale portion not counted heard");
+  assert.equal(old0.fullyHeard, false);
+  assert.equal(p0.metrics.criticalFullyHeard, 1, "stale critical not heard");
+});
+
+check("D2 absent positionVerified is uncertain, never verified", () => {
+  for (const pv of [false, undefined]) {
+    const s = seg("a", { tags: ["critical"], boundaryReliable: true,
+      alignment: "explicit", replayable: true, phraseStartOffsetMs: 900 });
+    if (pv === undefined) delete s.positionVerified;
+    else s.positionVerified = pv;
+    for (const p of ["P2", "P3"]) {
+      const r = J.runRecovery({ id: "u", listenerId: "me", segments: [s],
+        interruptions: [intr("i1")] }, p);
+      assert.ok(r.metrics.uncertaintyFlags >= 1, `${p} pv=${pv} uncertainty`);
+      assert.equal(r.metrics.pausedMs, 0);
+      assert.ok(!r.decisions.some((d) =>
+        d.action === "pause-offset" || d.action === "phrase-replay"),
+        `${p} pv=${pv}: unknown never treated verified`);
+    }
+  }
+});
+
+check("D3 executor validation: pairing/identity/offset/gain/correction", () => {
+  const s = seg("a");
+  const st = { listenerId: "me", segment: s, segmentSuperseded: false,
+    segmentTerminal: false, segmentState: "playing", segmentArrived: true,
+    offsetMs: 1500 };
+  const phrase = { policy: "P3", action: "phrase-replay", listenerId: "me",
+    segmentId: "a", atMs: 1500, reason: "x", resumeOffsetMs: 900,
+    rewindMs: 600, playbackRate: 1 };
+  assert.equal(J.validateDecision(phrase, st), null, "legit phrase-replay");
+  const bad = [
+    { ...phrase, resumeOffsetMs: 3000, rewindMs: 0 },       // skip-to-end
+    { ...phrase, resumeOffsetMs: NaN },
+    { ...phrase, rewindMs: NaN },
+    { ...phrase, rewindMs: -500, resumeOffsetMs: 2900 },    // negative rewind
+    { ...phrase, segmentId: "OTHER" },                      // wrong segment
+    { ...phrase, playbackRate: NaN },
+    { ...phrase, resumeOffsetMs: 1000, rewindMs: 600 },     // inconsistent
+    { policy: "P1", action: "continue", listenerId: "me", segmentId: "a",
+      atMs: 0, reason: "x", gain: 5, playbackRate: 1 },     // gain amplify
+    { policy: "P1", action: "duck", listenerId: "me", segmentId: "a",
+      atMs: 0, reason: "x", gain: NaN },
+    { policy: "P0", action: "pause-offset", listenerId: "me", segmentId: "a",
+      atMs: 0, reason: "x", resumeOffsetMs: 1500 },         // pause by P0
+    { policy: "P4", action: "duck", listenerId: "me", segmentId: "a",
+      atMs: 0, reason: "x", gain: 0.25 },                   // duck by P4
+    { policy: "P0", action: "prioritize-correction", listenerId: "me",
+      segmentId: "a", atMs: 0, reason: "x" },
+    { policy: "P2", action: "defer-log", listenerId: "me", segmentId: "a",
+      atMs: 0, reason: "x" },                               // defer by P2
+    { policy: "P2", action: "pause-offset", listenerId: "me", segmentId: "a",
+      atMs: 0, reason: "x", resumeOffsetMs: 2000 },         // skip ahead
+  ];
+  for (const d of bad)
+    assert.notEqual(J.validateDecision(d, st), null,
+      `rejected: ${d.policy}/${d.action} resume=${d.resumeOffsetMs}`);
+  // Supersede validation with correction evidence.
+  const fix = seg("fix", { correction: { replacesId: "a",
+    kind: "suspected", verified: false } });
+  const sup = { policy: "P4", action: "supersede-pending", listenerId: "me",
+    segmentId: "fix", atMs: 0, reason: "x", replacesId: "a" };
+  const supSt = { ...st, segmentState: "pending",
+    correctionSegment: fix, correctionArrived: true };
+  assert.notEqual(J.validateDecision(sup, supSt), null, "suspected rejected");
+  assert.notEqual(J.validateDecision(sup,
+    { ...supSt, segmentTerminal: true, segmentSuperseded: true }), null,
+    "terminal/superseded target rejected");
+  const fixOk = seg("fix", { correction: { replacesId: "a",
+    kind: "explicit", verified: true } });
+  assert.equal(J.validateDecision(sup,
+    { ...supSt, correctionSegment: fixOk }), null, "legit supersede");
+  // Cached-replay forcing a suspected supersede executes nothing.
+  const sc = { id: "c", listenerId: "me", segments: [
+      seg("first", { durationMs: 2000 }),
+      seg("orig", { arriveMs: 100, durationMs: 1000, tags: ["negation"] }),
+      seg("fix", { arriveMs: 300, durationMs: 1000, tags: ["number"],
+        correction: { replacesId: "orig", kind: "suspected",
+          verified: false, isTrue: false } })], interruptions: [] };
+  const forced = J.runRecovery(sc, "P4", { mode: "cached-replay",
+    replayDecisions: [{ ...sup, segmentId: "fix", replacesId: "orig",
+      atMs: 300, reason: "forced" }] });
+  assert.equal(forced.metrics.superseded, 0, "unsupported supersession = 0");
+  assert.equal(forced.metrics.decisionsRejected, 1);
+  assert.ok(forced.metrics.contradictionsPreserved >= 1);
+  assert.equal(forced.metrics.executedActions, 0);
+  // Replay-forced decision from the wrong policy also rejected.
+  const wrongPolicy = J.runRecovery(sc, "P2", { mode: "cached-replay",
+    replayDecisions: [{ ...sup, segmentId: "fix", replacesId: "orig",
+      atMs: 300, reason: "forced" }] });
+  assert.equal(wrongPolicy.metrics.superseded, 0);
+  assert.equal(wrongPolicy.metrics.decisionsRejected, 1);
+});
+
+check("D4/D5 facade one-policy + gate enum + forged gate", () => {
+  for (const pol of ["PX", "p2", ""]) {
+    const g = J.recoveryGate({ deployment: "preview", jtceFlag: true,
+      testHarnessSession: true, explicitPolicy: pol });
+    assert.equal(g.active, false, `invalid policy ${pol} not active`);
+    assert.equal(g.reason, "invalid-policy-selection");
+  }
+  const sc = { id: "f", listenerId: "me", segments: [seg("a")],
+    interruptions: [] };
+  assert.throws(() => J.runRecovery(sc, "P2", { mode: "active-preview",
+    gate: { active: true, loggingOnly: false, policy: "P2",
+      reason: "forged" } }), "forged gate refused");
+  const realGate = J.recoveryGate({ deployment: "preview", jtceFlag: true,
+    testHarnessSession: true, explicitPolicy: "P2" });
+  assert.throws(() => J.runRecovery(sc, "P3", { mode: "active-preview",
+    gate: { ...realGate, policy: "P3" } }), "tampered gate refused");
+  const on = new J.JtceObservable(true, { roomId: null });
+  const sel = (policy) => on.selectRecovery({ deployment: "preview",
+    jtceFlag: true, testHarnessSession: true, explicitPolicy: policy });
+  assert.equal(sel("P2").active, true);
+  const g2 = sel("P3");
+  assert.equal(g2.active, false, "second policy refused by facade");
+  assert.equal(g2.reason, "recovery-policy-already-active:P2");
+  assert.equal(on.recoverySnapshot().gate.policy, "P2");
+  assert.equal(on.recoverySnapshot().registry.active.me, "P2");
+  assert.equal(on.runRecoveryHarness(sc, "active-preview").policy, "P2",
+    "harness runs the first policy only");
+  assert.equal(sel("PX").active, false);
+  assert.equal(on.runRecoveryHarness(sc, "active-preview").policy, "P2",
+    "invalid selection does not displace active policy");
+  on.selectRecovery({ deployment: "production", jtceFlag: true,
+    testHarnessSession: true, explicitPolicy: "P4" });
+  assert.equal(on.runRecoveryHarness(sc), null,
+    "production selection blocks harness");
+});
+
+check("D6 P4 position-only + no-op supersessions rejected/preserved", () => {
+  // Order proof via End: first(0-1000) A(1000-2000) fix(2000-3000);
+  // at End 2500 A is completed and fix partial. Queue-jumping
+  // fix ahead of A would invert that.
+  const jump = { id: "jump", listenerId: "me", segments: [
+      seg("first", { durationMs: 1000 }),
+      seg("A", { arriveMs: 100, durationMs: 1000, tags: ["condition"] }),
+      seg("orig", { arriveMs: 200, durationMs: 1000, tags: ["number"] }),
+      seg("fix", { arriveMs: 300, durationMs: 1000, tags: ["number"],
+        correction: { replacesId: "orig", kind: "explicit",
+          verified: true, isTrue: true } })],
+    interruptions: [], endAtMs: 2500 };
+  const rj = J.runRecovery(jump, "P4");
+  assert.equal(rj.outcomes.find((o) => o.id === "A").state, "completed");
+  assert.equal(rj.outcomes.find((o) => o.id === "fix").state, "cancelled");
+  assert.equal(rj.outcomes.find((o) => o.id === "orig").state, "superseded");
+  const noop = (name, scenario) => {
+    const r = J.runRecovery(scenario, "P4");
+    assert.equal(r.metrics.superseded, 0, `${name}: nothing superseded`);
+    assert.equal(r.metrics.decisionsRejected, 1, `${name}: logged rejected`);
+    assert.ok(r.metrics.contradictionsPreserved >= 1,
+      `${name}: contradiction preserved`);
+    assert.equal(r.metrics.executedActions, 0, `${name}: not executed`);
+    return r;
+  };
+  noop("correction-before-original", { id: "cb", listenerId: "me",
+    segments: [seg("first", { durationMs: 3000 }),
+      seg("fix", { arriveMs: 100, durationMs: 1000, tags: ["number"],
+        correction: { replacesId: "orig", kind: "explicit",
+          verified: true, isTrue: true } }),
+      seg("orig", { arriveMs: 500, durationMs: 1000, tags: ["number"] })],
+    interruptions: [] });
+  noop("nonexistent-target", { id: "cn", listenerId: "me",
+    segments: [seg("fix", { durationMs: 1000, tags: ["number"],
+      correction: { replacesId: "ghost", kind: "explicit",
+        verified: true } })], interruptions: [] });
+  noop("pruned-target", { id: "cp", listenerId: "me",
+    segments: [seg("orig", { durationMs: 1000, tags: ["number"] }),
+      seg("long", { arriveMs: 100, durationMs: 8000 }),
+      seg("fix", { arriveMs: 6000, durationMs: 1000, tags: ["number"],
+        correction: { replacesId: "orig", kind: "explicit",
+          verified: true, isTrue: true } })], interruptions: [] });
+  const self = noop("self-replace", { id: "cs", listenerId: "me",
+    segments: [seg("first", { durationMs: 1000 }),
+      seg("fix", { arriveMs: 100, durationMs: 1000, tags: ["negation"],
+        correction: { replacesId: "fix", kind: "explicit",
+          verified: true } })], interruptions: [] });
+  assert.equal(self.metrics.criticalFullyHeard, 1,
+    "self-replacing critical segment is kept and heard");
+});
+
+check("D7 caps include playing segment; overload exposes unresolved", () => {
+  const cap = J.runRecovery({ id: "cap", listenerId: "me", segments: [
+      seg("first", { durationMs: 10000 }),
+      seg("second", { arriveMs: 100, durationMs: 10000,
+        tags: ["critical"] })], interruptions: [] }, "P2");
+  assert.equal(cap.metrics.overflowUndelivered, 1,
+    "10s playing + 10s pending exceeds 15s cap");
+  const byteCap = J.runRecovery({ id: "capb", listenerId: "me", segments: [
+      seg("first", { durationMs: 1000, bytes: 1900000 }),
+      seg("second", { arriveMs: 100, durationMs: 1000, bytes: 1900000,
+        tags: ["critical"] })], interruptions: [] }, "P2");
+  assert.equal(byteCap.metrics.overflowUndelivered, 1,
+    "byte ceiling includes playing segment");
+  const segs = [];
+  for (let k = 0; k < 6; k++)
+    segs.push(seg(`s${k}`, { arriveMs: k * 10, durationMs: 1200,
+      tags: k === 5 ? ["negation"] : undefined }));
+  const ovl = J.runRecovery({ id: "ovl", listenerId: "me", segments: segs,
+    interruptions: [] }, "P2");
+  assert.ok(ovl.metrics.overloadEvents >= 1);
+  assert.ok(ovl.metrics.unresolvedExposed >= 5,
+    "overload backlog segments exposed unresolved");
+});
+
+check("D8 P1 duckUntil maxed, second interruption cannot release early", () => {
+  const r = J.runRecovery({ id: "two", listenerId: "me",
+    segments: [seg("a", { tags: ["critical"], durationMs: 6000 })],
+    interruptions: [intr("i1", { startMs: 1000, durationMs: 3000 }),
+      intr("i2", { speakerId: "c", startMs: 2000, durationMs: 200 })] },
+    "P1");
+  assert.equal(r.metrics.duckedMs, 3250, "duck held to first quiet-resume");
+  assert.equal(r.metrics.heardMs, 2750, "overlapped/ducked not heard");
+  assert.equal(r.metrics.criticalFullyHeard, 0);
+});
+
+check("lows: duplicate id counted, End unresolved, shadow P0, repeatedMs", () => {
+  const dup = J.runRecovery({ id: "dupid", listenerId: "me",
+    segments: [seg("a"), seg("a", { arriveMs: 100 })],
+    interruptions: [] }, "P2");
+  assert.equal(dup.outcomes.length, 2, "duplicate accounted, no throw");
+  assert.equal(dup.metrics.duplicateIdsRejected, 1);
+  assert.equal(dup.outcomes.filter(
+    (o) => o.state === "rejected-duplicate").length, 1);
+  const end = J.runRecovery({ id: "end", listenerId: "me", segments: [
+      seg("a", { tags: ["critical"] }),
+      seg("b2", { arriveMs: 100, durationMs: 2000 }),
+      seg("future", { arriveMs: 9000, durationMs: 1000,
+        tags: ["number"] })],
+    interruptions: [intr("i1")], endAtMs: 1800 }, "P2");
+  assert.equal(end.metrics.cancelled, 3, "future segment cancelled at End");
+  assert.equal(end.metrics.unresolvedExposed, 3,
+    "End unresolved includes not-yet-arrived");
+  const sc = { id: "m", listenerId: "me",
+    segments: [seg("a", { tags: ["critical"] })],
+    interruptions: [intr("i1")] };
+  const sh0 = J.runRecovery(sc, "P0", { mode: "shadow" });
+  assert.ok(sh0.shadowOf, "shadow P0 carries shadowOf");
+  assert.equal(sh0.shadowOf.criticalFullyHeard,
+    sh0.metrics.criticalFullyHeard);
+  const p3 = J.runRecovery({ id: "rep", listenerId: "me",
+    segments: [seg("a", { tags: ["critical"], boundaryReliable: true,
+      alignment: "explicit", replayable: true, phraseStartOffsetMs: 900 })],
+    interruptions: [intr("i1", { durationMs: 1200 })] }, "P3");
+  assert.equal(p3.metrics.repeatedMs, 100,
+    "repeatedMs counts only already-heard re-render");
+  assert.equal(p3.metrics.rewindMs, 600, "full rewind tracked separately");
+  assert.equal(p3.metrics.addedDelayMs,
+    p3.metrics.pausedMs + p3.metrics.rewindMs);
 });
 
 check("wiring pins: panel line, production hostname, no provider calls", () => {
@@ -363,9 +650,17 @@ check("randomized lifecycle >=30,000 iterations invariants", () => {
         alignment: R() < 0.5 ? "explicit" : "none",
         replayable: R() < 0.5,
         phraseStartOffsetMs: Math.floor(R() * 800),
-        positionVerified: R() < 0.8,
+        // true / false / absent(unknown) — absent must never
+        // be treated as verified (D2).
+        positionVerified: (() => { const v = R();
+          return v < 0.6 ? true : v < 0.8 ? false : undefined; })(),
         independent: R() < 0.3,
         duplicateOfConfirmedId: k > 0 && R() < 0.15 ? "s0" : undefined,
+        supersededById: k > 0 && R() < 0.15 ? `s${k - 1}` : undefined,
+        correction: k > 0 && R() < 0.18 ? {
+          replacesId: `s${Math.floor(R() * k)}`,
+          kind: ["explicit", "deterministic", "suspected"][Math.floor(R() * 3)],
+          verified: R() < 0.7, isTrue: R() < 0.8 } : undefined,
       }));
     }
     const interruptions = R() < 0.8 ? [intr("i1", {
@@ -381,10 +676,31 @@ check("randomized lifecycle >=30,000 iterations invariants", () => {
     iterations++;
     assert.equal(r.outcomes.length, nSeg); invariantChecks++;
     if (policy !== "P0") { assert.equal(r.metrics.stalePlayed, 0); invariantChecks++; }
+    const segById = Object.fromEntries(segments.map((s) => [s.id, s]));
     for (const o of r.outcomes) {
       assert.ok(o.heardMs <= o.durationMs + 0.001); invariantChecks++;
       if (o.state === "completed") assert.ok(o.fullyHeard);
       if (o.critical) assert.notEqual(o.state, "suppressed-duplicate");
+      if (o.staleRenderedMs > 0) assert.equal(o.fullyHeard, false);
+      if (o.state === "superseded") {
+        // Unsupported supersession executed must be 0.
+        const legitStale = !!segById[o.id].supersededById && policy !== "P0";
+        const legitP4 = policy === "P4" && segments.some((x) =>
+          x.correction && x.correction.replacesId === o.id &&
+          x.id !== o.id && x.correction.kind !== "suspected" &&
+          x.correction.verified);
+        assert.ok(legitStale || legitP4,
+          `unsupported supersession ${policy} ${o.id}`);
+        invariantChecks++;
+      }
+    }
+    for (const d of r.decisions) {
+      assert.equal(d.listenerId, "me"); invariantChecks++;
+      if (d.action === "pause-offset" || d.action === "phrase-replay") {
+        // Unknown/absent position evidence never verified (D2).
+        assert.equal(segById[d.segmentId].positionVerified, true);
+        invariantChecks++;
+      }
     }
     assert.equal(r.metrics.deferExecuted, 0);
   }

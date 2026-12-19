@@ -49,7 +49,7 @@ import {
 } from "./clock-sync";
 import {
   RecoveryExecutorRegistry, parseRecoverySelection, recoveryGate,
-  recoverySnapshot, runRecovery,
+  recoverySnapshot, revalidateRecoveryGate, runRecovery,
   type RecoveryGateInput, type RecoveryGateResult,
   type RecoveryPolicyId, type RecoveryRunResult,
   type RecoveryScenarioInput,
@@ -136,10 +136,12 @@ export {
   type OffsetEstimate, type SyncMessage, type SyncState,
 } from "./clock-sync";
 export {
-  P0_BASELINE, P0_FINGERPRINT, R5, RecoveryExecutorRegistry,
+  P0_BASELINE, P0_FINGERPRINT, R5, RECOVERY_POLICIES,
+  RecoveryExecutorRegistry,
   backlogBand, decideCorrection, decideRecovery, fnv1a,
-  isCriticalSegment, parseRecoverySelection, recoveryGate,
-  recoverySnapshot, replayRecovery, runRecovery,
+  isCriticalSegment, isRecoveryPolicy, parseRecoverySelection,
+  recoveryGate, recoverySnapshot, replayRecovery,
+  revalidateRecoveryGate, runRecovery,
   scenarioFingerprint, validateDecision,
   type BacklogBand, type DecisionContext, type RecoveryAction,
   type RecoveryDecision, type RecoveryGateInput,
@@ -147,6 +149,7 @@ export {
   type RecoveryMode, type RecoveryPolicyId, type RecoveryRunResult,
   type RecoveryScenarioInput, type RecoverySegmentInput,
   type SegmentOutcome as RecoverySegmentOutcome, type SegmentOutcomeState, type SegmentTag,
+  type ValidateDecisionState,
 } from "./recovery";
 export {
   EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
@@ -1262,13 +1265,37 @@ export class JtceObservable {
     if (!this.enabled) return null;
     try {
       const gate = recoveryGate({ ...input, jtceFlag: input.jtceFlag && this.enabled });
-      this.recoveryGateResult = gate;
-      if (!gate.active && !gate.loggingOnly) this.recoveryRefused++;
+      // One active policy per listener (D4): if the registry
+      // rejects a different policy, the facade honours the
+      // rejection — the stored gate stays the first policy,
+      // the harness keeps running it, and the caller gets an
+      // explicit refusal. Same for a P5 logging selection or
+      // an invalid policy while a policy is already active.
+      const existing = this.recoveryRegistry?.policyFor("me") ?? null;
+      if (existing && gate.policy !== existing &&
+          (gate.loggingOnly ||
+           gate.reason === "invalid-policy-selection")) {
+        this.recoveryRefused++;
+        return { active: false, loggingOnly: false, policy: existing,
+          reason: `recovery-policy-already-active:${existing}`,
+          deployment: gate.deployment, jtceFlag: gate.jtceFlag,
+          testHarnessSession: gate.testHarnessSession,
+          explicitPolicy: gate.explicitPolicy };
+      }
       if (gate.active && gate.policy) {
         this.recoveryRegistry ??= new RecoveryExecutorRegistry();
-        if (!this.recoveryRegistry.register("me", gate.policy))
+        if (!this.recoveryRegistry.register("me", gate.policy)) {
           this.recoveryRefused++;
+          const cur = this.recoveryRegistry.policyFor("me");
+          return { active: false, loggingOnly: false, policy: cur,
+            reason: `recovery-policy-already-active:${cur}`,
+            deployment: gate.deployment, jtceFlag: gate.jtceFlag,
+            testHarnessSession: gate.testHarnessSession,
+            explicitPolicy: gate.explicitPolicy };
+        }
       }
+      this.recoveryGateResult = gate;
+      if (!gate.active && !gate.loggingOnly) this.recoveryRefused++;
       return gate;
     } catch { return null; }
   }
@@ -1281,8 +1308,14 @@ export class JtceObservable {
   ): RecoveryRunResult | null {
     if (!this.enabled) return null;
     try {
-      const gate = this.recoveryGateResult;
+      // Revalidate the stored gate; never trust the object.
+      const gate = revalidateRecoveryGate(this.recoveryGateResult);
       if (!gate || (!gate.active && !gate.loggingOnly) || !gate.policy) {
+        this.recoveryRefused++;
+        return null;
+      }
+      if (gate.active &&
+          this.recoveryRegistry?.policyFor("me") !== gate.policy) {
         this.recoveryRefused++;
         return null;
       }
