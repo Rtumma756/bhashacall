@@ -18,7 +18,10 @@ import {
 
 export interface JtcePreflightProps {
   sessionId: string | null;
+  /** Collection consent active for the current call. */
   consented: boolean;
+  /** A call ended: consent cleared, evidence retained. */
+  collectionEnded: boolean;
   onConsent: () => void;
   onDecline: () => void;
   onWithdraw: () => void;
@@ -55,7 +58,7 @@ export function JtcePreflight(props: JtcePreflightProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cards, feedback]);
 
-  if (!props.consented) {
+  if (!props.consented && !props.collectionEnded) {
     return (
       <section data-testid="jtce-preflight-consent"
         aria-label="Research preflight consent" style={panelStyle}>
@@ -69,6 +72,14 @@ export function JtcePreflight(props: JtcePreflightProps) {
           or clarification prompt will ever be played, and no extra
           provider calls are made. You can stop at any time by ending
           the call or declining below.
+        </p>
+        <p data-testid="jtce-preflight-consent-scope">
+          Consent applies to <strong>one call on this page
+          load only</strong>. It is never stored: reloading this
+          page, or ending the call, clears it and you will be
+          asked to tap again before any further observation.
+          Evidence already collected stays in memory on this
+          phone for the export until you withdraw or reload.
         </p>
         <p data-testid="jtce-preflight-session-id">
           Session id (automatic, pseudonymous):{" "}
@@ -134,6 +145,28 @@ export function JtcePreflight(props: JtcePreflightProps) {
         style={{ margin: "6px 0" }}>
         {SEMANTIC_ELIGIBILITY_UNAVAILABLE.label}
       </p>
+      {props.collectionEnded && !props.consented && (
+        <div data-testid="jtce-preflight-collection-ended"
+          style={{ margin: "10px 0", padding: "10px 12px",
+            border: "1px solid rgba(255,255,255,0.4)",
+            borderRadius: 12 }}>
+          <p style={{ margin: "0 0 8px" }}>
+            Call ended — observation stopped and consent
+            cleared. Your cards, feedback and evidence from
+            every call segment in this page load are retained
+            below for the one-tap export. Tap consent again
+            before rejoining or starting another call, or
+            withdraw to delete everything.
+          </p>
+          <button type="button"
+            data-testid="jtce-preflight-reconsent"
+            onClick={props.onConsent}
+            style={{ ...btnStyle, background: "#7c5cff",
+              color: "#fff" }}>
+            I consent again — observe the next call
+          </button>
+        </div>
+      )}
 
       <h3 style={{ margin: "12px 0 6px" }}>Conversation cards</h3>
       {CONVERSATION_CARDS.map((c, i) => (

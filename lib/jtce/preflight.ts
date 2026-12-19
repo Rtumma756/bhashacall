@@ -3,7 +3,13 @@
  * Preview-only, flag-gated (`?jtce=1&jtce-preflight=1`),
  * passive/shadow only: active recovery DISABLED, zero extra
  * provider calls, no persisted audio/transcripts, free only,
- * production host never authorizes.
+ * production host never authorizes. Consent is scoped to ONE
+ * page load and ONE call: it is held in memory only (never
+ * stored), a reload requires a fresh tap, ending a call
+ * clears collection consent, and no stored session can ever
+ * bypass the consent screen. Evidence segments already
+ * collected in this load are retained in memory for the
+ * one-tap export until withdraw or reload.
  *
  * Honest labels: semantic eligibility is UNAVAILABLE live —
  * complete-unit boundary evidence and criticality evidence do
@@ -12,7 +18,7 @@
  * semantic eligibility, not heard/understood, not benefit.
  */
 import {
-  isPseudonymousSessionId, PRODUCTION_HOSTS,
+  DECLINE_CODES, isPseudonymousSessionId, PRODUCTION_HOSTS,
   type ResearchAuth,
 } from "./observer";
 
@@ -198,6 +204,12 @@ export class SpeechSamplingLoop {
 
   start(): boolean {
     if (this.timer !== null) return false;
+    // New call segment: counters accumulate across segments,
+    // but the transition baseline resets — speech already
+    // active on the first sample of a segment is an onset,
+    // and the between-segment gap is not a sampling gap.
+    this.lastActive = null;
+    this.lastMono = null;
     const setFn = this.opts.setIntervalFn ??
       ((fn: () => void, ms: number) => setInterval(fn, ms));
     this.timer = setFn(() => this.tick(), this.intervalMs);
@@ -228,7 +240,10 @@ export class SpeechSamplingLoop {
     }
     this.samples++;
     if (s.playbackActive) this.samplesDuringPlayback++;
-    if (this.lastActive !== null && this.lastActive !== s.active) {
+    // Initial-active counts as an onset (speech was already
+    // sounding when sampling began); initial-quiet does not.
+    if ((this.lastActive === null && s.active) ||
+        (this.lastActive !== null && this.lastActive !== s.active)) {
       if (s.active) {
         this.onsets++;
         if (s.playbackActive) this.onsetsDuringPlayback++;
@@ -288,8 +303,14 @@ export const CONVERSATION_CARDS: readonly ConversationCard[] = [
     say: "Both speak at the same time for ~10 seconds, twice. Then take clean turns.",
     check: "Both sides recover; neither session drops or sticks." },
   { id: "corrections", title: "Corrections & numbers", minutes: 4,
-    say: "Say the warehouse script, then correct yourself: “15 boxes — sorry, 40 boxes, gate 3.”",
-    check: "Quantity, warehouse, gate and do-not-unload all survive." },
+    say: "Say: “Please send 15 boxes to warehouse 14, gate 3. " +
+      "Do not unload them yet.” Then correct yourself: " +
+      "“Correction: 40 boxes, not 15. Warehouse 40, not 14. " +
+      "Gate 3 stays the same. Do not unload until I authorize it.” " +
+      "Then say the same back in the other language.",
+    check: "Comprehension: quantity 40 boxes, warehouse 40 " +
+      "(not 14), gate 3, do not unload — all four survive " +
+      "in both directions." },
   { id: "lifecycle", title: "Lifecycle: drop, rejoin, end", minutes: 4,
     say: "One person leaves and rejoins. Then end the call properly with End.",
     check: "Rejoin works; End truly ends — no stale session reopens." },
@@ -425,9 +446,27 @@ export function evaluateD6ShadowPrep(input: {
   };
 }
 
+/** D6 states the live wiring can actually produce: completed
+ * overlaps (semantic-unavailable / clock-uncertain /
+ * echo-suspected via the echo guard), an overlap still open
+ * when the call ends (declined-terminated), and a consented
+ * segment that ends with no overlap (not-observed). */
+export const D6_LIVE_REACHABLE_STATES: readonly D6ShadowState[] = [
+  "not-observed",
+  "observed-overlap-semantic-unavailable",
+  "observed-overlap-clock-uncertain",
+  "observed-overlap-echo-suspected",
+  "declined-terminated",
+];
+
 export class D6ShadowPrepTracker {
   private counts: Record<string, number> = {};
   decisions = 0;
+  /** Withdraw: delete every recorded decision. */
+  clear(): void {
+    this.counts = {};
+    this.decisions = 0;
+  }
   record(input: Parameters<typeof evaluateD6ShadowPrep>[0]):
     D6ShadowDecision {
     const d = evaluateD6ShadowPrep(input);
@@ -441,26 +480,514 @@ export class D6ShadowPrepTracker {
       byState: { ...this.counts },
       basis: "observable-evidence-only",
       semanticEligibility: "unavailable",
+      liveReachableStates: [...D6_LIVE_REACHABLE_STATES],
       executedPrompts: 0,
       unsupportedSpecificPrompts: 0,
     };
   }
 }
 
+/* ---------- evidence segments (lifecycle accumulation) ---------- */
+
+export const PREFLIGHT_SEGMENT_OUTCOMES = [
+  "ended", "ended-for-all", "host-ended", "left",
+  "dropped-or-quiet-end", "in-progress",
+] as const;
+
+export interface PreflightSegmentInput {
+  outcome: string;
+  observerExport?: Record<string, unknown> | null;
+  sampling?: SamplingSummary | null;
+}
+
+/**
+ * In-memory evidence accumulator for one page load: every
+ * call segment (drop / leave / rejoin / end) is preserved as
+ * its own segment so the 25-minute session export shows the
+ * whole lifecycle instead of only the last call. Nothing is
+ * persisted; withdraw/reload deletes everything.
+ */
+export class PreflightEvidenceAccumulator {
+  private segments: PreflightSegmentInput[] = [];
+  get count(): number { return this.segments.length; }
+  addSegment(segment: PreflightSegmentInput): number {
+    this.segments.push({
+      outcome: (PREFLIGHT_SEGMENT_OUTCOMES as readonly string[])
+        .includes(segment.outcome) ? segment.outcome : "ended",
+      observerExport: segment.observerExport ?? null,
+      sampling: segment.sampling ?? null,
+    });
+    return this.segments.length;
+  }
+  clear(): void { this.segments = []; }
+  /** Sanitized segment list for the diagnostic export. */
+  exportSegments(): Record<string, unknown>[] {
+    return this.segments.map((seg, i) => ({
+      segmentIndex: i + 1,
+      outcome: seg.outcome,
+      sampling: sanitizeSamplingSummary(seg.sampling),
+      observer: sanitizeObserverExport(seg.observerExport),
+    }));
+  }
+  summary(): Record<string, unknown> {
+    const byOutcome: Record<string, number> = {};
+    for (const seg of this.segments) {
+      byOutcome[seg.outcome] = (byOutcome[seg.outcome] ?? 0) + 1;
+    }
+    return { segments: this.segments.length, byOutcome };
+  }
+}
+
+/** Per-segment sampling delta from cumulative loop counters. */
+export function samplingDelta(
+  end: SamplingSummary | null | undefined,
+  start: SamplingSummary | null | undefined,
+): SamplingSummary | null {
+  if (!end) return null;
+  const d = (a: number, b?: number) =>
+    Math.max(0, a - (typeof b === "number" && Number.isFinite(b) ? b : 0));
+  return {
+    running: end.running,
+    intervalMs: end.intervalMs,
+    samples: d(end.samples, start?.samples),
+    unavailableSamples: d(end.unavailableSamples,
+      start?.unavailableSamples),
+    onsets: d(end.onsets, start?.onsets),
+    quiets: d(end.quiets, start?.quiets),
+    samplesDuringPlayback: d(end.samplesDuringPlayback,
+      start?.samplesDuringPlayback),
+    onsetsDuringPlayback: d(end.onsetsDuringPlayback,
+      start?.onsetsDuringPlayback),
+    quietsDuringPlayback: d(end.quietsDuringPlayback,
+      start?.quietsDuringPlayback),
+    maxGapMs: end.maxGapMs,
+    lastSampleMonoMs: end.lastSampleMonoMs,
+    queueEventsRequired: 0,
+    providerEventsRequired: 0,
+    providerCalls: 0,
+  };
+}
+
+/* ---------- export whitelists (injected keys stripped) ---------- */
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const num = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v) ? v : null;
+const str = (v: unknown, max = 96): string | null =>
+  typeof v === "string" ? v.slice(0, max) : null;
+const pickNums = (src: unknown, keys: readonly string[]):
+  Record<string, number> => {
+  const out: Record<string, number> = {};
+  if (!isObj(src)) return out;
+  for (const k of keys) {
+    const v = num(src[k]);
+    if (v !== null) out[k] = v;
+  }
+  return out;
+};
+const pickCountMap = (src: unknown, keys: readonly string[]):
+  Record<string, number> => pickNums(src, keys);
+
+export function sanitizeSamplingSummary(
+  input: SamplingSummary | Record<string, unknown> | null | undefined,
+): Record<string, unknown> | null {
+  if (!isObj(input)) return null;
+  return {
+    running: input.running === true,
+    intervalMs: num(input.intervalMs) ?? 50,
+    ...pickNums(input, ["samples", "unavailableSamples", "onsets",
+      "quiets", "samplesDuringPlayback", "onsetsDuringPlayback",
+      "quietsDuringPlayback", "maxGapMs"]),
+    lastSampleMonoMs: num(input.lastSampleMonoMs),
+    queueEventsRequired: 0,
+    providerEventsRequired: 0,
+    providerCalls: 0,
+  };
+}
+
+const D6_STATES: readonly string[] = [
+  "not-observed", "observed-overlap-semantic-unavailable",
+  "observed-overlap-clock-uncertain",
+  "observed-overlap-echo-suspected", "declined-terminated",
+];
+export function sanitizeD6Summary(
+  input: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  const byState = isObj(input) ? pickCountMap(input.byState, D6_STATES) : {};
+  return {
+    decisions: isObj(input) ? num(input.decisions) ?? 0 : 0,
+    byState,
+    basis: "observable-evidence-only",
+    semanticEligibility: "unavailable",
+    liveReachableStates: [...D6_LIVE_REACHABLE_STATES],
+    executedPrompts: 0,
+    unsupportedSpecificPrompts: 0,
+  };
+}
+
+const OBSERVER_EVENT_KINDS = [
+  "speech-frame", "speech-onset", "speech-quiet", "overlap",
+  "queue", "ring-coverage", "boundary", "revision",
+  "shadow-decision", "clock", "scheduled-range",
+  "rendered-quantum", "chunk-end-ack", "cancelled-range",
+  "observer-gap", "outcome", "generic", "evidence-unavailable",
+  "pcm-received",
+] as const;
+const AVAILABILITY_FIELDS = [
+  "chunkEdgeBoundary", "sourceTurnBoundary",
+  "completeUnitBoundary", "unspecifiedBoundary",
+  "chunkRevision", "supersededRevision", "sourceTurnRevision",
+  "unspecifiedRevision", "decisionRevision", "cancelledRange",
+  "chunkEndAck", "clock", "confidence", "criticality",
+  "nativeChunkReceived", "nativeOverlapCoordinates", "outcome",
+  "overlap", "queueAge", "ringCoverage", "scheduledRange",
+  "shadowDecision", "unknown-field",
+] as const;
+const MISSING_FIELDS = [
+  "buildCommit", "languagePair", "deviceClass", "monoMs",
+  "boundaryProvenance", "boundaryAvailability",
+  "revisionStaleFlag", "queueAgeMs", "clockUncertaintyMs",
+] as const;
+const INCOMPLETE_REASONS = [
+  "not-authorized", "ended-without-finalize", "missing-events",
+  "duplicate-sequence", "observer-gaps",
+  "non-monotonic-timestamps", "descriptor-evictions",
+  "checkpoint-evictions", "range-evictions", "stripped-fields",
+  "missing-metadata", "open-speech-at-finalize",
+] as const;
+
+const PROVENANCE_ALLOW = new Set([
+  "superseded-after-render", "live-chunk-scheduled-boundary",
+  "live-chunk-revision-at-scheduling", "start-failed",
+  "playback-stopped",
+  "stop-cleared-queued-or-pending-without-scheduled-range",
+  "no-retained-pcm-ring-live", "jtce-snapshot-unavailable",
+  "no-clock-estimate-yet",
+]);
+const isKnownProvenance = (v: string): boolean =>
+  PROVENANCE_ALLOW.has(v) ||
+  /^source-turn:[a-z0-9:._/-]{1,80}$/.test(v);
+const isKnownRangeId = (v: string): boolean =>
+  /^live-[a-z0-9]+-seg-\d+$/.test(v) ||
+  /^[a-z]{1,16}-?\d{1,12}$/.test(v);
+
+function sanitizeProvenanceCounts(src: unknown):
+  Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!isObj(src)) return out;
+  for (const [k, v] of Object.entries(src).slice(0, 16)) {
+    // Provenance labels are known categorical values only.
+    if (isKnownProvenance(k) && num(v) !== null) {
+      out[k] = v as number;
+    }
+  }
+  return out;
+}
+
+function sanitizeAggregates(src: unknown): Record<string, unknown> {
+  if (!isObj(src)) return {};
+  const scopeAgg = (v: unknown, keys: readonly string[],
+    scopes: readonly string[]) => {
+    const out: Record<string, unknown> = {};
+    if (!isObj(v)) return out;
+    for (const scope of scopes) {
+      if (isObj(v[scope])) {
+        out[scope] = {
+          ...pickNums(v[scope], keys),
+          availabilityRate: num((v[scope] as Record<string, unknown>)
+            .availabilityRate),
+          unavailableRate: num((v[scope] as Record<string, unknown>)
+            .unavailableRate),
+          staleRate: num((v[scope] as Record<string, unknown>)
+            .staleRate),
+        };
+      }
+    }
+    return out;
+  };
+  const boundary = isObj(src.boundary) ? src.boundary : {};
+  const revision = isObj(src.revision) ? src.revision : {};
+  const queue = isObj(src.queue) ? src.queue : {};
+  const scheduled = isObj(src["scheduled-range"])
+    ? src["scheduled-range"] : {};
+  const ack = isObj(src["chunk-end-ack"]) ? src["chunk-end-ack"] : {};
+  const cus = isObj(boundary.completeUnitSources)
+    ? boundary.completeUnitSources : {};
+  return {
+    boundary: {
+      ...pickNums(boundary, ["total", "retainedSamples",
+        "provenanceOverflow"]),
+      byScope: scopeAgg(boundary.byScope,
+        ["total", "available", "unavailable", "durationCount",
+          "durationSumMs", "durationMaxMs"],
+        ["chunk-edge", "source-turn", "complete-unit",
+          "unspecified"]),
+      completeUnitSources: pickNums(cus, ["boundaryEvents",
+        "shadowDecisions", "shadowAvailable", "shadowUnavailable"]),
+      provenanceCounts: sanitizeProvenanceCounts(
+        boundary.provenanceCounts),
+    },
+    revision: {
+      ...pickNums(revision, ["total", "retainedSamples",
+        "provenanceOverflow"]),
+      byScope: scopeAgg(revision.byScope,
+        ["total", "stale", "current", "unknown"],
+        ["chunk", "superseded-after-render", "source-turn",
+          "unspecified"]),
+      provenanceCounts: sanitizeProvenanceCounts(
+        revision.provenanceCounts),
+    },
+    queue: {
+      ...pickNums(queue, ["total", "depthSum", "depthMax",
+        "depthLast", "ageCount", "ageSumMs", "ageMaxMs",
+        "gapCount", "gapSumMs", "gapMaxMs", "retainedSamples"]),
+      depthHistogram: Array.isArray(queue.depthHistogram)
+        ? queue.depthHistogram.slice(0, 16)
+          .map((v) => num(v) ?? 0) : [],
+      depthMean: num(queue.depthMean),
+      ageMeanMs: num(queue.ageMeanMs),
+      gapMeanMs: num(queue.gapMeanMs),
+    },
+    "scheduled-range": pickNums(scheduled,
+      ["total", "samples", "retainedSamples", "rangesTracked"]),
+    "chunk-end-ack": {
+      ...pickNums(ack, ["total", "retainedSamples",
+        "ackedRangesTracked"]),
+      ackAloneProvesRendered: false,
+    },
+  };
+}
+
+export function sanitizeObserverSummary(
+  src: unknown,
+): Record<string, unknown> | null {
+  if (!isObj(src)) return null;
+  const hist = isObj(src.histograms) ? src.histograms : {};
+  const histArr = (v: unknown) => Array.isArray(v)
+    ? v.slice(0, 16).map((x) => num(x) ?? 0) : [];
+  const availability: Record<string, unknown> = {};
+  if (isObj(src.availability)) {
+    for (const f of AVAILABILITY_FIELDS) {
+      const a = src.availability[f];
+      if (isObj(a)) {
+        availability[f] = {
+          ...pickNums(a, ["available", "unavailable"]),
+          rate: num(a.rate), unavailableRate: num(a.unavailableRate),
+        };
+      }
+    }
+  }
+  const commit = str(src.buildCommit);
+  const langPair = str(src.languagePair, 16);
+  return {
+    schemaVersion: typeof src.schemaVersion === "string" &&
+      /^jtce-observer\/[0-9]+$/.test(src.schemaVersion)
+      ? src.schemaVersion : null,
+    sessionId: typeof src.sessionId === "string" &&
+      isPseudonymousSessionId(src.sessionId) ? src.sessionId : null,
+    buildCommit: commit && /^[a-z0-9._-]{1,96}$/.test(commit)
+      ? commit : null,
+    languagePair: langPair && /^[a-z]{2}-[a-z]{2}$/.test(langPair)
+      ? langPair : null,
+    deviceClass: ["ios", "android", "desktop"]
+      .includes(src.deviceClass as string) ? src.deviceClass : null,
+    authorized: src.authorized === true,
+    completeness: src.completeness === "complete"
+      ? "complete" : "incomplete",
+    incompleteReasons: Array.isArray(src.incompleteReasons)
+      ? src.incompleteReasons.filter((r) =>
+        (INCOMPLETE_REASONS as readonly string[])
+          .includes(r as string)) : [],
+    outcome: (PREFLIGHT_SEGMENT_OUTCOMES as readonly string[])
+      .includes(src.outcome as string) ? src.outcome : "unknown",
+    label: "mechanical-not-semantic; passive-not-heard",
+    executedInterventions: 0,
+    providerCalls: 0,
+    mediaBytesRetained: 0,
+    ...pickNums(src, ["totalEvents", "renderedQuanta",
+      "renderedQuantumSamples", "checkpoints",
+      "descriptorsRetained", "descriptorCapacity", "rangesTracked",
+      "coalescedRetainedSamples"]),
+    counts: pickCountMap(src.counts, OBSERVER_EVENT_KINDS),
+    declineCounts: pickCountMap(src.declineCounts, DECLINE_CODES),
+    primaryCounts: pickCountMap(src.primaryCounts, DECLINE_CODES),
+    coalesced: pickCountMap(src.coalesced, OBSERVER_EVENT_KINDS),
+    histograms: {
+      durationMs: histArr(hist.durationMs),
+      confidence: histArr(hist.confidence),
+      queueDepth: histArr(hist.queueDepth),
+      uncertaintyMs: histArr(hist.uncertaintyMs),
+    },
+    speech: pickNums(src.speech,
+      ["onsets", "quiets", "totalSpeechMs"]),
+    overlap: pickNums(src.overlap, ["events", "totalMs"]),
+    shadow: pickNums(src.shadow,
+      ["decisions", "mechanicallyEligible"]),
+    counters: pickNums(src.counters, ["evictions",
+      "checkpointEvictions", "rangeEvictions", "missingEvents",
+      "duplicateSeq", "nonMonotonic", "gapCount", "totalGapMs",
+      "strippedFields", "unauthorizedAttempts",
+      "postFinalizeAttempts"]),
+    missing: Array.isArray(src.missing)
+      ? src.missing.slice(0, 32).flatMap((m) =>
+        isObj(m) && (MISSING_FIELDS as readonly string[])
+          .includes(m.field as string)
+          ? [{ field: m.field, count: num(m.count) ?? 0 }] : [])
+      : [],
+    availability,
+    aggregates: sanitizeAggregates(src.aggregates),
+    nativeChunks: pickNums(src.nativeChunks,
+      ["chunks", "nativeSamples"]),
+  };
+}
+
+const DESCRIPTOR_NUM_KEYS = [
+  "seq", "monoMs", "confidence", "durationMs", "startMs",
+  "endMs", "nativeStartSample", "nativeEndSample", "nativeRate",
+  "queueDepth", "queueAgeMs", "queueGapMs", "coverageMs",
+  "capacityMs", "evictedMs", "uncertaintyMs", "startSample",
+  "endSample", "sampleRate",
+] as const;
+function sanitizeDescriptor(src: unknown): Record<string, unknown> | null {
+  if (!isObj(src)) return null;
+  if (!(OBSERVER_EVENT_KINDS as readonly string[])
+    .includes(src.kind as string)) return null;
+  const out: Record<string, unknown> = {
+    kind: src.kind, ...pickNums(src, DESCRIPTOR_NUM_KEYS),
+  };
+  for (const k of ["clamped", "active", "discontinuity",
+    "available", "stale"]) {
+    if (typeof src[k] === "boolean") out[k] = src[k];
+  }
+  if (src.seqSource === "internal" || src.seqSource === "external") {
+    out.seqSource = src.seqSource;
+  }
+  const scope = str(src.scope, 32);
+  if (scope && ["chunk-edge", "source-turn", "complete-unit",
+    "unspecified", "chunk", "superseded-after-render"]
+    .includes(scope)) out.scope = scope;
+  if (Array.isArray(src.codes)) {
+    out.codes = src.codes.filter((c) =>
+      (DECLINE_CODES as string[]).includes(c as string)).slice(0, 16);
+  }
+  out.primary = (DECLINE_CODES as string[])
+    .includes(src.primary as string) ? src.primary : null;
+  // Known categorical values only: free text (e.g. a
+  // transcript) can never ride along in a string field.
+  const prov = str(src.provenance);
+  if (prov && isKnownProvenance(prov)) out.provenance = prov;
+  if ((AVAILABILITY_FIELDS as readonly string[])
+    .includes(src.evidence as string)) out.evidence = src.evidence;
+  const rangeId = str(src.rangeId, 128);
+  if (rangeId && isKnownRangeId(rangeId)) out.rangeId = rangeId;
+  if ((PREFLIGHT_SEGMENT_OUTCOMES as readonly string[])
+    .includes(src.outcome as string)) out.outcome = src.outcome;
+  return out;
+}
+
+function sanitizeRange(src: unknown): Record<string, unknown> | null {
+  if (!isObj(src)) return null;
+  const intervals = (v: unknown) => Array.isArray(v)
+    ? v.slice(0, 20).flatMap((iv) =>
+      Array.isArray(iv) && num(iv[0]) !== null && num(iv[1]) !== null
+        ? [[iv[0], iv[1]]] : [])
+    : [];
+  const rangeId = str(src.rangeId, 128);
+  return {
+    rangeId: rangeId && isKnownRangeId(rangeId) ? rangeId : null,
+    scheduled: intervals(src.scheduled),
+    renderedContiguous: intervals(src.renderedContiguous),
+    renderedAll: intervals(src.renderedAll),
+    cancelled: intervals(src.cancelled),
+    unknown: intervals(src.unknown),
+    holes: intervals(src.holes),
+    chunkEndAcked: src.chunkEndAcked === true,
+    ...pickNums(src, ["contiguousSamples", "renderedSamples",
+      "cancelledSamples", "renderedCancelledSamples"]),
+    classification: ["rendered", "partial-unknown", "cancelled",
+      "unknown", "rendered-cancelled"]
+      .includes(src.classification as string)
+      ? src.classification : "unknown",
+  };
+}
+
+export function sanitizeObserverExport(
+  src: unknown,
+): Record<string, unknown> | null {
+  if (!isObj(src)) return null;
+  const prov = isObj(src.provenance) ? src.provenance : {};
+  return {
+    provenance: {
+      schemaVersion: typeof prov.schemaVersion === "string" &&
+        /^jtce-observer\/[0-9]+$/.test(prov.schemaVersion)
+        ? prov.schemaVersion : null,
+      buildCommit: typeof prov.buildCommit === "string" &&
+        /^[a-z0-9._-]{1,96}$/.test(prov.buildCommit)
+        ? prov.buildCommit : null,
+      generatedAtMonoMs: num(prov.generatedAtMonoMs),
+      completeness: prov.completeness === "complete"
+        ? "complete" : "incomplete",
+      incompleteReasons: Array.isArray(prov.incompleteReasons)
+        ? prov.incompleteReasons.filter((r) =>
+          (INCOMPLETE_REASONS as readonly string[])
+            .includes(r as string)) : [],
+      sessionId: typeof prov.sessionId === "string" &&
+        isPseudonymousSessionId(prov.sessionId)
+        ? prov.sessionId : null,
+      languagePair: typeof prov.languagePair === "string" &&
+        /^[a-z]{2}-[a-z]{2}$/.test(prov.languagePair)
+        ? prov.languagePair : null,
+      deviceClass: ["ios", "android", "desktop"]
+        .includes(prov.deviceClass as string)
+        ? prov.deviceClass : null,
+      label: "mechanical-not-semantic; " +
+        "simulation/passive-not-live-or-heard",
+    },
+    summary: sanitizeObserverSummary(src.summary),
+    ranges: Array.isArray(src.ranges)
+      ? src.ranges.slice(0, 100)
+        .map(sanitizeRange).filter(Boolean) : [],
+    rangesOmitted: num(src.rangesOmitted) ?? 0,
+    intervalsOmitted: num(src.intervalsOmitted) ?? 0,
+    descriptors: Array.isArray(src.descriptors)
+      ? src.descriptors.slice(0, 5000)
+        .map(sanitizeDescriptor).filter(Boolean) : [],
+    descriptorsOmitted: num(src.descriptorsOmitted) ?? 0,
+    maxBytes: num(src.maxBytes),
+  };
+}
+
 /* ---------- one-tap diagnostic export ---------- */
 
 export const PREFLIGHT_EXPORT_MAX_BYTES = 131072;
 
+/** Byte length of the PRETTY-printed download (JSON.stringify
+ * with 2-space indent — exactly what the one-tap export
+ * writes to the file). The bound is guaranteed on these
+ * downloaded bytes, not on a compact encoding. */
+export function preflightExportByteLength(payload: unknown): number {
+  return new TextEncoder()
+    .encode(JSON.stringify(payload, null, 2)).length;
+}
+
 /**
  * Mobile one-tap diagnostic export payload (no dev tools):
  * consent/session provenance, sampling-loop counters, card
- * progress, categorical feedback, D6 shadow summary and the
- * observer's own hard-bounded metadata export. Whitelisted by
- * construction — no audio/transcript keys can enter.
+ * progress, categorical feedback, D6 shadow summary, every
+ * lifecycle segment, and the observer's metadata export.
+ * Whitelisted by construction — sampling/D6/observer
+ * summaries are rebuilt from known keys only, so injected
+ * keys (audio/transcript/anything) are stripped. The pretty
+ * downloaded bytes are hard-bounded to maxBytes by shrinking
+ * observer detail (labelled), never by exceeding the bound.
  */
 export function buildPreflightDiagnostic(input: {
   sessionId: string | null;
+  /** Consented at least once in this page load. */
   consented: boolean;
+  /** Collection consent active right now (false after end). */
+  collectionConsentActive?: boolean;
   buildCommit?: string | null;
   generatedAtMonoMs: number;
   sampling?: SamplingSummary | null;
@@ -468,20 +995,33 @@ export function buildPreflightDiagnostic(input: {
   feedback?: FeedbackAnswers | null;
   d6?: Record<string, unknown> | null;
   observerExport?: Record<string, unknown> | null;
+  segments?: Record<string, unknown>[] | null;
   maxBytes?: number;
 }): Record<string, unknown> {
   const maxBytes = typeof input.maxBytes === "number" &&
     Number.isFinite(input.maxBytes)
     ? Math.max(1024, Math.floor(input.maxBytes))
     : PREFLIGHT_EXPORT_MAX_BYTES;
+  const segments = (input.segments ?? []).map((seg, i) => ({
+    segmentIndex: num(seg.segmentIndex) ?? i + 1,
+    outcome: (PREFLIGHT_SEGMENT_OUTCOMES as readonly string[])
+      .includes(seg.outcome as string) ? seg.outcome : "ended",
+    sampling: sanitizeSamplingSummary(
+      seg.sampling as Record<string, unknown> | null),
+    observer: sanitizeObserverExport(seg.observer),
+  }));
   const base: Record<string, unknown> = {
     schemaVersion: PREFLIGHT_SCHEMA_VERSION,
     sessionId: input.sessionId &&
       isPseudonymousSessionId(input.sessionId) ? input.sessionId : null,
     consentedInApp: input.consented === true,
-    buildCommit: typeof input.buildCommit === "string"
-      ? input.buildCommit.slice(0, 96) : null,
-    generatedAtMonoMs: input.generatedAtMonoMs,
+    collectionConsentActive: input.collectionConsentActive === true,
+    consentScope: "one-page-load-one-call; reload-or-end-" +
+      "requires-fresh-consent-tap; never-stored",
+    buildCommit: typeof input.buildCommit === "string" &&
+      /^[a-z0-9._-]{1,96}$/.test(input.buildCommit)
+      ? input.buildCommit : null,
+    generatedAtMonoMs: num(input.generatedAtMonoMs),
     label: "passive-shadow-only; mechanical-not-semantic; " +
       "not-heard-or-understood",
     semanticEligibility: SEMANTIC_ELIGIBILITY_UNAVAILABLE,
@@ -491,30 +1031,76 @@ export function buildPreflightDiagnostic(input: {
     unsupportedSpecificPrompts: 0,
     extraProviderCalls: 0,
     mediaBytesRetained: 0,
-    sampling: input.sampling ?? null,
+    sampling: sanitizeSamplingSummary(input.sampling),
     conversationCards: sanitizeCardProgress(input.cards),
     feedback: sanitizeFeedback(input.feedback),
-    d6ShadowPrep: input.d6 ?? new D6ShadowPrepTracker().summary(),
+    d6ShadowPrep: sanitizeD6Summary(input.d6),
+    evidenceSegments: segments.length,
+    maxBytes,
   };
-  const byteLength = (v: unknown) =>
-    new TextEncoder().encode(JSON.stringify(v)).length;
-  let payload: Record<string, unknown> = {
-    ...base, observer: input.observerExport ?? null,
-    observerOmitted: input.observerExport ? false : true, maxBytes,
-  };
-  if (byteLength(payload) <= maxBytes) return payload;
-  // Observer detail is the only unbounded part: drop it to its
-  // summary, then omit it (counted/labelled), never exceed.
-  const obs = input.observerExport as
-    { summary?: unknown; provenance?: unknown } | null;
+  const observer = sanitizeObserverExport(input.observerExport);
+  const fits = (p: Record<string, unknown>) =>
+    preflightExportByteLength(p) <= maxBytes;
+
+  // Level 0: everything, whitelisted.
+  let payload: Record<string, unknown> = { ...base,
+    segments, observer,
+    observerOmitted: observer === null, observerTruncated: false };
+  if (fits(payload)) return payload;
+  // Level 1: observer detail -> provenance+summary, per segment
+  // and top-level (segment summaries always preserved).
+  const summaryOnly = (o: Record<string, unknown> | null) => o
+    ? { provenance: o.provenance, summary: o.summary,
+        truncated: true } : null;
   payload = { ...base,
-    observer: obs ? { provenance: obs.provenance ?? null,
-      summary: obs.summary ?? null, truncated: true } : null,
-    observerOmitted: false, observerTruncated: true, maxBytes };
-  if (byteLength(payload) <= maxBytes) return payload;
-  payload = { ...base, observer: null, observerOmitted: true,
-    observerTruncated: true, maxBytes };
-  if (byteLength(payload) <= maxBytes) return payload;
+    segments: segments.map((s) => ({ ...s,
+      observer: summaryOnly(s.observer) })),
+    observer: summaryOnly(observer),
+    observerOmitted: observer === null, observerTruncated: true };
+  if (fits(payload)) return payload;
+  // Level 2: top-level observer omitted; segment summaries kept.
+  payload = { ...base,
+    segments: segments.map((s) => ({ ...s,
+      observer: summaryOnly(s.observer) })),
+    observer: null, observerOmitted: true, observerTruncated: true };
+  if (fits(payload)) return payload;
+  // Level 3: segment observers -> compact summary subset.
+  const compact = (o: Record<string, unknown> | null) => {
+    if (!o) return null;
+    const sum = isObj(o.summary) ? o.summary : {};
+    return { truncated: true, summary: {
+      completeness: sum.completeness ?? "incomplete",
+      outcome: sum.outcome ?? "unknown",
+      totalEvents: num(sum.totalEvents) ?? 0,
+      counts: isObj(sum.counts) ? sum.counts : {},
+      speech: isObj(sum.speech) ? sum.speech : {},
+      overlap: isObj(sum.overlap) ? sum.overlap : {},
+    } };
+  };
+  payload = { ...base,
+    segments: segments.map((s) => ({ ...s,
+      observer: compact(s.observer) })),
+    observer: null, observerOmitted: true, observerTruncated: true };
+  if (fits(payload)) return payload;
+  // Level 4: keep every segment's identity/outcome/sampling,
+  // drop segment observer detail entirely (counted).
+  payload = { ...base,
+    segments: segments.map((s) => ({ segmentIndex: s.segmentIndex,
+      outcome: s.outcome, sampling: s.sampling, observer: null })),
+    segmentObserversOmitted: segments.length,
+    observer: null, observerOmitted: true, observerTruncated: true };
+  if (fits(payload)) return payload;
+  // Level 5: pathological segment count — aggregate outcomes,
+  // label how many segment records were omitted. Bound wins.
+  const byOutcome: Record<string, number> = {};
+  for (const s of segments) {
+    byOutcome[s.outcome as string] =
+      (byOutcome[s.outcome as string] ?? 0) + 1;
+  }
+  payload = { ...base, segments: [], segmentsOmitted: segments.length,
+    segmentOutcomes: byOutcome,
+    observer: null, observerOmitted: true, observerTruncated: true };
+  if (fits(payload)) return payload;
   return { schemaVersion: PREFLIGHT_SCHEMA_VERSION,
     sessionId: base.sessionId, truncated: true, maxBytes };
 }

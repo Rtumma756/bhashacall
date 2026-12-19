@@ -49,7 +49,7 @@ import {
 } from "@/lib/call-webspeech";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
-  D6ShadowPrepTracker, JtceObservable, PREFLIGHT_STORAGE_KEY, PassiveDelayObserver, ResearchObserver, SpeechSamplingLoop, buildPreflightDiagnostic, generatePseudonymousSessionId, parseAlignmentQuery, parsePreflightMode, parseRecoverySelection, parseResearchAuth, readJtceFlag, resolvePreflightResearchAuth, withJtceFlag,
+  D6ShadowPrepTracker, JtceObservable, PREFLIGHT_STORAGE_KEY, PassiveDelayObserver, PreflightEvidenceAccumulator, ResearchObserver, SpeechSamplingLoop, buildPreflightDiagnostic, generatePseudonymousSessionId, parseAlignmentQuery, parsePreflightMode, parseRecoverySelection, parseResearchAuth, readJtceFlag, resolvePreflightResearchAuth, samplingDelta, withJtceFlag,
   type CardProgress, type FeedbackAnswers, type SamplingSummary,
   attachSourceTap, preloadSourceTap, type SourceTapHandle,
 } from "@/lib/jtce";
@@ -1053,6 +1053,12 @@ export default function Home() {
   const [jtcePreflightD6Count, setJtcePreflightD6Count] = useState(0);
   const [jtcePreflightExportStatus, setJtcePreflightExportStatus] =
     useState<string | null>(null);
+  // Consent cleared by call end; evidence/cards/feedback
+  // retained in memory for export until withdraw/reload.
+  const [jtcePreflightCollectionEnded,
+    setJtcePreflightCollectionEnded] = useState(false);
+  // Remount key: withdraw/decline resets card+feedback state.
+  const [jtcePreflightEpoch, setJtcePreflightEpoch] = useState(0);
   const diagTapRef = useRef({ count: 0, firstAt: 0 });
   useEffect(() => {
     try {
@@ -1588,6 +1594,19 @@ export default function Home() {
   const jtcePreflightSessionIdRef = useRef<string | null>(null);
   const jtceSamplingLoopRef = useRef<SpeechSamplingLoop | null>(null);
   const jtceD6TrackerRef = useRef(new D6ShadowPrepTracker());
+  const jtcePreflightDeclinedRef = useRef(false);
+  const jtcePreflightEverConsentedRef = useRef(false);
+  const jtcePreflightCollectionEndedRef = useRef(false);
+  // Every call segment in this load, preserved for export.
+  const jtcePreflightSegmentsRef =
+    useRef(new PreflightEvidenceAccumulator());
+  const jtceSegmentSamplingStartRef =
+    useRef<ReturnType<SpeechSamplingLoop["summary"]> | null>(null);
+  const jtceSegmentOverlapObservedRef = useRef(false);
+  const jtceD6TerminatedOverlapRef = useRef(false);
+  // Mirror of echo-guard suppressions for D6 echo-suspected.
+  const jtceEchoSuppressedTotalRef = useRef(0);
+  const jtceEchoAtOverlapStartRef = useRef(0);
   const jtcePreflightUiRef = useRef<{
     cards: CardProgress; feedback: FeedbackAnswers;
   }>({ cards: {}, feedback: {} });
@@ -1704,42 +1723,31 @@ export default function Home() {
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   }, [jtceEnabled, screen, jtceResearchPoll]);
-  // R5.7B0: establish preflight mode once. URL params enable the
-  // consent UI only — collection still needs the in-app consent
-  // tap. A stored in-tab session (sessionStorage: auto-id +
-  // consent already tapped on this device) survives create/join
-  // URL rewrites that drop the preflight param. Flag-off wins
-  // over any stored session.
+  // R5.7B0: establish preflight mode once per page load.
+  // Consent is scoped to ONE load and ONE call and held in
+  // memory only: any stored session from an older build is
+  // deleted unread and can NEVER bypass the consent screen
+  // (valid or invalid id alike), duplicate params deny, and
+  // a reload always starts at the consent tap with a fresh
+  // pseudonymous id. Create/join URL rewrites within the
+  // same load keep the in-memory mode.
   useEffect(() => {
     try {
+      try {
+        window.sessionStorage.removeItem(PREFLIGHT_STORAGE_KEY);
+      } catch { /* storage unavailable */ }
       if (!readJtceFlag()) return;
       const mode = parsePreflightMode(
         window.location.search, window.location.hostname);
-      let stored: { sessionId?: string; consented?: boolean } | null = null;
-      try {
-        const raw = window.sessionStorage.getItem(PREFLIGHT_STORAGE_KEY);
-        if (raw) stored = JSON.parse(raw) as { sessionId?: string; consented?: boolean };
-      } catch { stored = null; }
-      if (!mode.enabled && !stored?.sessionId) return;
-      // Production host never enables preflight, stored or not.
-      if (window.location.hostname.toLowerCase() ===
-          "bhashacall-one.vercel.app") return;
-      const storedValid = stored?.sessionId &&
-        /^sess-[a-z]{12}$/.test(stored.sessionId);
-      const sessionId = storedValid && stored?.sessionId
-        ? stored.sessionId : generatePseudonymousSessionId();
-      if (!storedValid && stored) stored = { consented: false };
+      if (!mode.enabled) return;
+      const sessionId = generatePseudonymousSessionId();
       jtcePreflightEnabledRef.current = true;
       jtcePreflightSessionIdRef.current = sessionId;
-      jtcePreflightConsentRef.current = stored?.consented === true;
+      jtcePreflightConsentRef.current = false;
+      jtcePreflightDeclinedRef.current = false;
       setJtcePreflightEnabled(true);
       setJtcePreflightSessionId(sessionId);
-      setJtcePreflightConsented(stored?.consented === true);
-      try {
-        window.sessionStorage.setItem(PREFLIGHT_STORAGE_KEY,
-          JSON.stringify({ sessionId,
-            consented: stored?.consented === true }));
-      } catch { /* storage unavailable — in-memory still works */ }
+      setJtcePreflightConsented(false);
     } catch { /* preflight must never break the call */ }
   }, []);
   // When the current turn's translated text went final — the
@@ -2795,6 +2803,8 @@ export default function Home() {
         audibleVoiceOverSourcesRef.current.size > 0;
       if (overlapping && jtceResearchOverlapStartRef.current === null) {
         jtceResearchOverlapStartRef.current = now;
+        jtceEchoAtOverlapStartRef.current =
+          jtceEchoSuppressedTotalRef.current;
       } else if (!overlapping &&
           jtceResearchOverlapStartRef.current !== null) {
         const startMs = jtceResearchOverlapStartRef.current;
@@ -2812,9 +2822,20 @@ export default function Home() {
         // R5.7B0 D6 shadow prep: observable-evidence-only state,
         // executed prompts 0, unsupported specific prompts 0.
         // Semantic eligibility unavailable (boundary/criticality
-        // false above; no PCM ring claim).
+        // false above; no PCM ring claim). Live-reachable
+        // states: echo-suspected when the echo guard suppressed
+        // speech during this overlap, declined-terminated when
+        // the call ended mid-overlap, clock-uncertain, else
+        // semantic-unavailable. A segment ending with no
+        // overlap records not-observed (see endCall).
+        jtceSegmentOverlapObservedRef.current = true;
+        const terminated = jtceD6TerminatedOverlapRef.current;
+        jtceD6TerminatedOverlapRef.current = false;
         jtceD6TrackerRef.current.record({
           overlapMs: Math.max(0, now - startMs),
+          echoSuspected: jtceEchoSuppressedTotalRef.current >
+            jtceEchoAtOverlapStartRef.current,
+          terminated,
           ...(uncertainty !== null
             ? { clockUncertaintyMs: uncertainty, clockLimitMs: 60 }
             : {}),
@@ -2835,6 +2856,13 @@ export default function Home() {
     if (!jtcePreflightEnabledRef.current ||
         !jtcePreflightConsentRef.current || !readJtceFlag()) return;
     if (jtceSamplingLoopRef.current?.running) return;
+    // Reuse the same loop across call segments so counters
+    // accumulate for the whole session; start() resets only
+    // the transition baseline (initial-active = onset).
+    if (jtceSamplingLoopRef.current) {
+      jtceSamplingLoopRef.current.start();
+      return;
+    }
     const loop = new SpeechSamplingLoop({
       intervalMs: 50,
       now: () => performance.now(),
@@ -2921,60 +2949,104 @@ export default function Home() {
       jtceResearchRef.current.noteUnavailable(
         performance.now(), "ringCoverage",
         "no-retained-pcm-ring-live");
-      jtceResearchFinalRef.current = null;
+      // New segment: prior segments/final export are PRESERVED
+      // (lifecycle accumulation), never erased on rejoin.
+      jtceSegmentOverlapObservedRef.current = false;
       jtceStartSamplingLoop();
+      jtceSegmentSamplingStartRef.current =
+        jtceSamplingLoopRef.current?.summary() ?? null;
     }
   }, [myLang, peerLang, jtceStartSamplingLoop]);
   const jtcePreflightConsent = useCallback(() => {
+    // In-memory only, one load / one call: never stored, so a
+    // reload or a later call always needs a fresh tap.
     jtcePreflightConsentRef.current = true;
+    jtcePreflightEverConsentedRef.current = true;
+    jtcePreflightCollectionEndedRef.current = false;
     setJtcePreflightConsented(true);
+    setJtcePreflightCollectionEnded(false);
     setJtcePreflightDeclined(false);
+    jtcePreflightDeclinedRef.current = false;
     try {
-      window.sessionStorage.setItem(PREFLIGHT_STORAGE_KEY,
-        JSON.stringify({
-          sessionId: jtcePreflightSessionIdRef.current,
-          consented: true }));
-    } catch { /* in-memory consent still applies */ }
+      window.sessionStorage.removeItem(PREFLIGHT_STORAGE_KEY);
+    } catch { /* ignore */ }
     // If a call is already up, start collecting now; otherwise
     // the call-start effect creates the observer + loop.
     if (screenRef.current === "calling") jtceCreateResearchObserver();
   }, [jtceCreateResearchObserver]);
-  const jtcePreflightDecline = useCallback(() => {
-    jtcePreflightConsentRef.current = false;
-    setJtcePreflightConsented(false);
-    setJtcePreflightDeclined(true);
-    jtceStopSamplingLoop();
-    try {
-      window.sessionStorage.removeItem(PREFLIGHT_STORAGE_KEY);
-    } catch { /* ignore */ }
-  }, [jtceStopSamplingLoop]);
-  // Consent withdrawal: stop sampling, drop the observer and
-  // any retained export for this session, hide the panel.
-  const jtcePreflightWithdraw = useCallback(() => {
-    jtcePreflightConsentRef.current = false;
-    setJtcePreflightConsented(false);
-    setJtcePreflightDeclined(true);
+  // Decline/withdraw: FULLY delete the preflight session —
+  // D6 decisions, cards, feedback, every evidence segment,
+  // observer/final export, sampling loop, session id and all
+  // refs/state. The read-back hook returns null afterwards.
+  const jtcePreflightClearAll = useCallback(() => {
     jtceStopSamplingLoop();
     jtceSamplingLoopRef.current = null;
     jtceResearchRef.current = null;
     jtceResearchAuthRef.current = false;
     jtceResearchFinalRef.current = null;
+    jtcePreflightSegmentsRef.current.clear();
+    jtceD6TrackerRef.current = new D6ShadowPrepTracker();
+    jtcePreflightUiRef.current = { cards: {}, feedback: {} };
+    jtceSegmentSamplingStartRef.current = null;
+    jtceSegmentOverlapObservedRef.current = false;
+    jtceD6TerminatedOverlapRef.current = false;
+    jtceResearchOverlapStartRef.current = null;
+    jtceResearchLocalActiveRef.current = false;
+    jtceResearchClockUncertaintyRef.current = null;
+    jtceResearchSeenBoundaryRef.current = new Set();
+    jtceResearchSeenRevisionRef.current = new Set();
+    jtcePreflightConsentRef.current = false;
+    jtcePreflightEverConsentedRef.current = false;
+    jtcePreflightCollectionEndedRef.current = false;
+    jtcePreflightSessionIdRef.current = null;
+    jtcePreflightEnabledRef.current = false;
+    jtcePreflightDeclinedRef.current = true;
+    setJtcePreflightConsented(false);
+    setJtcePreflightCollectionEnded(false);
+    setJtcePreflightSessionId(null);
+    setJtcePreflightSampling(null);
+    setJtcePreflightD6Count(0);
+    setJtcePreflightExportStatus(null);
+    setJtcePreflightEnabled(false);
+    setJtcePreflightDeclined(true);
+    setJtcePreflightEpoch((n) => n + 1);
     try {
       window.sessionStorage.removeItem(PREFLIGHT_STORAGE_KEY);
     } catch { /* ignore */ }
   }, [jtceStopSamplingLoop]);
+  const jtcePreflightDecline = jtcePreflightClearAll;
+  const jtcePreflightWithdraw = jtcePreflightClearAll;
   // R5.7B0 mobile one-tap diagnostic export (no dev tools):
   // downloads one bounded JSON file the founder can share from
   // Files. Metadata/categorical only — no audio/transcripts.
+  // The byte bound holds on the pretty-printed download.
   const jtcePreflightExport = useCallback(() => {
     try {
-      const observerExport = jtceResearchRef.current
-        ? jtceResearchRef.current.exportJson({
-            generatedAtMonoMs: performance.now() })
-        : jtceResearchFinalRef.current;
+      const segments = jtcePreflightSegmentsRef.current
+        .exportSegments();
+      let observerExport: Record<string, unknown> | null = null;
+      if (jtceResearchRef.current) {
+        observerExport = jtceResearchRef.current.exportJson({
+          generatedAtMonoMs: performance.now() });
+        // In-progress segment rides along without mutating the
+        // accumulator; finalized segments are already preserved.
+        if (jtcePreflightEnabledRef.current) {
+          segments.push({
+            segmentIndex: segments.length + 1,
+            outcome: "in-progress",
+            sampling: samplingDelta(
+              jtceSamplingLoopRef.current?.summary() ?? null,
+              jtceSegmentSamplingStartRef.current),
+            observer: observerExport,
+          });
+        }
+      } else {
+        observerExport = jtceResearchFinalRef.current;
+      }
       const payload = buildPreflightDiagnostic({
         sessionId: jtcePreflightSessionIdRef.current,
-        consented: jtcePreflightConsentRef.current,
+        consented: jtcePreflightEverConsentedRef.current,
+        collectionConsentActive: jtcePreflightConsentRef.current,
         buildCommit:
           process.env.NEXT_PUBLIC_JTCE_BUILD_COMMIT ||
           process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA || "unknown",
@@ -2984,6 +3056,7 @@ export default function Home() {
         feedback: jtcePreflightUiRef.current.feedback,
         d6: jtceD6TrackerRef.current.summary(),
         observerExport,
+        segments,
       });
       const text = JSON.stringify(payload, null, 2);
       const blob = new Blob([text], { type: "application/json" });
@@ -3841,14 +3914,25 @@ export default function Home() {
         ? jtceResearchRef.current.exportJson({
             generatedAtMonoMs: performance.now() })
         : jtceResearchFinalRef.current,
-      // R5.7B0 preflight read-back (nulls/false when off).
-      jtcePreflight: () => ({
-        enabled: jtcePreflightEnabledRef.current,
-        consented: jtcePreflightConsentRef.current,
-        sessionId: jtcePreflightSessionIdRef.current,
-        sampling: jtceSamplingLoopRef.current?.summary() ?? null,
-        d6: jtceD6TrackerRef.current.summary(),
-      }),
+      // R5.7B0 preflight read-back. Null when off, declined
+      // or withdrawn (withdraw deletes the whole session).
+      jtcePreflight: () =>
+        !jtcePreflightEnabledRef.current ||
+            jtcePreflightDeclinedRef.current
+          ? null
+          : {
+            enabled: jtcePreflightEnabledRef.current,
+            consented: jtcePreflightConsentRef.current,
+            collectionEnded:
+              jtcePreflightCollectionEndedRef.current,
+            sessionId: jtcePreflightSessionIdRef.current,
+            sampling: jtceSamplingLoopRef.current?.summary() ?? null,
+            d6: jtceD6TrackerRef.current.summary(),
+            evidenceSegments:
+              jtcePreflightSegmentsRef.current.count,
+            cards: { ...jtcePreflightUiRef.current.cards },
+            feedback: { ...jtcePreflightUiRef.current.feedback },
+          },
       // Mode sync (user, Nov 30): a switch on either phone applies
       // on both. The transient notice the other side sees, the last
       // mode actually sent, and whether a switch is still waiting
@@ -6071,11 +6155,13 @@ export default function Home() {
         if (!turnKey || !echoInterimCountedKeysRef.current.has(turnKey)) {
           if (turnKey) echoInterimCountedKeysRef.current.add(turnKey);
           echoSuppressedRef.current.interimCount += 1;
+          jtceEchoSuppressedTotalRef.current += 1;
           diagRef.current?.noteEngineEvent("quiet-note", detail, shortPeerId(peerId));
         }
         return true;
       }
       echoSuppressedRef.current.count += 1;
+      jtceEchoSuppressedTotalRef.current += 1;
       echoSuppressedRef.current.last = detail;
       diagRef.current?.noteEngineEvent("quiet-note", detail, shortPeerId(peerId));
       if (turnKey && meta?.turnId) {
@@ -13084,10 +13170,10 @@ export default function Home() {
       // counters are final; the loop object (summary only) is
       // retained for the one-tap export after the call.
       jtceSamplingLoopRef.current?.stop();
-      if (jtcePreflightEnabledRef.current) {
-        setJtcePreflightSampling(
-          jtceSamplingLoopRef.current?.summary() ?? null);
-        setJtcePreflightD6Count(jtceD6TrackerRef.current.decisions);
+      // An overlap still open at call end is D6
+      // declined-terminated, not a completed overlap.
+      if (jtceResearchOverlapStartRef.current !== null) {
+        jtceD6TerminatedOverlapRef.current = true;
       }
       if (jtceResearchRef.current) {
         try {
@@ -13107,9 +13193,43 @@ export default function Home() {
           jtceResearchFinalRef.current =
             jtceResearchRef.current.exportJson({
               generatedAtMonoMs: performance.now() });
+          if (jtcePreflightEnabledRef.current) {
+            // Preserve this segment; drop/rejoin/end segments
+            // accumulate for the whole 25-minute session export.
+            if (!jtceSegmentOverlapObservedRef.current) {
+              jtceD6TrackerRef.current.record({ overlapMs: 0 });
+            }
+            jtcePreflightSegmentsRef.current.addSegment({
+              outcome,
+              observerExport: jtceResearchFinalRef.current,
+              sampling: samplingDelta(
+                jtceSamplingLoopRef.current?.summary() ?? null,
+                jtceSegmentSamplingStartRef.current),
+            });
+          }
         } catch { /* evidence only */ }
         jtceResearchRef.current = null;
         jtceResearchAuthRef.current = false;
+      }
+      jtceD6TerminatedOverlapRef.current = false;
+      if (jtcePreflightEnabledRef.current) {
+        setJtcePreflightSampling(
+          jtceSamplingLoopRef.current?.summary() ?? null);
+        setJtcePreflightD6Count(jtceD6TrackerRef.current.decisions);
+        // Consent is one call only: ending (drop/leave/end)
+        // clears collection consent. Cards/feedback/segments
+        // stay in memory for export; the next call needs a
+        // fresh consent tap.
+        if (jtcePreflightConsentRef.current ||
+            jtcePreflightEverConsentedRef.current) {
+          jtcePreflightCollectionEndedRef.current = true;
+          setJtcePreflightCollectionEnded(true);
+        }
+        jtcePreflightConsentRef.current = false;
+        setJtcePreflightConsented(false);
+        try {
+          window.sessionStorage.removeItem(PREFLIGHT_STORAGE_KEY);
+        } catch { /* ignore */ }
       }
       // Dec 17: explicit End (mine, or host end-for-all)
       // clears all call state + tombstones the room so a
@@ -16005,8 +16125,10 @@ export default function Home() {
       {renderJtcePanel()}
       {jtcePreflightEnabled && !jtcePreflightDeclined && (
         <JtcePreflight
+          key={jtcePreflightEpoch}
           sessionId={jtcePreflightSessionId}
           consented={jtcePreflightConsented}
+          collectionEnded={jtcePreflightCollectionEnded}
           onConsent={jtcePreflightConsent}
           onDecline={jtcePreflightDecline}
           onWithdraw={jtcePreflightWithdraw}
