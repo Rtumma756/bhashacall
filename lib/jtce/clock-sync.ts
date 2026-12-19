@@ -282,7 +282,7 @@ export class PairSync {
     duplicates: 0, staleGeneration: 0, staleEpoch: 0,
     timeouts: 0, contradictions: 0, invalidations: 0,
     congestionDeferrals: 0, afterEndRejected: 0,
-    unknownSeq: 0, terminalProbes: 0,
+    unknownSeq: 0, terminalProbes: 0, rebursts: 0,
   };
   private seq = 0;
   private pending = new Map<number, number>(); // seq -> t1
@@ -292,6 +292,7 @@ export class PairSync {
   private lastBurstAt = -Infinity;
   private lastValidAt = -Infinity;
   private lastDeltaMs: number | null = null;
+  private lastDeltaAt = -Infinity;
   private estimateCache: OffsetEstimate | null = null;
 
   constructor(
@@ -362,6 +363,26 @@ export class PairSync {
       this.lastBurstAt = nowMs;
       this.nextProbeAt = nowMs;
     }
+    // D2: acquiring/reacquiring with an exhausted burst and
+    // nothing in flight (every probe lost/timed out/invalid,
+    // still < minValid) must re-burst — never stall forever.
+    // Pending-empty is the guard: in-flight replies (which
+    // would be timeout-rejected past 2 s anyway) finish first.
+    if (this.burstRemaining === 0 && this.pending.size === 0 &&
+        (this.state === "acquiring" || this.state === "reacquiring")) {
+      this.burstRemaining = R4.initialExchanges;
+      this.counters.rebursts += 1;
+      this.lastBurstAt = nowMs;
+      this.nextProbeAt = Math.max(this.nextProbeAt, nowMs);
+    }
+    // D2: congestion backoff EXPIRES. A single delta>1000 ms
+    // defers probing for at most timeoutMs after that
+    // exchange; it must not defer forever (lastDeltaMs is
+    // otherwise only overwritten by a new valid reply, which
+    // deferral itself prevented — a permanent stall).
+    if (this.lastDeltaMs !== null && this.lastDeltaMs > 1000 &&
+        nowMs - this.lastDeltaAt > R4.timeoutMs)
+      this.lastDeltaMs = null;
     if (this.burstRemaining > 0 && nowMs >= this.nextProbeAt) {
       // Congestion defer: too much in flight, or last RTT huge
       // — back off rather than pile probes onto a bad link.
@@ -423,6 +444,7 @@ export class PairSync {
     if (!result.valid) { this.counters.invalid += 1; return result; }
     this.counters.valid += 1;
     this.lastDeltaMs = result.deltaMs;
+    this.lastDeltaAt = nowMs;
     this.lastValidAt = nowMs;
     this.history.push(ex);
     if (this.history.length > R4.historyCap) this.history.shift();
@@ -467,10 +489,20 @@ export class PairSync {
     if (this.estimateCache) this.estimateCache.state = this.state;
   }
 
-  /** Current estimate widened for drift since it was computed.
-   * Stale (>30 s without a valid exchange) ⇒ null: unbounded,
+  /** USABLE estimate: gated on synced (>= minValidInitial
+   * valid exchanges). Pre-sync (acquiring/reacquiring) the
+   * interval exists only as diagnosticEstimate() and must
+   * never feed latency/benchmark decisions (D4). Stale
+   * (>30 s without a valid exchange) ⇒ null: unbounded,
    * reported unknown, never extrapolated. */
   estimate(nowMs: number): OffsetEstimate | null {
+    if (this.state !== "synced") return null;
+    return this.diagnosticEstimate(nowMs);
+  }
+
+  /** Diagnostic-only interval, available pre-sync for the
+   * panel (labelled diagnostic); NOT usable for latency. */
+  diagnosticEstimate(nowMs: number): OffsetEstimate | null {
     if (this.state === "ended" || !this.estimateCache) return null;
     if (nowMs - this.lastValidAt > R4.staleMs) {
       if (this.state === "synced") this.state = "stale";
@@ -491,16 +523,27 @@ export class PairSync {
 
   snapshot(nowMs: number): object {
     const est = this.estimate(nowMs);
+    const diag = est ? null : this.diagnosticEstimate(nowMs);
     return {
       pair: this.key, localId: this.localId, remoteId: this.remoteId,
       initiator: this.initiator, state: this.state,
       generation: this.generation, epoch: this.epoch,
       history: this.history.length,
+      // Only the initiator side ever holds an estimate; the
+      // responder replies and its theta stays unknown by
+      // design (it never probes, so it has no exchanges).
       estimate: est ? {
         thetaMs: round2(est.thetaMs),
         uncertaintyMs: round2(est.uncertaintyMs),
         interval: { lo: round2(est.interval.lo), hi: round2(est.interval.hi) },
         validExchanges: est.validExchanges,
+        diagnosticOnly: false,
+      } : diag ? {
+        thetaMs: round2(diag.thetaMs),
+        uncertaintyMs: round2(diag.uncertaintyMs),
+        interval: { lo: round2(diag.interval.lo), hi: round2(diag.interval.hi) },
+        validExchanges: diag.validExchanges,
+        diagnosticOnly: true, // pre-sync: shown labelled, never used
       } : null,
       counters: { ...this.counters },
     };
@@ -513,7 +556,9 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 export class ClockSyncMesh {
   pairs = new Map<string, PairSync>();
   participants = new Set<string>();
-  counters = { overCapRejected: 0, pairsInvalidated: 0, unaffectedInvalidated: 0 };
+  counters = { overCapRejected: 0, pairsInvalidated: 0, unaffectedInvalidated: 0,
+    departedRejected: 0, departures: 0 };
+  private departed = new Set<string>();
   ended = false;
 
   constructor(
@@ -526,6 +571,9 @@ export class ClockSyncMesh {
    * pairs are rejected + counted — spec is ≤3. */
   addPeer(remoteId: string, generation = 1, nowMs?: number): PairSync | null {
     if (this.ended) return null;
+    // Explicit re-attach = rejoin: clears departed status.
+    // (Inbound messages alone never resurrect a departed peer.)
+    this.departed.delete(remoteId);
     if (!this.participants.has(remoteId) &&
         this.participants.size >= R4.maxParticipants) {
       this.counters.overCapRejected += 1;
@@ -551,6 +599,12 @@ export class ClockSyncMesh {
   }
 
   onMessage(remoteId: string, msg: SyncMessage, nowMs: number): void {
+    if (this.departed.has(remoteId)) {
+      // Departed peer: messages rejected, never answered,
+      // pair never recreated by inbound traffic (D3).
+      this.counters.departedRejected += 1;
+      return;
+    }
     if (this.ended) {
       const p = this.pairFor(remoteId);
       if (p) p.counters.afterEndRejected += 1;
@@ -567,12 +621,22 @@ export class ClockSyncMesh {
     for (const p of this.pairs.values()) p.tick(nowMs);
   }
 
-  /** Departure invalidates ONLY that participant's pairs. */
+  /** Departure ENDS and REMOVES only that participant's
+   * pair (D3): no further probes to it, its messages are
+   * rejected, the participant slot is genuinely freed (pairs
+   * can never exceed the cap via a dead pair still ticking),
+   * counters on the removed pair object are kept, and
+   * unaffected pairs are untouched. Rejoin is only via an
+   * explicit addPeer (new connection), never inbound msgs. */
   noteDeparture(remoteId: string): void {
     this.participants.delete(remoteId);
-    for (const p of this.pairs.values()) {
+    this.departed.add(remoteId);
+    this.counters.departures += 1;
+    for (const [key, p] of [...this.pairs.entries()]) {
       if (p.remoteId === remoteId) {
-        p.invalidate("departure");
+        p.history = [];
+        p.end(); // terminal: pending/burst cleared, no probes
+        this.pairs.delete(key);
         this.counters.pairsInvalidated += 1;
       }
     }
@@ -613,7 +677,10 @@ export type Eligibility =
   | "unsuitable" | "unknown";
 
 export function eligibilityFor(uncertaintyMs: number | null): Eligibility {
-  if (uncertaintyMs === null || !Number.isFinite(uncertaintyMs)) return "unknown";
+  // Negative uncertainty is malformed (reversed interval),
+  // never high-precision (D5).
+  if (uncertaintyMs === null || !Number.isFinite(uncertaintyMs) ||
+      uncertaintyMs < 0) return "unknown";
   if (uncertaintyMs <= 40) return "high-precision";
   if (uncertaintyMs <= 80) return "benchmark-eligible";
   if (uncertaintyMs <= 100) return "diagnostic";
@@ -660,6 +727,28 @@ export function measureLatency(input: LatencyInput): LatencyDecision {
     id: input.id, association: input.association,
     generation: input.generation, frozen: true as const,
   };
+  // D5: malformed intervals (reversed lo>hi, non-finite) are
+  // unknown — a reversed interval would otherwise yield
+  // negative uncertainty and false high-precision.
+  const wellFormed = (i: Interval | undefined | null) =>
+    !!i && Number.isFinite(i.lo) && Number.isFinite(i.hi) && i.lo <= i.hi;
+  if (!wellFormed(input.source) || !wellFormed(input.render) ||
+      (input.estimate && !wellFormed(input.estimate.interval))) {
+    return { ...base, latency: null, uncertaintyMs: null,
+      eligibility: "unknown", negative: false,
+      reasons: ["malformed-interval"] };
+  }
+  // D4: a pre-sync estimate (< minValidInitial valid, or not
+  // in synced state) can never produce a latency decision —
+  // benchmark/high eligibility requires a synced pair.
+  if (input.estimate &&
+      !(input.sameClock || input.sourceParticipant === input.listenerParticipant) &&
+      (input.estimate.state !== "synced" ||
+       input.estimate.validExchanges < R4.minValidInitial)) {
+    return { ...base, latency: null, uncertaintyMs: null,
+      eligibility: "unknown", negative: false,
+      reasons: ["pre-sync-estimate-diagnostic-only"] };
+  }
   if (input.expectedEpoch !== undefined &&
       (input.sourceEpoch !== input.expectedEpoch ||
        input.renderEpoch !== input.expectedEpoch)) {

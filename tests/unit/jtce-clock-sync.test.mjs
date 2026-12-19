@@ -379,7 +379,237 @@ for (const assoc of ["estimated", "ambiguous", "unknown", "estimated", "ambiguou
   ];
   cases.forEach((fn, i) => fixture(`eligibility ${i}`, fn));
 }
-check("160 deterministic fixtures", () => assert.equal(fixtures, 160));
+
+/* ===== QA fix round D1-D5 fixtures (+15 => 175) ===== */
+function manualPair(local = "a-local", remote = "b-remote") {
+  let now = 1000; const sent = [];
+  const clock = new J.LocalClock({ monotonicNowMs: () => now, wallNowMs: () => 0 });
+  const pair = new J.PairSync(local, remote, (m) => sent.push(m), clock, 1);
+  pair.start(now);
+  return { pair, sent, clock,
+    get now() { return now; }, setNow(v) { now = v; },
+    exchange(offset = 0, half = 10) {
+      pair.tick(now);
+      const probe = sent.at(-1);
+      assert.equal(probe.kind, "jtce-clock-probe");
+      pair.onReply({ kind: "jtce-clock-reply", seq: probe.seq,
+        generation: probe.generation, epoch: probe.epoch,
+        t2: probe.t1 + half + offset, t3: probe.t1 + half + offset },
+        probe.t1 + 2 * half);
+      now = probe.t1 + 200;
+    } };
+}
+// D1: facade routes each pair over its OWN connection
+fixture("D1 3-participant facade routing", () => {
+  const obs = new J.JtceObservable(true, { roomId: "r", generation: 1 });
+  const toB = [], toC = [];
+  obs.attachClockPeer("a-me", "b-peer", (m) => toB.push(m));
+  obs.attachClockPeer("a-me", "c-peer", (m) => toC.push(m));
+  assert.equal(toB.length, 1, "b probe over b connection");
+  assert.equal(toC.length, 1, "c probe over c connection (not first peer's)");
+  const reply = (probe, offset) => ({ kind: "jtce-clock-reply",
+    seq: probe.seq, generation: probe.generation, epoch: probe.epoch,
+    t2: probe.t1 + 10 + offset, t3: probe.t1 + 10 + offset });
+  obs.handleClockMessage("b-peer", reply(toB[0], 5000));
+  obs.handleClockMessage("c-peer", reply(toC[0], -3000));
+  const pairs = obs.clockSyncSnapshot().mesh.pairs;
+  const pb = pairs.find((x) => x.remoteId === "b-peer");
+  const pc = pairs.find((x) => x.remoteId === "c-peer");
+  assert.equal(pb.history, 1); assert.equal(pc.history, 1);
+  assert.ok(pb.estimate.thetaMs > 4000, "b reply into b pair");
+  assert.ok(pc.estimate.thetaMs < -2000, "c reply into c pair");
+  assert.equal(pb.estimate.diagnosticOnly, true, "pre-sync labelled diagnostic");
+});
+fixture("D1 responder reply routed to probing peer only", () => {
+  const obs = new J.JtceObservable(true, { roomId: "r", generation: 1 });
+  const toA = [], toZ = [];
+  obs.attachClockPeer("m-me", "a-peer", (m) => toA.push(m));
+  obs.attachClockPeer("m-me", "z-peer", (m) => toZ.push(m));
+  assert.equal(toA.length, 0, "responder to a-peer never probes");
+  assert.equal(toZ.length, 1, "initiator to z-peer probes over z connection");
+  obs.handleClockMessage("a-peer",
+    { kind: "jtce-clock-probe", seq: 99, generation: 1, epoch: 1, t1: 0 });
+  assert.equal(toA.length, 1, "reply over a-peer connection");
+  assert.equal(toA[0].kind, "jtce-clock-reply");
+  assert.equal(toZ.length, 1, "nothing extra over z connection");
+});
+fixture("D1 re-attach updates per-remote sender", () => {
+  const obs = new J.JtceObservable(true, { roomId: "r", generation: 1 });
+  const toB = [], toB2 = [], toC = [];
+  obs.attachClockPeer("a-me", "b-peer", (m) => toB.push(m));
+  obs.attachClockPeer("a-me", "c-peer", (m) => toC.push(m));
+  obs.attachClockPeer("a-me", "b-peer", (m) => toB2.push(m)); // reconnect
+  assert.equal(toB.length, 1, "old b connection gets nothing more");
+  assert.equal(toB2.length, 1, "new b connection gets the probe");
+  assert.equal(toC.length, 1, "c connection untouched");
+});
+// D2: permanent-stall recovery, both shapes
+fixture("D2 congestion backoff expires (delta>1000)", () => {
+  // Uniformly congested link: every delta=1200ms. Pre-fix,
+  // lastDeltaMs>1000 deferred tick forever (no new reply
+  // could ever overwrite it) — a permanent stall.
+  const s = makePair({ offset: 0, fwd: () => 600, rev: () => 600 });
+  s.pairA.start(s.sim.T); s.pairB.start(s.clockB.nowMs());
+  s.advance(4000);
+  const frozen = s.sent.probes;
+  assert.ok(s.pairA.counters.congestionDeferrals > 0, "backoff happened");
+  s.advance(30000);
+  assert.ok(s.sent.probes > frozen, "probing resumed after backoff expiry");
+  assert.equal(s.pairA.state, "synced");
+  estContainsTruth(s);
+});
+fixture("D2 all initial probes lost -> re-burst + recover", () => {
+  const m = manualPair();
+  for (let t = 1000; t <= 30000; t += 100) { m.setNow(t); m.pair.tick(t); }
+  assert.ok(m.pair.counters.timeouts >= 10, "lost probes timed out");
+  assert.ok(m.pair.counters.rebursts >= 1, "acquiring empty burst re-burst");
+  assert.ok(m.sent.length > 10, "new probes after first burst exhausted");
+  // now answer fresh probes: recovers to synced
+  m.setNow(40000);
+  for (let i = 0; i < 8 && m.pair.state !== "synced"; i++) {
+    m.setNow(40000 + i * 3000); // let stale pending time out between
+    m.pair.tick(m.now);
+    const probe = m.sent.at(-1);
+    m.pair.onReply({ kind: "jtce-clock-reply", seq: probe.seq,
+      generation: probe.generation, epoch: probe.epoch,
+      t2: probe.t1 + 10, t3: probe.t1 + 10 }, probe.t1 + 20);
+  }
+  assert.equal(m.pair.state, "synced");
+  assert.ok(m.pair.estimate(m.now));
+});
+fixture("D2 partial acquire (<6 valid, rest lost) re-bursts", () => {
+  const m = manualPair();
+  for (let i = 0; i < 5; i++) m.exchange(0);
+  assert.equal(m.pair.state, "acquiring");
+  for (let t = m.now, end = m.now + 25000; t <= end; t += 100) { m.setNow(t); m.pair.tick(t); }
+  assert.ok(m.pair.counters.rebursts >= 1);
+  assert.ok(m.sent.length > 10, "re-burst probes sent");
+});
+// D3: departure ends/removes pair, rejects its messages
+fixture("D3 departure removes pair, rejects msgs, others untouched", () => {
+  const clock = new J.LocalClock({ monotonicNowMs: () => 0, wallNowMs: () => 0 });
+  const sentTo = { b: [], c: [] };
+  const mesh = new J.ClockSyncMesh("a", clock, (r, m) => sentTo[r].push(m));
+  const pb = mesh.addPeer("b"), pc = mesh.addPeer("c");
+  mesh.tick(0);
+  assert.equal(sentTo.b.length, 1); assert.equal(sentTo.c.length, 1);
+  mesh.noteDeparture("b");
+  assert.equal(mesh.pairs.size, 1, "dead pair removed");
+  assert.equal(mesh.pairFor("b"), null);
+  assert.equal(pb.state, "ended");
+  assert.equal(pb.counters.probesSent, 1, "counters kept on removed pair");
+  mesh.tick(10000);
+  assert.equal(sentTo.b.length, 1, "no probes to departed peer");
+  mesh.onMessage("b", { kind: "jtce-clock-probe", seq: 5, generation: 1, epoch: 1, t1: 0 }, 10000);
+  mesh.onMessage("b", { kind: "jtce-clock-reply", seq: 1, generation: 1, epoch: 1, t2: 0, t3: 0 }, 10000);
+  assert.equal(mesh.counters.departedRejected, 2, "departed messages rejected");
+  assert.equal(sentTo.b.length, 1, "departed probes never answered");
+  assert.equal(mesh.pairs.size, 1, "inbound msg does not resurrect pair");
+  assert.notEqual(pc.state, "ended", "unaffected pair untouched");
+  assert.equal(mesh.counters.unaffectedInvalidated, 0);
+});
+fixture("D3 slot freed, cap holds, rejoin only via explicit attach", () => {
+  const clock = new J.LocalClock({ monotonicNowMs: () => 0, wallNowMs: () => 0 });
+  const mesh = new J.ClockSyncMesh("a", clock, () => {});
+  mesh.addPeer("b"); mesh.addPeer("c");
+  mesh.noteDeparture("b");
+  assert.ok(mesh.addPeer("d"), "freed slot reusable");
+  assert.equal(mesh.pairs.size, 2);
+  assert.equal(mesh.addPeer("e"), null, "cap still enforced");
+  mesh.onMessage("b", { kind: "jtce-clock-probe", seq: 1, generation: 1, epoch: 1, t1: 0 }, 0);
+  assert.equal(mesh.pairs.size, 2, "departed inbound cannot exceed cap");
+  mesh.noteDeparture("d");
+  assert.ok(mesh.addPeer("b"), "explicit re-attach rejoins");
+  assert.equal(mesh.pairs.size, 2);
+});
+// D4: estimate usable only once synced (>=6 valid)
+fixture("D4 five exchanges: estimate null, diagnostic only", () => {
+  const m = manualPair();
+  for (let i = 0; i < 5; i++) m.exchange(100);
+  assert.equal(m.pair.state, "acquiring");
+  assert.equal(m.pair.estimate(m.now), null, "no usable pre-sync estimate");
+  const diag = m.pair.diagnosticEstimate(m.now);
+  assert.ok(diag && diag.validExchanges === 5, "diagnostic interval exists");
+  const snap = m.pair.snapshot(m.now);
+  assert.equal(snap.estimate.diagnosticOnly, true, "panel label diagnostic");
+});
+fixture("D4 five exchanges cannot produce benchmark/high", () => {
+  const m = manualPair();
+  for (let i = 0; i < 5; i++) m.exchange(0);
+  const diag = m.pair.diagnosticEstimate(m.now);
+  const d = J.measureLatency({ id: "d4-pre", source: { lo: 0, hi: 0 },
+    sourceParticipant: "b-remote", render: { lo: 300, hi: 300 },
+    listenerParticipant: "a-local", association: "explicit",
+    estimate: diag, generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+  assert.equal(d.eligibility, "unknown");
+  assert.equal(d.latency, null);
+  assert.ok(d.reasons.includes("pre-sync-estimate-diagnostic-only"));
+  // facade noteLatency likewise cannot freeze a benchmark decision
+  const obs = new J.JtceObservable(true, { roomId: "r", generation: 1 });
+  const toB = [];
+  obs.attachClockPeer("a-me", "b-peer", (x) => toB.push(x));
+  obs.handleClockMessage("b-peer", { kind: "jtce-clock-reply",
+    seq: toB[0].seq, generation: toB[0].generation, epoch: toB[0].epoch,
+    t2: toB[0].t1 + 10, t3: toB[0].t1 + 10 });
+  const fd = obs.noteLatency({ id: "d4-facade", source: { lo: 0, hi: 0 },
+    sourceParticipant: "b-peer", render: { lo: 300, hi: 300 },
+    listenerParticipant: "a-me", association: "explicit", remoteId: "b-peer" });
+  assert.equal(fd.eligibility, "unknown", "facade pre-sync latency unknown");
+});
+fixture("D4 sixth exchange syncs and estimate becomes usable", () => {
+  const m = manualPair();
+  for (let i = 0; i < 6; i++) m.exchange(0);
+  assert.equal(m.pair.state, "synced");
+  const est = m.pair.estimate(m.now);
+  assert.ok(est && est.validExchanges >= 6);
+  const d = J.measureLatency({ id: "d4-post", source: { lo: 0, hi: 0 },
+    sourceParticipant: "b-remote", render: { lo: 300, hi: 300 },
+    listenerParticipant: "a-local", association: "explicit",
+    estimate: est, generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+  assert.ok(d.eligibility === "high-precision" ||
+            d.eligibility === "benchmark-eligible");
+});
+// D5: malformed reversed / non-finite intervals are unknown
+const syncedEst = { interval: { lo: -5, hi: 5 }, thetaMs: 0,
+  uncertaintyMs: 5, atLocalMs: 0, validExchanges: 10,
+  generation: 1, epoch: 1, state: "synced" };
+fixture("D5 reversed source interval unknown", () => {
+  const d = J.measureLatency({ id: "d5-src", source: { lo: 100, hi: 0 },
+    sourceParticipant: "b", render: { lo: 300, hi: 300 },
+    listenerParticipant: "a", association: "explicit",
+    estimate: syncedEst, generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+  assert.equal(d.eligibility, "unknown"); assert.equal(d.latency, null);
+});
+fixture("D5 reversed render interval unknown", () => {
+  const d = J.measureLatency({ id: "d5-ren", source: { lo: 0, hi: 0 },
+    sourceParticipant: "b", render: { lo: 400, hi: 300 },
+    listenerParticipant: "a", association: "explicit",
+    estimate: syncedEst, generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+  assert.equal(d.eligibility, "unknown"); assert.equal(d.uncertaintyMs, null);
+});
+fixture("D5 reversed estimate interval unknown, not high-precision", () => {
+  const d = J.measureLatency({ id: "d5-est", source: { lo: 0, hi: 0 },
+    sourceParticipant: "b", render: { lo: 300, hi: 300 },
+    listenerParticipant: "a", association: "explicit",
+    estimate: { ...syncedEst, interval: { lo: 50, hi: -50 },
+      uncertaintyMs: -50 },
+    generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+  assert.equal(d.eligibility, "unknown");
+  assert.equal(J.eligibilityFor(-50), "unknown");
+});
+fixture("D5 non-finite intervals unknown", () => {
+  for (const bad of [{ lo: NaN, hi: 1 }, { lo: 0, hi: Infinity },
+                     { lo: -Infinity, hi: 0 }]) {
+    const d = J.measureLatency({ id: "d5-nf", source: bad,
+      sourceParticipant: "b", render: { lo: 300, hi: 300 },
+      listenerParticipant: "a", association: "explicit",
+      estimate: syncedEst, generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+    assert.equal(d.eligibility, "unknown");
+  }
+  assert.equal(J.eligibilityFor(NaN), "unknown");
+});
+check("175 deterministic fixtures", () => assert.equal(fixtures, 175));
+
 
 /* ---- budget / replay / flag-off / wiring ---- */
 check("budget ≤80 conservative", () => {

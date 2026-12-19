@@ -244,6 +244,11 @@ export class JtceObservable {
   // JTCE-R4 clock sync (flag-on only; mesh created lazily on
   // first peer attach, so flag-off sends zero sync messages).
   private clockMesh: ClockSyncMesh | null = null;
+  // D1: per-remote send map. Each pair's probes/replies go
+  // over THAT peer's connection; re-attach updates the entry.
+  // (Capturing the first peer's send routed every pair's
+  // probes over the first connection in 3-participant calls.)
+  private clockSenders = new Map<string, (msg: SyncMessage) => void>();
   private localClock: LocalClock | null = null;
   private clockTimer: ReturnType<typeof setInterval> | null = null;
   private latencyLedger = new LatencyLedger();
@@ -1089,9 +1094,10 @@ export class JtceObservable {
     try {
       if (this.guard("attachClockPeer")) return;
       if (!this.localClock) this.localClock = browserLocalClock(audio);
+      this.clockSenders.set(remoteId, send);
       if (!this.clockMesh || this.clockMesh.localId !== localId)
         this.clockMesh = new ClockSyncMesh(localId, this.localClock,
-          (_remote, msg) => send(msg));
+          (remote, msg) => this.clockSenders.get(remote)?.(msg));
       // Re-attach (reconnect / new conn) = new generation for
       // that pair: the old estimate is never reused (ID reuse).
       const existing = this.clockMesh.pairFor(remoteId);
@@ -1122,9 +1128,13 @@ export class JtceObservable {
     } catch { /* observer only */ }
   }
 
-  /** Departure invalidates only that peer's pair. */
+  /** Departure ends/removes only that peer's pair (D3) and
+   * drops its sender, so nothing can be sent to it again
+   * unless it explicitly re-attaches. */
   noteClockPeerGone(remoteId: string): void {
-    if (!this.enabled || !this.clockMesh) return;
+    if (!this.enabled) return;
+    this.clockSenders.delete(remoteId);
+    if (!this.clockMesh) return;
     try { this.clockMesh.noteDeparture(remoteId); } catch { /* noop */ }
   }
 
@@ -1150,6 +1160,9 @@ export class JtceObservable {
       if (this.guard("noteLatency")) return null;
       const now = this.localClock?.nowMs() ?? 0;
       const pair = input.remoteId ? this.clockMesh?.pairFor(input.remoteId) : null;
+      // D4: pair.estimate() is null pre-sync (diagnostic-only
+      // until synced at >=6 valid), so no benchmark/high
+      // decision can be frozen from a pre-sync estimate.
       const decision = measureLatencyPure({
         id: input.id, source: input.source,
         sourceParticipant: input.sourceParticipant,
