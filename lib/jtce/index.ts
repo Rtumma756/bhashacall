@@ -249,6 +249,14 @@ export class JtceObservable {
   // (Capturing the first peer's send routed every pair's
   // probes over the first connection in 3-participant calls.)
   private clockSenders = new Map<string, (msg: SyncMessage) => void>();
+  // Per-facade incarnation counter: every attach (first join,
+  // reconnect, rejoin after departure) gets a fresh, never-
+  // reused pair generation. Without it a rejoin after
+  // departure recreated the pair at the lifecycle generation
+  // with seq restarting at 1, so a stale reply from the
+  // previous incarnation could match the new pair's pending
+  // seq and be accepted as fresh evidence.
+  private clockIncarnation = 0;
   private localClock: LocalClock | null = null;
   private clockTimer: ReturnType<typeof setInterval> | null = null;
   private latencyLedger = new LatencyLedger();
@@ -1098,12 +1106,13 @@ export class JtceObservable {
       if (!this.clockMesh || this.clockMesh.localId !== localId)
         this.clockMesh = new ClockSyncMesh(localId, this.localClock,
           (remote, msg) => this.clockSenders.get(remote)?.(msg));
-      // Re-attach (reconnect / new conn) = new generation for
-      // that pair: the old estimate is never reused (ID reuse).
-      const existing = this.clockMesh.pairFor(remoteId);
+      // Every attach = new incarnation generation for that
+      // pair (reconnect / ID reuse / rejoin after departure):
+      // the old estimate is never reused and a stale-incarnation
+      // reply is rejected by generation, even though seq
+      // restarts on the recreated pair.
       const now = this.localClock.nowMs();
-      this.clockMesh.addPeer(remoteId,
-        existing ? existing.generation + 1 : this.lifecycle.generation, now);
+      this.clockMesh.addPeer(remoteId, ++this.clockIncarnation, now);
       if (!this.clockTimer && typeof setInterval !== "undefined") {
         this.clockTimer = setInterval(() => {
           try { this.clockMesh?.tick(this.localClock?.nowMs() ?? 0); }

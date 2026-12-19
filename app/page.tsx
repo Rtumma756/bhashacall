@@ -9810,6 +9810,19 @@ export default function Home() {
     const countBefore = participantCount(rosterRef.current.length, peersRef.current.size);
     if (rec || rosterRef.current.some((e) => e.id === id)) departedIdsRef.current.add(id);
     const wasPresent = !!rec || rosterRef.current.some((e) => e.id === id);
+    // JTCE-R4 D3-wiring: notify clock sync centrally here, the
+    // one funnel every departure path goes through — explicit
+    // bye, leaving-grace expiry, roster/backgrounded/silent
+    // prune, peer-unavailable prune, host-loss flap, redial
+    // give-up, track-end. Before this only the explicit-bye
+    // handler notified JTCE, so a silent departure kept its
+    // pair (probes to a departed peer, slot never freed, a
+    // replacement third participant over-cap rejected with no
+    // pair). Placed before the !rec early return so roster-only
+    // prunes notify too. noteDeparture is idempotent, so the
+    // bye handler's own call + this one count once. Flag-off:
+    // jtceRef is null / facade no-op, zero sync messages.
+    jtceRef.current?.noteClockPeerGone(id);
     peerLastSeenRef.current.delete(id);
     peerUnavailableRef.current.delete(id);
     takeoverSpeakersRef.current.delete(id);

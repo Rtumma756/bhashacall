@@ -608,7 +608,144 @@ fixture("D5 non-finite intervals unknown", () => {
   }
   assert.equal(J.eligibilityFor(NaN), "unknown");
 });
-check("175 deterministic fixtures", () => assert.equal(fixtures, 175));
+/* ===== QA fix round 2: D3-wiring + low residuals (+6 => 181) ===== */
+// D3-wiring pin: central removePeer notifies JTCE (before the
+// roster-only early return), and every silent-departure path
+// funnels through removePeer. Pre-fix only the explicit-bye
+// handler notified, so silent departures kept their pair.
+fixture("D3-wiring page pin: removePeer notifies JTCE centrally", () => {
+  const start = page.indexOf("const removePeer = useCallback");
+  assert.ok(start >= 0, "removePeer found");
+  const end = page.indexOf(
+    "}, [endLiveFor, handleHostLoss, setPrimaryPeer, removeFromRoster, syncParticipants]);",
+    start);
+  assert.ok(end > start, "removePeer body bounded");
+  const body = page.slice(start, end);
+  const notify = body.indexOf("jtceRef.current?.noteClockPeerGone(id)");
+  assert.ok(notify >= 0, "central removePeer notifies JTCE");
+  const early = body.indexOf("if (!rec)");
+  assert.ok(early > notify,
+    "notify before roster-only (!rec) early return");
+  // Silent paths all route through removePeer: leaving-grace /
+  // roster prune / redial give-up (id), backgrounded prune
+  // (pid), silent prune (entry.id), peer-unavailable (goneId),
+  // host-loss flap (deadId).
+  for (const s of ['removePeerRef.current(id, "left")',
+                   'removePeerRef.current(pid, "left")',
+                   'removePeerRef.current(entry.id, "left")',
+                   'removePeerRef.current(goneId, "left")',
+                   'removePeerRef.current(deadId, "flap")'])
+    assert.ok(page.includes(s), `silent path via removePeer: ${s}`);
+});
+// Silent departure (no bye) via the removePeer notification,
+// then a replacement third participant: slot freed, pair +
+// probes for the replacement, zero probes to the departed,
+// departure counted once despite double notification
+// (bye handler + central removePeer).
+fixture("D3-wiring silent departure then replacement (facade)", () => {
+  const obs = new J.JtceObservable(true, { roomId: "r", generation: 1 });
+  const toB = [], toC = [], toD = [];
+  obs.attachClockPeer("a-me", "b-peer", (m) => toB.push(m));
+  obs.attachClockPeer("a-me", "c-peer", (m) => toC.push(m));
+  assert.equal(toB.length, 1); assert.equal(toC.length, 1);
+  const bAtDeparture = toB.length;
+  obs.noteClockPeerGone("b-peer"); // silent: central removePeer
+  obs.noteClockPeerGone("b-peer"); // double notify must not recount
+  let mesh = obs.clockSyncSnapshot().mesh;
+  assert.equal(mesh.counters.departures, 1, "departure counted once");
+  assert.deepEqual([...mesh.participants].sort(), ["a-me", "c-peer"]);
+  obs.attachClockPeer("a-me", "d-peer", (m) => toD.push(m));
+  mesh = obs.clockSyncSnapshot().mesh;
+  assert.equal(mesh.counters.overCapRejected, 0,
+    "replacement not over-cap rejected");
+  assert.ok(mesh.pairs.some((p) => p.remoteId === "d-peer"),
+    "replacement gets a pair");
+  assert.equal(toD.length, 1, "replacement probed over own connection");
+  assert.equal(toB.length, bAtDeparture,
+    "zero probes to departed peer after silent departure");
+  obs.handleClockMessage("b-peer",
+    { kind: "jtce-clock-probe", seq: 7, generation: 1, epoch: 1, t1: 0 });
+  mesh = obs.clockSyncSnapshot().mesh;
+  assert.equal(mesh.counters.departedRejected, 1,
+    "departed inbound rejected, never answered");
+  assert.equal(toB.length, bAtDeparture);
+  assert.equal(mesh.counters.departures, 1);
+});
+fixture("D3-wiring silent departure: ticks probe replacement, never departed", () => {
+  const clock = new J.LocalClock({ monotonicNowMs: () => 0, wallNowMs: () => 0 });
+  const sentTo = { b: [], c: [], d: [] };
+  const mesh = new J.ClockSyncMesh("a", clock, (r, m) => sentTo[r].push(m));
+  mesh.addPeer("b", 1, 0); mesh.addPeer("c", 1, 0);
+  mesh.tick(0);
+  assert.equal(sentTo.b.length, 1); assert.equal(sentTo.c.length, 1);
+  mesh.noteDeparture("b"); // silent departure, no bye
+  mesh.noteDeparture("b"); // idempotent
+  mesh.noteDeparture("never-present"); // no count for non-participant
+  assert.equal(mesh.counters.departures, 1, "departure counted once");
+  mesh.tick(10000); mesh.tick(20000);
+  assert.equal(sentTo.b.length, 1, "zero probes to departed across ticks");
+  assert.ok(sentTo.c.length > 1, "unaffected pair keeps probing");
+  assert.ok(mesh.addPeer("d", 1, 20000), "replacement takes freed slot");
+  mesh.tick(20000); mesh.tick(20200);
+  assert.ok(sentTo.d.length >= 2, "replacement gets probes");
+  assert.equal(sentTo.b.length, 1, "still zero probes to departed");
+  assert.equal(mesh.counters.overCapRejected, 0);
+  assert.equal(mesh.pairs.size, 2);
+  assert.equal(mesh.counters.departures, 1);
+});
+// Low residual: per-facade incarnation counter — a stale reply
+// from the previous incarnation after departure + rejoin is
+// rejected by generation even though seq restarts at 1.
+fixture("stale-incarnation reply after rejoin rejected", () => {
+  const obs = new J.JtceObservable(true, { roomId: "r", generation: 1 });
+  const toB1 = [], toB2 = [];
+  obs.attachClockPeer("a-me", "b-peer", (m) => toB1.push(m));
+  const probe1 = toB1[0];
+  obs.noteClockPeerGone("b-peer");
+  obs.attachClockPeer("a-me", "b-peer", (m) => toB2.push(m)); // rejoin
+  const probe2 = toB2[0];
+  assert.equal(probe2.seq, probe1.seq, "seq restarts on recreated pair");
+  assert.notEqual(probe2.generation, probe1.generation,
+    "rejoin gets a fresh incarnation generation");
+  const replyTo = (probe) => ({ kind: "jtce-clock-reply",
+    seq: probe.seq, generation: probe.generation, epoch: probe.epoch,
+    t2: probe.t1 + 10, t3: probe.t1 + 10 });
+  obs.handleClockMessage("b-peer", replyTo(probe1)); // stale incarnation
+  let pair = obs.clockSyncSnapshot().mesh.pairs
+    .find((p) => p.remoteId === "b-peer");
+  assert.equal(pair.history, 0, "stale-incarnation reply not accepted");
+  assert.equal(pair.counters.staleGeneration, 1, "rejected + counted");
+  obs.handleClockMessage("b-peer", replyTo(probe2)); // fresh incarnation
+  pair = obs.clockSyncSnapshot().mesh.pairs
+    .find((p) => p.remoteId === "b-peer");
+  assert.equal(pair.history, 1, "fresh-incarnation reply accepted");
+});
+// Low residual: measureLatency validates estimate scalar fields.
+fixture("malformed estimate theta/uncertainty unknown", () => {
+  for (const bad of [{ uncertaintyMs: -1 }, { uncertaintyMs: NaN },
+                     { uncertaintyMs: Infinity }, { thetaMs: NaN },
+                     { thetaMs: Infinity }, { thetaMs: -Infinity }]) {
+    const d = J.measureLatency({ id: "bad-est", source: { lo: 0, hi: 0 },
+      sourceParticipant: "b", render: { lo: 300, hi: 300 },
+      listenerParticipant: "a", association: "explicit",
+      estimate: { ...syncedEst, ...bad },
+      generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+    assert.equal(d.eligibility, "unknown", JSON.stringify(bad));
+    assert.equal(d.latency, null);
+    assert.ok(d.reasons.includes("malformed-estimate"));
+  }
+});
+fixture("negative theta (-30s offset) is valid, not malformed", () => {
+  const d = J.measureLatency({ id: "neg-theta", source: { lo: 0, hi: 0 },
+    sourceParticipant: "b", render: { lo: 30300, hi: 30300 },
+    listenerParticipant: "a", association: "explicit",
+    estimate: { ...syncedEst, interval: { lo: -30005, hi: -29995 },
+      thetaMs: -30000, uncertaintyMs: 5 },
+    generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+  assert.equal(d.eligibility, "high-precision");
+  assert.ok(d.latency.lo <= 300 && 300 <= d.latency.hi);
+});
+check("181 deterministic fixtures", () => assert.equal(fixtures, 181));
 
 
 /* ---- budget / replay / flag-off / wiring ---- */

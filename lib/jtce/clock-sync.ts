@@ -629,16 +629,24 @@ export class ClockSyncMesh {
    * unaffected pairs are untouched. Rejoin is only via an
    * explicit addPeer (new connection), never inbound msgs. */
   noteDeparture(remoteId: string): void {
-    this.participants.delete(remoteId);
+    if (remoteId === this.localId) return; // never depart self
+    // Idempotent (D3-wiring): the page notifies from BOTH the
+    // explicit-bye handler and centrally in removePeer, and
+    // several prune paths can race for the same peer. A repeat
+    // notification for an already-departed peer (not a
+    // participant, no pair) counts nothing again. A peer that
+    // rejoined via explicit addPeer and departs again is a new
+    // departure and counts again.
+    const wasParticipant = this.participants.delete(remoteId);
+    const pair = this.pairFor(remoteId);
     this.departed.add(remoteId);
+    if (!wasParticipant && !pair) return;
     this.counters.departures += 1;
-    for (const [key, p] of [...this.pairs.entries()]) {
-      if (p.remoteId === remoteId) {
-        p.history = [];
-        p.end(); // terminal: pending/burst cleared, no probes
-        this.pairs.delete(key);
-        this.counters.pairsInvalidated += 1;
-      }
+    if (pair) {
+      pair.history = [];
+      pair.end(); // terminal: pending/burst cleared, no probes
+      this.pairs.delete(pair.key);
+      this.counters.pairsInvalidated += 1;
     }
   }
   /** Local background/sleep: local mapping epoch moves, every
@@ -737,6 +745,19 @@ export function measureLatency(input: LatencyInput): LatencyDecision {
     return { ...base, latency: null, uncertaintyMs: null,
       eligibility: "unknown", negative: false,
       reasons: ["malformed-interval"] };
+  }
+  // Estimate scalar fields must be sane too: uncertaintyMs
+  // finite and non-negative, thetaMs finite (theta itself may
+  // legitimately be negative — a peer clock behind ours, e.g.
+  // -30 s — so only finiteness is required of it). A malformed
+  // estimate is unknown, never silently trusted.
+  if (input.estimate &&
+      (!Number.isFinite(input.estimate.thetaMs) ||
+       !Number.isFinite(input.estimate.uncertaintyMs) ||
+       input.estimate.uncertaintyMs < 0)) {
+    return { ...base, latency: null, uncertaintyMs: null,
+      eligibility: "unknown", negative: false,
+      reasons: ["malformed-estimate"] };
   }
   // D4: a pre-sync estimate (< minValidInitial valid, or not
   // in synced state) can never produce a latency decision —
