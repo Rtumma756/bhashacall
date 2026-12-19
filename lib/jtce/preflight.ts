@@ -21,6 +21,10 @@ import {
   DECLINE_CODES, isPseudonymousSessionId, parseResearchAuth,
   PRODUCTION_HOSTS, type ResearchAuth,
 } from "./observer";
+import {
+  D6ClarificationShadow, D6_DECISION_KINDS,
+  type D6ShadowEngineDecision, type D6ShadowInput,
+} from "./d6-shadow";
 
 export const PREFLIGHT_PARAM = "jtce-preflight";
 export const PREFLIGHT_SCHEMA_VERSION = "jtce-preflight/1";
@@ -588,11 +592,24 @@ export const D6_LIVE_REACHABLE_STATES: readonly D6ShadowState[] = [
 
 export class D6ShadowPrepTracker {
   private counts: Record<string, number> = {};
+  private engine = new D6ClarificationShadow();
   decisions = 0;
   /** Withdraw: delete every recorded decision. */
   clear(): void {
     this.counts = {};
     this.decisions = 0;
+    this.engine.clear();
+  }
+  /** Full D6 clarification shadow engine (observable-only,
+   * shadow only, executed prompts 0). Prep classification
+   * above stays backward compatible; engine decisions are
+   * tracked per listener with dedupe/cooldown/invalidation
+   * and a bounded hash-chained audit log. */
+  recordEngine(input: D6ShadowInput): D6ShadowEngineDecision {
+    return this.engine.evaluate(input);
+  }
+  engineSummary(): Record<string, unknown> {
+    return this.engine.summary();
   }
   record(input: Parameters<typeof evaluateD6ShadowPrep>[0]):
     D6ShadowDecision {
@@ -610,6 +627,7 @@ export class D6ShadowPrepTracker {
       liveReachableStates: [...D6_LIVE_REACHABLE_STATES],
       executedPrompts: 0,
       unsupportedSpecificPrompts: 0,
+      engine: this.engine.summary(),
     };
   }
 }
@@ -742,9 +760,28 @@ export function sanitizeD6Summary(
   input: Record<string, unknown> | null | undefined,
 ): Record<string, unknown> {
   const byState = isObj(input) ? pickCountMap(input.byState, D6_STATES) : {};
+  const engine = isObj(input) && isObj(input.engine)
+    ? input.engine : null;
   return {
     decisions: isObj(input) ? num(input.decisions) ?? 0 : 0,
     byState,
+    engine: {
+      decisions: engine ? num(engine.decisions) ?? 0 : 0,
+      byDecision: engine
+        ? pickCountMap(engine.byDecision, D6_DECISION_KINDS)
+        : {},
+      ...pickNums(engine, ["suppressedDuplicates",
+        "invalidations", "unresolvedCount",
+        "unresolvedListeners"]),
+      basis: "observable-evidence-only",
+      semanticEligibility: "unavailable",
+      semanticConfidence: null,
+      executedPrompts: 0,
+      unsupportedSpecificPrompts: 0,
+      providerCalls: 0,
+      physicalPrecisionRecall: "reserved-not-claimed",
+      label: "shadow-only-not-executed",
+    },
     basis: "observable-evidence-only",
     semanticEligibility: "unavailable",
     liveReachableStates: [...D6_LIVE_REACHABLE_STATES],
@@ -951,6 +988,11 @@ export function sanitizeObserverSummary(
     overlap: pickNums(src.overlap, ["events", "totalMs"]),
     shadow: pickNums(src.shadow,
       ["decisions", "mechanicallyEligible"]),
+    d6Shadow: sanitizeD6Summary(
+      isObj(src.d6Shadow)
+        ? { decisions: src.d6Shadow.decisions,
+            engine: src.d6Shadow }
+        : null).engine,
     counters: pickNums(src.counters, ["evictions",
       "checkpointEvictions", "rangeEvictions", "missingEvents",
       "duplicateSeq", "nonMonotonic", "gapCount", "totalGapMs",

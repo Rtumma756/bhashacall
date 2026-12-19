@@ -234,6 +234,18 @@ export {
   type SamplingSummary, type SpeechSample,
 } from "./preflight";
 export {
+  D6ClarificationShadow, D6_DECISION_KINDS,
+  D6_GENERIC_TEMPLATE_IDS, D6_SHADOW_DEFAULTS,
+  D6_SHADOW_INPUT_FIELDS, D6_SHADOW_SCHEMA_VERSION,
+  d6Hash, evaluateD6Shadow, replayD6Shadow,
+  verifyD6AuditChain, whitelistD6ShadowInput,
+  type D6AuditEntry, type D6DecisionKind,
+  type D6Disruption, type D6EvidenceRef,
+  type D6GenericTemplateId, type D6LifecycleState,
+  type D6Range, type D6RevisionState, type D6ShadowConfig,
+  type D6ShadowEngineDecision, type D6ShadowInput,
+} from "./d6-shadow";
+export {
   EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
   type EvidenceRung, type JtceEvent, type JtceEventKind, type JtceTraceExport,
 } from "./trace";

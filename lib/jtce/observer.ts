@@ -12,6 +12,11 @@
  * live/heard/understood and not human benefit.
  */
 import { ivIntersect, ivMeasure, ivMerge, ivSubtract, type Interval } from "./delay-recovery";
+import {
+  D6ClarificationShadow, evaluateD6Shadow,
+  whitelistD6ShadowInput,
+  type D6ShadowEngineDecision, type D6ShadowInput,
+} from "./d6-shadow";
 
 export const OBSERVER_SCHEMA_VERSION = "jtce-observer/1";
 export const RESEARCH_PARAM = "jtce-research";
@@ -567,6 +572,8 @@ export class ResearchObserver {
   totalOverlapMs = 0;
   shadowDecisions = 0;
   shadowEligible = 0;
+  d6ShadowDecisions = 0;
+  private d6ShadowEngine = new D6ClarificationShadow();
   executedInterventions = 0;
   providerCalls = 0;
 
@@ -1031,6 +1038,28 @@ export class ResearchObserver {
       codes: decision.codes, primary: decision.primary });
     return decision;
   }
+  /** D6 clarification shadow (full engine, shadow only):
+   * observable-only input, executed prompts 0, provider
+   * calls 0. Unauthorized/post-finalize collects nothing and
+   * does not mutate engine state; the returned decision is a
+   * stateless one-shot. Summary/export carry the engine
+   * summary under `d6Shadow`. */
+  noteD6ShadowDecision(
+    monoMs: number, input: D6ShadowInput,
+  ): D6ShadowEngineDecision {
+    const clean = whitelistD6ShadowInput(input);
+    clean.decisionTimeMs = monoMs;
+    if (this.denyMutator()) return evaluateD6Shadow(clean);
+    const decision = this.d6ShadowEngine.evaluate(clean);
+    this.d6ShadowDecisions++;
+    this.noteAvail("shadowDecision", true);
+    this.ingest({ kind: "shadow-decision", monoMs,
+      durationMs: clean.overlapMs ?? 0 });
+    return decision;
+  }
+  d6ShadowSummary(): Record<string, unknown> {
+    return this.d6ShadowEngine.summary();
+  }
   noteOutcome(monoMs: number, outcome = "unknown"): boolean {
     if (this.denyMutator()) return false;
     const value = trunc(outcome, 64) ?? "unknown";
@@ -1300,6 +1329,7 @@ export class ResearchObserver {
           postFinalizeAttempts: this.postFinalizeAttempts },
         missing: [], availability: {},
         descriptorsRetained: 0, rangesTracked: 0,
+        d6Shadow: new D6ClarificationShadow().summary(),
       };
     }
     const comp = this.completeness();
@@ -1336,6 +1366,7 @@ export class ResearchObserver {
         decisions: this.shadowDecisions,
         mechanicallyEligible: this.shadowEligible,
       },
+      d6Shadow: this.d6ShadowEngine.summary(),
       counters: {
         evictions: this.evictions,
         checkpointEvictions: this.checkpointEvictions,
