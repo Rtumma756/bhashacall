@@ -45,39 +45,47 @@ export const R55B = Object.freeze({
 /** Bounded PCM ring model: tracks coverage window only;
  * samples are accounted, not retained beyond capacity. */
 export class PcmRing {
-  private newestMs = -Infinity;
-  private oldestMs = Infinity;
+  /** Written intervals only — coverage is never fabricated
+   * over holes (QA re-QA #5). Bounded by capacity eviction. */
+  private intervals: Array<[number, number]> = [];
   evictions = 0;
   constructor(readonly capacityMs: number = R55B.ringCapacityMs) {}
 
   write(startMs: number, durationMs: number): void {
     if (!Number.isFinite(startMs) || !Number.isFinite(durationMs) ||
         durationMs < 0) return;
-    if (this.oldestMs === Infinity) this.oldestMs = startMs;
-    this.newestMs = Math.max(this.newestMs, startMs + durationMs);
-    const floor = this.newestMs - this.capacityMs;
-    if (this.oldestMs < floor) {
-      this.oldestMs = floor;
+    const end = startMs + durationMs;
+    this.intervals.push([startMs, end]);
+    this.intervals.sort((a, b) => a[0] - b[0]);
+    const merged: Array<[number, number]> = [];
+    for (const iv of this.intervals) {
+      const last = merged[merged.length - 1];
+      if (last && iv[0] <= last[1]) last[1] = Math.max(last[1], iv[1]);
+      else merged.push([...iv]);
+    }
+    this.intervals = merged;
+    // Evict beyond capacity from the oldest end.
+    while (this.retainedMs > this.capacityMs && this.intervals.length) {
+      const excess = this.retainedMs - this.capacityMs;
+      const first = this.intervals[0];
+      if (first[1] - first[0] <= excess) this.intervals.shift();
+      else first[0] += excess;
       this.evictions++;
     }
   }
 
   covers(fromMs: number, toMs: number): boolean {
-    return fromMs >= this.oldestMs && toMs <= this.newestMs &&
-      fromMs <= toMs;
+    if (fromMs > toMs) return false;
+    return this.intervals.some(([a, b]) => fromMs >= a && toMs <= b);
   }
 
   get retainedMs(): number {
-    return this.newestMs === -Infinity
-      ? 0 : Math.min(this.capacityMs, this.newestMs - this.oldestMs);
+    return this.intervals.reduce((a, [x, y]) => a + (y - x), 0);
   }
   get retainedBytes(): number {
     return Math.round(this.retainedMs * (R55B.ringSampleRate / 1000) * 4);
   }
-  clear(): void {
-    this.newestMs = -Infinity;
-    this.oldestMs = Infinity;
-  }
+  clear(): void { this.intervals = []; }
 }
 
 export interface OffsetScenario {
@@ -126,6 +134,7 @@ export interface OffsetResult {
     futureInfoUsed: 0;
     falseSourceAck: number;
     duplicateRecovery: number;
+    duplicateAttemptBlocked: number;
     staleReplay: number;
     noPcmRecovery: number;
   };
@@ -156,8 +165,17 @@ export function simulateOffset(
 ): OffsetResult {
   const defects = {
     futureInfoUsed: 0 as const, falseSourceAck: 0,
-    duplicateRecovery: 0, staleReplay: 0, noPcmRecovery: 0,
+    duplicateRecovery: 0, duplicateAttemptBlocked: 0,
+    staleReplay: 0, noPcmRecovery: 0,
   };
+  const numeric = [sc.criticalStartMs, sc.criticalEndMs,
+    sc.segmentDurationMs, sc.onsetMs, sc.interruptionDurationMs,
+    sc.ringOldestMs, sc.ringNewestMs];
+  if (!numeric.every(Number.isFinite) || sc.segmentDurationMs <= 0) {
+    return finish(sc, policy, 0, 0, 0, 0, false,
+      "invalid-scenario", defects);
+  }
+  if (sc.duplicateAttempt) defects.duplicateAttemptBlocked++;
   const critDur = Math.max(0, sc.criticalEndMs - sc.criticalStartMs);
   const onset = clamp(sc.onsetMs, 0, sc.segmentDurationMs);
   const end = onset + Math.max(0, sc.interruptionDurationMs);
@@ -193,7 +211,7 @@ export function simulateOffset(
 
   const replayFrom = policy === "C1"
     ? (sc.alignmentEligible ? (sc.phraseStartMs ?? null) : null)
-    : policy === "C2-Offset+100" ? onset - R55B.preRollMs
+    : policy === "C2-Offset+100" ? Math.max(0, onset - R55B.preRollMs)
     : policy.startsWith("C2-Offset") ? onset
     : null;
 

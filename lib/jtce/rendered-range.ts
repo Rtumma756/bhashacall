@@ -180,7 +180,17 @@ export class RenderedSegment {
     const graphEnd = this.stopFrame === null
       ? ack.graphEnd : Math.min(ack.graphEnd, this.stopFrame);
     const start = Math.max(0, ack.graphStart - base);
-    const end = Math.min(this.meta.totalSamples, graphEnd - base);
+    // Source-backed credit: only source-nonzero frames are
+    // credited, never the whole graph range on 1 frame of
+    // source; impossible counts are rejected.
+    const rangeLen = Math.max(0, graphEnd - ack.graphStart);
+    if ((ack.sourceNonZeroFrames as number) > rangeLen) {
+      this.zeroSourceAcks++; this.rejectedAcks++; return null;
+    }
+    const creditedEnd = ack.graphStart +
+      Math.min(rangeLen, ack.sourceNonZeroFrames as number);
+    const end = Math.min(this.meta.totalSamples,
+      Math.min(graphEnd, creditedEnd) - base);
     if (end <= start) { this.unmappedAcks += 1; return null; }
     this.renderedRanges.push({ start, end });
     if (this.renderedRanges.length > MAX_RANGES)
@@ -260,6 +270,10 @@ export class RenderedSegment {
   snapshot(): Record<string, unknown> {
     return {
       segmentId: this.meta.segmentId, revisionId: this.meta.revisionId,
+      logicalSegmentId: this.meta.logicalSegmentId ?? null,
+      playbackAttemptId: this.meta.playbackAttemptId ?? null,
+      attemptSampleRange: this.meta.attemptSampleRange ?? null,
+      attemptReason: this.meta.attemptReason ?? null,
       generation: this.meta.generation, listenerId: this.meta.listenerId,
       source: this.meta.source, totalSamples: this.meta.totalSamples,
       sampleRate: this.meta.sampleRate,

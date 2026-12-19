@@ -265,7 +265,7 @@ export class AlignmentAnalyzer {
   private candidateSeq = 0;
   private epoch = 1;
   private frameSeq = 0;
-  private issuedIds = new Set<string>();
+  private issued = new Map<string, BoundaryCandidate>();
   private recentRunMs: number[] = [];
 
   constructor(
@@ -290,7 +290,7 @@ export class AlignmentAnalyzer {
     this.preQuietZcr = 0;
     this.preQuietSpectral = 0;
     this.recentRunMs = [];
-    this.issuedIds.clear();
+    this.issued.clear();
     this.pending = new Float32Array(0);
     this.streamSamples = 0;
     this.nextFrameSample = 0;
@@ -327,6 +327,7 @@ export class AlignmentAnalyzer {
     // or retained unbounded PCM. Validate + cap, disable to
     // P0 fallback on abuse instead of hanging/retaining.
     if (!Number.isFinite(meta.sampleRate) ||
+        !Number.isInteger(meta.sampleRate) ||
         meta.sampleRate < 8000 || meta.sampleRate > 96000 ||
         !pcm || pcm.length > (1 << 20)) {
       this.disable("invalid-sample-rate-or-oversize-chunk");
@@ -357,7 +358,8 @@ export class AlignmentAnalyzer {
       const out: BoundaryCandidate[] = [];
       const slice = Math.floor(meta.sampleRate / 2);
       for (let off = 0; off < pcm.length; off += slice) {
-        out.push(...this.pushPcm(pcm.subarray(off, off + slice), meta));
+        out.push(...this.pushPcm(pcm.subarray(off, off + slice),
+          off === 0 ? meta : { ...meta, discontinuity: false }));
         if (this.disabled) break;
       }
       return out;
@@ -441,12 +443,12 @@ export class AlignmentAnalyzer {
             restart: true,
             pitchDeclinationHz: pitchDeclination(this.preQuietPitch),
             pitchResetHz: pitchReset(this.preQuietPitch, f.pitchHz),
-            shortBurstHazard:
-              this.preQuietSpeechRunMs < R55.shortBurstMs ||
-              // Digit/item sequences with longer bursts:
-              // >=3 consecutive short-ish runs = sequence hazard.
-              (this.recentRunMs.length >= 3 &&
-               this.recentRunMs.slice(-3).every((r) => r < 450)),
+            // Acoustic alone cannot distinguish a short phrase
+            // from a spoken digit/item (280-600 ms bursts):
+            // any boundary after a <600 ms run is hazard-
+            // flagged from the FIRST burst, not the fourth.
+            // Transcript confirmation (C2-C) can lift it.
+            shortBurstHazard: this.preQuietSpeechRunMs < 600,
             initialOnset: false,
             zcrChange: Math.abs(f.zcr - this.preQuietZcr),
             spectralChange: Math.abs(f.spectralProxy - this.preQuietSpectral),
@@ -498,10 +500,12 @@ export class AlignmentAnalyzer {
       features,
       eligibleAtEmission: !this.invalidated && !this.disabled,
     };
-    this.issuedIds.add(cand.id);
     this.candidates.push(cand);
+    this.issued.set(cand.id, cand);
     if (this.candidates.length > R55.candidateCap) {
-      this.candidates.splice(0, this.candidates.length - R55.candidateCap);
+      const evicted = this.candidates.splice(
+        0, this.candidates.length - R55.candidateCap);
+      for (const e of evicted) this.issued.delete(e.id);
     }
     return cand;
   }
@@ -539,7 +543,15 @@ export class AlignmentAnalyzer {
   /** Provenance: was this candidate emitted by this analyzer
    * in the current epoch? (QA H1 forged-candidate check.) */
   hasIssued(candidateId: string, epoch: number): boolean {
-    return epoch === this.epoch && this.issuedIds.has(candidateId);
+    return epoch === this.epoch && this.issued.has(candidateId);
+  }
+  /** Canonical stored candidate (copy) or null. Facade
+   * evaluation uses THIS, never caller-supplied content. */
+  issuedCandidate(candidateId: string, epoch: number):
+      BoundaryCandidate | null {
+    if (epoch !== this.epoch) return null;
+    const c = this.issued.get(candidateId);
+    return c ? { ...c, features: { ...c.features } } : null;
   }
   get currentEpoch(): number { return this.epoch; }
 
@@ -618,7 +630,7 @@ export function analyzeTranscriptHazard(text: string): TranscriptHazard {
   const tokens = text.toLowerCase().split(/[^a-z0-9']+/).filter(Boolean);
   const hasNumber = tokens.some(
     (t) => /^\p{Nd}+$/u.test(t) || /^\d+(st|nd|rd|th)$/.test(t) ||
-      NUMBER_WORDS.has(t)) || /\p{Nd}/u.test(text);
+      NUMBER_WORDS.has(t)) || /[\p{Nd}\p{No}]/u.test(text);
   const hasNegation = tokens.some((t) => NEGATION_WORDS.has(t));
   const hasCorrection = tokens.some((t) => CORRECTION_WORDS.has(t));
   return {
@@ -672,6 +684,14 @@ export interface AlignmentDecision {
 export function evaluateAlignmentCandidate(
   cand: BoundaryCandidate, ctx: AlignmentGateContext,
 ): AlignmentDecision {
+  if (!cand || typeof cand !== "object" || !cand.features ||
+      typeof cand.features !== "object" || !ctx) {
+    return { accepted: false, fallbackPolicy: "P0",
+      reasons: ["malformed-candidate"], rewindMs: null,
+      evidenceClass: "acoustic", acousticConfidence: 0,
+      semanticConfidence: null, transcriptVetoed: false,
+      transcriptConfirmed: false };
+  }
   const reasons: string[] = [];
   let transcriptVetoed = false;
   let transcriptConfirmed = false;
@@ -685,10 +705,19 @@ export function evaluateAlignmentCandidate(
   if (!Number.isFinite(cand.offsetMs) || cand.offsetMs < 0) {
     reasons.push("offset-invalid");
   }
+  if (!Number.isInteger(cand.epoch) || cand.epoch < 1) {
+    reasons.push("epoch-invalid");
+  }
+  if (!["acoustic", "acoustic+prosody",
+        "acoustic+prosody+transcript-veto"].includes(cand.evidenceClass)) {
+    reasons.push("evidence-class-invalid");
+  }
   if (ctx.epoch !== undefined && cand.epoch !== ctx.epoch) {
     reasons.push("stale-epoch");
   }
-  if (cand.availableAtMs > ctx.interruptionMs) {
+  if (!Number.isFinite(cand.availableAtMs) || cand.availableAtMs < 0) {
+    reasons.push("available-at-invalid");
+  } else if (cand.availableAtMs > ctx.interruptionMs) {
     reasons.push("boundary-not-yet-available");
   }
   if (cand.streamId !== ctx.streamId) reasons.push("wrong-stream");
@@ -732,6 +761,8 @@ export function evaluateAlignmentCandidate(
       reasons.push("transcript-hazard-veto");
     } else if (hz.terminalPunctuation && !hz.hazard) {
       transcriptConfirmed = true;
+      const hzIdx = reasons.indexOf("short-burst-hazard");
+      if (hzIdx >= 0) reasons.splice(hzIdx, 1);
       // Confirmation can lift a marginal candidate over the
       // frozen threshold — eligibility gain without inventing
       // any timing. It cannot override any hard reason above.

@@ -648,6 +648,17 @@ export class JtceObservable {
         // Attempt identity: same logical segment with a NEW
         // playbackAttemptId is a distinct attempt, not a
         // duplicate. Same attempt id re-scheduled is blocked.
+        if (ev.attemptSampleRange &&
+            (!Number.isFinite(ev.attemptSampleRange.start) ||
+             !Number.isFinite(ev.attemptSampleRange.end) ||
+             ev.attemptSampleRange.start < 0 ||
+             ev.attemptSampleRange.end <= ev.attemptSampleRange.start)) {
+          this.staleSegmentEvents += 1;
+          this.record("callback.rejected-late", {
+            detail: `segment-attempt-range-invalid:${ev.segmentId}`,
+          });
+          return;
+        }
         const attemptKey = ev.playbackAttemptId
           ? `${ev.logicalSegmentId ?? ev.segmentId}#${ev.playbackAttemptId}`
           : ev.segmentId;
@@ -706,7 +717,15 @@ export class JtceObservable {
         return;
       }
       const segId = ev.type === "quantum" ? ev.ack.segmentId : ev.segmentId;
-      const seg = this.segments.get(segId);
+      // Resolve by attempt key OR plain segmentId (latest
+      // attempt for that logical segment).
+      let seg = this.segments.get(segId);
+      if (!seg) {
+        for (const cand of this.segments.values()) {
+          if (cand.meta.logicalSegmentId === segId ||
+              cand.meta.segmentId.endsWith(`#${segId}`)) seg = cand;
+        }
+      }
       if (!seg) {
         this.staleSegmentEvents += 1;
         this.record("callback.rejected-late", {
@@ -1462,8 +1481,10 @@ export class JtceObservable {
       // Provenance + variant binding (QA H1): only candidates
       // this analyzer issued, in the current epoch, under the
       // gated variant, may be evaluated through the facade.
-      if (!cand || cand.variant !== gate.variant ||
-          !this.alignmentAnalyzer.hasIssued(cand.id, cand.epoch)) {
+      const canonical = cand
+        ? this.alignmentAnalyzer.issuedCandidate(cand.id, cand.epoch)
+        : null;
+      if (!cand || cand.variant !== gate.variant || !canonical) {
         this.alignmentRefused++;
         return { accepted: false, fallbackPolicy: "P0",
           reasons: ["candidate-not-issued-by-analyzer"],
@@ -1472,7 +1493,9 @@ export class JtceObservable {
           semanticConfidence: null, transcriptVetoed: false,
           transcriptConfirmed: false };
       }
-      return evaluateAlignmentCandidate(cand,
+      // Evaluate the canonical stored candidate, never
+      // caller-mutated content (QA H1).
+      return evaluateAlignmentCandidate(canonical,
         { ...ctx, epoch: this.alignmentAnalyzer.currentEpoch });
     } catch { this.alignmentRefused++; return null; }
   }

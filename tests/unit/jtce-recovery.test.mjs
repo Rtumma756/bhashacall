@@ -208,8 +208,8 @@ check("200 fixtures x P0-P4 = 1000 executions, identical inputs, invariants", ()
   // R5.5A online-pause accounting: planned delay now uses
   // step-quantized observed resume (historical future-info
   // figure was 125600; see INCREMENT-R55 doc).
-  pin("P2", 85, 687025, 82125, 0, 0, 123650, 0);
-  pin("P3", 138, 731545, 82125, 0, 8000, 176150, 0); // historical future-info delay 178100
+  pin("P2", 85, 687025, 82125, 0, 0, 124700, 0); // +terminal-while-paused accounting
+  pin("P3", 138, 731545, 82125, 0, 8000, 177200, 0); // historical future-info delay 178100
   pin("P4", 70, 581175, 170575, 0, 0, 0, 0);
   assert.equal(p0Wins, 147); assert.equal(p4Harms, 3);
   assert.equal(noRecovery, 85);

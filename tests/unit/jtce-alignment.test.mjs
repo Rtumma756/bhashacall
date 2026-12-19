@@ -508,7 +508,7 @@ check("randomized >=30k eligibility invariants", () => {
       assert.equal(cand.streamId, "s1");
       assert.equal(cand.revisionId, "r1");
       assert.ok(d.rewindMs >= 0 && d.rewindMs <= 800);
-      assert.ok(!cand.features.shortBurstHazard);
+      assert.ok(!cand.features.shortBurstHazard || d.transcriptConfirmed);
       assert.ok(!ctx.hazardTags.length && !ctx.terminal &&
         !ctx.backgrounded && !ctx.workerLagging);
       assert.equal(d.reasons.length, 0);

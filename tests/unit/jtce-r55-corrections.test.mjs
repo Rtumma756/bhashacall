@@ -152,7 +152,13 @@ check("A source-backed rendering: zero-source ack rejected, counted", () => {
   const good = s.noteGraphQuantum({ segmentId: "s1", revisionId: "r1",
     generation: 1, graphStart: 0, graphEnd: 4800,
     sourcePresent: true, sourceNonZeroFrames: 4000 });
-  assert.ok(good && s.contiguousAckSamples === 4800);
+  // Source-backed credit is proportional: 4000 nonzero
+  // frames credit 4000, never the whole 4800 range.
+  assert.ok(good && s.contiguousAckSamples === 4000);
+  const impossible = s.noteGraphQuantum({ segmentId: "s1",
+    revisionId: "r1", generation: 1, graphStart: 4000,
+    graphEnd: 4128, sourcePresent: true, sourceNonZeroFrames: 999999 });
+  assert.equal(impossible, null);
 });
 
 /* ---------- B: C2-Offset ---------- */

@@ -995,6 +995,10 @@ export function runRecovery(
     // End / drop: cancel everything unfinished, expose unresolved.
     if (!ended && t >= endAt) {
       ended = true;
+      if (pauseStartedAt !== null) {
+        m.pausedMs += Math.max(0, Math.min(t, endAt) - pauseStartedAt);
+        pauseStartedAt = null;
+      }
       // Every unfinished segment is cancelled + unresolved
       // exposed — including not-yet-arrived segments, which
       // the old playing+pending sweep undercounted.
