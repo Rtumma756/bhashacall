@@ -48,6 +48,7 @@ import {
   type WebSpeechFailureKind,
 } from "@/lib/call-webspeech";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
+import { JtceObservable, readJtceFlag } from "@/lib/jtce";
 import {
   applyTranscriptTurnPatch,
   enrichSyncPatch,
@@ -1531,6 +1532,11 @@ export default function Home() {
   // for Muse triage — nothing in the UI (see lib/call-diag.ts).
   // Started when the call screen opens, finalised in endCall.
   const diagRef = useRef<CallDiag | null>(null);
+  // JTCE Week 1 observable (JTCE-001…004), feature-flagged
+  // (?jtce=1 / localStorage justalk-jtce=1, default OFF = existing
+  // behaviour). In-memory/session only, no audio retained, export
+  // user-initiated via the test hook. PeerJS untouched.
+  const jtceRef = useRef<JtceObservable | null>(null);
   // When the current turn's translated text went final — the
   // voice-over delay is measured from here to the voice starting.
   const diagTranslatedFinalAtRef = useRef(0);
@@ -1801,6 +1807,13 @@ export default function Home() {
     // Silent diagnostics: my own speaking transitions (change
     // only — the ~1.5 s heartbeat re-send is not a new turn).
     if (changed) diagRef.current?.noteSpeaking("me", speaking);
+    // JTCE-002 source anchor (flag-on only; no-op otherwise).
+    if (changed && jtceRef.current) {
+      const ctx = sharedAudioCtxRef.current;
+      jtceRef.current.noteSpeaking("me", speaking, ctx
+        ? { samplePosition: Math.round(ctx.currentTime * ctx.sampleRate), sampleRate: ctx.sampleRate }
+        : undefined);
+    }
     sendToAllDataConnsRef.current({ type: "speaking", speaking, at: now });
   }, []);
   // Minimize / background (Dec 3): tell the peer(s) I am leaving
@@ -1816,6 +1829,9 @@ export default function Home() {
     // the Dec 9 lock drop was diagnosed as "the backgrounded
     // signal never got out", and the old code could not tell a
     // dead channel from a signal that never fired.
+    // JTCE-004: backgrounding is a disconnect (intent unknown),
+    // never a Leave/End — the call continues (flag-on only).
+    jtceRef.current?.noteDisconnect("me", "backgrounded");
     const sent = sendToAllDataConnsRef.current({ type: "backgrounded", at: Date.now() });
     if (!sent) {
       // D2: media-path fallback — without it a minimised guest
@@ -1888,6 +1904,7 @@ export default function Home() {
     if (callStateRef.current !== "connected" && callStateRef.current !== "connecting") return;
     sendToAllDataConnsRef.current({ type: "returned", at: Date.now() });
     diagRef.current?.noteEngineEvent("backgrounded", "tab visible again — peers told");
+    jtceRef.current?.notePresent("me");
   }, []);
   const sendReturnedRef = useRef(sendReturned);
   sendReturnedRef.current = sendReturned;
@@ -3073,6 +3090,16 @@ export default function Home() {
       diagRef.current = d;
     }
     if (screen === "calling") diagRef.current?.noteMeta({ peerLang });
+    // JTCE Week 1: create the observable only when flagged on.
+    if (screen === "calling" && readJtceFlag() &&
+        (!jtceRef.current || jtceRef.current.generationFinished)) {
+      // New call after End/Leave = new generation (never resurrect
+      // the tombstoned one); a disconnect/rejoin keeps its trace.
+      const gen = (jtceRef.current?.lifecycle.generation ?? 0) + 1;
+      const j = new JtceObservable(true, { roomId: roomCode || null, generation: gen });
+      j.start("me");
+      jtceRef.current = j;
+    }
   }, [screen, roomCode, myLang, peerLang]);
   useEffect(() => {
     if (screen === "calling") diagRef.current?.noteMode(voiceMode);
@@ -3312,6 +3339,10 @@ export default function Home() {
       // UI. The suite reads these to prove the capture works.
       diag: () => diagRef.current?.snapshot() ?? null,
       diagLogs: () => CallDiag.readStoredLogs(),
+      // JTCE Week 1 (flag-on only; null when off): trace snapshot
+      // + explicit user-initiated export. Nothing in the UI.
+      jtce: () => jtceRef.current?.snapshot() ?? null,
+      jtceExport: () => jtceRef.current?.exportTrace() ?? null,
       // Mode sync (user, Nov 30): a switch on either phone applies
       // on both. The transient notice the other side sees, the last
       // mode actually sent, and whether a switch is still waiting
@@ -4969,6 +5000,10 @@ export default function Home() {
   }, []);
 
   const setVoiceOverSource = useCallback((source: string, playing: boolean) => {
+    // JTCE-003 playback evidence (flag-on only): aggregate source
+    // start/stop evidences E2 at most — stop closes unknown,
+    // never completed, heard never inferred.
+    jtceRef.current?.noteVoiceOverSource(source, playing);
     if (voiceOverUnmuteTimerRef.current) {
       clearTimeout(voiceOverUnmuteTimerRef.current);
       voiceOverUnmuteTimerRef.current = null;
@@ -12260,6 +12295,16 @@ export default function Home() {
       // fire-and-forget so it can never delay the hangup.
       diagRef.current?.finalize(reason);
       diagRef.current = null;
+      // JTCE-004 lifecycle (flag-on only): End-for-all / host-end
+      // tombstones the generation; my own hang-up is a Leave;
+      // a drop/other departure is a disconnect. Distinct, always.
+      if (jtceRef.current) {
+        if (opts?.endForAll || reason === "The host ended the call.")
+          jtceRef.current.noteEnd("me", reason);
+        else if (/^You ended/.test(reason))
+          jtceRef.current.noteLeave("me", reason);
+        else jtceRef.current.noteDisconnect("me", reason);
+      }
       // Dec 17: explicit End (mine, or host end-for-all)
       // clears all call state + tombstones the room so a
       // reopened link starts fresh. A dropped connection is
