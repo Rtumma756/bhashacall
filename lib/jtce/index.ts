@@ -178,6 +178,7 @@ export type SourceLedgerEvent =
   | { type: "response"; response: {
       responseId: string; provider: string; monoMs: number;
       kind: ProviderResponse["kind"]; textLength: number;
+      sessionId?: string | null;
       linkedSpanIds?: string[]; annotation?: string | null } }
   | { type: "annotate"; responseId: string; linkedSpanIds: string[];
       annotation?: string | null };
@@ -607,7 +608,10 @@ export class JtceObservable {
    * Generation must match this observable (stale rejected +
    * counted); after Leave/End the guard rejects new capture
    * sessions/quanta, while in-flight submission marks and
-   * provider responses still resolve against the ledger.
+   * provider responses still resolve against the ledger —
+   * BY DESIGN (LOW 6): they are resolution evidence for turns
+   * captured before End, not new capture. Epoch-tagged tap
+   * self-flush quanta likewise resolve into their epoch.
    */
   noteSourceEvent(ev: SourceLedgerEvent): void {
     if (!this.enabled) return;
@@ -627,7 +631,14 @@ export class JtceObservable {
         return;
       }
       if (ev.type === "quantum") {
-        if (this.generationFinished) { this.staleSourceEvents += 1; return; }
+        // MEDIUM 4: an epoch-tagged self-flush quantum is the
+        // tap's final partial batch resolving after End — let
+        // the ledger account it into its epoch even when this
+        // generation already finished. Untagged quanta after
+        // Leave/End stay stale-rejected as before.
+        if (this.generationFinished && ev.quantum.epoch === undefined) {
+          this.staleSourceEvents += 1; return;
+        }
         this.sourceLedger.noteQuantum(ev.sessionId, ev.quantum);
         return;
       }

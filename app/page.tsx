@@ -3821,8 +3821,12 @@ export default function Home() {
     if (!ctx || !src || !jtce || jtce.generationFinished) return;
     preloadSourceTap(ctx);
     const sessionId = `mic-${jtce.lifecycle.generation}-${Date.now().toString(36)}`;
+    // Epoch-tagged (MEDIUM 4): the final flush batch, delivered
+    // async after detach/End, still resolves into this session.
     const handle = attachSourceTap(ctx, src, (q) =>
-      jtceRef.current?.noteSourceEvent({ type: "quantum", sessionId, quantum: q }));
+      jtceRef.current?.noteSourceEvent({
+        type: "quantum", sessionId, quantum: { ...q, epoch: 1 },
+      }));
     if (!handle) {
       // Module still loading: retry on later meter ticks; only
       // after 6 s record tapInserted=false (evidence unknown).
@@ -7349,6 +7353,9 @@ export default function Home() {
           jtceGeneration: () => jtceRef.current?.lifecycle.generation ?? 0,
           onSourceLedger: readJtceFlag()
             ? (ev) => jtceRef.current?.noteSourceEvent(ev) : undefined,
+          // HIGH 3: real per-peer id — two peers on one provider
+          // must never share a source-ledger participant.
+          jtceParticipantId: peerId,
           jtceSpanIdsInWindow: (sid, a, b) =>
             jtceRef.current?.sourceSpanIdsInWindow(sid, a, b) ?? [],
           onHeardText: (text, isFinal, meta) => {
@@ -8128,6 +8135,8 @@ export default function Home() {
         jtceGeneration: () => jtceRef.current?.lifecycle.generation ?? 0,
         onSourceLedger: readJtceFlag()
           ? (ev) => jtceRef.current?.noteSourceEvent(ev) : undefined,
+        // HIGH 3: real per-peer id (see Groq wiring above).
+        jtceParticipantId: peerId,
         onState: (s) => {
           // Moderated handover signal: a turn's voice-over just
           // drained while I was waiting — the speaker's turn is

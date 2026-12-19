@@ -102,6 +102,10 @@ export interface GroqSessionCallbacks {
   jtceGeneration?(): number;
   /** JTCE-R2 (?jtce=1 only; absent = no source tap/marks). */
   onSourceLedger?(ev: SourceLedgerEvent): void;
+  /** JTCE-R2 fix round 1 (HIGH 3): real per-peer participant id
+   * for source-ledger sessions; absent = unique per-engine
+   * fallback, never a shared "other". */
+  jtceParticipantId?: string;
   /** JTCE-R2 explicit turn-window span linking (code-level). */
   jtceSpanIdsInWindow?(sessionId: string, monoStartMs: number, monoEndMs: number): string[];
 }
@@ -312,6 +316,13 @@ export class CallGroqSession {
   }
   private jtceSourceEnded = false;
   private jtceSourceSeq = 0;
+  /** Mirrors the ledger session epoch; tap closures capture it
+   * so a flush delivered after retarget/End lands in its own
+   * epoch (MEDIUM 4). */
+  private jtceSourceEpoch = 1;
+  private jtceParticipantId(): string {
+    return this.callbacks.jtceParticipantId || `peer-${this.jtceSessionTag}`;
+  }
   private jtceMarkWindow(outcome: "selected" | "submitted" | "suppressed" | "lost",
     reason: string, provider: string,
     win: { startMono: number; endMono: number } | null): void {
@@ -335,6 +346,8 @@ export class CallGroqSession {
       response: {
         responseId: `groq-${turnId}-heard`, provider: "groq-transcribe",
         monoMs: performance.now(), kind, textLength, linkedSpanIds: linked,
+        // LOW 5: link targets validate against this session.
+        sessionId: this.jtceSourceSessionId,
       },
     });
   }
@@ -412,12 +425,15 @@ export class CallGroqSession {
   end(_reason: string): void {
     if (this.ended) return;
     this.ended = true;
+    // Flush BEFORE lifecycle End (MEDIUM 4): stopCapture flushes
+    // the tap's final partial batch (epoch-tagged, so async
+    // delivery still resolves into its epoch).
+    this.stopCapture();
     if (this.jtceSourceSessionId) this.jtceSource({
       type: "lifecycle", sessionId: this.jtceSourceSessionId, kind: "end",
       monoMs: performance.now(), detail: "groq-end",
     });
     this.jtceSourceEnded = true;
-    this.stopCapture();
     this.processChain = Promise.resolve();
     // Dec 10 (Item 2): an in-flight speechSynthesis voice-over
     // must not hold the page's mic mute after the session ends
@@ -492,14 +508,16 @@ export class CallGroqSession {
     if (this.callbacks.onSourceLedger) {
       if (!this.jtceSourceSessionId || this.jtceSourceEnded) {
         this.jtceSourceEnded = false;
+        this.jtceSourceEpoch = 1;
         const sessionId = `groq-${this.jtceSessionTag}-src-${++this.jtceSourceSeq}`;
         this.jtceSourceSessionId = sessionId;
+        const epoch = this.jtceSourceEpoch;
         this.jtceSourceTap = attachSourceTap(this.audioCtx, source, (q) =>
-          this.jtceSource({ type: "quantum", sessionId, quantum: q }));
+          this.jtceSource({ type: "quantum", sessionId, quantum: { ...q, epoch } }));
         this.jtceSource({
           type: "session-started",
           meta: {
-            sessionId, roomId: null, participantId: "other",
+            sessionId, roomId: null, participantId: this.jtceParticipantId(),
             generation: this.callbacks.jtceGeneration?.() ?? 0,
             kind: "engine-input", provider: "groq-transcribe",
             sampleRate: this.audioCtx.sampleRate, monoMs: performance.now(),
@@ -507,15 +525,20 @@ export class CallGroqSession {
           },
         });
       } else {
-        // Retarget restart: same session, new epoch.
+        // Retarget restart: same session, new epoch. The old
+        // tap was flushed in stopCapture before this restart;
+        // its epoch-tagged flush lands in the old epoch even
+        // when delivered after this lifecycle (MEDIUM 4).
         this.jtceSource({
           type: "lifecycle", sessionId: this.jtceSourceSessionId,
           kind: "reconnect", monoMs: performance.now(),
           detail: "capture-restarted-new-stream",
         });
+        this.jtceSourceEpoch += 1;
         const sessionId = this.jtceSourceSessionId;
+        const epoch = this.jtceSourceEpoch;
         this.jtceSourceTap = attachSourceTap(this.audioCtx, source, (q) =>
-          this.jtceSource({ type: "quantum", sessionId, quantum: q }));
+          this.jtceSource({ type: "quantum", sessionId, quantum: { ...q, epoch } }));
       }
     }
     this.analyserData = new Float32Array(analyser.fftSize);

@@ -334,6 +334,11 @@ export interface CallLiveCallbacks {
   /** JTCE-R2 (?jtce=1 only; absent = no source tap/marks,
    * unchanged behaviour): source capture/submission evidence. */
   onSourceLedger?: (ev: SourceLedgerEvent) => void;
+  /** JTCE-R2 fix round 1 (HIGH 3): the real per-peer participant
+   * id for source-ledger sessions. Absent = a unique per-engine
+   * fallback id, never a shared "other" (two peers on the same
+   * provider must not supersede each other's capture session). */
+  jtceParticipantId?: string;
 }
 
 export interface CallLiveFetchTokenResult {
@@ -662,6 +667,13 @@ export class CallLiveSession {
   }
   private jtceSourceEnded = false;
   private jtceSourceSeq = 0;
+  /** Mirrors the ledger session epoch; tap closures capture it
+   * so a flush delivered after retarget/End lands in its own
+   * epoch (MEDIUM 4). */
+  private jtceSourceEpoch = 1;
+  private jtceParticipantId(): string {
+    return this.opts.callbacks.jtceParticipantId || `peer-${this.jtceSessionTag}`;
+  }
   private jtceMark(outcome: "selected" | "submitted" | "suppressed" | "lost",
     reason: string, pcmSamples: number, windowKnown = true): void {
     if (!this.opts.callbacks.onSourceLedger || !this.jtceSourceSessionId) return;
@@ -2865,14 +2877,16 @@ export class CallLiveSession {
     if (this.opts.callbacks.onSourceLedger &&
         (!this.jtceSourceSessionId || this.jtceSourceEnded)) {
       this.jtceSourceEnded = false;
+      this.jtceSourceEpoch = 1;
       const sessionId = `live-${this.jtceSessionTag}-src-${++this.jtceSourceSeq}`;
       this.jtceSourceSessionId = sessionId;
+      const epoch = this.jtceSourceEpoch;
       this.jtceSourceTap = attachSourceTap(ctx, source, (q) =>
-        this.jtceSource({ type: "quantum", sessionId, quantum: q }));
+        this.jtceSource({ type: "quantum", sessionId, quantum: { ...q, epoch } }));
       this.jtceSource({
         type: "session-started",
         meta: {
-          sessionId, roomId: null, participantId: "other",
+          sessionId, roomId: null, participantId: this.jtceParticipantId(),
           generation: this.opts.callbacks.jtceGeneration?.() ?? 0,
           kind: "engine-input",
           provider: this.isGemini4 ? "gemini4-live" : "gemini-live",
@@ -2979,15 +2993,20 @@ export class CallLiveSession {
       source.connect(this.captureNode);
       this.captureSource = source;
       if (this.jtceSourceSessionId) {
-        this.jtceSourceTap?.detach();
+        // Flush BEFORE the reconnect lifecycle bumps the epoch;
+        // the flush quantum is epoch-tagged, so even delivered
+        // async it lands in the old epoch (MEDIUM 4).
+        this.jtceSourceTap?.flushAndDetach();
         this.jtceSource({
           type: "lifecycle", sessionId: this.jtceSourceSessionId,
           kind: "reconnect", monoMs: performance.now(),
           detail: "input-retargeted-new-stream",
         });
+        this.jtceSourceEpoch += 1;
         const sessionId = this.jtceSourceSessionId;
+        const epoch = this.jtceSourceEpoch;
         this.jtceSourceTap = attachSourceTap(this.audioCtx, source, (q) =>
-          this.jtceSource({ type: "quantum", sessionId, quantum: q }));
+          this.jtceSource({ type: "quantum", sessionId, quantum: { ...q, epoch } }));
       }
     } catch {
       return false;
@@ -3276,12 +3295,15 @@ export class CallLiveSession {
     }
     this.ended = true;
     if (this.jtceSourceSessionId) {
+      // Flush BEFORE lifecycle End (MEDIUM 4): the tap's final
+      // partial batch must be accounted, not rejected-after-end.
+      // It is epoch-tagged, so async delivery still resolves.
+      this.jtceSourceTap?.flushAndDetach();
+      this.jtceSourceTap = null;
       this.jtceSource({
         type: "lifecycle", sessionId: this.jtceSourceSessionId,
         kind: "end", monoMs: performance.now(), detail: `live-end-${_reason}`,
       });
-      this.jtceSourceTap?.flushAndDetach();
-      this.jtceSourceTap = null;
       this.jtceSourceEnded = true;
     }
     this.clearConnectTimeout();

@@ -26,8 +26,17 @@
  *    never stored (length only).
  *  - Bounded memory: span/mark/response caps evict oldest with
  *    an explicit overflow marker + counters — never silent loss.
- *  - After End, later quanta/marks/responses are rejected and
- *    counted, never appended.
+ *  - After End (BY DESIGN, fix round 1 / LOW 6): new capture
+ *    quanta are rejected and counted, never appended — except an
+ *    epoch-tagged self-flush quantum (the tap's final partial
+ *    batch, flushed before End but delivered async), which is
+ *    accounted into its own epoch. Submission marks and provider
+ *    responses after End are ACCEPTED by design: an in-flight
+ *    turn legitimately resolves after capture ends, and dropping
+ *    its submitted/recognized evidence would falsify the ledger.
+ *    Marks after End carry a `mark-after-session-end` marker.
+ *    The spec fixtures cover quanta/lifecycle rejection; this
+ *    paragraph is the explicit record for marks/responses.
  */
 
 export type SourceCaptureKind = "local-mic" | "engine-input";
@@ -56,6 +65,12 @@ export interface SourceQuantum {
   peak: number;
   /** Monotonic timestamp (ms) at graphEnd. */
   monoMs: number;
+  /** Capture epoch this quantum belongs to (fix round 1 /
+   * MEDIUM 4). The tap closure captures it at attach time, so a
+   * flush delivered after a retarget/End still lands in the
+   * epoch it was captured in. Absent = current epoch, and
+   * untagged quanta after End are rejected as before. */
+  epoch?: number;
 }
 
 export interface CaptureSessionMeta {
@@ -102,6 +117,8 @@ export interface SubmissionMark {
   provider: string | null;
   association: MarkAssociation;
   monoMs: number;
+  /** How many raw marks coalesced into this one (>= 1). */
+  count: number;
 }
 
 export interface ProviderResponse {
@@ -111,7 +128,13 @@ export interface ProviderResponse {
   kind: "heard" | "translated" | "empty" | "error";
   /** Length only — response text is never stored here. */
   textLength: number;
-  /** Explicit code-level / annotation links only. Empty = unlinked. */
+  /** Capture session this response belongs to, when the caller
+   * knows it. Link targets are validated against it (LOW 5):
+   * a span from another session/participant never paints. */
+  sessionId: string | null;
+  /** Explicit code-level / annotation links only. Empty = unlinked.
+   * Invalid targets (nonexistent / other session) are stripped
+   * at record time and counted, never painted. */
   linkedSpanIds: string[];
   association: "explicit" | "unlinked";
   /** Fixture/annotation label, e.g. "unsupported-output", "omits". */
@@ -167,8 +190,25 @@ export interface SourceLedgerOpts {
   maxSpanMs?: number;
 }
 
-const overlap = (a: SourceRange, b: SourceRange): number =>
-  Math.max(0, Math.min(a.end, b.end) - Math.max(a.start, b.start));
+/** Union length of clipped intervals (HIGH 2): overlapping or
+ * duplicate marks for one outcome must never double-count. */
+function unionLength(intervals: SourceRange[]): number {
+  if (!intervals.length) return 0;
+  const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end);
+  let total = 0, curStart = sorted[0].start, curEnd = sorted[0].end;
+  for (let i = 1; i < sorted.length; i++) {
+    const iv = sorted[i];
+    if (iv.start > curEnd) { total += curEnd - curStart; curStart = iv.start; curEnd = iv.end; }
+    else if (iv.end > curEnd) curEnd = iv.end;
+  }
+  return total + (curEnd - curStart);
+}
+
+interface SubmissionContext {
+  /** Marks grouped `sessionId:epoch`, ranged only, sorted by start. */
+  marksByKey: Map<string, SubmissionMark[]>;
+  responsesBySpan: Map<string, ProviderResponse[]>;
+}
 
 export class SourceLedger {
   private sessions = new Map<string, SessionState>();
@@ -196,6 +236,14 @@ export class SourceLedger {
   unresolvedMarks = 0;
   gaps = 0;
   gapSamples = 0;
+  /** Response links stripped as nonexistent/other-session (LOW 5). */
+  invalidResponseLinks = 0;
+  /** Epoch-tagged flush quanta accounted after retarget/End. */
+  lateFlushQuanta = 0;
+  /** Latest mark per session|epoch|outcome|reason|provider, for
+   * interleaving-proof coalescing (HIGH 1). Entries are dropped
+   * when their mark is evicted by the cap. */
+  private lastMarkByKey = new Map<string, SubmissionMark>();
 
   constructor(opts: SourceLedgerOpts = {}) {
     this.maxSpans = opts.maxSpans ?? 4000;
@@ -265,30 +313,99 @@ export class SourceLedger {
     return "silence";
   }
 
+  private evictSpans(s: SessionState, monoMs: number): void {
+    if (this.spans.length > this.maxSpans) {
+      const evicted = this.spans.length - this.maxSpans;
+      this.spans.splice(0, evicted);
+      this.overflowSpans += evicted;
+      this.marker("overflow", s.sessionId, monoMs,
+        `span cap ${this.maxSpans}: evicted ${evicted} oldest span(s), total evicted ${this.overflowSpans}`);
+    }
+  }
+
   private closeSpan(s: SessionState, reason: string): void {
     if (!s.openSpan) return;
     s.openSpan.closed = true;
     s.openSpan.closeReason = reason;
     this.spans.push(s.openSpan);
     s.openSpan = null;
-    if (this.spans.length > this.maxSpans) {
-      const evicted = this.spans.length - this.maxSpans;
-      this.spans.splice(0, evicted);
-      this.overflowSpans += evicted;
-      this.marker("overflow", s.sessionId, s.lastMonoMs ?? 0,
-        `span cap ${this.maxSpans}: evicted ${evicted} oldest span(s), total evicted ${this.overflowSpans}`);
+    this.evictSpans(s, s.lastMonoMs ?? 0);
+  }
+
+  /** Account an epoch-tagged flush quantum into its own epoch
+   * (MEDIUM 4): extends the epoch's last span when contiguous
+   * and same class, else appends a closed `late-flush` span.
+   * A quantum already fully covered is a duplicate flush —
+   * counted invalid, never double-counted, never after-end. */
+  private noteLateFlushQuantum(s: SessionState, q: SourceQuantum, epoch: number): boolean {
+    const cls = this.classify(s, q.rms);
+    let last: SourceSpan | null = null;
+    for (let i = this.spans.length - 1; i >= 0; i--) {
+      const sp = this.spans[i];
+      if (sp.sessionId === s.sessionId && sp.epoch === epoch) { last = sp; break; }
     }
+    if (last && q.graphEnd <= last.range.end) {
+      this.rejectedInvalid += 1;
+      this.marker("late-flush-duplicate", s.sessionId, q.monoMs,
+        `epoch ${epoch} range ${q.graphStart}-${q.graphEnd} already covered`);
+      return false;
+    }
+    if (last && last.spanClass === cls &&
+        q.graphStart <= last.range.end && q.graphEnd > last.range.end) {
+      last.range.end = q.graphEnd;
+      last.monoEndMs = Math.max(last.monoEndMs, q.monoMs);
+      last.peakRms = Math.max(last.peakRms, q.rms);
+      last.peak = Math.max(last.peak, q.peak);
+      last.quanta += 1;
+    } else {
+      this.spans.push({
+        spanId: `${s.sessionId}-span-${++this.spanSeq}`,
+        sessionId: s.sessionId, participantId: s.participantId,
+        generation: s.generation, epoch, sampleRate: s.sampleRate,
+        range: { start: q.graphStart, end: q.graphEnd },
+        monoStartMs: q.monoMs - ((q.graphEnd - q.graphStart) / s.sampleRate) * 1000,
+        monoEndMs: q.monoMs, spanClass: cls,
+        peakRms: q.rms, peak: q.peak, quanta: 1,
+        closed: true, closeReason: "late-flush", audioRetained: false,
+      });
+      this.evictSpans(s, q.monoMs);
+    }
+    s.quantaSeen += 1;
+    s.samplesSeen += q.graphEnd - q.graphStart;
+    this.lateFlushQuanta += 1;
+    this.marker("late-flush-quantum", s.sessionId, q.monoMs,
+      `epoch ${epoch} range ${q.graphStart}-${q.graphEnd} accounted after ` +
+      (s.state === "ended" ? "end" : "retarget"));
+    return true;
   }
 
   noteQuantum(sessionId: string, q: SourceQuantum): boolean {
     const s = this.sessions.get(sessionId);
     if (!s) { this.rejectedInvalid += 1; return false; }
-    if (s.state === "ended") { this.rejectedAfterEnd += 1; return false; }
     if (!Number.isInteger(q.graphStart) || !Number.isInteger(q.graphEnd) ||
         q.graphEnd <= q.graphStart || !Number.isFinite(q.rms) || q.rms < 0 ||
-        !Number.isFinite(q.peak) || q.peak < 0 || !Number.isFinite(q.monoMs)) {
+        !Number.isFinite(q.peak) || q.peak < 0 || !Number.isFinite(q.monoMs) ||
+        (q.epoch !== undefined && (!Number.isInteger(q.epoch) || q.epoch < 1))) {
       this.rejectedInvalid += 1;
       return false;
+    }
+    // MEDIUM 4: an epoch-tagged quantum from an earlier epoch is
+    // a tap flush delivered async after a retarget (or after End
+    // when a retarget immediately preceded it). Account it into
+    // ITS epoch; never disturb the current epoch's state, and
+    // never count it rejected-after-end. Untagged quanta after
+    // End, and future-epoch quanta, stay rejected.
+    if (q.epoch !== undefined && q.epoch > s.epoch) {
+      this.rejectedInvalid += 1;
+      return false;
+    }
+    if (s.state === "ended") {
+      if (q.epoch !== undefined) return this.noteLateFlushQuantum(s, q, q.epoch);
+      this.rejectedAfterEnd += 1;
+      return false;
+    }
+    if (q.epoch !== undefined && q.epoch < s.epoch) {
+      return this.noteLateFlushQuantum(s, q, q.epoch);
     }
     if (s.state === "suspended") {
       // Graph clock must not advance while suspended; if quanta
@@ -442,9 +559,11 @@ export class SourceLedger {
     const s = this.sessions.get(sessionId);
     if (!s) { this.rejectedInvalid += 1; return null; }
     if (s.state === "ended" && input.outcome !== "unavailable") {
-      // A submission resolving after capture End is still real
-      // (in-flight turn); only new capture is barred. Marks are
-      // accepted but flagged when the session already ended.
+      // BY DESIGN (LOW 6): a submission resolving after capture
+      // End is still real (in-flight turn); only new capture
+      // quanta are barred. Marks are accepted but flagged when
+      // the session already ended. Same for provider responses
+      // in noteResponse — see the header honesty rules.
       this.marker("mark-after-session-end", sessionId, input.monoMs,
         `${input.outcome}:${input.reason} (in-flight resolution)`);
     }
@@ -459,31 +578,50 @@ export class SourceLedger {
       association = range ? "time-window-estimated" : "unresolved";
     }
     if (!range) this.unresolvedMarks += 1;
+    const provider = input.provider ?? s.provider;
+    // HIGH 1: coalesce per outcome+reason+provider within the
+    // session epoch, NOT just against the previous mark. Live
+    // alternates selected/submitted every ~20 ms frame; checking
+    // only the last mark defeated coalescing (~100 marks/s, cap
+    // in ~80 s). Interleaved streams now each merge into their
+    // own key's mark when ranges overlap or touch. Unresolved
+    // marks (buffered-flush pieces) coalesce by key too, with
+    // the raw count preserved on the mark.
+    const key = `${sessionId}|${s.epoch}|${input.outcome}|${input.reason}|${provider ?? ""}`;
+    const prev = this.lastMarkByKey.get(key);
+    if (prev && prev.epoch === s.epoch) {
+      if (!range && !prev.range) {
+        prev.count += 1;
+        prev.monoMs = input.monoMs;
+        return { ...prev, range: null };
+      }
+      if (range && prev.range &&
+          range.start <= prev.range.end && range.end >= prev.range.start) {
+        prev.range = {
+          start: Math.min(prev.range.start, range.start),
+          end: Math.max(prev.range.end, range.end),
+        };
+        prev.count += 1;
+        prev.monoMs = input.monoMs;
+        if (association === "time-window-estimated") prev.association = association;
+        return { ...prev, range: { ...prev.range } };
+      }
+    }
     const mark: SubmissionMark = {
       markId: `${sessionId}-mark-${++this.markSeq}`,
       sessionId, epoch: s.epoch, range, outcome: input.outcome,
-      reason: input.reason, provider: input.provider ?? s.provider,
-      association, monoMs: input.monoMs,
+      reason: input.reason, provider,
+      association, monoMs: input.monoMs, count: 1,
     };
-    // Coalesce adjacent identical marks (continuous streaming
-    // would otherwise flood the ledger at chunk rate).
-    const last = this.marks[this.marks.length - 1];
-    if (last && last.sessionId === sessionId && last.epoch === s.epoch &&
-        last.outcome === mark.outcome && last.reason === mark.reason &&
-        last.provider === mark.provider && last.range && range &&
-        range.start <= last.range.end && range.end >= last.range.start) {
-      last.range = {
-        start: Math.min(last.range.start, range.start),
-        end: Math.max(last.range.end, range.end),
-      };
-      last.monoMs = input.monoMs;
-      if (association === "time-window-estimated") last.association = association;
-      return { ...last, range: { ...last.range } };
-    }
     this.marks.push(mark);
+    this.lastMarkByKey.set(key, mark);
     if (this.marks.length > this.maxMarks) {
       const evicted = this.marks.length - this.maxMarks;
-      this.marks.splice(0, evicted);
+      const gone = this.marks.splice(0, evicted);
+      for (const g of gone) {
+        const gk = `${g.sessionId}|${g.epoch}|${g.outcome}|${g.reason}|${g.provider ?? ""}`;
+        if (this.lastMarkByKey.get(gk) === g) this.lastMarkByKey.delete(gk);
+      }
       this.overflowMarks += evicted;
       this.marker("overflow", sessionId, input.monoMs,
         `mark cap ${this.maxMarks}: evicted ${evicted} oldest mark(s), total evicted ${this.overflowMarks}`);
@@ -491,9 +629,31 @@ export class SourceLedger {
     return { ...mark, range: range ? { ...range } : null };
   }
 
+  /** LOW 5: keep only link targets that exist and — when the
+   * response's capture session is known — belong to that
+   * session (hence the same participant). Stripped links are
+   * counted + marked; the response stays, honestly unlinked. */
+  private validLinks(sessionId: string | null, ids: string[],
+    responseId: string, monoMs: number): string[] {
+    if (!ids.length) return [];
+    const byId = new Map(this.allSpans().map((sp) => [sp.spanId, sp]));
+    const kept: string[] = [];
+    for (const id of ids) {
+      const sp = byId.get(id);
+      if (sp && (sessionId === null || sp.sessionId === sessionId)) kept.push(id);
+      else {
+        this.invalidResponseLinks += 1;
+        this.marker("invalid-response-link", sessionId, monoMs,
+          `${responseId} -> ${id} stripped (${sp ? `other session ${sp.sessionId}` : "nonexistent span"})`);
+      }
+    }
+    return kept;
+  }
+
   noteResponse(input: {
     responseId: string; provider: string; monoMs: number;
     kind: ProviderResponse["kind"]; textLength: number;
+    sessionId?: string | null;
     linkedSpanIds?: string[]; annotation?: string | null;
   }): ProviderResponse | null {
     if (!input.responseId || !input.provider || !Number.isFinite(input.monoMs)) {
@@ -504,11 +664,16 @@ export class SourceLedger {
       this.rejectedInvalid += 1;
       return null;
     }
-    const linked = [...new Set(input.linkedSpanIds ?? [])];
+    // BY DESIGN (LOW 6): responses after End are accepted —
+    // in-flight provider turns resolve after capture ends.
+    const sessionId = input.sessionId ?? null;
+    const linked = this.validLinks(sessionId,
+      [...new Set(input.linkedSpanIds ?? [])], input.responseId, input.monoMs);
     const r: ProviderResponse = {
       responseId: input.responseId, provider: input.provider,
       monoMs: input.monoMs, kind: input.kind,
       textLength: Math.max(0, Math.floor(input.textLength) || 0),
+      sessionId,
       linkedSpanIds: linked,
       association: linked.length ? "explicit" : "unlinked",
       annotation: input.annotation ?? null,
@@ -533,7 +698,9 @@ export class SourceLedger {
   }): boolean {
     const r = this.responses.find((x) => x.responseId === responseId);
     if (!r) { this.rejectedInvalid += 1; return false; }
-    r.linkedSpanIds = [...new Set([...r.linkedSpanIds, ...input.linkedSpanIds])];
+    const valid = this.validLinks(r.sessionId,
+      [...new Set(input.linkedSpanIds)], responseId, r.monoMs);
+    r.linkedSpanIds = [...new Set([...r.linkedSpanIds, ...valid])];
     r.association = r.linkedSpanIds.length ? "explicit" : "unlinked";
     if (input.annotation !== undefined) r.annotation = input.annotation;
     return true;
@@ -561,40 +728,88 @@ export class SourceLedger {
       .map((sp) => sp.spanId);
   }
 
-  private marksBySessionEpoch(): Map<string, SubmissionMark[]> {
-    const map = new Map<string, SubmissionMark[]>();
+  /** HIGH 1: grouping computed ONCE per snapshot/summary, not
+   * per span. Marks sorted by range start for the sweep. */
+  private buildContext(): SubmissionContext {
+    const marksByKey = new Map<string, SubmissionMark[]>();
     for (const m of this.marks) {
+      if (!m.range) continue;
       const key = `${m.sessionId}:${m.epoch}`;
-      const list = map.get(key);
-      if (list) list.push(m); else map.set(key, [m]);
+      const list = marksByKey.get(key);
+      if (list) list.push(m); else marksByKey.set(key, [m]);
     }
-    return map;
+    for (const list of marksByKey.values())
+      list.sort((a, b) => a.range!.start - b.range!.start || a.range!.end - b.range!.end);
+    const responsesBySpan = new Map<string, ProviderResponse[]>();
+    for (const r of this.responses) {
+      for (const id of r.linkedSpanIds) {
+        const list = responsesBySpan.get(id);
+        if (list) list.push(r); else responsesBySpan.set(id, [r]);
+      }
+    }
+    return { marksByKey, responsesBySpan };
   }
 
-  submissionFor(span: SourceSpan,
-    grouped?: Map<string, SubmissionMark[]>): SpanSubmission {
+  submissionFor(span: SourceSpan, ctx?: SubmissionContext): SpanSubmission {
+    const context = ctx ?? this.buildContext();
+    const candidates = context.marksByKey.get(`${span.sessionId}:${span.epoch}`) ?? [];
+    return this.submissionFrom(span, candidates,
+      context.responsesBySpan.get(span.spanId) ?? []);
+  }
+
+  /** Submissions for many spans in one sweep per session-epoch:
+   * O(spans + marks + actual overlaps), not O(spans x marks). */
+  private submissionsFor(spans: SourceSpan[], ctx: SubmissionContext):
+      Map<string, SpanSubmission> {
+    const out = new Map<string, SpanSubmission>();
+    const byKey = new Map<string, SourceSpan[]>();
+    for (const sp of spans) {
+      const key = `${sp.sessionId}:${sp.epoch}`;
+      const list = byKey.get(key);
+      if (list) list.push(sp); else byKey.set(key, [sp]);
+    }
+    for (const [key, group] of byKey) {
+      const marks = ctx.marksByKey.get(key) ?? [];
+      const sorted = [...group].sort((a, b) => a.range.start - b.range.start);
+      let ptr = 0;
+      let active: SubmissionMark[] = [];
+      for (const sp of sorted) {
+        while (ptr < marks.length && marks[ptr].range!.start < sp.range.end) {
+          active.push(marks[ptr]); ptr += 1;
+        }
+        if (active.length) active = active.filter((m) => m.range!.end > sp.range.start);
+        out.set(sp.spanId, this.submissionFrom(sp, active,
+          ctx.responsesBySpan.get(sp.spanId) ?? []));
+      }
+    }
+    return out;
+  }
+
+  private submissionFrom(span: SourceSpan, candidates: SubmissionMark[],
+      linked: ProviderResponse[]): SpanSubmission {
     const len = span.range.end - span.range.start;
-    let selected = 0, submitted = 0, suppressed = 0, lost = 0, unavailable = 0;
+    // HIGH 2: interval-union per outcome — duplicate/overlapping
+    // marks clip to the span, then union; never summed+clamped.
+    const intervals: Record<MarkOutcome, SourceRange[]> = {
+      selected: [], submitted: [], suppressed: [], lost: [], unavailable: [],
+    };
     const providers = new Set<string>();
     let reason: string | null = null;
-    const candidates = grouped
-      ? grouped.get(`${span.sessionId}:${span.epoch}`) ?? []
-      : this.marks;
     for (const m of candidates) {
-      if (m.sessionId !== span.sessionId || m.epoch !== span.epoch || !m.range) continue;
-      const ov = overlap(span.range, m.range);
-      if (!ov) continue;
+      if (!m.range) continue;
+      const start = Math.max(span.range.start, m.range.start);
+      const end = Math.min(span.range.end, m.range.end);
+      if (end <= start) continue;
       if (m.provider) providers.add(m.provider);
-      if (m.outcome === "selected") selected += ov;
-      else if (m.outcome === "submitted") { submitted += ov; reason = reason ?? m.reason; }
-      else if (m.outcome === "suppressed") { suppressed += ov; reason = m.reason; }
-      else if (m.outcome === "lost") { lost += ov; reason = m.reason; }
-      else { unavailable += ov; reason = m.reason; }
+      intervals[m.outcome].push({ start, end });
+      if (m.outcome === "submitted") reason = reason ?? m.reason;
+      else if (m.outcome !== "selected") reason = m.reason;
     }
-    const clamp = (n: number) => Math.min(len, n);
-    selected = clamp(selected); submitted = clamp(submitted);
-    suppressed = clamp(suppressed); lost = clamp(lost); unavailable = clamp(unavailable);
-    const linked = this.responses.filter((r) => r.linkedSpanIds.includes(span.spanId));
+    const selected = unionLength(intervals.selected);
+    const submitted = unionLength(intervals.submitted);
+    const suppressed = unionLength(intervals.suppressed);
+    const lost = unionLength(intervals.lost);
+    const unavailable = unionLength(intervals.unavailable);
     const base: SpanSubmission = {
       state: "captured", disposition: "pending", reason,
       partial: false, selectedSamples: selected, submittedSamples: submitted,
@@ -656,12 +871,12 @@ export class SourceLedger {
       recognized: 0, unrecognized: 0, unknown: 0,
     };
     let suppressed = 0, lost = 0, submittedUnanswered = 0, speechSamples = 0;
-    const grouped = this.marksBySessionEpoch();
+    const subs = this.submissionsFor(spans, this.buildContext());
     for (const sp of spans) {
       byClass[sp.spanClass] += 1;
       if (sp.spanClass === "speech" || sp.spanClass === "quiet")
         speechSamples += sp.range.end - sp.range.start;
-      const sub = this.submissionFor(sp, grouped);
+      const sub = subs.get(sp.spanId)!;
       byState[sub.state] += 1;
       if (sub.disposition === "intentional-suppression") suppressed += 1;
       if (sub.disposition === "technical-loss") lost += 1;
@@ -682,6 +897,8 @@ export class SourceLedger {
       gaps: this.gaps, gapSamples: this.gapSamples,
       rejectedAfterEnd: this.rejectedAfterEnd,
       rejectedInvalid: this.rejectedInvalid,
+      invalidResponseLinks: this.invalidResponseLinks,
+      lateFlushQuanta: this.lateFlushQuanta,
       overflow: {
         spans: this.overflowSpans, marks: this.overflowMarks,
         responses: this.overflowResponses, markers: this.overflowMarkers,
@@ -697,10 +914,11 @@ export class SourceLedger {
    * labelled unlinked (semantic alignment = R3, deferred).
    */
   fourTracks(renderedSegments: unknown[] = [], cap = 200): Record<string, unknown> {
-    const spans = this.allSpans();
+    const spans = this.allSpans().slice(-cap);
+    const subs = this.submissionsFor(spans, this.buildContext());
     return {
-      capture: spans.slice(-cap).map((sp) => ({
-        ...sp, submission: this.submissionFor(sp, this.marksBySessionEpoch()),
+      capture: spans.map((sp) => ({
+        ...sp, submission: subs.get(sp.spanId)!,
       })),
       submission: this.marks.slice(-cap).map((m) => ({
         ...m, range: m.range ? { ...m.range } : null,
@@ -719,6 +937,8 @@ export class SourceLedger {
 
   snapshot(spanCap = 200): Record<string, unknown> {
     const spans = this.allSpans();
+    const shown = spans.slice(-spanCap);
+    const subs = this.submissionsFor(shown, this.buildContext());
     return {
       summary: this.summary(),
       sessions: [...this.sessions.values()].map((s) => ({
@@ -729,8 +949,8 @@ export class SourceLedger {
         tapInserted: s.tapInserted, quantaSeen: s.quantaSeen,
         samplesSeen: s.samplesSeen, endReason: s.endReason,
       })),
-      spans: spans.slice(-spanCap).map((sp) => ({
-        ...sp, submission: this.submissionFor(sp, this.marksBySessionEpoch()),
+      spans: shown.map((sp) => ({
+        ...sp, submission: subs.get(sp.spanId)!,
       })),
       spansTotal: spans.length,
       marks: this.marks.slice(-spanCap).map((m) => ({

@@ -372,6 +372,174 @@ check("wiring pins: flag-gated callbacks, submitted only at hand-off", () => {
   assert.match(page, /Four tracks:/);
 });
 
+// --- fix round 1 regression fixtures (QA NO SHIP) -------------
+check("HIGH1 perf: 5min Live-rate alternating selected/submitted coalesces, bounded marks", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 300000, 0.05); // 5 min continuous speech
+  const frameSamples = 320; // 20ms @16k, Live frame rate
+  for (let f = 0; f < 15000; f++) {
+    const range = { start: f * frameSamples, end: (f + 1) * frameSamples };
+    L.markRange("s1", { range, outcome: "selected", reason: "gate-open", monoMs: f * 20 });
+    L.markRange("s1", { range, outcome: "submitted", reason: "send-realtime-input", monoMs: f * 20 });
+  }
+  const snap = L.snapshot();
+  assert.ok(snap.summary.marks <= 4, `marks ${snap.summary.marks} not bounded`);
+  assert.equal(snap.summary.overflow.marks, 0);
+  assert.equal(snap.marks.find((m) => m.outcome === "submitted").count, 15000);
+  assert.deepEqual(snap.marks.find((m) => m.outcome === "submitted").range,
+    { start: 0, end: 4800000 });
+  const sub0 = sub(L, spans(L)[0]);
+  assert.equal(sub0.submittedSamples, spans(L)[0].range.end - spans(L)[0].range.start);
+  assert.equal(sub0.partial, false);
+});
+check("HIGH1 perf: mono-window Live marks interleaved with quanta also coalesce", () => {
+  const L = ledger(); const c = begin(L);
+  for (let f = 0; f < 3000; f++) { // 60 s at 20ms frames
+    feed(L, c, 20, 0.05);
+    L.markRange("s1", { monoStartMs: c.mono - 20, monoEndMs: c.mono,
+      outcome: "selected", reason: "gate-open", monoMs: c.mono });
+    L.markRange("s1", { monoStartMs: c.mono - 20, monoEndMs: c.mono,
+      outcome: "submitted", reason: "send-realtime-input", monoMs: c.mono });
+  }
+  assert.ok(L.snapshot().summary.marks <= 4,
+    `marks ${L.snapshot().summary.marks} not bounded`);
+  assert.equal(L.overflowMarks, 0);
+});
+check("HIGH1: unresolved buffered-flush marks coalesce by key with count", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 500, 0.05);
+  for (let i = 0; i < 100; i++)
+    L.markRange("s1", { outcome: "submitted", reason: "buffered-flush-send", monoMs: i });
+  assert.equal(L.snapshot().marks.length, 1);
+  assert.equal(L.snapshot().marks[0].count, 100);
+  assert.equal(L.unresolvedMarks, 100);
+});
+check("HIGH2 union: duplicate submitted marks never double-count (QA probe)", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 1000, 0.05); // span 0-16000
+  L.markRange("s1", { range: { start: 0, end: 8000 }, outcome: "submitted", reason: "a", monoMs: 1 });
+  L.markRange("s1", { range: { start: 0, end: 8000 }, outcome: "submitted", reason: "b", monoMs: 2 });
+  const s = sub(L, spans(L)[0]);
+  assert.equal(s.submittedSamples, 8000);
+  assert.equal(s.partial, true);
+});
+check("HIGH2 union: overlapping selected/suppressed/lost/unavailable unions", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 1000, 0.05);
+  L.markRange("s1", { range: { start: 0, end: 8000 }, outcome: "selected", reason: "a", monoMs: 1 });
+  L.markRange("s1", { range: { start: 4000, end: 12000 }, outcome: "selected", reason: "b", monoMs: 2 });
+  L.markRange("s1", { range: { start: 0, end: 8000 }, outcome: "suppressed", reason: "a", monoMs: 3 });
+  L.markRange("s1", { range: { start: 0, end: 8000 }, outcome: "suppressed", reason: "b", monoMs: 4 });
+  L.markRange("s1", { range: { start: 8000, end: 16000 }, outcome: "lost", reason: "a", monoMs: 5 });
+  L.markRange("s1", { range: { start: 12000, end: 16000 }, outcome: "lost", reason: "b", monoMs: 6 });
+  L.markRange("s1", { range: { start: 0, end: 16000 }, outcome: "unavailable", reason: "a", monoMs: 7 });
+  L.markRange("s1", { range: { start: 0, end: 16000 }, outcome: "unavailable", reason: "b", monoMs: 8 });
+  const s = sub(L, spans(L)[0]);
+  assert.equal(s.selectedSamples, 12000);
+  assert.equal(s.suppressedSamples, 8000);
+  assert.equal(s.lostSamples, 8000);
+  assert.equal(s.unavailableSamples, 16000);
+});
+check("HIGH3 multi-peer: two peers same provider simultaneous, neither superseded", () => {
+  const L = ledger();
+  const a = begin(L, "live-a", { participantId: "peer-A" });
+  const b = begin(L, "live-b", { participantId: "peer-B" }); // same kind+provider
+  feed(L, a, 800, 0.05); feed(L, b, 800, 0.04);
+  feed(L, a, 200, 0.05); feed(L, b, 200, 0.04); // quanta still accepted for both
+  const sessions = L.snapshot().sessions;
+  assert.deepEqual(sessions.map((s) => s.state), ["capturing", "capturing"]);
+  assert.equal(spans(L).filter((s) => s.sessionId === "live-a")[0].range.end, 16000);
+  assert.equal(spans(L).filter((s) => s.sessionId === "live-b")[0].range.end, 16000);
+  assert.ok(!L.snapshot().markers.some((m) => m.kind === "session-superseded"));
+});
+check("HIGH3 wiring: engines never hardcode shared participant, page passes peerId", () => {
+  assert.ok(!live.includes('participantId: "other"'));
+  assert.ok(!groq.includes('participantId: "other"'));
+  assert.match(live, /jtceParticipantId \|\| `peer-\$\{this\.jtceSessionTag\}`/);
+  assert.match(groq, /jtceParticipantId \|\| `peer-\$\{this\.jtceSessionTag\}`/);
+  assert.equal((page.match(/jtceParticipantId: peerId/g) || []).length, 2);
+});
+check("MEDIUM4 flush-at-end: epoch-tagged final quantum accounted, not rejected", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 500, 0.05); // 0-8000
+  L.noteLifecycle("s1", "end", { monoMs: c.mono });
+  // Tap flush (~21ms) delivered async after End, epoch-tagged.
+  assert.equal(L.noteQuantum("s1", { graphStart: 8000, graphEnd: 8336,
+    rms: 0.05, peak: 0.1, monoMs: c.mono + 21, epoch: 1 }), true);
+  assert.equal(spans(L)[0].range.end, 8336);
+  assert.equal(L.rejectedAfterEnd, 0);
+  assert.equal(L.lateFlushQuanta, 1);
+  // Untagged quantum after End still rejected + counted.
+  assert.equal(L.noteQuantum("s1", { graphStart: 8336, graphEnd: 8592,
+    rms: 0.05, peak: 0.1, monoMs: c.mono + 37 }), false);
+  assert.equal(L.rejectedAfterEnd, 1);
+});
+check("MEDIUM4 retarget flush: old-epoch flush attributed to old epoch", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 500, 0.05); // epoch 1: 0-8000
+  L.noteLifecycle("s1", "reconnect", { monoMs: c.mono });
+  feed(L, c, 500, 0.05); // epoch 2 quanta (graph clock continues)
+  // Old tap's flush arrives late, tagged epoch 1.
+  assert.equal(L.noteQuantum("s1", { graphStart: 8000, graphEnd: 8336,
+    rms: 0.05, peak: 0.1, monoMs: c.mono + 21, epoch: 1 }), true);
+  const e1 = spans(L).find((s) => s.epoch === 1);
+  const e2 = spans(L).find((s) => s.epoch === 2);
+  assert.equal(e1.range.end, 8336);
+  assert.equal(e2.range.start, 8000);
+  assert.equal(L.rejectedAfterEnd, 0);
+  assert.equal(L.lateFlushQuanta, 1);
+});
+check("MEDIUM4 wiring: flush-before-end ordering + epoch-tagged taps", () => {
+  assert.match(live, /Flush BEFORE lifecycle End/);
+  assert.match(groq, /Flush BEFORE lifecycle End/);
+  assert.match(live, /quantum: \{ \.\.\.q, epoch \}/);
+  assert.match(groq, /quantum: \{ \.\.\.q, epoch \}/);
+  assert.match(page, /quantum: \{ \.\.\.q, epoch: 1 \}/);
+});
+check("LOW5 link validation: other-session/nonexistent links stripped, never paint", () => {
+  const L = ledger();
+  const a = begin(L, "sa", { participantId: "peer-A" });
+  const b = begin(L, "sb", { participantId: "peer-B" });
+  feed(L, a, 500, 0.05); feed(L, b, 500, 0.05);
+  const spanA = spans(L).find((s) => s.sessionId === "sa");
+  const spanB = spans(L).find((s) => s.sessionId === "sb");
+  const r = L.noteResponse({ responseId: "r1", provider: "p", monoMs: 600,
+    kind: "heard", textLength: 5, sessionId: "sa",
+    linkedSpanIds: [spanB.spanId, "nope-span", spanA.spanId] });
+  assert.deepEqual(r.linkedSpanIds, [spanA.spanId]);
+  assert.equal(L.invalidResponseLinks, 2);
+  assert.equal(sub(L, spanA).state, "recognized");
+  assert.notEqual(sub(L, spanB).state, "recognized");
+  const r2 = L.noteResponse({ responseId: "r2", provider: "p", monoMs: 700,
+    kind: "heard", textLength: 5, sessionId: "sa",
+    linkedSpanIds: [spanB.spanId] });
+  assert.deepEqual(r2.linkedSpanIds, []);
+  assert.equal(r2.association, "unlinked");
+  assert.equal(L.invalidResponseLinks, 3);
+  // annotateResponse validates the same way.
+  L.annotateResponse("r2", { linkedSpanIds: ["ghost", spanB.spanId] });
+  assert.equal(L.invalidResponseLinks, 5);
+  assert.notEqual(sub(L, spanB).state, "recognized");
+  assert.ok(L.snapshot().markers.some((m) => m.kind === "invalid-response-link"));
+});
+check("LOW6 by design: marks/responses after End accepted, quanta rejected", () => {
+  const L = ledger(); const c = begin(L);
+  feed(L, c, 500, 0.05);
+  L.noteLifecycle("s1", "end", { monoMs: c.mono });
+  const m = L.markRange("s1", { range: { start: 0, end: 8000 },
+    outcome: "submitted", reason: "in-flight-turn", monoMs: c.mono + 100 });
+  assert.ok(m);
+  assert.ok(L.snapshot().markers.some((x) => x.kind === "mark-after-session-end"));
+  const r = L.noteResponse({ responseId: "r1", provider: "p",
+    monoMs: c.mono + 200, kind: "heard", textLength: 4,
+    sessionId: "s1", linkedSpanIds: [spans(L)[0].spanId] });
+  assert.equal(r.association, "explicit");
+  assert.equal(sub(L, spans(L)[0]).state, "recognized");
+  assert.equal(L.noteQuantum("s1", { graphStart: 8000, graphEnd: 8256,
+    rms: 0.05, peak: 0.1, monoMs: c.mono + 216 }), false);
+  assert.equal(L.rejectedAfterEnd, 1);
+});
+
 // --- parameterized fixture families (each counts as a case) ---
 for (const rms of [0, 0.0001, 0.0004]) {
   check(`silence family rms=${rms} => silence span`, () => {
