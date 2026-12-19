@@ -164,7 +164,8 @@ check("shadow clean input mechanically eligible (not semantic)", () => {
 check("shadow preserves all + deterministic primary + hard flag", () => {
   const d = J.evaluateShadow({ overlapMs: 0, revisionStale: true,
     terminated: true, replayMs: 999, budgetMs: 175,
-    echoOrFalseSpeech: true });
+    echoOrFalseSpeech: true, boundaryAvailable: true,
+    criticalityAvailable: true });
   assert.deepEqual(new Set(d.codes),
     new Set(["E01", "E07", "E08", "E03", "E16"]));
   assert.equal(d.primary, "E08");
@@ -299,7 +300,8 @@ check("shadow decision counts codes + primary, executes none", () => {
   const o = mkObs();
   const d = o.noteShadowDecision(0, { overlapMs: 0, revisionStale: true });
   assert.equal(d.primary, "E07");
-  o.noteShadowDecision(1, { overlapMs: 50 });
+  o.noteShadowDecision(1, { overlapMs: 50,
+    boundaryAvailable: true, criticalityAvailable: true });
   const s = o.summary();
   assert.equal(s.shadow.decisions, 2);
   assert.equal(s.shadow.mechanicallyEligible, 1);
@@ -367,7 +369,9 @@ check("hole in quanta => unknown range, partial-unknown", () => {
   assert.equal(c.classification, "partial-unknown");
   assert.equal(c.contiguousSamples, 400);
   assert.deepEqual(c.unknown, [[400, 600]]);
-  assert.deepEqual(c.holes, [[400, 1000]]);
+  // Holes are unknown samples ONLY (rendered past the hole
+  // is rendered, not a hole).
+  assert.deepEqual(c.holes, [[400, 600]]);
 });
 check("quanta not starting at scheduled start are not contiguous", () => {
   const o = mkObs();
@@ -489,9 +493,38 @@ check("D8 replay starts earlier than D3 scheduling (median)", () => {
   });
   assert.ok(d8[Math.floor(d8.length / 2)] < d3[Math.floor(d3.length / 2)]);
 });
-check("D8 attempted-eligible success >=95% gate passes", () => {
-  assert.ok(cmp.d8.attemptedEligibleSuccessPct >= 95,
+check("D8 unified success 88.6% FAILS >=95% gate (corrected)", () => {
+  // Unified definition: intervened + finished + missed <
+  // matched D0. Old v2 credit definition claimed 97.5%.
+  assert.equal(cmp.d8.attemptedEligibleSuccess, 70);
+  assert.ok(Math.abs(cmp.d8.attemptedEligibleSuccessPct - 88.6) < 0.05,
     String(cmp.d8.attemptedEligibleSuccessPct));
+  const q = cmp.qualifications.find((x) => x.candidate === "D8");
+  assert.ok(q.gates.some((g) =>
+    g.name === "attempted-eligible-success" && !g.pass));
+});
+check("D7 unified success 84.8/85.0/85.5/85.9 all fail >=95%", () => {
+  const want = [84.8, 85.0, 85.5, 85.9];
+  cmp.d7.forEach((s, i) => {
+    assert.ok(Math.abs(s.attemptedEligibleSuccessPct - want[i]) < 0.05,
+      `${s.candidate}=${s.attemptedEligibleSuccessPct}`);
+  });
+});
+check("unified success definition identical for D3/D7/D8/D9", () => {
+  const sc = J.generateScenarios(40, 0x5600);
+  const cfgs = [J.d7Config(250), J.D8_CONFIG, J.D9_CONFIG];
+  for (const s of sc) {
+    const d0 = J.simulateR56(s, "D0");
+    for (const cfg of cfgs) {
+      const r = J.simulateV2(s, cfg);
+      assert.equal(r.success, r.intervened && !r.unfinished &&
+        r.missedCriticalMs < d0.missedCriticalMs - 1e-9,
+        `${cfg.id} success definition`);
+    }
+    const d3 = J.adaptR56([s], "D3")[0];
+    assert.equal(d3.success, d3.intervened && !d3.unfinished &&
+      d3.missedCriticalMs < d0.missedCriticalMs - 1e-9);
+  }
 });
 check("D3/D4 attempted-eligible success <95% (honest fail)", () => {
   assert.ok(cmp.d3.attemptedEligibleSuccessPct < 95);
@@ -575,6 +608,19 @@ check("held-out pooled: D8 rel cut <20 and lateness >1500", () => {
   assert.ok(rob.pooledHeldOut.D8.latenessP95Ms <
     rob.pooledHeldOut.D4.latenessP95Ms);
 });
+check("held-out unified success: D8 90.2% / D7@250 86.6% fail >=95%", () => {
+  assert.ok(Math.abs(
+    rob.pooledHeldOut.D8.attemptedEligibleSuccessPct - 90.2) < 0.05,
+    String(rob.pooledHeldOut.D8.attemptedEligibleSuccessPct));
+  assert.ok(Math.abs(
+    rob.pooledHeldOut["D7@250"].attemptedEligibleSuccessPct - 86.6) < 0.05,
+    String(rob.pooledHeldOut["D7@250"].attemptedEligibleSuccessPct));
+  for (const n of ["D3", "D4", "D7@250", "D8"]) {
+    const q = rob.heldOutQualifications[n];
+    assert.ok(q.gates.some((g) =>
+      g.name === "attempted-eligible-success" && !g.pass), n);
+  }
+});
 check("cluster bootstrap by seed CI deterministic + ordered", () => {
   for (const [n, ci] of Object.entries(rob.clusterBootstrapRelCutCi)) {
     assert.equal(ci.cluster, "seed", n);
@@ -603,6 +649,42 @@ check("page wires research observer flag+auth gated only", () => {
   assert.match(page, /jtceResearchExport:/);
   assert.match(page, /ingestSpeechFrame/);
 });
+check("page wires overlap/shadow/boundary/clock/revision/outcome", () => {
+  assert.match(page, /noteOverlap\(/);
+  assert.match(page, /noteShadowDecision\(/);
+  assert.match(page, /noteBoundary\(/);
+  assert.match(page, /noteClock\(/);
+  assert.match(page, /noteRevision\(/);
+  assert.match(page, /noteOutcome\(/);
+  assert.match(page, /noteCancelledRange\(/);
+  assert.match(page, /noteUnavailable\(/);
+  assert.match(page, /notePcmReceived\(/);
+  // Genuinely unavailable live, recorded explicit:
+  assert.match(page, /no-retained-pcm-ring-live/);
+  assert.match(page, /boundaryAvailable: false/);
+  assert.match(page, /criticalityAvailable: false/);
+});
+check("page passes buildCommit env with unknown fallback", () => {
+  assert.match(page, /NEXT_PUBLIC_JTCE_BUILD_COMMIT/);
+  assert.match(page, /NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA/);
+  assert.match(page, /"unknown"/);
+});
+check("call-live wires cancelled/boundary/revision/queue-age", () => {
+  assert.match(live, /kind: "cancelled-range"/);
+  assert.match(live, /kind: "boundary"/);
+  assert.match(live, /kind: "revision"/);
+  assert.match(live, /queueAgeMs:/);
+  assert.match(live, /evidence: "cancelledRange"/);
+});
+check("PCM nativeStart captured before increment (off-by-chunk fix)", () => {
+  const capture = live.indexOf(
+    "const nativeStartSample = this.jtceNativePcmSamples;");
+  const increment = live.indexOf(
+    "this.jtceNativePcmSamples += pcm.length;");
+  assert.ok(capture > 0 && increment > capture);
+  // Both observers receive the same captured start.
+  assert.equal(live.split("nativeStartSample,").length - 1 >= 2, true);
+});
 check("call-live research callback absent = zero change guards", () => {
   assert.match(live, /onResearchObservation\?:/);
   const guards = live.match(/if \(this\.opts\.callbacks\.onResearchObservation\)/g);
@@ -611,6 +693,272 @@ check("call-live research callback absent = zero change guards", () => {
 check("observer executes no recovery anywhere in wiring", () => {
   assert.doesNotMatch(page, /jtceResearchRef\.current\?\.(execute|recover|replay)/);
   assert.equal(mkObs().summary().executedInterventions, 0);
+});
+
+/* --- QA fix-round regressions --- */
+const authDenyCases = [
+  ["production trailing-dot host denied", AUTH_OK, "bhashacall-one.vercel.app."],
+  ["any trailing-dot host denied", AUTH_OK, "preview.vercel.app."],
+  ["empty host denied", AUTH_OK, ""],
+  ["null host denied", AUTH_OK, null],
+  ["undefined host denied", AUTH_OK, undefined],
+  ["phone-shaped session id denied", "?jtce=1&jtce-research=4155551234&jtce-consent=1", "x.vercel.app"],
+  ["phone-grouped session id denied", "?jtce=1&jtce-research=415-555-1234&jtce-consent=1", "x.vercel.app"],
+  ["embedded phone run denied", "?jtce=1&jtce-research=sess-4155551234&jtce-consent=1", "x.vercel.app"],
+];
+for (const [name, search, host] of authDenyCases) {
+  check(`auth regression: ${name}`, () => {
+    const a = J.parseResearchAuth(search, host);
+    assert.equal(a.authorized, false);
+    assert.equal(a.sessionId, null);
+    assert.ok(a.reasons.length > 0);
+  });
+}
+check("phone-shaped session id cannot authorize observer", () => {
+  const o = new J.ResearchObserver({ sessionId: "4155551234" },
+    { authorized: true });
+  assert.equal(o.authorized, false);
+  assert.equal(J.isPseudonymousSessionId("sess-57001-a"), true);
+  assert.equal(J.isPseudonymousSessionId("415-555-1234"), false);
+});
+check("unauthorized: ALL mutators collect nothing, attempts counted", () => {
+  const o = new J.ResearchObserver(META, { authorized: false });
+  let attempts = 0;
+  const mutators = [
+    () => o.ingest({ kind: "generic", monoMs: 1 }),
+    () => o.ingestSpeechFrame({ monoMs: 2, active: true }),
+    () => o.noteOverlap({ monoMs: 3, startMs: 0, endMs: 100 }),
+    () => o.noteQueue({ monoMs: 4, queueDepth: 1 }),
+    () => o.noteRingCoverage({ monoMs: 5, coverageMs: 100 }),
+    () => o.noteBoundary({ monoMs: 6, provenance: "x", available: true }),
+    () => o.noteRevision({ monoMs: 7, stale: true }),
+    () => o.noteClock({ monoMs: 8, uncertaintyMs: 10 }),
+    () => o.noteShadowDecision(9, { overlapMs: 10 }),
+    () => o.noteOutcome(10, "ended"),
+    () => o.notePcmReceived({ monoMs: 11, nativeStartSample: 0, nativeSamples: 10 }),
+    () => o.noteScheduledRange(12, "r1", 0, 100, 48000),
+    () => o.noteRenderedQuantum(13, "r1", 0, 100),
+    () => o.noteChunkEndAck(14, "r1"),
+    () => o.noteCancelledRange(15, "r1", 0, 100),
+    () => o.noteUnavailable(16, "ringCoverage"),
+    () => o.checkpoint(17),
+    () => o.noteEnded(),
+    () => o.finalize(18),
+    () => o.exportJson({ generatedAtMonoMs: 19 }),
+  ];
+  for (const fn of mutators) { fn(); attempts++; }
+  const s = o.summary();
+  assert.equal(s.totalEvents, 0);
+  assert.equal(s.counters.unauthorizedAttempts, attempts);
+  assert.equal(s.outcome, "unknown");
+  assert.equal(s.rangesTracked, 0);
+  assert.equal(s.descriptorsRetained, 0);
+  assert.equal(o.classifyRange("r1").classification, "unknown");
+  const ex = o.exportJson({ generatedAtMonoMs: 20, maxBytes: 4096 });
+  assert.equal(ex.authorized, false);
+  assert.ok(!JSON.stringify(ex).includes(META.sessionId));
+  assert.ok(JSON.stringify(ex).length <= 4096);
+});
+check("decline exact-token: related/capacity are NOT E10/E09", () => {
+  assert.deepEqual(J.mapDeclineReasons(["related-unit"]).codes, []);
+  assert.deepEqual(J.mapDeclineReasons(["related-unit"]).unmapped,
+    ["related-unit"]);
+  assert.deepEqual(J.mapDeclineReasons(["capacity-exceeded"]).codes, []);
+  assert.deepEqual(J.mapDeclineReasons(["too-late"]).codes, ["E10"]);
+  assert.deepEqual(J.mapDeclineReasons(["delay-cap-hit"]).codes, ["E09"]);
+  assert.deepEqual(
+    J.mapDeclineReasons(["clock-uncertainty-exceeded"]).codes, ["E13"]);
+});
+check("evaluateShadow empty/NaN ineligible E04+E15", () => {
+  for (const input of [{}, null, undefined,
+      { overlapMs: NaN }, { boundaryAvailable: true },
+      { criticalityAvailable: true }]) {
+    const d = J.evaluateShadow(input);
+    assert.equal(d.mechanicallyEligible, false, JSON.stringify(input));
+    assert.ok(d.codes.includes("E04") || d.codes.includes("E15"));
+  }
+  const empty = J.evaluateShadow({});
+  assert.ok(empty.codes.includes("E04"));
+  assert.ok(empty.codes.includes("E15"));
+  const nan = J.evaluateShadow({ overlapMs: 100,
+    boundaryAvailable: true, criticalityAvailable: true,
+    replayMs: NaN, budgetMs: 175, clockUncertaintyMs: NaN,
+    clockLimitMs: 60 });
+  assert.ok(nan.codes.includes("E03"));
+  assert.ok(nan.codes.includes("E13"));
+  assert.equal(nan.mechanicallyEligible, false);
+});
+check("internal seq namespace separate (negative) from external", () => {
+  const o = mkObs();
+  o.ingest({ kind: "generic", monoMs: 0, seq: 1 });
+  o.ingest({ kind: "generic", monoMs: 1 });
+  o.ingest({ kind: "generic", monoMs: 2, seq: 2 });
+  const recent = o.snapshot().recent;
+  assert.equal(recent[0].seq, 1);
+  assert.equal(recent[0].seqSource, "external");
+  assert.ok(recent[1].seq < 0);
+  assert.equal(recent[1].seqSource, "internal");
+  assert.equal(recent[2].seq, 2);
+  assert.equal(o.summary().counters.missingEvents, 0);
+  assert.equal(o.summary().counters.duplicateSeq, 0);
+});
+check("negative/NaN capacity options clamped, no hang", () => {
+  const o = mkObs({ capacity: -5, maxRanges: -1,
+    maxCheckpoints: -2, checkpointEvery: -3, gapThresholdMs: NaN });
+  assert.equal(o.capacity, 0);
+  assert.equal(o.maxRanges, 1);
+  for (let i = 0; i < 20; i++) o.ingest({ kind: "generic", monoMs: i });
+  o.noteScheduledRange(30, "r1", 0, 100);
+  o.checkpoint(40);
+  const s = o.summary();
+  assert.equal(s.descriptorsRetained, 0);
+  assert.ok(s.counters.evictions > 0);
+});
+check("cancelled+rendered classification explicit", () => {
+  const o = mkObs();
+  o.noteScheduledRange(0, "r1", 0, 1000, 48000);
+  o.noteRenderedQuantum(1, "r1", 0, 600);
+  o.noteCancelledRange(2, "r1", 600, 1000);
+  const c = o.classifyRange("r1");
+  assert.equal(c.classification, "rendered-cancelled");
+  assert.equal(c.renderedSamples, 600);
+  assert.equal(c.cancelledSamples, 400);
+  assert.equal(c.renderedCancelledSamples, 0);
+  assert.deepEqual(c.unknown, []);
+  assert.deepEqual(c.holes, []);
+  const o2 = mkObs();
+  o2.noteScheduledRange(0, "r1", 0, 1000, 48000);
+  o2.noteRenderedQuantum(1, "r1", 0, 1000);
+  o2.noteCancelledRange(2, "r1", 0, 1000);
+  const c2 = o2.classifyRange("r1");
+  assert.equal(c2.classification, "rendered-cancelled");
+  assert.equal(c2.renderedCancelledSamples, 1000);
+});
+check("completeness reflects dupSeq/range+checkpoint evictions", () => {
+  const o = mkObs({ maxRanges: 1, checkpointEvery: 1, maxCheckpoints: 1 });
+  o.ingest({ kind: "generic", monoMs: 0, seq: 5 });
+  o.ingest({ kind: "generic", monoMs: 1, seq: 5 });
+  o.noteScheduledRange(2, "r1", 0, 100);
+  o.noteScheduledRange(3, "r2", 0, 100);
+  const s = o.finalize(10);
+  assert.equal(s.completeness, "incomplete");
+  for (const r of ["duplicate-sequence", "range-evictions",
+      "checkpoint-evictions"]) {
+    assert.ok(s.incompleteReasons.includes(r), r);
+  }
+});
+check("completeness reflects stripped/missing/open-speech", () => {
+  const o = new J.ResearchObserver(
+    { sessionId: "sess-57001-a", buildCommit: "unknown" },
+    { authorized: true });
+  o.ingest({ kind: "generic", monoMs: 0, transcript: "x" });
+  o.ingestSpeechFrame({ monoMs: 10, active: true, confidence: 0.9 });
+  const s = o.finalize(20);
+  assert.equal(s.completeness, "incomplete");
+  for (const r of ["stripped-fields", "missing-metadata",
+      "open-speech-at-finalize"]) {
+    assert.ok(s.incompleteReasons.includes(r), r);
+  }
+  assert.ok(s.missing.some((m) => m.field === "buildCommit"));
+  assert.equal(s.buildCommit, "unknown");
+});
+check("availability rates + explicit unavailable recorded", () => {
+  const o = mkObs();
+  o.noteUnavailable(0, "ringCoverage", "no-retained-pcm-ring-live");
+  o.noteOverlap({ monoMs: 100, startMs: 0, endMs: 100 });
+  o.noteShadowDecision(100, { overlapMs: 100,
+    boundaryAvailable: false, criticalityAvailable: false });
+  o.noteClock({ monoMs: 200, uncertaintyMs: 20 });
+  const a = o.summary().availability;
+  assert.equal(a.ringCoverage.available, 0);
+  assert.ok(a.ringCoverage.unavailable >= 2);
+  assert.equal(a.ringCoverage.rate, 0);
+  assert.equal(a.overlap.rate, 1);
+  assert.equal(a.nativeOverlapCoordinates.rate, 0);
+  assert.equal(a.completeUnitBoundary.rate, 0);
+  assert.equal(a.criticality.rate, 0);
+  assert.equal(a.clock.available, 1);
+  assert.equal(o.summary().counts["evidence-unavailable"], 1);
+});
+check("28k quanta + speech frames coalesced, completeness reachable", () => {
+  const o = mkObs({ capacity: 5000, maxRanges: 10000,
+    checkpointEvery: 500, maxCheckpoints: 100, gapThresholdMs: 2500 });
+  // 10-minute-scale volume: 28k rendered quanta across
+  // 1,400 segments + 6,000 speech frames + PCM chunks.
+  let mono = 0;
+  for (let seg = 0; seg < 1400; seg++) {
+    const id = `seg-${seg}`;
+    o.noteScheduledRange(mono, id, seg * 9600, seg * 9600 + 9600, 48000);
+    for (let q = 0; q < 20; q++) {
+      o.noteRenderedQuantum(mono, id,
+        seg * 9600 + q * 480, seg * 9600 + (q + 1) * 480);
+    }
+    o.noteChunkEndAck(mono, id);
+    mono += 400;
+  }
+  for (let i = 0; i < 6000; i++) {
+    o.ingestSpeechFrame({ monoMs: mono + i * 10,
+      active: i % 100 < 50, confidence: 0.9 });
+  }
+  o.ingestSpeechFrame({ monoMs: mono + 60000, active: false,
+    confidence: 0.9 });
+  for (let i = 0; i < 3000; i++) {
+    o.notePcmReceived({ monoMs: mono + 60000 + i,
+      nativeStartSample: i * 480, nativeSamples: 480,
+      nativeRate: 24000 });
+  }
+  const s = o.finalize(mono + 70000);
+  assert.equal(s.renderedQuanta, 28000);
+  assert.equal(s.counts["rendered-quantum"], 28000);
+  assert.equal(s.counts["speech-frame"], 6001);
+  assert.equal(s.coalesced["rendered-quantum"], 28000);
+  assert.equal(s.coalesced["speech-frame"], 6001);
+  assert.equal(s.counters.evictions, 0);
+  assert.equal(s.counters.checkpointEvictions, 0);
+  assert.equal(s.counters.rangeEvictions, 0);
+  assert.ok(s.descriptorsRetained <= 5000);
+  assert.equal(s.completeness, "complete",
+    JSON.stringify(s.incompleteReasons));
+  assert.equal(o.classifyRange("seg-1399").classification, "rendered");
+});
+check("export HARD bound incl ranges/intervals/strings, omitted counted", () => {
+  const o = new J.ResearchObserver({
+    sessionId: "sess-" + "x".repeat(50),
+    buildCommit: "c".repeat(500), languagePair: "hi-en",
+    deviceClass: "ios",
+  }, { authorized: true, capacity: 5000, maxRanges: 5000 });
+  for (let i = 0; i < 300; i++) {
+    const id = `range-${i}-` + "y".repeat(80);
+    o.noteScheduledRange(i, id, 0, 100000, 48000);
+    for (let q = 0; q < 50; q += 2) {
+      o.noteRenderedQuantum(i, id, q * 1000, q * 1000 + 500);
+    }
+    o.ingest({ kind: "generic", monoMs: i,
+      provenance: "p".repeat(500), outcome: "o".repeat(500) });
+  }
+  for (const maxBytes of [65536, 8192, 2048, 1024, 512, 256, 128, 64]) {
+    const ex = o.exportJson({ generatedAtMonoMs: 1, maxBytes });
+    const bytes = new TextEncoder().encode(JSON.stringify(ex)).length;
+    assert.ok(bytes <= maxBytes, `${bytes} > ${maxBytes}`);
+  }
+  const ex = o.exportJson({ generatedAtMonoMs: 1, maxBytes: 8192 });
+  assert.ok(ex.rangesOmitted > 0 || ex.intervalsOmitted > 0 ||
+    ex.descriptorsOmitted > 0);
+  assert.ok("rangesOmitted" in ex && "intervalsOmitted" in ex);
+  const tiny = o.exportJson({ generatedAtMonoMs: 1, maxBytes: 32 });
+  assert.ok(new TextEncoder().encode(JSON.stringify(tiny)).length <= 32);
+  const neg = o.exportJson({ generatedAtMonoMs: 1, maxBytes: -100 });
+  assert.ok(new TextEncoder().encode(JSON.stringify(neg)).length <= 2);
+});
+check("export truncates long strings in provenance/summary", () => {
+  const o = new J.ResearchObserver({
+    sessionId: "sess-57001-a", buildCommit: "c".repeat(1000),
+    languagePair: "l".repeat(1000), deviceClass: "ios",
+  }, { authorized: true });
+  o.noteOutcome(0, "o".repeat(1000));
+  const ex = o.exportJson({ generatedAtMonoMs: 1, maxBytes: 4096 });
+  assert.ok(ex.provenance.buildCommit.length <= 96);
+  assert.ok(JSON.stringify(ex).length <= 4096);
 });
 
 /* --- randomized observer sequences >=30k --- */

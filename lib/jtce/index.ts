@@ -194,7 +194,8 @@ export {
   type R56Scenario, type StopClass, type SupportedUnit,
 } from "./delay-recovery";
 export {
-  OBSERVER_SCHEMA_VERSION, PRODUCTION_HOSTS, ResearchObserver,
+  COALESCED_KINDS, OBSERVER_SCHEMA_VERSION, PRODUCTION_HOSTS,
+  ResearchObserver, isPseudonymousSessionId,
   DECLINE_CODES, DECLINE_PRIORITY, DECLINE_TAXONOMY, HARD_DECLINES,
   evaluateShadow, mapDeclineReasons, parseResearchAuth,
   type DeclineCode, type ObserverDescriptor, type ObserverEventKind,

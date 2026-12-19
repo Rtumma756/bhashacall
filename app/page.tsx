@@ -1558,6 +1558,14 @@ export default function Home() {
   // change. Records metadata only, executes no recovery.
   const jtceResearchRef = useRef<ResearchObserver | null>(null);
   const jtceResearchFinalRef = useRef<Record<string, unknown> | null>(null);
+  // Cached research authorization (parsed once at creation;
+  // flag rechecked per use). Null observer = zero change.
+  const jtceResearchAuthRef = useRef(false);
+  const jtceResearchOverlapStartRef = useRef<number | null>(null);
+  const jtceResearchLocalActiveRef = useRef(false);
+  const jtceResearchClockUncertaintyRef = useRef<number | null>(null);
+  const jtceResearchSeenBoundaryRef = useRef(new Set<string>());
+  const jtceResearchSeenRevisionRef = useRef(new Set<string>());
   const jtceLocalSpeechRef = useRef<boolean | null>(null);
   const jtceResponseSeqRef = useRef(0);
   // JTCE-R2 provider-response track (flag-on only): finals only,
@@ -1602,14 +1610,68 @@ export default function Home() {
       },
     });
   }, []);
+  // R5.7A research poll (flag+research-auth gated; observer
+  // null otherwise): clock uncertainty, source-turn boundary
+  // and superseded-revision evidence from the JTCE snapshot,
+  // where honestly available; explicit unavailable where not
+  // (no clock estimate yet). Executes nothing.
+  const jtceResearchPoll = useCallback(() => {
+    const obs = jtceResearchRef.current;
+    if (!obs || !jtceResearchAuthRef.current || !readJtceFlag()) return;
+    try {
+      const snap = jtceRef.current?.snapshot() as
+        Record<string, any> | null;
+      const now = performance.now();
+      if (!snap) {
+        obs.noteUnavailable(now, "clock", "jtce-snapshot-unavailable");
+        return;
+      }
+      const pairs = snap.clockSync?.mesh?.pairs ?? [];
+      const uncertainties = pairs
+        .map((pr: any) => pr.estimate?.uncertaintyMs)
+        .filter((v: any) => typeof v === "number" && Number.isFinite(v));
+      if (uncertainties.length) {
+        const worst = Math.max(...uncertainties);
+        jtceResearchClockUncertaintyRef.current = worst;
+        obs.noteClock({ monoMs: now, uncertaintyMs: worst });
+      } else {
+        jtceResearchClockUncertaintyRef.current = null;
+        obs.noteUnavailable(now, "clock",
+          "no-clock-estimate-yet");
+      }
+      for (const t of snap.sourceTurns ?? []) {
+        if (t.state === "capturing") continue;
+        const key = `${t.utteranceId}:${t.state}`;
+        if (jtceResearchSeenBoundaryRef.current.has(key)) continue;
+        jtceResearchSeenBoundaryRef.current.add(key);
+        const dur = t.sampleRange && t.sampleRate
+          ? ((t.sampleRange.end - t.sampleRange.start) /
+              t.sampleRate) * 1000 : undefined;
+        obs.noteBoundary({ monoMs: now,
+          ...(dur !== undefined ? { durationMs: dur } : {}),
+          provenance: `source-turn:${t.provenance}:${t.boundaryMethod}`,
+          available: t.state === "anchored" });
+      }
+      for (const d of snap.deliveries ?? []) {
+        if (!d.supersededAfterRender) continue;
+        const key = String(d.deliveryId);
+        if (jtceResearchSeenRevisionRef.current.has(key)) continue;
+        jtceResearchSeenRevisionRef.current.add(key);
+        obs.noteRevision({ monoMs: now, stale: true,
+          provenance: "superseded-after-render" });
+      }
+    } catch { /* evidence only */ }
+  }, []);
   useEffect(() => {
     if (!jtceEnabled) return;
-    const tick = () =>
+    const tick = () => {
+      jtceResearchPoll();
       setJtceSnapshot((jtceRef.current?.snapshot() as Record<string, any> | null) ?? null);
+    };
     tick();
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
-  }, [jtceEnabled, screen]);
+  }, [jtceEnabled, screen, jtceResearchPoll]);
   // When the current turn's translated text went final — the
   // voice-over delay is measured from here to the voice starting.
   const diagTranslatedFinalAtRef = useRef(0);
@@ -2644,6 +2706,42 @@ export default function Home() {
   // genuine speech during generation/queue wait is judged at
   // the normal bar. Signal only; the mic is never held.
   const audibleVoiceOverSourcesRef = useRef(new Set<string>());
+  // R5.7A overlap + shadow decision (flag+research-auth
+  // gated): local speech while translated playback is
+  // audibly sounding. At overlap end, noteOverlap with the
+  // measured interval (native coordinates genuinely
+  // unavailable live — recorded as unavailable, never
+  // fabricated) and one shadow decision with honestly
+  // available inputs only: complete-unit boundary and
+  // criticality are unavailable live (E04/E15), ring/PCM
+  // coverage unavailable (no retained ring), clock
+  // uncertainty from the R4 estimate when present.
+  const jtceResearchOverlapUpdate = useCallback(() => {
+    const obs = jtceResearchRef.current;
+    if (!obs || !jtceResearchAuthRef.current || !readJtceFlag()) return;
+    try {
+      const now = performance.now();
+      const overlapping = jtceResearchLocalActiveRef.current &&
+        audibleVoiceOverSourcesRef.current.size > 0;
+      if (overlapping && jtceResearchOverlapStartRef.current === null) {
+        jtceResearchOverlapStartRef.current = now;
+      } else if (!overlapping &&
+          jtceResearchOverlapStartRef.current !== null) {
+        const startMs = jtceResearchOverlapStartRef.current;
+        jtceResearchOverlapStartRef.current = null;
+        obs.noteOverlap({ monoMs: now, startMs, endMs: now });
+        const uncertainty = jtceResearchClockUncertaintyRef.current;
+        obs.noteShadowDecision(now, {
+          overlapMs: Math.max(0, now - startMs),
+          boundaryAvailable: false,
+          criticalityAvailable: false,
+          ...(uncertainty !== null
+            ? { clockUncertaintyMs: uncertainty, clockLimitMs: 60 }
+            : {}),
+        });
+      }
+    } catch { /* evidence only */ }
+  }, []);
   const voiceOverUnmuteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Dec 13 echo-hardening: registry of recently played
   // translated text (this phone's voice-overs + my turns'
@@ -3230,16 +3328,37 @@ export default function Home() {
       // beyond ?jtce=1; production host never authorizes.
       const researchAuth = parseResearchAuth(
         window.location.search, window.location.hostname);
+      jtceResearchAuthRef.current = researchAuth.authorized;
+      jtceResearchOverlapStartRef.current = null;
+      jtceResearchLocalActiveRef.current = false;
+      jtceResearchClockUncertaintyRef.current = null;
+      jtceResearchSeenBoundaryRef.current = new Set();
+      jtceResearchSeenRevisionRef.current = new Set();
       jtceResearchRef.current = researchAuth.authorized &&
           researchAuth.sessionId
         ? new ResearchObserver({
             sessionId: researchAuth.sessionId,
+            // Build commit from build-time env; "unknown"
+            // fallback is listed as missing metadata.
+            buildCommit:
+              process.env.NEXT_PUBLIC_JTCE_BUILD_COMMIT ||
+              process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA ||
+              "unknown",
             languagePair: `${myLang}-${peerLang}`,
             deviceClass: /iPhone|iPad/.test(navigator.userAgent)
               ? "ios" : /Android/.test(navigator.userAgent)
                 ? "android" : "desktop",
-          }, { authorized: true, capacity: 5000 })
+          }, { authorized: true, capacity: 5000,
+            maxRanges: 10000, checkpointEvery: 500,
+            maxCheckpoints: 100, gapThresholdMs: 2500 })
         : null;
+      if (jtceResearchRef.current) {
+        // No retained PCM ring exists live: ring coverage is
+        // explicitly unavailable, never fabricated.
+        jtceResearchRef.current.noteUnavailable(
+          performance.now(), "ringCoverage",
+          "no-retained-pcm-ring-live");
+      }
       jtceResearchFinalRef.current = null;
     }
   }, [screen, roomCode, myLang, peerLang]);
@@ -4070,17 +4189,20 @@ export default function Home() {
         monoMs: performance.now(),
       });
     }
-    // R5.7A continuous speech frames (flag+research-auth
-    // gated; observer null otherwise = zero change).
-    if (jtceResearchRef.current && readJtceFlag() &&
-        parseResearchAuth(window.location.search,
-          window.location.hostname).authorized) {
+    // R5.7A continuous speech frames + overlap tracking
+    // (flag+research-auth gated; observer null otherwise =
+    // zero change). Confidence genuinely unavailable from
+    // the RMS threshold — not fabricated.
+    if (jtceResearchRef.current && jtceResearchAuthRef.current &&
+        readJtceFlag()) {
       jtceResearchRef.current.ingestSpeechFrame({
         monoMs: performance.now(), active,
       });
+      jtceResearchLocalActiveRef.current = active;
+      jtceResearchOverlapUpdate();
     }
     return active;
-  }, []);
+  }, [jtceResearchOverlapUpdate]);
 
   /**
    * Raw-audio ducking (round 4): the raw voice NEVER cuts out. While
@@ -5252,7 +5374,9 @@ export default function Home() {
   const setAudibleVoiceOverSource = useCallback((source: string, playing: boolean) => {
     if (playing) audibleVoiceOverSourcesRef.current.add(source);
     else audibleVoiceOverSourcesRef.current.delete(source);
-  }, []);
+    // R5.7A: playback start/stop can open/close an overlap.
+    jtceResearchOverlapUpdate();
+  }, [jtceResearchOverlapUpdate]);
 
   const setVoiceOverSource = useCallback((source: string, playing: boolean) => {
     // JTCE-003 playback evidence (flag-on only): aggregate source
@@ -8268,19 +8392,33 @@ export default function Home() {
                 } else if (ev.kind === "chunk-end-ack" && ev.segmentId) {
                   // Ack alone never proves contiguous rendering.
                   obs.noteChunkEndAck(ev.monoMs, ev.segmentId);
+                } else if (ev.kind === "cancelled-range" && ev.segmentId) {
+                  obs.noteCancelledRange(ev.monoMs, ev.segmentId,
+                    ev.startSample ?? 0, ev.endSample ?? 0);
+                } else if (ev.kind === "boundary") {
+                  obs.noteBoundary({ monoMs: ev.monoMs,
+                    durationMs: ev.durationMs,
+                    provenance: ev.provenance,
+                    available: ev.available });
+                } else if (ev.kind === "revision") {
+                  obs.noteRevision({ monoMs: ev.monoMs,
+                    stale: ev.stale, provenance: ev.provenance });
+                } else if (ev.kind === "evidence-unavailable") {
+                  obs.noteUnavailable(ev.monoMs,
+                    ev.evidence ?? "unknown-field", ev.provenance);
                 } else if (ev.kind === "queue") {
                   obs.noteQueue({ monoMs: ev.monoMs,
-                    queueDepth: ev.queueDepth ?? 0 });
-                } else {
+                    queueDepth: ev.queueDepth ?? 0,
+                    queueAgeMs: ev.queueAgeMs });
+                } else if (ev.kind === "pcm-received") {
+                  obs.notePcmReceived({ monoMs: ev.monoMs,
+                    nativeStartSample: ev.nativeStartSample ?? 0,
+                    nativeSamples: ev.nativeSamples ?? 0,
+                    nativeRate: ev.nativeRate,
+                    queueDepth: ev.queueDepth });
+                } else if (ev.kind === "stop-playback") {
                   obs.ingest({ kind: "generic", monoMs: ev.monoMs,
-                    ...(ev.queueDepth !== undefined
-                      ? { queueDepth: ev.queueDepth } : {}),
-                    ...(ev.nativeStartSample !== undefined
-                      ? { nativeStartSample: ev.nativeStartSample,
-                          nativeEndSample: ev.nativeStartSample +
-                            (ev.nativeSamples ?? 0),
-                          nativeRate: ev.nativeRate } : {}),
-                  });
+                    queueDepth: ev.queueDepth ?? 0 });
                 }
               } catch { /* evidence only */ }
             }
@@ -12691,14 +12829,29 @@ export default function Home() {
       jtceLocalSpeechRef.current = null;
       // R5.7A: finalize research session (summary retained for
       // the export hook; observer itself dies with the call).
+      // Flush poll/overlap evidence and record a categorical
+      // outcome (never the raw reason string) before finalize.
       if (jtceResearchRef.current) {
         try {
+          jtceResearchPoll();
+          jtceResearchLocalActiveRef.current = false;
+          jtceResearchOverlapUpdate();
+          const outcome = opts?.endForAll
+            ? "ended-for-all"
+            : reason === "The host ended the call."
+              ? "host-ended"
+              : opts?.leave ? "left"
+                : opts?.quiet ? "dropped-or-quiet-end"
+                  : "ended";
+          jtceResearchRef.current.noteOutcome(
+            performance.now(), outcome);
           jtceResearchRef.current.finalize(performance.now());
           jtceResearchFinalRef.current =
             jtceResearchRef.current.exportJson({
               generatedAtMonoMs: performance.now() });
         } catch { /* evidence only */ }
         jtceResearchRef.current = null;
+        jtceResearchAuthRef.current = false;
       }
       // Dec 17: explicit End (mine, or host end-for-all)
       // clears all call state + tombstones the room so a
@@ -12798,7 +12951,7 @@ export default function Home() {
     }
     setError(message);
     setScreen("home");
-  }, []);
+  }, [jtceResearchPoll, jtceResearchOverlapUpdate]);
 
   // ICE-flap recovery (round 5). The old code ended the call 5 s
   // after ICE "disconnected" — but consent freshness expires after

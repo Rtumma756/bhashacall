@@ -21,6 +21,16 @@ export const PRODUCTION_HOSTS: readonly string[] = [
   "bhashacall-one.vercel.app",
 ];
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+/** Pseudonymous session id: shape-valid AND not phone-shaped
+ * (all-digit / digit-group ids and long embedded digit runs
+ * are rejected — a phone number is not a pseudonym). */
+export function isPseudonymousSessionId(id: unknown): boolean {
+  if (typeof id !== "string" || !SESSION_ID_RE.test(id)) return false;
+  const digits = id.replace(/\D/g, "");
+  if (/^[0-9_-]+$/.test(id) && digits.length >= 7) return false;
+  if (/\d{10,}/.test(id)) return false;
+  return true;
+}
 
 export interface ResearchAuth {
   authorized: boolean;
@@ -47,14 +57,24 @@ export function parseResearchAuth(
   }
   const sessionId = get(RESEARCH_PARAM);
   if (!sessionId) reasons.push("research-session-missing");
-  else if (!SESSION_ID_RE.test(sessionId)) {
+  else if (!isPseudonymousSessionId(sessionId)) {
     reasons.push("research-session-id-not-pseudonymous");
   }
   if (get(CONSENT_PARAM) !== "1" && get(CONSENT_PARAM) !== "true") {
     reasons.push("explicit-consent-missing");
   }
-  const host = (hostname ?? "").toLowerCase();
-  if (PRODUCTION_HOSTS.includes(host)) {
+  const host = (hostname ?? "").trim().toLowerCase();
+  if (!host) {
+    // Empty/null host never authorizes (no silent default).
+    reasons.push("host-missing");
+  } else if (host.endsWith(".")) {
+    // Trailing-dot host denied outright: it must not bypass
+    // the production-host check (bhashacall-one.vercel.app.).
+    reasons.push("host-trailing-dot-denied");
+    if (PRODUCTION_HOSTS.includes(host.slice(0, -1))) {
+      reasons.push("production-host-never-authorizes");
+    }
+  } else if (PRODUCTION_HOSTS.includes(host)) {
     reasons.push("production-host-never-authorizes");
   }
   const authorized = reasons.length === 0;
@@ -139,20 +159,35 @@ export function mapDeclineReasons(reasons: readonly string[]): {
     if ((DECLINE_CODES as string[]).includes(r)) {
       found.add(r as DeclineCode); continue;
     }
-    // Keyword fallback for compound reason strings.
+    // Exact-token fallback for compound reason strings:
+    // tokens are whole hyphen/underscore-separated words, so
+    // "related" never matches E10 (late) and "capacity" never
+    // matches E09 (cap). Substring matching is forbidden here.
     let matched = false;
-    const kw: [RegExp, DeclineCode][] = [
-      [/echo|false-speech/, "E16"], [/criticality/, "E15"],
-      [/replay-interrupted/, "E14"], [/clock/, "E13"],
-      [/unsafe|partial/, "E12"], [/uncertain.*position|position.*uncertain/, "E11"],
-      [/too-late|late/, "E10"], [/cap/, "E09"],
-      [/terminat/, "E08"], [/stale/, "E07"],
-      [/ring|pcm/, "E06"], [/incomplete/, "E05"],
-      [/boundary|no-complete/, "E04"], [/budget/, "E03"],
-      [/outside/, "E02"], [/overlap|unaffected/, "E01"],
+    const tokens = new Set(
+      r.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+    const has = (...ts: string[]) => ts.every((t) => tokens.has(t));
+    const any = (...ts: string[]) => ts.some((t) => tokens.has(t));
+    const tokenRules: [boolean, DeclineCode][] = [
+      [any("echo") || has("false", "speech"), "E16"],
+      [any("criticality"), "E15"],
+      [has("replay", "interrupted"), "E14"],
+      [any("clock"), "E13"],
+      [any("unsafe", "partial"), "E12"],
+      [has("uncertain", "position"), "E11"],
+      [any("late"), "E10"],
+      [any("cap"), "E09"],
+      [any("terminated", "termination", "terminating"), "E08"],
+      [any("stale"), "E07"],
+      [any("ring", "pcm"), "E06"],
+      [any("incomplete"), "E05"],
+      [any("boundary"), "E04"],
+      [any("budget"), "E03"],
+      [any("outside"), "E02"],
+      [any("overlap", "unaffected"), "E01"],
     ];
-    for (const [re, code] of kw) {
-      if (re.test(r)) { found.add(code); matched = true; }
+    for (const [hit, code] of tokenRules) {
+      if (hit) { found.add(code); matched = true; }
     }
     if (!matched) unmapped.push(r);
   }
@@ -197,28 +232,48 @@ export interface ShadowDecision {
  * E07–E12 hard declines are never weakened. Executes nothing. */
 export function evaluateShadow(input: ShadowInput): ShadowDecision {
   const found = new Set<DeclineCode>();
-  if ((input.overlapMs ?? 1) <= 0) found.add("E01");
-  if (input.criticalInsideUnit === false) found.add("E02");
-  if (input.replayMs !== undefined && input.budgetMs !== undefined &&
-      input.replayMs > input.budgetMs) found.add("E03");
-  if (input.boundaryAvailable === false) found.add("E04");
-  if (input.unitComplete === false) found.add("E05");
-  if (input.pcmCoverageMs !== undefined && input.pcmNeededMs !== undefined &&
-      input.pcmCoverageMs < input.pcmNeededMs) found.add("E06");
-  if (input.revisionStale) found.add("E07");
-  if (input.terminated) found.add("E08");
-  if (input.predictedDelayMs !== undefined && input.delayCapMs !== undefined &&
-      input.predictedDelayMs > input.delayCapMs) found.add("E09");
-  if (input.latenessMs !== undefined && input.lateLimitMs !== undefined &&
-      input.latenessMs > input.lateLimitMs) found.add("E10");
-  if (input.positionUncertain) found.add("E11");
-  if (input.unsafePartial) found.add("E12");
-  if (input.clockUncertaintyMs !== undefined &&
-      input.clockLimitMs !== undefined &&
-      input.clockUncertaintyMs > input.clockLimitMs) found.add("E13");
-  if (input.replayInterrupted) found.add("E14");
-  if (input.criticalityAvailable === false) found.add("E15");
-  if (input.echoOrFalseSpeech) found.add("E16");
+  const inp: ShadowInput = input && typeof input === "object" ? input : {};
+  const num = (v: number | undefined): v is number =>
+    typeof v === "number" && Number.isFinite(v);
+  // Empty / evidence-free input is INELIGIBLE, never eligible
+  // by omission: boundary and criticality evidence are
+  // mandatory (E04/E15 when absent, false, or non-finite).
+  if (inp.boundaryAvailable !== true) found.add("E04");
+  if (inp.criticalityAvailable !== true) found.add("E15");
+  if (inp.overlapMs !== undefined && !num(inp.overlapMs)) found.add("E01");
+  else if ((inp.overlapMs ?? 1) <= 0) found.add("E01");
+  if (inp.criticalInsideUnit === false) found.add("E02");
+  if (inp.replayMs !== undefined && inp.budgetMs !== undefined &&
+      inp.replayMs > inp.budgetMs) found.add("E03");
+  if (inp.boundaryAvailable === false) found.add("E04");
+  if (inp.unitComplete === false) found.add("E05");
+  if (inp.pcmCoverageMs !== undefined && inp.pcmNeededMs !== undefined &&
+      inp.pcmCoverageMs < inp.pcmNeededMs) found.add("E06");
+  if (inp.revisionStale) found.add("E07");
+  if (inp.terminated) found.add("E08");
+  if (inp.predictedDelayMs !== undefined && inp.delayCapMs !== undefined &&
+      inp.predictedDelayMs > inp.delayCapMs) found.add("E09");
+  if (inp.latenessMs !== undefined && inp.lateLimitMs !== undefined &&
+      inp.latenessMs > inp.lateLimitMs) found.add("E10");
+  if (inp.positionUncertain) found.add("E11");
+  if (inp.unsafePartial) found.add("E12");
+  if (inp.clockUncertaintyMs !== undefined &&
+      inp.clockLimitMs !== undefined &&
+      inp.clockUncertaintyMs > inp.clockLimitMs) found.add("E13");
+  if (inp.replayInterrupted) found.add("E14");
+  if (inp.criticalityAvailable === false) found.add("E15");
+  if (inp.echoOrFalseSpeech) found.add("E16");
+  // Non-finite numeric evidence declines under its own code.
+  const nonFinite: [number | undefined, DeclineCode][] = [
+    [inp.replayMs, "E03"], [inp.budgetMs, "E03"],
+    [inp.pcmCoverageMs, "E06"], [inp.pcmNeededMs, "E06"],
+    [inp.predictedDelayMs, "E09"], [inp.delayCapMs, "E09"],
+    [inp.latenessMs, "E10"], [inp.lateLimitMs, "E10"],
+    [inp.clockUncertaintyMs, "E13"], [inp.clockLimitMs, "E13"],
+  ];
+  for (const [v, code] of nonFinite) {
+    if (v !== undefined && !num(v)) found.add(code);
+  }
   const codes = DECLINE_PRIORITY.filter((c) => found.has(c));
   return {
     mechanicallyEligible: codes.length === 0,
@@ -242,13 +297,17 @@ export type ObserverEventKind =
   | "overlap" | "queue" | "ring-coverage" | "boundary"
   | "revision" | "shadow-decision" | "clock"
   | "scheduled-range" | "rendered-quantum" | "chunk-end-ack"
-  | "cancelled-range" | "observer-gap" | "outcome" | "generic";
+  | "cancelled-range" | "observer-gap" | "outcome" | "generic"
+  | "evidence-unavailable" | "pcm-received";
 
 /** Whitelisted metadata descriptor. No audio/transcript fields
  * exist here by construction; unknown input fields are stripped
  * and counted, never stored. */
 export interface ObserverDescriptor {
   seq: number;
+  /** Internal seqs are negative and in a separate namespace
+   * from external (caller-supplied) seqs — never conflated. */
+  seqSource?: "internal" | "external";
   kind: ObserverEventKind;
   monoMs: number;
   clamped?: boolean;
@@ -278,6 +337,8 @@ export interface ObserverDescriptor {
   codes?: DeclineCode[];
   primary?: DeclineCode | null;
   outcome?: string;
+  /** Evidence field name for evidence-unavailable records. */
+  evidence?: string;
 }
 const DESCRIPTOR_KEYS = new Set([
   "kind", "monoMs", "active", "confidence", "durationMs",
@@ -286,8 +347,25 @@ const DESCRIPTOR_KEYS = new Set([
   "coverageMs", "capacityMs", "evictedMs", "discontinuity",
   "provenance", "available", "stale", "uncertaintyMs",
   "rangeId", "startSample", "endSample", "sampleRate",
-  "codes", "primary", "outcome", "seq",
+  "codes", "primary", "outcome", "seq", "evidence",
 ]);
+/** Kinds aggregated incrementally and NOT retained as
+ * descriptors (coalesced into counters/ranges/histograms).
+ * A 10-minute session emits tens of thousands of speech
+ * frames / rendered quanta / PCM chunks / clock polls;
+ * retaining them would guarantee descriptor eviction.
+ * Coalescing is exact aggregation, not loss: counts,
+ * histograms, ranges and availability stay complete. */
+export const COALESCED_KINDS: ReadonlySet<ObserverEventKind> = new Set([
+  "speech-frame", "rendered-quantum", "pcm-received",
+  "clock", "evidence-unavailable",
+]);
+const trunc = (v: unknown, max: number): string | undefined =>
+  typeof v === "string" ? v.slice(0, max) : undefined;
+const clampOpt = (v: number | undefined, dflt: number,
+  min: number, max: number): number =>
+  typeof v === "number" && Number.isFinite(v)
+    ? Math.min(max, Math.max(min, Math.floor(v))) : dflt;
 
 export interface RangeClassification {
   rangeId: string;
@@ -302,7 +380,13 @@ export interface RangeClassification {
   holes: Interval[];
   chunkEndAcked: boolean;
   contiguousSamples: number;
-  classification: "rendered" | "partial-unknown" | "cancelled" | "unknown";
+  renderedSamples: number;
+  cancelledSamples: number;
+  /** Samples both rendered and cancelled (explicit, never
+   * silently resolved to one side). */
+  renderedCancelledSamples: number;
+  classification: "rendered" | "partial-unknown" | "cancelled"
+    | "unknown" | "rendered-cancelled";
 }
 
 interface RangeTrack {
@@ -314,6 +398,7 @@ interface RangeTrack {
 }
 
 const bucket = (v: number, edges: number[]): number => {
+  if (!Number.isFinite(v)) return 0;
   let i = 0;
   while (i < edges.length && v >= edges[i]) i++;
   return i;
@@ -343,6 +428,15 @@ export class ResearchObserver {
   private queueDepthHist = new Array(6).fill(0) as number[];
   private uncertaintyHist = new Array(6).fill(0) as number[];
   private missingCounts: Record<string, number> = {};
+  // Evidence availability (available vs explicitly
+  // unavailable per field) — rates, never fabricated values.
+  private availCounts: Record<string,
+    { available: number; unavailable: number }> = {};
+  private coalescedCounts: Record<string, number> = {};
+  renderedQuanta = 0;
+  renderedQuantumSamples = 0;
+  pcmChunks = 0;
+  pcmNativeSamples = 0;
   // Counters (all explicit, never silent).
   evictions = 0;
   checkpointEvictions = 0;
@@ -375,18 +469,20 @@ export class ResearchObserver {
     } = {},
   ) {
     this.authorized = opts.authorized === true &&
-      SESSION_ID_RE.test(meta.sessionId ?? "");
-    this.capacity = opts.capacity ?? 1000;
-    this.gapThresholdMs = opts.gapThresholdMs ?? 1000;
-    this.checkpointEvery = opts.checkpointEvery ?? 100;
-    this.maxCheckpoints = opts.maxCheckpoints ?? 50;
-    this.maxRanges = opts.maxRanges ?? 500;
-    if (!meta.buildCommit) this.noteMissing("buildCommit");
+      isPseudonymousSessionId(meta.sessionId);
+    // Negative/NaN capacity options are clamped, never a hang
+    // (a negative capacity made the eviction loop spin).
+    this.capacity = clampOpt(opts.capacity, 1000, 0, 100000);
+    this.gapThresholdMs = clampOpt(opts.gapThresholdMs, 1000, 0, 3600000);
+    this.checkpointEvery = clampOpt(opts.checkpointEvery, 100, 0, 100000);
+    this.maxCheckpoints = clampOpt(opts.maxCheckpoints, 50, 0, 10000);
+    this.maxRanges = clampOpt(opts.maxRanges, 500, 1, 100000);
+    if (!this.authorized) return; // collects nothing at all
+    if (!meta.buildCommit || meta.buildCommit === "unknown") {
+      this.noteMissing("buildCommit");
+    }
     if (!meta.languagePair) this.noteMissing("languagePair");
     if (!meta.deviceClass) this.noteMissing("deviceClass");
-    if (!SESSION_ID_RE.test(meta.sessionId ?? "")) {
-      this.noteMissing("pseudonymousSessionId");
-    }
   }
   readonly capacity: number;
   readonly gapThresholdMs: number;
@@ -398,17 +494,75 @@ export class ResearchObserver {
   private noteMissing(field: string): void {
     this.missingCounts[field] = (this.missingCounts[field] ?? 0) + 1;
   }
+  /** Guard for EVERY mutator: unauthorized collects nothing,
+   * attempts are counted. Returns true when denied. */
+  private deny(): boolean {
+    if (this.authorized) return false;
+    this.unauthorizedAttempts++;
+    return true;
+  }
+  private noteAvail(field: string, available: boolean): void {
+    const a = this.availCounts[field] ??
+      (this.availCounts[field] = { available: 0, unavailable: 0 });
+    if (available) a.available++; else a.unavailable++;
+  }
+  availability(): Record<string, {
+    available: number; unavailable: number; rate: number | null;
+  }> {
+    const out: Record<string, {
+      available: number; unavailable: number; rate: number | null;
+    }> = {};
+    for (const [k, v] of Object.entries(this.availCounts)) {
+      const n = v.available + v.unavailable;
+      out[k] = { ...v, rate: n ? v.available / n : null };
+    }
+    return out;
+  }
+  /** Explicit unavailable evidence: recorded as unavailable
+   * (availability denominator), never fabricated, never
+   * silently omitted. Coalesced descriptor. */
+  noteUnavailable(monoMs: number, field: string,
+    reason?: string): boolean {
+    if (this.deny()) return false;
+    const f = trunc(field, 64) ?? "unknown-field";
+    this.noteAvail(f, false);
+    return this.ingest({ kind: "evidence-unavailable", monoMs,
+      evidence: f, available: false,
+      ...(reason ? { provenance: trunc(reason, 96) } : {}) });
+  }
 
   /** Core ingest. Returns false (counted) when unauthorized.
    * Non-monotonic timestamps are clamped + counted; sequence
    * gaps increment missingEvents; observer gaps over threshold
    * are recorded as gap events. */
   ingest(raw: Record<string, unknown> & { kind: ObserverEventKind; monoMs: number }): boolean {
-    if (!this.authorized) { this.unauthorizedAttempts++; return false; }
+    if (this.deny()) return false;
     const clean: Record<string, unknown> = {};
     for (const k of Object.keys(raw)) {
       if (DESCRIPTOR_KEYS.has(k)) clean[k] = raw[k];
       else this.strippedFields++;
+    }
+    // Sanitize retained values: strings truncated, codes
+    // validated, non-finite numbers dropped (counted missing
+    // only for monoMs below) — export stays hard-bounded.
+    for (const k of ["provenance", "rangeId", "outcome", "evidence"]) {
+      if (clean[k] !== undefined) {
+        const t = trunc(clean[k], k === "rangeId" ? 128 : 96);
+        if (t === undefined) delete clean[k]; else clean[k] = t;
+      }
+    }
+    if (Array.isArray(clean.codes)) {
+      clean.codes = clean.codes.filter((c) =>
+        (DECLINE_CODES as string[]).includes(c as string));
+    } else if (clean.codes !== undefined) delete clean.codes;
+    if (clean.primary !== undefined && clean.primary !== null &&
+        !(DECLINE_CODES as string[]).includes(clean.primary as string)) {
+      clean.primary = null;
+    }
+    for (const k of Object.keys(clean)) {
+      if (typeof clean[k] === "number" && !Number.isFinite(clean[k])) {
+        delete clean[k];
+      }
     }
     let mono = Number(clean.monoMs);
     if (!Number.isFinite(mono)) { this.noteMissing("monoMs"); mono = this.lastMono ?? 0; }
@@ -422,7 +576,8 @@ export class ResearchObserver {
         this.gapCount++;
         this.totalGapMs += mono - this.lastMono;
         const gapDescriptor: ObserverDescriptor = {
-          seq: this.assignSeq(undefined), kind: "observer-gap",
+          seq: this.assignSeq(undefined), seqSource: "internal",
+          kind: "observer-gap",
           monoMs: this.lastMono, durationMs: mono - this.lastMono,
           startMs: this.lastMono, endMs: mono,
         };
@@ -432,22 +587,38 @@ export class ResearchObserver {
     }
     const seqIn = typeof clean.seq === "number" ? clean.seq : undefined;
     const seq = this.assignSeq(seqIn);
-    const d = { ...clean, seq, monoMs: mono, ...(clamped ? { clamped } : {}) } as unknown as ObserverDescriptor;
+    const d = { ...clean, seq,
+      seqSource: seqIn === undefined ? "internal" : "external",
+      monoMs: mono, ...(clamped ? { clamped } : {}) } as unknown as ObserverDescriptor;
     this.lastMono = mono;
     this.aggregate(d);
-    this.pushDescriptor(d);
-    if (this.checkpointEvery > 0 &&
-        this.totalEvents() % this.checkpointEvery === 0) {
-      this.checkpoint(mono);
+    if (COALESCED_KINDS.has(d.kind)) {
+      // Aggregated exactly above; not retained (see
+      // COALESCED_KINDS) so long sessions cannot guarantee
+      // descriptor eviction.
+      this.coalescedCounts[d.kind] =
+        (this.coalescedCounts[d.kind] ?? 0) + 1;
+    } else {
+      this.pushDescriptor(d);
+      // Checkpoints keyed to RETAINED descriptors, so
+      // coalesced volume cannot guarantee checkpoint eviction.
+      if (this.checkpointEvery > 0 && this.descriptors.length > 0 &&
+          this.totalRetained() % this.checkpointEvery === 0) {
+        this.checkpointInternal(mono);
+      }
     }
     return true;
   }
 
+  private totalRetainedCount = 0;
+  private totalRetained(): number { return this.totalRetainedCount; }
   private assignSeq(seqIn: number | undefined): number {
     if (seqIn === undefined) {
-      // Internal descriptors never pollute external sequence
-      // tracking (missing-event detection stays exact).
-      return this.internalSeq++;
+      // Internal seqs live in a separate NEGATIVE namespace:
+      // they never pollute external sequence tracking
+      // (missing-event detection stays exact) and can never
+      // be confused with a caller-supplied seq.
+      return -(this.internalSeq++);
     }
     if (this.lastSeq !== null) {
       if (seqIn <= this.lastSeq) this.duplicateSeq++;
@@ -460,6 +631,7 @@ export class ResearchObserver {
   }
 
   private pushDescriptor(d: ObserverDescriptor): void {
+    this.totalRetainedCount++;
     this.descriptors.push(d);
     while (this.descriptors.length > this.capacity) {
       this.descriptors.shift();
@@ -478,9 +650,13 @@ export class ResearchObserver {
     }
     if (d.confidence !== undefined) {
       this.confidenceHist[bucket(d.confidence, [0.25, 0.5, 0.75, 0.9])]++;
+      this.noteAvail("confidence", true);
     } else if (d.kind === "speech-frame" || d.kind === "boundary" ||
                d.kind === "overlap") {
-      this.noteMissing("confidence");
+      // Confidence is genuinely unavailable from the live RMS
+      // threshold — availability evidence, not a fabricated
+      // value and not a per-frame missing-metadata defect.
+      this.noteAvail("confidence", false);
     }
     if (d.queueDepth !== undefined) {
       this.queueDepthHist[bucket(d.queueDepth, [1, 2, 3, 5, 8])]++;
@@ -505,12 +681,14 @@ export class ResearchObserver {
   ingestSpeechFrame(f: {
     monoMs: number; active: boolean; confidence?: number; seq?: number;
   }): boolean {
-    if (!this.authorized) { this.unauthorizedAttempts++; return false; }
+    if (this.deny()) return false;
+    const monoMs = Number.isFinite(f.monoMs)
+      ? f.monoMs : (this.lastMono ?? 0);
     const prevFrame = this.lastFrameMono;
-    this.lastFrameMono = f.monoMs;
+    this.lastFrameMono = monoMs;
     void prevFrame;
     const ok = this.ingest({
-      kind: "speech-frame", monoMs: f.monoMs, active: f.active,
+      kind: "speech-frame", monoMs, active: f.active,
       ...(f.confidence !== undefined ? { confidence: f.confidence } : {}),
       ...(f.seq !== undefined ? { seq: f.seq } : {}),
     });
@@ -520,16 +698,16 @@ export class ResearchObserver {
     } else if (this.speechActive !== f.active) {
       if (f.active) {
         this.speechOnsets++;
-        this.speechSince = f.monoMs;
-        this.ingest({ kind: "speech-onset", monoMs: f.monoMs,
+        this.speechSince = monoMs;
+        this.ingest({ kind: "speech-onset", monoMs,
           ...(f.confidence !== undefined ? { confidence: f.confidence } : {}) });
       } else {
         this.speechQuiets++;
         const dur = this.speechSince !== null
-          ? Math.max(0, f.monoMs - this.speechSince) : 0;
+          ? Math.max(0, monoMs - this.speechSince) : 0;
         this.totalSpeechMs += dur;
         this.speechSince = null;
-        this.ingest({ kind: "speech-quiet", monoMs: f.monoMs, durationMs: dur });
+        this.ingest({ kind: "speech-quiet", monoMs, durationMs: dur });
       }
       this.speechActive = f.active;
     }
@@ -541,47 +719,99 @@ export class ResearchObserver {
     nativeStartSample?: number; nativeEndSample?: number;
     nativeRate?: number; confidence?: number;
   }): boolean {
+    if (this.deny()) return false;
     this.overlapEvents++;
-    this.totalOverlapMs += Math.max(0, o.endMs - o.startMs);
+    const overlapDur = Number.isFinite(o.endMs - o.startMs)
+      ? Math.max(0, o.endMs - o.startMs) : 0;
+    this.totalOverlapMs += overlapDur;
+    this.noteAvail("overlap", true);
+    this.noteAvail("nativeOverlapCoordinates",
+      o.nativeStartSample !== undefined &&
+      o.nativeEndSample !== undefined);
     return this.ingest({ kind: "overlap", ...o,
-      durationMs: Math.max(0, o.endMs - o.startMs) });
+      durationMs: overlapDur });
   }
   noteQueue(q: { monoMs: number; queueDepth: number;
     queueAgeMs?: number; queueGapMs?: number }): boolean {
+    if (this.deny()) return false;
     if (q.queueAgeMs === undefined) this.noteMissing("queueAgeMs");
+    this.noteAvail("queueAge", q.queueAgeMs !== undefined);
     return this.ingest({ kind: "queue", ...q });
   }
   noteRingCoverage(r: { monoMs: number; coverageMs: number;
     capacityMs?: number; evictedMs?: number;
     discontinuity?: boolean }): boolean {
+    if (this.deny()) return false;
+    this.noteAvail("ringCoverage", true);
     return this.ingest({ kind: "ring-coverage", ...r });
   }
   noteBoundary(b: { monoMs: number; durationMs?: number;
     provenance?: string; confidence?: number;
     available?: boolean }): boolean {
+    if (this.deny()) return false;
     if (!b.provenance) this.noteMissing("boundaryProvenance");
     if (b.available === undefined) this.noteMissing("boundaryAvailability");
+    this.noteAvail("boundary", b.available === true);
     return this.ingest({ kind: "boundary", ...b });
   }
-  noteRevision(r: { monoMs: number; stale?: boolean }): boolean {
+  noteRevision(r: { monoMs: number; stale?: boolean;
+    provenance?: string }): boolean {
+    if (this.deny()) return false;
     if (r.stale === undefined) this.noteMissing("revisionStaleFlag");
+    this.noteAvail("revision", r.stale !== undefined);
     return this.ingest({ kind: "revision", ...r });
   }
   noteClock(c: { monoMs: number; uncertaintyMs?: number }): boolean {
+    if (this.deny()) return false;
     if (c.uncertaintyMs === undefined) this.noteMissing("clockUncertaintyMs");
+    this.noteAvail("clock", c.uncertaintyMs !== undefined);
     return this.ingest({ kind: "clock", ...c });
   }
   noteShadowDecision(monoMs: number, input: ShadowInput): ShadowDecision {
     const decision = evaluateShadow(input);
+    if (this.deny()) return decision; // counted, collects nothing
     this.shadowDecisions++;
     if (decision.mechanicallyEligible) this.shadowEligible++;
+    // Availability of the evidence the decision needed —
+    // unavailable fields are explicit, never fabricated.
+    this.noteAvail("shadowDecision", true);
+    this.noteAvail("completeUnitBoundary",
+      input?.boundaryAvailable === true);
+    this.noteAvail("criticality",
+      input?.criticalityAvailable === true);
+    this.noteAvail("ringCoverage",
+      input?.pcmCoverageMs !== undefined);
+    this.noteAvail("clock",
+      input?.clockUncertaintyMs !== undefined);
+    this.noteAvail("revision", input?.revisionStale !== undefined);
     this.ingest({ kind: "shadow-decision", monoMs,
       codes: decision.codes, primary: decision.primary });
     return decision;
   }
   noteOutcome(monoMs: number, outcome = "unknown"): boolean {
-    this.outcomeValue = outcome;
-    return this.ingest({ kind: "outcome", monoMs, outcome });
+    if (this.deny()) return false;
+    const value = trunc(outcome, 64) ?? "unknown";
+    this.outcomeValue = value;
+    this.noteAvail("outcome", value !== "unknown");
+    return this.ingest({ kind: "outcome", monoMs, outcome: value });
+  }
+  /** PCM chunk reception (native coordinates). Coalesced:
+   * counters only, no descriptor retained per chunk. */
+  notePcmReceived(o: { monoMs: number; nativeStartSample: number;
+    nativeSamples: number; nativeRate?: number;
+    queueDepth?: number }): boolean {
+    if (this.deny()) return false;
+    this.pcmChunks++;
+    const nativeSamples = Number.isFinite(o.nativeSamples)
+      ? Math.max(0, o.nativeSamples) : 0;
+    this.pcmNativeSamples += nativeSamples;
+    this.noteAvail("nativeChunkReceived", true);
+    return this.ingest({ kind: "pcm-received", monoMs: o.monoMs,
+      nativeStartSample: o.nativeStartSample,
+      nativeEndSample: (Number.isFinite(o.nativeStartSample)
+        ? o.nativeStartSample : 0) + nativeSamples,
+      ...(o.nativeRate ? { nativeRate: o.nativeRate } : {}),
+      ...(o.queueDepth !== undefined ? { queueDepth: o.queueDepth } : {}) });
   }
 
   /* --- contiguous rendered-range evidence --- */
@@ -602,6 +832,8 @@ export class ResearchObserver {
   }
   noteScheduledRange(monoMs: number, rangeId: string,
     startSample: number, endSample: number, sampleRate?: number): boolean {
+    if (this.deny()) return false;
+    rangeId = trunc(rangeId, 128) ?? "range";
     const t = this.rangeTrack(rangeId);
     t.scheduled = ivMerge([...t.scheduled, [startSample, endSample]]);
     if (sampleRate) t.sampleRate = sampleRate;
@@ -610,6 +842,13 @@ export class ResearchObserver {
   }
   noteRenderedQuantum(monoMs: number, rangeId: string,
     startSample: number, endSample: number): boolean {
+    if (this.deny()) return false;
+    rangeId = trunc(rangeId, 128) ?? "range";
+    // Quanta coalesce into the range's merged intervals +
+    // counters; no descriptor is retained per quantum.
+    this.renderedQuanta++;
+    this.renderedQuantumSamples += Number.isFinite(endSample - startSample)
+      ? Math.max(0, endSample - startSample) : 0;
     const t = this.rangeTrack(rangeId);
     t.quanta = ivMerge([...t.quanta, [startSample, endSample]]);
     return this.ingest({ kind: "rendered-quantum", monoMs, rangeId,
@@ -617,17 +856,23 @@ export class ResearchObserver {
   }
   /** Chunk-end ack ALONE does not prove contiguous rendering. */
   noteChunkEndAck(monoMs: number, rangeId: string): boolean {
+    if (this.deny()) return false;
+    rangeId = trunc(rangeId, 128) ?? "range";
     this.rangeTrack(rangeId).acked = true;
     return this.ingest({ kind: "chunk-end-ack", monoMs, rangeId });
   }
   noteCancelledRange(monoMs: number, rangeId: string,
     startSample: number, endSample: number): boolean {
+    if (this.deny()) return false;
+    rangeId = trunc(rangeId, 128) ?? "range";
+    this.noteAvail("cancelledRange", true);
     const t = this.rangeTrack(rangeId);
     t.cancelled = ivMerge([...t.cancelled, [startSample, endSample]]);
     return this.ingest({ kind: "cancelled-range", monoMs, rangeId,
       startSample, endSample });
   }
   classifyRange(rangeId: string): RangeClassification {
+    rangeId = trunc(rangeId, 128) ?? "range";
     const t = this.ranges.get(rangeId) ?? {
       scheduled: [], quanta: [], cancelled: [], acked: false,
       sampleRate: null,
@@ -644,26 +889,40 @@ export class ResearchObserver {
     }
     const unknown = ivSubtract(
       ivSubtract(t.scheduled, renderedAll), t.cancelled);
-    const holes = ivSubtract(
-      ivSubtract(t.scheduled, contiguous), t.cancelled);
+    // Holes are UNKNOWN samples only — rendered-but-not-
+    // contiguous samples are rendered, not holes.
+    const holes = unknown;
     const schedMs = ivMeasure(t.scheduled);
+    const renderedSamples = ivMeasure(renderedAll);
+    const cancelledSamples = ivMeasure(
+      ivIntersect(t.cancelled, t.scheduled));
+    const renderedCancelledSamples = ivMeasure(
+      ivIntersect(renderedAll, t.cancelled));
     const classification: RangeClassification["classification"] =
-      schedMs > 0 && ivMeasure(contiguous) >= schedMs - 1e-9
-        ? "rendered"
-        : schedMs > 0 && ivMeasure(t.cancelled) >= schedMs - 1e-9
-          ? "cancelled"
-          : ivMeasure(renderedAll) > 0 ? "partial-unknown" : "unknown";
+      renderedSamples > 0 && cancelledSamples > 0
+        ? "rendered-cancelled"
+        : schedMs > 0 && ivMeasure(contiguous) >= schedMs - 1e-9
+          ? "rendered"
+          : schedMs > 0 && cancelledSamples >= schedMs - 1e-9
+            ? "cancelled"
+            : renderedSamples > 0 ? "partial-unknown" : "unknown";
     return {
       rangeId, scheduled: t.scheduled,
       renderedContiguous: contiguous, renderedAll,
       cancelled: t.cancelled, unknown, holes,
       chunkEndAcked: t.acked,
       contiguousSamples: ivMeasure(contiguous),
+      renderedSamples, cancelledSamples,
+      renderedCancelledSamples,
       classification,
     };
   }
 
   checkpoint(monoMs: number): void {
+    if (this.deny()) return;
+    this.checkpointInternal(monoMs);
+  }
+  private checkpointInternal(monoMs: number): void {
     this.checkpoints.push({
       monoMs, totalEvents: this.totalEvents(),
       counts: { ...this.counts },
@@ -677,34 +936,66 @@ export class ResearchObserver {
   }
 
   /** Mark ended WITHOUT finalize => incomplete classification. */
-  noteEnded(): void { this.ended = true; }
+  noteEnded(): void {
+    if (this.deny()) return;
+    this.ended = true;
+  }
 
   completeness(): { state: "complete" | "incomplete"; reasons: string[] } {
     const reasons: string[] = [];
+    if (!this.authorized) reasons.push("not-authorized");
     if (!this.finalized) reasons.push("ended-without-finalize");
     if (this.missingEvents > 0) reasons.push("missing-events");
+    if (this.duplicateSeq > 0) reasons.push("duplicate-sequence");
     if (this.gapCount > 0) reasons.push("observer-gaps");
     if (this.nonMonotonic > 0) reasons.push("non-monotonic-timestamps");
     if (this.evictions > 0) reasons.push("descriptor-evictions");
-    if (!this.authorized) reasons.push("not-authorized");
+    if (this.checkpointEvictions > 0) {
+      reasons.push("checkpoint-evictions");
+    }
+    if (this.rangeEvictions > 0) reasons.push("range-evictions");
+    if (this.strippedFields > 0) reasons.push("stripped-fields");
+    if (Object.keys(this.missingCounts).length > 0) {
+      reasons.push("missing-metadata");
+    }
+    if (this.speechActive === true || this.speechSince !== null) {
+      reasons.push("open-speech-at-finalize");
+    }
     return { state: reasons.length ? "incomplete" : "complete", reasons };
   }
 
   finalize(monoMs: number): Record<string, unknown> {
+    if (this.deny()) return this.summary();
     this.finalized = true;
     this.ended = true;
-    this.checkpoint(monoMs);
+    this.checkpointInternal(monoMs);
     return this.summary();
   }
 
   summary(): Record<string, unknown> {
+    if (!this.authorized) {
+      // Unauthorized: collects nothing, reveals no session meta.
+      return {
+        schemaVersion: OBSERVER_SCHEMA_VERSION,
+        authorized: false,
+        completeness: "incomplete",
+        incompleteReasons: ["not-authorized", "ended-without-finalize"],
+        outcome: "unknown",
+        label: "mechanical-not-semantic; passive-not-heard",
+        executedInterventions: 0, providerCalls: 0,
+        mediaBytesRetained: 0, totalEvents: 0, counts: {},
+        counters: { unauthorizedAttempts: this.unauthorizedAttempts },
+        missing: [], availability: {},
+        descriptorsRetained: 0, rangesTracked: 0,
+      };
+    }
     const comp = this.completeness();
     return {
       schemaVersion: OBSERVER_SCHEMA_VERSION,
-      sessionId: this.meta.sessionId,
-      buildCommit: this.meta.buildCommit ?? null,
-      languagePair: this.meta.languagePair ?? null,
-      deviceClass: this.meta.deviceClass ?? null,
+      sessionId: trunc(this.meta.sessionId, 96),
+      buildCommit: trunc(this.meta.buildCommit, 96) ?? null,
+      languagePair: trunc(this.meta.languagePair, 96) ?? null,
+      deviceClass: trunc(this.meta.deviceClass, 96) ?? null,
       authorized: this.authorized,
       completeness: comp.state,
       incompleteReasons: comp.reasons,
@@ -745,6 +1036,12 @@ export class ResearchObserver {
       },
       missing: Object.entries(this.missingCounts)
         .map(([field, count]) => ({ field, count })),
+      availability: this.availability(),
+      coalesced: { ...this.coalescedCounts },
+      renderedQuanta: this.renderedQuanta,
+      renderedQuantumSamples: this.renderedQuantumSamples,
+      nativeChunks: { chunks: this.pcmChunks,
+        nativeSamples: this.pcmNativeSamples },
       checkpoints: this.checkpoints.length,
       descriptorsRetained: this.descriptors.length,
       descriptorCapacity: this.capacity,
@@ -759,42 +1056,156 @@ export class ResearchObserver {
     };
   }
 
-  /** Bounded JSON export with provenance. Missing metadata is
-   * explicitly listed, never silently ignored. Descriptors are
-   * truncated (counted) to respect maxBytes; aggregates stay. */
+  /** HARD-bounded JSON export with provenance. The final
+   * UTF-8 byte length is <= maxBytes INCLUDING ranges,
+   * intervals, metadata and strings: descriptors, ranges and
+   * intervals are capped/omitted (counted), strings are
+   * truncated, and a final byte-check loop shrinks the
+   * payload until it fits (minimal denied/truncated object
+   * for tiny budgets). Missing metadata and availability
+   * are explicitly listed, never silently ignored. */
   exportJson(opts: { generatedAtMonoMs: number; maxBytes?: number }):
     Record<string, unknown> {
-    const maxBytes = opts.maxBytes ?? 65536;
-    const comp = this.completeness();
-    const base: Record<string, unknown> = {
-      provenance: {
-        schemaVersion: OBSERVER_SCHEMA_VERSION,
-        buildCommit: this.meta.buildCommit ?? null,
-        generatedAtMonoMs: opts.generatedAtMonoMs,
-        completeness: comp.state,
-        incompleteReasons: comp.reasons,
-        sessionId: this.meta.sessionId,
-        languagePair: this.meta.languagePair ?? null,
-        deviceClass: this.meta.deviceClass ?? null,
-        label: "mechanical-not-semantic; simulation/passive-not-live-or-heard",
-      },
-      summary: this.summary(),
-      ranges: [...this.ranges.keys()].slice(0, 100)
-        .map((id) => this.classifyRange(id)),
-      descriptors: [] as ObserverDescriptor[],
-      descriptorsOmitted: 0,
-    };
-    let included = [...this.descriptors];
-    let omitted = 0;
-    for (;;) {
-      base.descriptors = included;
-      base.descriptorsOmitted = omitted;
-      const size = JSON.stringify(base).length;
-      if (size <= maxBytes || included.length === 0) break;
-      const drop = Math.max(1, Math.ceil(included.length / 4));
-      included = included.slice(drop);
-      omitted += drop;
+    if (this.deny()) {
+      const denied: Record<string, unknown> = {
+        authorized: false, completeness: "incomplete",
+        incompleteReasons: ["not-authorized"],
+        descriptors: [], descriptorsOmitted: 0,
+        ranges: [], rangesOmitted: 0, intervalsOmitted: 0,
+      };
+      return fitBytes(denied, clampMaxBytes(opts.maxBytes));
     }
-    return base;
+    const maxBytes = clampMaxBytes(opts.maxBytes);
+    const comp = this.completeness();
+    const capIntervals = (
+      r: RangeClassification, cap: number,
+    ): { range: Record<string, unknown>; omitted: number } => {
+      let omitted = 0;
+      const take = (ivs: Interval[]) => {
+        if (ivs.length > cap) omitted += ivs.length - cap;
+        return ivs.slice(0, cap);
+      };
+      return {
+        omitted,
+        range: {
+          ...r,
+          rangeId: trunc(r.rangeId, 64),
+          scheduled: take(r.scheduled),
+          renderedContiguous: take(r.renderedContiguous),
+          renderedAll: take(r.renderedAll),
+          cancelled: take(r.cancelled),
+          unknown: take(r.unknown),
+          holes: take(r.holes),
+        },
+      };
+    };
+    const allRangeIds = [...this.ranges.keys()];
+    let rangeCap = Math.min(allRangeIds.length, 100);
+    let intervalCap = 20;
+    let descriptors = [...this.descriptors];
+    let descriptorsOmitted = 0;
+    let stringCap = 96;
+    for (;;) {
+      let intervalsOmitted = 0;
+      const ranges = allRangeIds.slice(0, rangeCap).map((id) => {
+        const c = capIntervals(this.classifyRange(id), intervalCap);
+        intervalsOmitted += c.omitted;
+        return c.range;
+      });
+      const payload: Record<string, unknown> = {
+        provenance: {
+          schemaVersion: OBSERVER_SCHEMA_VERSION,
+          buildCommit: trunc(this.meta.buildCommit, stringCap) ?? null,
+          generatedAtMonoMs: opts.generatedAtMonoMs,
+          completeness: comp.state,
+          incompleteReasons: comp.reasons,
+          sessionId: trunc(this.meta.sessionId, stringCap),
+          languagePair: trunc(this.meta.languagePair, stringCap) ?? null,
+          deviceClass: trunc(this.meta.deviceClass, stringCap) ?? null,
+          label: "mechanical-not-semantic; simulation/passive-not-live-or-heard",
+        },
+        summary: this.summary(),
+        ranges,
+        rangesOmitted: allRangeIds.length - rangeCap,
+        intervalsOmitted,
+        descriptors,
+        descriptorsOmitted,
+        maxBytes,
+      };
+      if (byteLength(payload) <= maxBytes) return payload;
+      // Shrink in order: descriptors, ranges, intervals,
+      // strings — then fall through to the minimal fit.
+      if (descriptors.length > 0) {
+        const drop = Math.max(1, Math.ceil(descriptors.length / 2));
+        descriptors = descriptors.slice(drop);
+        descriptorsOmitted += drop;
+        continue;
+      }
+      if (rangeCap > 0) {
+        rangeCap = Math.floor(rangeCap / 2);
+        continue;
+      }
+      if (intervalCap > 0) {
+        intervalCap = Math.floor(intervalCap / 2);
+        continue;
+      }
+      if (stringCap > 8) {
+        stringCap = Math.floor(stringCap / 2);
+        continue;
+      }
+      return fitBytes(payload, maxBytes);
+    }
   }
+}
+
+const clampMaxBytes = (v: number | undefined): number =>
+  typeof v === "number" && Number.isFinite(v)
+    ? Math.max(2, Math.floor(v)) : 65536;
+const byteLength = (v: unknown): number =>
+  new TextEncoder().encode(JSON.stringify(v)).length;
+/** Last-resort fit: drop summary detail, then provenance
+ * detail, until the payload fits the hard byte bound. */
+function fitBytes(
+  payload: Record<string, unknown>, maxBytes: number,
+): Record<string, unknown> {
+  let cur: Record<string, unknown> = { ...payload, truncated: true };
+  if (byteLength(cur) <= maxBytes) return cur;
+  const summary = cur.summary as Record<string, unknown> | undefined;
+  cur = { ...cur, summary: summary ? {
+    completeness: summary.completeness,
+    incompleteReasons: summary.incompleteReasons,
+    totalEvents: summary.totalEvents,
+    missing: summary.missing,
+    availability: summary.availability,
+    counters: summary.counters,
+  } : undefined };
+  if (byteLength(cur) <= maxBytes) return cur;
+  cur = { ...cur, summary: summary ? {
+    completeness: summary.completeness,
+    totalEvents: summary.totalEvents,
+  } : undefined, ranges: [], descriptors: [] };
+  if (byteLength(cur) <= maxBytes) return cur;
+  const prov = cur.provenance as Record<string, unknown> | undefined;
+  cur = {
+    provenance: prov ? {
+      schemaVersion: prov.schemaVersion,
+      completeness: prov.completeness,
+      incompleteReasons: prov.incompleteReasons,
+    } : undefined,
+    authorized: cur.authorized,
+    completeness: cur.completeness,
+    incompleteReasons: cur.incompleteReasons,
+    descriptorsOmitted: cur.descriptorsOmitted ?? 0,
+    rangesOmitted: cur.rangesOmitted ?? 0,
+    intervalsOmitted: cur.intervalsOmitted ?? 0,
+    truncated: true,
+  };
+  if (byteLength(cur) <= maxBytes) return cur;
+  cur = { truncated: true,
+    descriptorsOmitted: cur.descriptorsOmitted ?? 0,
+    rangesOmitted: cur.rangesOmitted ?? 0 };
+  if (byteLength(cur) <= maxBytes) return cur;
+  cur = { truncated: true };
+  if (byteLength(cur) <= maxBytes) return cur;
+  return {};
 }

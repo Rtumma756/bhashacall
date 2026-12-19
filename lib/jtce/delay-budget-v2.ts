@@ -28,6 +28,13 @@
  *   qualification candidate.
  * D6 clarification shadow: frequency/eligibility estimated
  *   only; never activated or executed (executed = 0 always).
+ *
+ * SUCCESS (unified, ALL candidates D3/D4/D7/D8/D9): intervened
+ * AND finished (not unfinished at termination) AND missed
+ * critical strictly below the matched D0 scenario. The
+ * earlier v2-only definition (any recovered credit) is
+ * retired; D8 success under the unified definition fails
+ * the >=95% gate — reported corrected, not tuned.
  */
 import {
   R56, absorbableGapMs, generateScenarios, ivIntersect,
@@ -153,8 +160,13 @@ export function simulateV2(sc: R56Scenario, cfg: V2Config): V2Result {
     const unfinished = term !== null && completionMs > term;
     const realized = unfinished ? term : completionMs;
     const completionDelayMs = Math.max(0, realized - p0Completion);
+    // Unified success: intervened + finished + missed below
+    // matched D0 (same definition as adaptR56 D3/D4).
+    const success = extra.intervened === true && !unfinished &&
+      missed < simulateR56(sc, "D0").missedCriticalMs - 1e-9;
     return {
       ...base, ...extra,
+      success,
       missedCriticalMs: missed,
       completionDelayMs,
       downstreamDelayMs: Math.max(0,
@@ -318,11 +330,10 @@ export function simulateV2(sc: R56Scenario, cfg: V2Config): V2Result {
     ivIntersect(retainedRingAt(sc.ringIntervals, replayStart),
       [replay]));
   const credit = completedInTime && !replayContaminated ? recovered : [];
-  const creditMs = ivMeasure(credit);
   return finish(credit, completion, downstreamCompletion, {
     ...declineFields,
     eligible: true, intervened: true,
-    success: creditMs > 0 && completedInTime && !replayContaminated,
+    // success computed in finish() (unified definition).
     corruption: 0, // ring coverage was a hard eligibility gate
     plannedDelayMs: replayDur + R56.reserveMs,
     replayStartMs: replayStart,

@@ -355,9 +355,12 @@ export interface CallLiveCallbacks {
 
 export interface ResearchObservation {
   kind: "queue" | "pcm-received" | "scheduled-range"
-    | "rendered-quantum" | "chunk-end-ack" | "stop-playback";
+    | "rendered-quantum" | "chunk-end-ack" | "stop-playback"
+    | "cancelled-range" | "boundary" | "revision"
+    | "evidence-unavailable";
   monoMs: number;
   queueDepth?: number;
+  queueAgeMs?: number;
   nativeStartSample?: number;
   nativeSamples?: number;
   nativeRate?: number;
@@ -365,6 +368,11 @@ export interface ResearchObservation {
   startSample?: number;
   endSample?: number;
   sampleRate?: number;
+  durationMs?: number;
+  provenance?: string;
+  available?: boolean;
+  stale?: boolean;
+  evidence?: string;
 }
 
 export interface CallLiveFetchTokenResult {
@@ -685,6 +693,13 @@ export class CallLiveSession {
   private readonly jtceSessionTag =
     `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   private jtceTaps = new Map<AudioBufferSourceNode, { handle: RenderedTapHandle | null; segmentId: string; startAt: number; totalSamples: number }>();
+  // R5.7A research-only scheduled windows per source, so a
+  // stop can emit the honestly-known cancelled range
+  // (scheduled-but-not-yet-rendered graph frames) even when
+  // the rendered tap is not wired.
+  private researchSegments = new Map<AudioBufferSourceNode,
+    { segmentId: string; startFrame: number; endFrame: number;
+      sampleRate: number }>();
   private jtceSourceTap: SourceTapHandle | null = null;
   private jtceSourceSessionId: string | null = null;
   /** JTCE-R2 emit; no-op unless the page wired the callback. */
@@ -2490,6 +2505,16 @@ export class CallLiveSession {
       if (dropped) this.diagEvent("queue-drop", dropped.text);
     }
     this.syncQueuedNotification();
+    if (this.opts.callbacks.onResearchObservation) {
+      try {
+        this.opts.callbacks.onResearchObservation({
+          kind: "queue", monoMs: performance.now(),
+          queueDepth: this.queuedSpeech.length,
+          queueAgeMs: this.queueSince > 0
+            ? Math.max(0, Date.now() - this.queueSince) : 0,
+        });
+      } catch { /* evidence only */ }
+    }
     this.debug();
   }
 
@@ -2583,6 +2608,8 @@ export class CallLiveSession {
         this.opts.callbacks.onResearchObservation({
           kind: "queue", monoMs: performance.now(),
           queueDepth: this.queuedSpeech.length,
+          queueAgeMs: this.queueSince > 0
+            ? Math.max(0, Date.now() - this.queueSince) : 0,
         });
       } catch { /* evidence only */ }
     }
@@ -3076,28 +3103,36 @@ export class CallLiveSession {
       return;
     }
     if (!pcm.length) return;
-    // R5.6 passive: PCM reception metadata (24 kHz native
-    // coords, separate from AudioContext graph frames).
-    if (this.opts.callbacks.onDelayObservation) {
-      try {
-        this.opts.callbacks.onDelayObservation({
-          kind: "pcm-received", monoMs: performance.now(),
-          nativeStartSample: this.jtceNativePcmSamples,
-          nativeSamples: pcm.length, nativeRate: LIVE_OUTPUT_RATE,
-          queueDepth: this.playSources.size,
-        });
-      } catch { /* evidence only */ }
+    // R5.6/R5.7A passive: PCM reception metadata (24 kHz
+    // native coords, separate from AudioContext graph
+    // frames). The chunk start is captured BEFORE the counter
+    // advances and shared by both observers — the research
+    // observer previously read the post-increment counter
+    // (off by one chunk), and never advanced it alone.
+    if (this.opts.callbacks.onDelayObservation ||
+        this.opts.callbacks.onResearchObservation) {
+      const nativeStartSample = this.jtceNativePcmSamples;
+      if (this.opts.callbacks.onDelayObservation) {
+        try {
+          this.opts.callbacks.onDelayObservation({
+            kind: "pcm-received", monoMs: performance.now(),
+            nativeStartSample,
+            nativeSamples: pcm.length, nativeRate: LIVE_OUTPUT_RATE,
+            queueDepth: this.playSources.size,
+          });
+        } catch { /* evidence only */ }
+      }
+      if (this.opts.callbacks.onResearchObservation) {
+        try {
+          this.opts.callbacks.onResearchObservation({
+            kind: "pcm-received", monoMs: performance.now(),
+            nativeStartSample,
+            nativeSamples: pcm.length, nativeRate: LIVE_OUTPUT_RATE,
+            queueDepth: this.playSources.size,
+          });
+        } catch { /* evidence only */ }
+      }
       this.jtceNativePcmSamples += pcm.length;
-    }
-    if (this.opts.callbacks.onResearchObservation) {
-      try {
-        this.opts.callbacks.onResearchObservation({
-          kind: "pcm-received", monoMs: performance.now(),
-          nativeStartSample: this.jtceNativePcmSamples,
-          nativeSamples: pcm.length, nativeRate: LIVE_OUTPUT_RATE,
-          queueDepth: this.playSources.size,
-        });
-      } catch { /* evidence only */ }
     }
     this.lastPlaybackStopReason = null;
     const buffer = ctx.createBuffer(1, pcm.length, LIVE_OUTPUT_RATE);
@@ -3197,6 +3232,20 @@ export class CallLiveSession {
             segmentId, startSample: startFrame, endSample: endFrame,
             sampleRate: ctx.sampleRate,
           });
+          // Chunk boundary evidence (scheduled chunk edge,
+          // labelled as such — NOT a complete-unit boundary)
+          // and chunk revision currency at scheduling time.
+          this.opts.callbacks.onResearchObservation({
+            kind: "boundary", monoMs: performance.now(),
+            segmentId, durationMs: (totalSamples / ctx.sampleRate) * 1000,
+            provenance: "live-chunk-scheduled-boundary",
+            available: true, sampleRate: ctx.sampleRate,
+          });
+          this.opts.callbacks.onResearchObservation({
+            kind: "revision", monoMs: performance.now(),
+            segmentId, stale: false,
+            provenance: "live-chunk-revision-at-scheduling",
+          });
         } catch { /* evidence only */ }
       }
       if (this.opts.callbacks.onRenderedSegment) {
@@ -3222,6 +3271,18 @@ export class CallLiveSession {
         this.jtceTaps.delete(src);
         jtceSeg.handle?.detach();
         try { this.opts.callbacks.onRenderedSegment?.({ type: "cancelled", segmentId: jtceSeg.segmentId, reason: "start-failed" }); } catch { /* ignore */ }
+        if (this.opts.callbacks.onResearchObservation) {
+          try {
+            const startFrame = Math.round(startAt * ctx.sampleRate);
+            this.opts.callbacks.onResearchObservation({
+              kind: "cancelled-range", monoMs: performance.now(),
+              segmentId: jtceSeg.segmentId, startSample: startFrame,
+              endSample: startFrame + jtceSeg.totalSamples,
+              sampleRate: ctx.sampleRate,
+              provenance: "start-failed",
+            });
+          } catch { /* evidence only */ }
+        }
       }
       return;
     }
@@ -3234,6 +3295,14 @@ export class CallLiveSession {
     }
     this.playSources.add(src);
     this.playSourceWindows.set(src, { startAt, endAt: startAt + buffer.duration });
+    if (jtceSegmentId && this.opts.callbacks.onResearchObservation) {
+      this.researchSegments.set(src, {
+        segmentId: jtceSegmentId,
+        startFrame: Math.round(startAt * ctx.sampleRate),
+        endFrame: Math.round((startAt + buffer.duration) * ctx.sampleRate),
+        sampleRate: ctx.sampleRate,
+      });
+    }
     // R5.6 passive: scheduled window + rendered-tap presence.
     if (this.opts.callbacks.onDelayObservation) {
       try {
@@ -3270,6 +3339,7 @@ export class CallLiveSession {
       }
       this.playSources.delete(src);
       this.playSourceWindows.delete(src);
+      this.researchSegments.delete(src);
       if (this.playSources.size === 0) {
         try {
           this.opts.callbacks.onAudiblePlayback?.(false);
@@ -3333,8 +3403,42 @@ export class CallLiveSession {
           kind: "stop-playback", monoMs: performance.now(),
           queueDepth: this.playSources.size,
         });
+        // Cancelled ranges: scheduled-but-not-yet-rendered
+        // graph frames per segment, from the known scheduled
+        // window and the context clock at stop. Segments with
+        // no known window record explicit unavailable, never
+        // a fabricated range.
+        let cancelledEmitted = 0;
+        if (this.audioCtx) {
+          const nowFrame = Math.round(
+            this.audioCtx.currentTime * this.audioCtx.sampleRate);
+          for (const seg of this.researchSegments.values()) {
+            const cancelStart = Math.min(seg.endFrame,
+              Math.max(seg.startFrame, nowFrame));
+            if (cancelStart < seg.endFrame) {
+              cancelledEmitted++;
+              this.opts.callbacks.onResearchObservation({
+                kind: "cancelled-range", monoMs: performance.now(),
+                segmentId: seg.segmentId, startSample: cancelStart,
+                endSample: seg.endFrame, sampleRate: seg.sampleRate,
+                provenance: reason ?? "playback-stopped",
+              });
+            }
+          }
+        }
+        if (cancelledEmitted === 0 &&
+            (this.queuedSpeech.length > 0 ||
+             this.pendingAudio.length > 0)) {
+          this.opts.callbacks.onResearchObservation({
+            kind: "evidence-unavailable", monoMs: performance.now(),
+            evidence: "cancelledRange",
+            provenance: "stop-cleared-queued-or-pending-without-scheduled-range",
+            available: false,
+          });
+        }
       } catch { /* evidence only */ }
     }
+    this.researchSegments.clear();
     // H2: an interrupted/stopped turn's later chunks must pass
     // the gate again — release never carries over a stop.
     this.streamReleased = false;
