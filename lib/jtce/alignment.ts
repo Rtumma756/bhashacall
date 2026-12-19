@@ -359,7 +359,7 @@ export class AlignmentAnalyzer {
       const slice = Math.floor(meta.sampleRate / 2);
       for (let off = 0; off < pcm.length; off += slice) {
         out.push(...this.pushPcm(pcm.subarray(off, off + slice),
-          off === 0 ? meta : { ...meta, discontinuity: false }));
+          { ...meta, discontinuity: false }));
         if (this.disabled) break;
       }
       return out;

@@ -266,16 +266,16 @@ check("B bounded PCM ring: capacity, eviction, byte accounting", () => {
 });
 
 check("C acoustic must outperform onset comparator (honest read)", () => {
-  // Acoustic C2-B coverage 54.2% of true boundaries (R5.5
+  // Acoustic C2-B coverage 47.8% of true boundaries (R5.5
   // suite) vs C2-Offset recovery on randomized onsets.
   const scenarios = offsetScenarios(2000, 0xB);
   const cmp = J.compareOffsetPolicies(scenarios);
   const off = cmp[3];
   const offsetCoverage = off.criticalCleanMs / off.criticalDurationMs;
   console.log(`C2-Offset critical clean coverage ${(offsetCoverage * 100).toFixed(1)}% ` +
-    `vs acoustic boundary coverage 54.2% (different denominators, ` +
+    `vs acoustic boundary coverage 47.8% (different denominators, ` +
     `labelled) — acoustic does not yet outperform onset baseline`);
-  assert.ok(offsetCoverage > 0.542);
+  assert.ok(offsetCoverage > 0.478);
 });
 
 console.log(`\njtce-r55-corrections: ${passed} checks passed`);

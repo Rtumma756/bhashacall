@@ -53,7 +53,7 @@ export class PcmRing {
 
   write(startMs: number, durationMs: number): void {
     if (!Number.isFinite(startMs) || !Number.isFinite(durationMs) ||
-        durationMs < 0) return;
+        durationMs < 0 || startMs < 0) return;
     const end = startMs + durationMs;
     this.intervals.push([startMs, end]);
     this.intervals.sort((a, b) => a[0] - b[0]);
@@ -170,7 +170,9 @@ export function simulateOffset(
   };
   const numeric = [sc.criticalStartMs, sc.criticalEndMs,
     sc.segmentDurationMs, sc.onsetMs, sc.interruptionDurationMs,
-    sc.ringOldestMs, sc.ringNewestMs];
+    sc.ringOldestMs, sc.ringNewestMs,
+    sc.detectErrorMs ?? 0, sc.replayOverlapMs ?? 0,
+    sc.phraseStartMs ?? 0];
   if (!numeric.every(Number.isFinite) || sc.segmentDurationMs <= 0) {
     return finish(sc, policy, 0, 0, 0, 0, false,
       "invalid-scenario", defects);

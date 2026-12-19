@@ -735,7 +735,8 @@ export class JtceObservable {
       }
       if (ev.type === "quantum") {
         const before = seg.contiguousAckSamples;
-        const range = seg.noteGraphQuantum(ev.ack);
+        const range = seg.noteGraphQuantum(
+          { ...ev.ack, segmentId: seg.meta.segmentId });
         if (!range) {
           if (ev.ack.generation !== seg.meta.generation)
             this.staleSegmentEvents += 1;
