@@ -670,6 +670,12 @@ check("UAT: ?jtce=1 persists, guest link carries, panel visible", () => {
   assert.equal(J.withJtceFlag("https://x/?room=abc", true), "https://x/?room=abc&jtce=1");
   assert.equal(J.withJtceFlag("https://x/?room=abc", false), "https://x/?room=abc");
   assert.match(page, /data-testid="jtce-trace-panel"/);
+  // Panel minimized by default: small toggle, expandable, so it
+  // never overlays call UI / New call controls.
+  assert.match(page, /useState\(false\)[^\n]*\n(?:.*\n){0,3}.*jtcePanelOpen|jtcePanelOpen, setJtcePanelOpen\] = useState\(false\)/);
+  assert.match(page, /data-testid="jtce-trace-toggle"/);
+  assert.match(page, /data-testid="jtce-trace-collapse"/);
+  assert.match(page, /if \(!jtcePanelOpen\)/);
   assert.match(page, /Playback evidence/);
   assert.match(page, /Reconciliation:/);
   assert.match(page, /withJtceFlag\(\s*`\$\{window\.location\.origin\}\/\?room=/);

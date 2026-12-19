@@ -1030,6 +1030,9 @@ export default function Home() {
   // readJtceFlag), driving the trace panel + guest-link carry.
   const [jtceEnabled, setJtceEnabled] = useState(false);
   const [jtceSnapshot, setJtceSnapshot] = useState<Record<string, any> | null>(null);
+  // JTCE panel: minimized by default (small toggle only) so it
+  // never covers call UI / New call controls; expand on tap.
+  const [jtcePanelOpen, setJtcePanelOpen] = useState(false);
   useEffect(() => { setJtceEnabled(readJtceFlag()); }, []);
   const diagTapRef = useRef({ count: 0, firstAt: 0 });
   useEffect(() => {
@@ -15076,6 +15079,27 @@ export default function Home() {
     const rec = snap?.reconciliation;
     const roster: any[] = snap?.roster ?? [];
     const events: any[] = snap?.events ?? [];
+    if (!jtcePanelOpen) {
+      return (
+        <button
+          type="button"
+          data-testid="jtce-trace-toggle"
+          aria-label="Show JTCE trace"
+          aria-expanded={false}
+          onClick={() => setJtcePanelOpen(true)}
+          style={{
+            position: "fixed", top: "max(8px, env(safe-area-inset-top))",
+            right: 8, padding: "4px 10px", minHeight: 32,
+            border: "1px solid #7c5cff", borderRadius: 999,
+            background: "rgba(24,16,48,0.92)", color: "#fff", fontSize: 12,
+            lineHeight: 1.4, zIndex: 2147483000, cursor: "pointer",
+            boxShadow: "0 4px 16px rgba(0,0,0,0.35)",
+          }}
+        >
+          JTCE ▸{unknown ? ` · ${unknown} unknown` : ""}
+        </button>
+      );
+    }
     return (
       <section
         data-testid="jtce-trace-panel"
@@ -15091,6 +15115,21 @@ export default function Home() {
           boxShadow: "0 8px 32px rgba(0,0,0,0.45)",
         }}
       >
+        <button
+          type="button"
+          data-testid="jtce-trace-collapse"
+          aria-label="Hide JTCE trace"
+          aria-expanded={true}
+          onClick={() => setJtcePanelOpen(false)}
+          style={{
+            float: "right", padding: "2px 10px", minHeight: 32,
+            border: "1px solid #7c5cff", borderRadius: 999,
+            background: "transparent", color: "#fff", fontSize: 12,
+            cursor: "pointer",
+          }}
+        >
+          Hide ▾
+        </button>
         <strong>JTCE trace</strong> · flag on (?jtce=1)
         {snap ? (
           <>
