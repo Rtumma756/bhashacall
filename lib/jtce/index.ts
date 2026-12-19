@@ -48,6 +48,13 @@ import {
   type SyncMessage,
 } from "./clock-sync";
 import {
+  RecoveryExecutorRegistry, parseRecoverySelection, recoveryGate,
+  recoverySnapshot, runRecovery,
+  type RecoveryGateInput, type RecoveryGateResult,
+  type RecoveryPolicyId, type RecoveryRunResult,
+  type RecoveryScenarioInput,
+} from "./recovery";
+import {
   SourceLedger, type CaptureSessionMeta, type MarkOutcome,
   type ProviderResponse, type SourceLifecycleKind, type SourceQuantum,
   type SourceRange,
@@ -128,6 +135,19 @@ export {
   type LatencyDecision, type LatencyInput, type LocalClockSources,
   type OffsetEstimate, type SyncMessage, type SyncState,
 } from "./clock-sync";
+export {
+  P0_BASELINE, P0_FINGERPRINT, R5, RecoveryExecutorRegistry,
+  backlogBand, decideCorrection, decideRecovery, fnv1a,
+  isCriticalSegment, parseRecoverySelection, recoveryGate,
+  recoverySnapshot, replayRecovery, runRecovery,
+  scenarioFingerprint, validateDecision,
+  type BacklogBand, type DecisionContext, type RecoveryAction,
+  type RecoveryDecision, type RecoveryGateInput,
+  type RecoveryGateResult, type RecoveryInterruptionInput,
+  type RecoveryMode, type RecoveryPolicyId, type RecoveryRunResult,
+  type RecoveryScenarioInput, type RecoverySegmentInput,
+  type SegmentOutcome as RecoverySegmentOutcome, type SegmentOutcomeState, type SegmentTag,
+} from "./recovery";
 export {
   EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
   type EvidenceRung, type JtceEvent, type JtceEventKind, type JtceTraceExport,
@@ -261,6 +281,13 @@ export class JtceObservable {
   private clockTimer: ReturnType<typeof setInterval> | null = null;
   private latencyLedger = new LatencyLedger();
   staleClockEvents = 0;
+  // JTCE-R5 recovery (flag-on only; executor registry created
+  // lazily on explicit harness selection, so flag-off and
+  // production send zero recovery messages and never run it).
+  private recoveryGateResult: RecoveryGateResult | null = null;
+  private recoveryRegistry: RecoveryExecutorRegistry | null = null;
+  private recoveryLastRun: RecoveryRunResult | null = null;
+  recoveryRefused = 0;
   staleSourceEvents = 0;
   private segmentTraceMarks = new Map<string, number>();
   private segmentStartedTraced = new Set<string>();
@@ -1227,6 +1254,52 @@ export class JtceObservable {
   }
 
 
+  /** JTCE-R5: explicit policy selection. Active only when the
+   * gate passes (Preview + ?jtce=1 + harness + explicit
+   * policy); production ignores overrides. Returns the gate
+   * result; never drives live call audio. */
+  selectRecovery(input: RecoveryGateInput): RecoveryGateResult | null {
+    if (!this.enabled) return null;
+    try {
+      const gate = recoveryGate({ ...input, jtceFlag: input.jtceFlag && this.enabled });
+      this.recoveryGateResult = gate;
+      if (!gate.active && !gate.loggingOnly) this.recoveryRefused++;
+      if (gate.active && gate.policy) {
+        this.recoveryRegistry ??= new RecoveryExecutorRegistry();
+        if (!this.recoveryRegistry.register("me", gate.policy))
+          this.recoveryRefused++;
+      }
+      return gate;
+    } catch { return null; }
+  }
+
+  /** JTCE-R5 test-harness run (simulation/shadow/logging).
+   * Refused unless the gate passed for this policy. */
+  runRecoveryHarness(
+    scenario: RecoveryScenarioInput,
+    mode: "deterministic-sim" | "shadow" | "active-preview" = "deterministic-sim",
+  ): RecoveryRunResult | null {
+    if (!this.enabled) return null;
+    try {
+      const gate = this.recoveryGateResult;
+      if (!gate || (!gate.active && !gate.loggingOnly) || !gate.policy) {
+        this.recoveryRefused++;
+        return null;
+      }
+      const result = runRecovery(scenario, gate.policy,
+        { mode: gate.loggingOnly ? "deterministic-sim" : mode, gate });
+      this.recoveryLastRun = result;
+      return result;
+    } catch { this.recoveryRefused++; return null; }
+  }
+
+  recoverySnapshot(): object | null {
+    if (!this.enabled) return null;
+    return { ...recoverySnapshot(this.recoveryGateResult,
+      this.recoveryRegistry, this.recoveryLastRun),
+      refused: this.recoveryRefused };
+  }
+
   snapshot(): object | null {
     if (!this.enabled) return null;
     const deliveries = this.ledger.all();
@@ -1287,6 +1360,7 @@ export class JtceObservable {
       staleSourceEvents: this.staleSourceEvents,
       turnGraph: this.turnGraph.snapshot(),
       clockSync: this.clockSyncSnapshot(),
+      recovery: this.recoverySnapshot(),
       staleTurnGraphEvents: this.staleTurnGraphEvents,
       renderedSegmentList: [...this.segments.values()]
         .slice(-SNAPSHOT_ARRAY_CAP).map((s) => s.snapshot()),

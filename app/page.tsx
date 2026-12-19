@@ -49,7 +49,7 @@ import {
 } from "@/lib/call-webspeech";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
-  JtceObservable, readJtceFlag, withJtceFlag,
+  JtceObservable, parseRecoverySelection, readJtceFlag, withJtceFlag,
   attachSourceTap, preloadSourceTap, type SourceTapHandle,
 } from "@/lib/jtce";
 import {
@@ -3182,6 +3182,22 @@ export default function Home() {
       const gen = (jtceRef.current?.lifecycle.generation ?? 0) + 1;
       const j = new JtceObservable(true, { roomId: roomCode || null, generation: gen });
       j.start("me");
+      // JTCE-R5 recovery selection (Preview harness only):
+      // production hostname ignores overrides; no selection =
+      // no executor, behaviour unchanged. Panel/snapshot only —
+      // never drives live call audio.
+      try {
+        const sel = parseRecoverySelection(window.location.search);
+        if (sel.policy) {
+          const host = window.location.hostname;
+          j.selectRecovery({
+            deployment: host === "bhashacall-one.vercel.app" ? "production"
+              : host.endsWith(".vercel.app") ? "preview" : "local",
+            jtceFlag: true, testHarnessSession: sel.harness,
+            explicitPolicy: sel.policy,
+          });
+        }
+      } catch { /* observability must never break the call */ }
       jtceRef.current = j;
     }
   }, [screen, roomCode, myLang, peerLang]);
@@ -15373,6 +15389,8 @@ export default function Home() {
             Turn graph (R3): {snap.turnGraph ? (() => { const g = snap.turnGraph.summary; const cov = Object.entries(snap.turnGraph.coverageByPath ?? {}).map(([path, c]: [string, any]) => `${path}[exp ${c.edgesByClass.explicit} der ${c.edgesByClass.derived} est ${c.edgesByClass.estimated} amb ${c.edgesByClass.ambiguous} unk ${c.edgesByClass.unknown} unlinkedTurns ${c.unlinkedTurns}]`).join(" "); return `nodes ${g.nodes} edges ${g.edges} verified(explicit) ${g.verifiedEdges} revisions ${g.revisions} unlinked turns ${g.unlinkedTurns} utterances ${g.unlinkedUtterances} ambiguous ${g.ambiguousEdges} uncommitted corrections ${g.uncommittedCorrections} pending lineage ${g.pendingLineage ?? 0} coalesced partials ${g.coalescedPartials ?? 0} rejected-after-end ${g.rejectedAfterEnd ?? 0} ghost renders ${g.ghostRendersRejected ?? 0} id collisions ${g.idCollisionsRejected ?? 0} replay-faithful ${g.replayFaithful ? "yes" : "NO-past-event-cap"} · overflow nodes ${g.overflow?.nodes ?? 0} edges ${g.overflow?.edges ?? 0} revisions ${g.overflow?.revisions ?? 0} renders ${g.overflow?.renders ?? 0} edge-history ${g.overflow?.edgeHistory ?? 0} events ${g.overflow?.events ?? 0} pending ${g.overflow?.pending ?? 0} · coverage ${cov || "—"} · association evidence ≠ semantic ground truth`; })() : "—"}
             <br />
             Clock sync (R4): {snap.clockSync ? (() => { const cs = snap.clockSync; const pairs = (cs.mesh?.pairs ?? []).map((pr: any) => `${pr.remoteId?.slice(0, 6)}:${pr.state}${pr.estimate ? ` θ${pr.estimate.thetaMs}±${pr.estimate.uncertaintyMs}ms n${pr.estimate.validExchanges}${pr.estimate.diagnosticOnly ? " (diagnostic pre-sync, not usable)" : ""}` : pr.initiator ? " θunknown" : " θunknown (responder by design — only initiator holds estimate)"} probes ${pr.counters.probesSent} contra ${pr.counters.contradictions} stale-gen ${pr.counters.staleGeneration} after-end ${pr.counters.afterEndRejected}`).join(" · "); const b = cs.mesh?.budget; return `${pairs || "no pairs yet"} · budget capture≤${b?.captureMs} + alignment≤${b?.alignmentMs} + render≤${b?.renderMs} + measure≤${b?.measureMs} = ≤${b?.totalMs}ms · latency decisions ${cs.latency?.total ?? 0} ${JSON.stringify(cs.latency?.byEligibility ?? {})} · offset intervals, not perfect sync; no mouth-to-ear claim`; })() : "—"}
+            <br />
+            Recovery (R5): {snap.recovery ? (() => { const r = snap.recovery; const lr = r.lastRun; return `gate ${r.gate.active ? "ACTIVE" : r.gate.loggingOnly ? "logging-only" : "off"} (${r.gate.reason}) policy ${r.gate.policy ?? "none"} P0-fp ${r.p0Fingerprint} refused ${r.refused}${lr ? ` · last ${lr.scenarioId}/${lr.policy}/${lr.mode} critical-heard ${lr.metrics.criticalFullyHeard}/${lr.metrics.criticalTotal} added-delay ${lr.metrics.addedDelayMs}ms unresolved ${lr.metrics.unresolvedExposed}` : " · no harness run"} · simulation/shadow only, no recovered-meaning claim`; })() : "—"}
             <br />
             Four tracks: capture {snap.fourTracks?.capture?.length ?? 0} · submission {snap.fourTracks?.submission?.length ?? 0} · response {snap.fourTracks?.response?.length ?? 0} · rendered {snap.fourTracks?.rendered?.length ?? 0} · unlinked responses {snap.fourTracks?.unlinked?.responses?.length ?? 0} (semantic alignment = R3, not inferred) · captured evidence ≠ semantic ground truth · no audio retained
             <br />
