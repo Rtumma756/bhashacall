@@ -13,7 +13,7 @@
  */
 import { ivIntersect, ivMeasure, ivMerge, ivSubtract, type Interval } from "./delay-recovery";
 import {
-  D6ClarificationShadow, evaluateD6Shadow,
+  D6ClarificationShadow, d6NoActionDecision,
   whitelistD6ShadowInput,
   type D6ShadowEngineDecision, type D6ShadowInput,
 } from "./d6-shadow";
@@ -1040,16 +1040,20 @@ export class ResearchObserver {
   }
   /** D6 clarification shadow (full engine, shadow only):
    * observable-only input, executed prompts 0, provider
-   * calls 0. Unauthorized/post-finalize collects nothing and
-   * does not mutate engine state; the returned decision is a
-   * stateless one-shot. Summary/export carry the engine
-   * summary under `d6Shadow`. */
+   * calls 0. Unauthorized/post-finalize returns NO_ACTION
+   * WITHOUT reading the input at all (no getter on it is
+   * touched), collects nothing and does not mutate engine
+   * state. Summary/export carry the engine summary under
+   * `d6Shadow`. */
   noteD6ShadowDecision(
     monoMs: number, input: D6ShadowInput,
   ): D6ShadowEngineDecision {
+    if (this.denyMutator()) {
+      return d6NoActionDecision(
+        "unauthorized-or-finalized", monoMs);
+    }
     const clean = whitelistD6ShadowInput(input);
     clean.decisionTimeMs = monoMs;
-    if (this.denyMutator()) return evaluateD6Shadow(clean);
     const decision = this.d6ShadowEngine.evaluate(clean);
     this.d6ShadowDecisions++;
     this.noteAvail("shadowDecision", true);

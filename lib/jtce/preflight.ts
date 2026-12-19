@@ -23,8 +23,18 @@ import {
 } from "./observer";
 import {
   D6ClarificationShadow, D6_DECISION_KINDS,
+  d6NoActionDecision,
   type D6ShadowEngineDecision, type D6ShadowInput,
 } from "./d6-shadow";
+
+/** Getter-safe read for sanitizers/prep: a throwing getter
+ * or proxy trap is missing data, never an exception. */
+const safeRead = (obj: unknown, key: string): unknown => {
+  try {
+    if (!obj || typeof obj !== "object") return undefined;
+    return (obj as Record<string, unknown>)[key];
+  } catch { return undefined; }
+};
 
 export const PREFLIGHT_PARAM = "jtce-preflight";
 export const PREFLIGHT_SCHEMA_VERSION = "jtce-preflight/1";
@@ -481,7 +491,7 @@ export function sanitizeFeedback(
      complete: boolean } {
   const out: FeedbackAnswers = {};
   for (const q of FEEDBACK_QUESTIONS) {
-    const v = answers?.[q.id];
+    const v = safeRead(answers, q.id);
     if (typeof v === "string" && q.options.includes(v)) out[q.id] = v;
   }
   const answered = Object.keys(out).length;
@@ -494,7 +504,9 @@ export function sanitizeCardProgress(
 ): { cards: CardProgress; done: number; total: number;
      complete: boolean } {
   const cards: CardProgress = {};
-  for (const c of CONVERSATION_CARDS) cards[c.id] = progress?.[c.id] === true;
+  for (const c of CONVERSATION_CARDS) {
+    cards[c.id] = safeRead(progress, c.id) === true;
+  }
   const done = Object.values(cards).filter(Boolean).length;
   return { cards, done, total: CONVERSATION_CARDS.length,
     complete: done === CONVERSATION_CARDS.length };
@@ -541,20 +553,28 @@ export function evaluateD6ShadowPrep(input: {
 }): D6ShadowDecision {
   const reasons: string[] = [];
   let state: D6ShadowState;
-  const overlapMs = typeof input?.overlapMs === "number" &&
-    Number.isFinite(input.overlapMs) ? input.overlapMs : 0;
-  if (input?.terminated) {
+  const overlapRaw = safeRead(input, "overlapMs");
+  const overlapMs = typeof overlapRaw === "number" &&
+    Number.isFinite(overlapRaw) ? overlapRaw : 0;
+  const clockUncRaw = safeRead(input, "clockUncertaintyMs");
+  const clockLimitRaw = safeRead(input, "clockLimitMs");
+  // Caller clock limit is capped; it cannot widen the gate
+  // beyond the default limit.
+  const clockLimit = Math.min(
+    typeof clockLimitRaw === "number" &&
+      Number.isFinite(clockLimitRaw) ? clockLimitRaw : 60, 60);
+  if (safeRead(input, "terminated")) {
     state = "declined-terminated";
     reasons.push("session-terminated");
   } else if (overlapMs <= 0) {
     state = "not-observed";
     reasons.push("no-overlap-observed");
-  } else if (input?.echoSuspected) {
+  } else if (safeRead(input, "echoSuspected")) {
     state = "observed-overlap-echo-suspected";
     reasons.push("echo-or-false-speech-suspected");
-  } else if (typeof input?.clockUncertaintyMs === "number" &&
-      Number.isFinite(input.clockUncertaintyMs) &&
-      input.clockUncertaintyMs > (input.clockLimitMs ?? 60)) {
+  } else if (typeof clockUncRaw === "number" &&
+      Number.isFinite(clockUncRaw) &&
+      clockUncRaw > clockLimit) {
     state = "observed-overlap-clock-uncertain";
     reasons.push("clock-uncertainty-over-limit");
   } else {
@@ -604,8 +624,25 @@ export class D6ShadowPrepTracker {
    * shadow only, executed prompts 0). Prep classification
    * above stays backward compatible; engine decisions are
    * tracked per listener with dedupe/cooldown/invalidation
-   * and a bounded hash-chained audit log. */
-  recordEngine(input: D6ShadowInput): D6ShadowEngineDecision {
+   * and a bounded hash-chained audit log.
+   *
+   * Consent gate: recording requires explicit consent for
+   * this call — `true`, `{ authorized: true }` or
+   * `{ consent: true }`. Without it the input is not read
+   * at all, engine state is untouched, and NO_ACTION is
+   * returned. */
+  recordEngine(
+    input: D6ShadowInput,
+    consent?: boolean | { authorized?: boolean;
+      consent?: boolean },
+  ): D6ShadowEngineDecision {
+    const consented = consent === true ||
+      (typeof consent === "object" && consent !== null &&
+        (safeRead(consent, "authorized") === true ||
+          safeRead(consent, "consent") === true));
+    if (!consented) {
+      return d6NoActionDecision("consent-not-granted");
+    }
     return this.engine.evaluate(input);
   }
   engineSummary(): Record<string, unknown> {
@@ -715,10 +752,24 @@ export function samplingDelta(
 
 /* ---------- export whitelists (injected keys stripped) ---------- */
 
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
+const isObj = (v: unknown): v is Record<string, unknown> => {
+  try {
+    return typeof v === "object" && v !== null &&
+      !Array.isArray(v);
+  } catch { return false; }
+};
+/** Sanitized numbers are always finite, nonnegative and
+ * capped; counts additionally integer-clamped to a bounded
+ * maximum. Negative/huge/injected counts never survive. */
+const MAX_SANITIZED_NUM = 1e12;
+const MAX_SANITIZED_COUNT = 1000000;
 const num = (v: unknown): number | null =>
-  typeof v === "number" && Number.isFinite(v) ? v : null;
+  typeof v === "number" && Number.isFinite(v)
+    ? Math.min(MAX_SANITIZED_NUM, Math.max(0, v)) : null;
+const countNum = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v)
+    ? Math.min(MAX_SANITIZED_COUNT,
+        Math.max(0, Math.floor(v))) : null;
 const str = (v: unknown, max = 96): string | null =>
   typeof v === "string" ? v.slice(0, max) : null;
 const pickNums = (src: unknown, keys: readonly string[]):
@@ -726,25 +777,49 @@ const pickNums = (src: unknown, keys: readonly string[]):
   const out: Record<string, number> = {};
   if (!isObj(src)) return out;
   for (const k of keys) {
-    const v = num(src[k]);
+    const v = num(safeRead(src, k));
+    if (v !== null) out[k] = v;
+  }
+  return out;
+};
+const pickCounts = (src: unknown, keys: readonly string[]):
+  Record<string, number> => {
+  const out: Record<string, number> = {};
+  if (!isObj(src)) return out;
+  for (const k of keys) {
+    const v = countNum(safeRead(src, k));
     if (v !== null) out[k] = v;
   }
   return out;
 };
 const pickCountMap = (src: unknown, keys: readonly string[]):
-  Record<string, number> => pickNums(src, keys);
+  Record<string, number> => pickCounts(src, keys);
+/** Getter-safe bounded array snapshot. */
+const safeArray = (v: unknown, max: number): unknown[] => {
+  try {
+    if (!Array.isArray(v)) return [];
+  } catch { return []; }
+  const lenRaw = safeRead(v, "length");
+  const len = typeof lenRaw === "number" &&
+      Number.isFinite(lenRaw)
+    ? Math.min(max, Math.max(0, Math.floor(lenRaw))) : 0;
+  const out: unknown[] = [];
+  for (let i = 0; i < len; i++) out.push(safeRead(v, String(i)));
+  return out;
+};
 
 export function sanitizeSamplingSummary(
   input: SamplingSummary | Record<string, unknown> | null | undefined,
 ): Record<string, unknown> | null {
   if (!isObj(input)) return null;
   return {
-    running: input.running === true,
-    intervalMs: num(input.intervalMs) ?? 50,
-    ...pickNums(input, ["samples", "unavailableSamples", "onsets",
-      "quiets", "samplesDuringPlayback", "onsetsDuringPlayback",
-      "quietsDuringPlayback", "maxGapMs"]),
-    lastSampleMonoMs: num(input.lastSampleMonoMs),
+    running: safeRead(input, "running") === true,
+    intervalMs: num(safeRead(input, "intervalMs")) ?? 50,
+    ...pickCounts(input, ["samples", "unavailableSamples",
+      "onsets", "quiets", "samplesDuringPlayback",
+      "onsetsDuringPlayback", "quietsDuringPlayback"]),
+    ...pickNums(input, ["maxGapMs"]),
+    lastSampleMonoMs: num(safeRead(input, "lastSampleMonoMs")),
     queueEventsRequired: 0,
     providerEventsRequired: 0,
     providerCalls: 0,
@@ -759,20 +834,48 @@ const D6_STATES: readonly string[] = [
 export function sanitizeD6Summary(
   input: Record<string, unknown> | null | undefined,
 ): Record<string, unknown> {
-  const byState = isObj(input) ? pickCountMap(input.byState, D6_STATES) : {};
-  const engine = isObj(input) && isObj(input.engine)
-    ? input.engine : null;
+  const byState = isObj(input)
+    ? pickCountMap(safeRead(input, "byState"), D6_STATES) : {};
+  const engineRaw = isObj(input) ? safeRead(input, "engine") : null;
+  const engine = isObj(engineRaw) ? engineRaw : null;
+  const auditRaw = engine ? safeRead(engine, "audit") : null;
+  const audit = isObj(auditRaw) ? auditRaw : null;
+  const hashStr = (v: unknown): string | null =>
+    typeof v === "string" && /^[0-9a-f]{8}$/.test(v) ? v : null;
   return {
-    decisions: isObj(input) ? num(input.decisions) ?? 0 : 0,
+    decisions: isObj(input)
+      ? countNum(safeRead(input, "decisions")) ?? 0 : 0,
     byState,
     engine: {
-      decisions: engine ? num(engine.decisions) ?? 0 : 0,
+      epoch: engine
+        ? countNum(safeRead(engine, "epoch")) ?? 0 : 0,
+      decisions: engine
+        ? countNum(safeRead(engine, "decisions")) ?? 0 : 0,
       byDecision: engine
-        ? pickCountMap(engine.byDecision, D6_DECISION_KINDS)
+        ? pickCountMap(safeRead(engine, "byDecision"),
+            D6_DECISION_KINDS)
         : {},
-      ...pickNums(engine, ["suppressedDuplicates",
+      ...pickCounts(engine, ["suppressedDuplicates",
         "invalidations", "unresolvedCount",
         "unresolvedListeners"]),
+      audit: {
+        epoch: audit
+          ? countNum(safeRead(audit, "epoch")) ?? 0 : 0,
+        length: audit
+          ? countNum(safeRead(audit, "length")) ?? 0 : 0,
+        capacity: audit
+          ? countNum(safeRead(audit, "capacity")) ?? 0 : 0,
+        evictions: audit
+          ? countNum(safeRead(audit, "evictions")) ?? 0 : 0,
+        checkpointSeq: audit
+          ? countNum(safeRead(audit, "checkpointSeq")) ?? 0 : 0,
+        headHash: audit ? hashStr(safeRead(audit, "headHash")) : null,
+        chainBaseHash: audit
+          ? hashStr(safeRead(audit, "chainBaseHash")) : null,
+        commitmentHash: audit
+          ? hashStr(safeRead(audit, "commitmentHash")) : null,
+        label: "tamper-evident-not-security",
+      },
       basis: "observable-evidence-only",
       semanticEligibility: "unavailable",
       semanticConfidence: null,
@@ -840,11 +943,15 @@ function sanitizeProvenanceCounts(src: unknown):
   Record<string, number> {
   const out: Record<string, number> = {};
   if (!isObj(src)) return out;
-  for (const [k, v] of Object.entries(src).slice(0, 16)) {
+  let entries: [string, unknown][] = [];
+  try {
+    entries = Object.keys(src).slice(0, 16)
+      .map((k) => [k, safeRead(src, k)] as [string, unknown]);
+  } catch { return out; }
+  for (const [k, v] of entries) {
     // Provenance labels are known categorical values only.
-    if (isKnownProvenance(k) && num(v) !== null) {
-      out[k] = v as number;
-    }
+    const n = countNum(v);
+    if (isKnownProvenance(k) && n !== null) out[k] = n;
   }
   return out;
 }
@@ -856,33 +963,37 @@ function sanitizeAggregates(src: unknown): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     if (!isObj(v)) return out;
     for (const scope of scopes) {
-      if (isObj(v[scope])) {
+      const scoped = safeRead(v, scope);
+      if (isObj(scoped)) {
         out[scope] = {
-          ...pickNums(v[scope], keys),
-          availabilityRate: num((v[scope] as Record<string, unknown>)
-            .availabilityRate),
-          unavailableRate: num((v[scope] as Record<string, unknown>)
-            .unavailableRate),
-          staleRate: num((v[scope] as Record<string, unknown>)
-            .staleRate),
+          ...pickNums(scoped, keys),
+          availabilityRate: num(safeRead(scoped,
+            "availabilityRate")),
+          unavailableRate: num(safeRead(scoped,
+            "unavailableRate")),
+          staleRate: num(safeRead(scoped, "staleRate")),
         };
       }
     }
     return out;
   };
-  const boundary = isObj(src.boundary) ? src.boundary : {};
-  const revision = isObj(src.revision) ? src.revision : {};
-  const queue = isObj(src.queue) ? src.queue : {};
-  const scheduled = isObj(src["scheduled-range"])
-    ? src["scheduled-range"] : {};
-  const ack = isObj(src["chunk-end-ack"]) ? src["chunk-end-ack"] : {};
-  const cus = isObj(boundary.completeUnitSources)
-    ? boundary.completeUnitSources : {};
+  const boundaryRaw = safeRead(src, "boundary");
+  const boundary = isObj(boundaryRaw) ? boundaryRaw : {};
+  const revisionRaw = safeRead(src, "revision");
+  const revision = isObj(revisionRaw) ? revisionRaw : {};
+  const queueRaw = safeRead(src, "queue");
+  const queue = isObj(queueRaw) ? queueRaw : {};
+  const scheduledRaw = safeRead(src, "scheduled-range");
+  const scheduled = isObj(scheduledRaw) ? scheduledRaw : {};
+  const ackRaw = safeRead(src, "chunk-end-ack");
+  const ack = isObj(ackRaw) ? ackRaw : {};
+  const cusRaw = safeRead(boundary, "completeUnitSources");
+  const cus = isObj(cusRaw) ? cusRaw : {};
   return {
     boundary: {
       ...pickNums(boundary, ["total", "retainedSamples",
         "provenanceOverflow"]),
-      byScope: scopeAgg(boundary.byScope,
+      byScope: scopeAgg(safeRead(boundary, "byScope"),
         ["total", "available", "unavailable", "durationCount",
           "durationSumMs", "durationMaxMs"],
         ["chunk-edge", "source-turn", "complete-unit",
@@ -890,28 +1001,28 @@ function sanitizeAggregates(src: unknown): Record<string, unknown> {
       completeUnitSources: pickNums(cus, ["boundaryEvents",
         "shadowDecisions", "shadowAvailable", "shadowUnavailable"]),
       provenanceCounts: sanitizeProvenanceCounts(
-        boundary.provenanceCounts),
+        safeRead(boundary, "provenanceCounts")),
     },
     revision: {
       ...pickNums(revision, ["total", "retainedSamples",
         "provenanceOverflow"]),
-      byScope: scopeAgg(revision.byScope,
+      byScope: scopeAgg(safeRead(revision, "byScope"),
         ["total", "stale", "current", "unknown"],
         ["chunk", "superseded-after-render", "source-turn",
           "unspecified"]),
       provenanceCounts: sanitizeProvenanceCounts(
-        revision.provenanceCounts),
+        safeRead(revision, "provenanceCounts")),
     },
     queue: {
       ...pickNums(queue, ["total", "depthSum", "depthMax",
         "depthLast", "ageCount", "ageSumMs", "ageMaxMs",
         "gapCount", "gapSumMs", "gapMaxMs", "retainedSamples"]),
-      depthHistogram: Array.isArray(queue.depthHistogram)
-        ? queue.depthHistogram.slice(0, 16)
-          .map((v) => num(v) ?? 0) : [],
-      depthMean: num(queue.depthMean),
-      ageMeanMs: num(queue.ageMeanMs),
-      gapMeanMs: num(queue.gapMeanMs),
+      depthHistogram: safeArray(
+        safeRead(queue, "depthHistogram"), 16)
+        .map((v) => countNum(v) ?? 0),
+      depthMean: num(safeRead(queue, "depthMean")),
+      ageMeanMs: num(safeRead(queue, "ageMeanMs")),
+      gapMeanMs: num(safeRead(queue, "gapMeanMs")),
     },
     "scheduled-range": pickNums(scheduled,
       ["total", "samples", "retainedSamples", "rangesTracked"]),
@@ -927,86 +1038,107 @@ export function sanitizeObserverSummary(
   src: unknown,
 ): Record<string, unknown> | null {
   if (!isObj(src)) return null;
-  const hist = isObj(src.histograms) ? src.histograms : {};
-  const histArr = (v: unknown) => Array.isArray(v)
-    ? v.slice(0, 16).map((x) => num(x) ?? 0) : [];
+  const get = (k: string) => safeRead(src, k);
+  const histRaw = get("histograms");
+  const hist = isObj(histRaw) ? histRaw : {};
+  const histArr = (v: unknown) =>
+    safeArray(v, 16).map((x) => countNum(x) ?? 0);
   const availability: Record<string, unknown> = {};
-  if (isObj(src.availability)) {
+  const availRaw = get("availability");
+  if (isObj(availRaw)) {
     for (const f of AVAILABILITY_FIELDS) {
-      const a = src.availability[f];
+      const a = safeRead(availRaw, f);
       if (isObj(a)) {
         availability[f] = {
-          ...pickNums(a, ["available", "unavailable"]),
-          rate: num(a.rate), unavailableRate: num(a.unavailableRate),
+          ...pickCounts(a, ["available", "unavailable"]),
+          rate: num(safeRead(a, "rate")),
+          unavailableRate: num(safeRead(a, "unavailableRate")),
         };
       }
     }
   }
-  const commit = str(src.buildCommit);
-  const langPair = str(src.languagePair, 16);
+  const commit = str(get("buildCommit"));
+  const langPair = str(get("languagePair"), 16);
+  const schemaVersion = get("schemaVersion");
+  const sessionId = get("sessionId");
+  const deviceClass = get("deviceClass");
+  const outcome = get("outcome");
+  const d6Raw = get("d6Shadow");
   return {
-    schemaVersion: typeof src.schemaVersion === "string" &&
-      /^jtce-observer\/[0-9]+$/.test(src.schemaVersion)
-      ? src.schemaVersion : null,
-    sessionId: typeof src.sessionId === "string" &&
-      isPseudonymousSessionId(src.sessionId) ? src.sessionId : null,
+    schemaVersion: typeof schemaVersion === "string" &&
+      /^jtce-observer\/[0-9]+$/.test(schemaVersion)
+      ? schemaVersion : null,
+    sessionId: typeof sessionId === "string" &&
+      isPseudonymousSessionId(sessionId) ? sessionId : null,
     buildCommit: commit && /^[a-z0-9._-]{1,96}$/.test(commit)
       ? commit : null,
     languagePair: langPair && /^[a-z]{2}-[a-z]{2}$/.test(langPair)
       ? langPair : null,
     deviceClass: ["ios", "android", "desktop"]
-      .includes(src.deviceClass as string) ? src.deviceClass : null,
-    authorized: src.authorized === true,
-    completeness: src.completeness === "complete"
+      .includes(deviceClass as string) ? deviceClass : null,
+    authorized: get("authorized") === true,
+    completeness: get("completeness") === "complete"
       ? "complete" : "incomplete",
-    incompleteReasons: Array.isArray(src.incompleteReasons)
-      ? src.incompleteReasons.filter((r) =>
-        (INCOMPLETE_REASONS as readonly string[])
-          .includes(r as string)) : [],
+    incompleteReasons: safeArray(get("incompleteReasons"), 32)
+      .filter((r) => (INCOMPLETE_REASONS as readonly string[])
+        .includes(r as string)),
     outcome: (PREFLIGHT_SEGMENT_OUTCOMES as readonly string[])
-      .includes(src.outcome as string) ? src.outcome : "unknown",
+      .includes(outcome as string) ? outcome : "unknown",
     label: "mechanical-not-semantic; passive-not-heard",
     executedInterventions: 0,
     providerCalls: 0,
     mediaBytesRetained: 0,
-    ...pickNums(src, ["totalEvents", "renderedQuanta",
+    ...pickCounts(src, ["totalEvents", "renderedQuanta",
       "renderedQuantumSamples", "checkpoints",
       "descriptorsRetained", "descriptorCapacity", "rangesTracked",
       "coalescedRetainedSamples"]),
-    counts: pickCountMap(src.counts, OBSERVER_EVENT_KINDS),
-    declineCounts: pickCountMap(src.declineCounts, DECLINE_CODES),
-    primaryCounts: pickCountMap(src.primaryCounts, DECLINE_CODES),
-    coalesced: pickCountMap(src.coalesced, OBSERVER_EVENT_KINDS),
+    counts: pickCountMap(get("counts"), OBSERVER_EVENT_KINDS),
+    declineCounts: pickCountMap(get("declineCounts"),
+      DECLINE_CODES),
+    primaryCounts: pickCountMap(get("primaryCounts"),
+      DECLINE_CODES),
+    coalesced: pickCountMap(get("coalesced"),
+      OBSERVER_EVENT_KINDS),
     histograms: {
-      durationMs: histArr(hist.durationMs),
-      confidence: histArr(hist.confidence),
-      queueDepth: histArr(hist.queueDepth),
-      uncertaintyMs: histArr(hist.uncertaintyMs),
+      durationMs: histArr(safeRead(hist, "durationMs")),
+      confidence: histArr(safeRead(hist, "confidence")),
+      queueDepth: histArr(safeRead(hist, "queueDepth")),
+      uncertaintyMs: histArr(safeRead(hist, "uncertaintyMs")),
     },
-    speech: pickNums(src.speech,
-      ["onsets", "quiets", "totalSpeechMs"]),
-    overlap: pickNums(src.overlap, ["events", "totalMs"]),
-    shadow: pickNums(src.shadow,
+    speech: {
+      ...pickCounts(get("speech"), ["onsets", "quiets"]),
+      ...pickNums(get("speech"), ["totalSpeechMs"]),
+    },
+    overlap: {
+      ...pickCounts(get("overlap"), ["events"]),
+      ...pickNums(get("overlap"), ["totalMs"]),
+    },
+    shadow: pickCounts(get("shadow"),
       ["decisions", "mechanicallyEligible"]),
     d6Shadow: sanitizeD6Summary(
-      isObj(src.d6Shadow)
-        ? { decisions: src.d6Shadow.decisions,
-            engine: src.d6Shadow }
+      isObj(d6Raw)
+        ? { decisions: safeRead(d6Raw, "decisions"),
+            engine: d6Raw }
         : null).engine,
-    counters: pickNums(src.counters, ["evictions",
-      "checkpointEvictions", "rangeEvictions", "missingEvents",
-      "duplicateSeq", "nonMonotonic", "gapCount", "totalGapMs",
-      "strippedFields", "unauthorizedAttempts",
-      "postFinalizeAttempts"]),
-    missing: Array.isArray(src.missing)
-      ? src.missing.slice(0, 32).flatMap((m) =>
-        isObj(m) && (MISSING_FIELDS as readonly string[])
-          .includes(m.field as string)
-          ? [{ field: m.field, count: num(m.count) ?? 0 }] : [])
-      : [],
+    counters: {
+      ...pickCounts(get("counters"), ["evictions",
+        "checkpointEvictions", "rangeEvictions", "missingEvents",
+        "duplicateSeq", "nonMonotonic", "gapCount",
+        "strippedFields", "unauthorizedAttempts",
+        "postFinalizeAttempts"]),
+      ...pickNums(get("counters"), ["totalGapMs"]),
+    },
+    missing: safeArray(get("missing"), 32).flatMap((m) => {
+      const field = isObj(m) ? safeRead(m, "field") : null;
+      return isObj(m) &&
+        (MISSING_FIELDS as readonly string[])
+          .includes(field as string)
+        ? [{ field, count: countNum(safeRead(m, "count")) ?? 0 }]
+        : [];
+    }),
     availability,
-    aggregates: sanitizeAggregates(src.aggregates),
-    nativeChunks: pickNums(src.nativeChunks,
+    aggregates: sanitizeAggregates(get("aggregates")),
+    nativeChunks: pickCounts(get("nativeChunks"),
       ["chunks", "nativeSamples"]),
   };
 }
@@ -1020,64 +1152,72 @@ const DESCRIPTOR_NUM_KEYS = [
 ] as const;
 function sanitizeDescriptor(src: unknown): Record<string, unknown> | null {
   if (!isObj(src)) return null;
+  const get = (k: string) => safeRead(src, k);
+  const kind = get("kind");
   if (!(OBSERVER_EVENT_KINDS as readonly string[])
-    .includes(src.kind as string)) return null;
+    .includes(kind as string)) return null;
   const out: Record<string, unknown> = {
-    kind: src.kind, ...pickNums(src, DESCRIPTOR_NUM_KEYS),
+    kind, ...pickNums(src, DESCRIPTOR_NUM_KEYS),
   };
   for (const k of ["clamped", "active", "discontinuity",
     "available", "stale"]) {
-    if (typeof src[k] === "boolean") out[k] = src[k];
+    const v = get(k);
+    if (typeof v === "boolean") out[k] = v;
   }
-  if (src.seqSource === "internal" || src.seqSource === "external") {
-    out.seqSource = src.seqSource;
+  const seqSource = get("seqSource");
+  if (seqSource === "internal" || seqSource === "external") {
+    out.seqSource = seqSource;
   }
-  const scope = str(src.scope, 32);
+  const scope = str(get("scope"), 32);
   if (scope && ["chunk-edge", "source-turn", "complete-unit",
     "unspecified", "chunk", "superseded-after-render"]
     .includes(scope)) out.scope = scope;
-  if (Array.isArray(src.codes)) {
-    out.codes = src.codes.filter((c) =>
-      (DECLINE_CODES as string[]).includes(c as string)).slice(0, 16);
-  }
+  out.codes = safeArray(get("codes"), 16).filter((c) =>
+    (DECLINE_CODES as string[]).includes(c as string));
+  const primary = get("primary");
   out.primary = (DECLINE_CODES as string[])
-    .includes(src.primary as string) ? src.primary : null;
+    .includes(primary as string) ? primary : null;
   // Known categorical values only: free text (e.g. a
   // transcript) can never ride along in a string field.
-  const prov = str(src.provenance);
+  const prov = str(get("provenance"));
   if (prov && isKnownProvenance(prov)) out.provenance = prov;
+  const evidence = get("evidence");
   if ((AVAILABILITY_FIELDS as readonly string[])
-    .includes(src.evidence as string)) out.evidence = src.evidence;
-  const rangeId = str(src.rangeId, 128);
+    .includes(evidence as string)) out.evidence = evidence;
+  const rangeId = str(get("rangeId"), 128);
   if (rangeId && isKnownRangeId(rangeId)) out.rangeId = rangeId;
+  const outcome = get("outcome");
   if ((PREFLIGHT_SEGMENT_OUTCOMES as readonly string[])
-    .includes(src.outcome as string)) out.outcome = src.outcome;
+    .includes(outcome as string)) out.outcome = outcome;
   return out;
 }
 
 function sanitizeRange(src: unknown): Record<string, unknown> | null {
   if (!isObj(src)) return null;
-  const intervals = (v: unknown) => Array.isArray(v)
-    ? v.slice(0, 20).flatMap((iv) =>
-      Array.isArray(iv) && num(iv[0]) !== null && num(iv[1]) !== null
-        ? [[iv[0], iv[1]]] : [])
-    : [];
-  const rangeId = str(src.rangeId, 128);
+  const get = (k: string) => safeRead(src, k);
+  const intervals = (v: unknown) =>
+    safeArray(v, 20).flatMap((iv) => {
+      const a = num(safeRead(iv, "0"));
+      const b = num(safeRead(iv, "1"));
+      return a !== null && b !== null ? [[a, b]] : [];
+    });
+  const rangeId = str(get("rangeId"), 128);
+  const classification = get("classification");
   return {
     rangeId: rangeId && isKnownRangeId(rangeId) ? rangeId : null,
-    scheduled: intervals(src.scheduled),
-    renderedContiguous: intervals(src.renderedContiguous),
-    renderedAll: intervals(src.renderedAll),
-    cancelled: intervals(src.cancelled),
-    unknown: intervals(src.unknown),
-    holes: intervals(src.holes),
-    chunkEndAcked: src.chunkEndAcked === true,
-    ...pickNums(src, ["contiguousSamples", "renderedSamples",
+    scheduled: intervals(get("scheduled")),
+    renderedContiguous: intervals(get("renderedContiguous")),
+    renderedAll: intervals(get("renderedAll")),
+    cancelled: intervals(get("cancelled")),
+    unknown: intervals(get("unknown")),
+    holes: intervals(get("holes")),
+    chunkEndAcked: get("chunkEndAcked") === true,
+    ...pickCounts(src, ["contiguousSamples", "renderedSamples",
       "cancelledSamples", "renderedCancelledSamples"]),
     classification: ["rendered", "partial-unknown", "cancelled",
       "unknown", "rendered-cancelled"]
-      .includes(src.classification as string)
-      ? src.classification : "unknown",
+      .includes(classification as string)
+      ? classification : "unknown",
   };
 }
 
@@ -1085,45 +1225,48 @@ export function sanitizeObserverExport(
   src: unknown,
 ): Record<string, unknown> | null {
   if (!isObj(src)) return null;
-  const prov = isObj(src.provenance) ? src.provenance : {};
+  const get = (k: string) => safeRead(src, k);
+  const provRaw = get("provenance");
+  const prov = isObj(provRaw) ? provRaw : {};
+  const pget = (k: string) => safeRead(prov, k);
+  const schemaVersion = pget("schemaVersion");
+  const buildCommit = pget("buildCommit");
+  const sessionId = pget("sessionId");
+  const languagePair = pget("languagePair");
+  const deviceClass = pget("deviceClass");
   return {
     provenance: {
-      schemaVersion: typeof prov.schemaVersion === "string" &&
-        /^jtce-observer\/[0-9]+$/.test(prov.schemaVersion)
-        ? prov.schemaVersion : null,
-      buildCommit: typeof prov.buildCommit === "string" &&
-        /^[a-z0-9._-]{1,96}$/.test(prov.buildCommit)
-        ? prov.buildCommit : null,
-      generatedAtMonoMs: num(prov.generatedAtMonoMs),
-      completeness: prov.completeness === "complete"
+      schemaVersion: typeof schemaVersion === "string" &&
+        /^jtce-observer\/[0-9]+$/.test(schemaVersion)
+        ? schemaVersion : null,
+      buildCommit: typeof buildCommit === "string" &&
+        /^[a-z0-9._-]{1,96}$/.test(buildCommit)
+        ? buildCommit : null,
+      generatedAtMonoMs: num(pget("generatedAtMonoMs")),
+      completeness: pget("completeness") === "complete"
         ? "complete" : "incomplete",
-      incompleteReasons: Array.isArray(prov.incompleteReasons)
-        ? prov.incompleteReasons.filter((r) =>
-          (INCOMPLETE_REASONS as readonly string[])
-            .includes(r as string)) : [],
-      sessionId: typeof prov.sessionId === "string" &&
-        isPseudonymousSessionId(prov.sessionId)
-        ? prov.sessionId : null,
-      languagePair: typeof prov.languagePair === "string" &&
-        /^[a-z]{2}-[a-z]{2}$/.test(prov.languagePair)
-        ? prov.languagePair : null,
+      incompleteReasons: safeArray(pget("incompleteReasons"), 32)
+        .filter((r) => (INCOMPLETE_REASONS as readonly string[])
+          .includes(r as string)),
+      sessionId: typeof sessionId === "string" &&
+        isPseudonymousSessionId(sessionId) ? sessionId : null,
+      languagePair: typeof languagePair === "string" &&
+        /^[a-z]{2}-[a-z]{2}$/.test(languagePair)
+        ? languagePair : null,
       deviceClass: ["ios", "android", "desktop"]
-        .includes(prov.deviceClass as string)
-        ? prov.deviceClass : null,
+        .includes(deviceClass as string) ? deviceClass : null,
       label: "mechanical-not-semantic; " +
         "simulation/passive-not-live-or-heard",
     },
-    summary: sanitizeObserverSummary(src.summary),
-    ranges: Array.isArray(src.ranges)
-      ? src.ranges.slice(0, 100)
-        .map(sanitizeRange).filter(Boolean) : [],
-    rangesOmitted: num(src.rangesOmitted) ?? 0,
-    intervalsOmitted: num(src.intervalsOmitted) ?? 0,
-    descriptors: Array.isArray(src.descriptors)
-      ? src.descriptors.slice(0, 5000)
-        .map(sanitizeDescriptor).filter(Boolean) : [],
-    descriptorsOmitted: num(src.descriptorsOmitted) ?? 0,
-    maxBytes: num(src.maxBytes),
+    summary: sanitizeObserverSummary(get("summary")),
+    ranges: safeArray(get("ranges"), 100)
+      .map(sanitizeRange).filter(Boolean),
+    rangesOmitted: countNum(get("rangesOmitted")) ?? 0,
+    intervalsOmitted: countNum(get("intervalsOmitted")) ?? 0,
+    descriptors: safeArray(get("descriptors"), 5000)
+      .map(sanitizeDescriptor).filter(Boolean),
+    descriptorsOmitted: countNum(get("descriptorsOmitted")) ?? 0,
+    maxBytes: num(get("maxBytes")),
   };
 }
 
@@ -1167,30 +1310,43 @@ export function buildPreflightDiagnostic(input: {
   segments?: Record<string, unknown>[] | null;
   maxBytes?: number;
 }): Record<string, unknown> {
-  const maxBytes = typeof input.maxBytes === "number" &&
-    Number.isFinite(input.maxBytes)
-    ? Math.max(1024, Math.floor(input.maxBytes))
+  const get = (k: string) => safeRead(input, k);
+  const maxBytesRaw = get("maxBytes");
+  const maxBytes = typeof maxBytesRaw === "number" &&
+    Number.isFinite(maxBytesRaw)
+    ? Math.max(1024, Math.min(16777216,
+        Math.floor(maxBytesRaw)))
     : PREFLIGHT_EXPORT_MAX_BYTES;
-  const segments = (input.segments ?? []).map((seg, i) => ({
-    segmentIndex: num(seg.segmentIndex) ?? i + 1,
-    outcome: (PREFLIGHT_SEGMENT_OUTCOMES as readonly string[])
-      .includes(seg.outcome as string) ? seg.outcome : "ended",
-    sampling: sanitizeSamplingSummary(
-      seg.sampling as Record<string, unknown> | null),
-    observer: sanitizeObserverExport(seg.observer),
-  }));
+  const segments = safeArray(get("segments"), 1000)
+    .map((seg, i) => {
+      const outcome = safeRead(seg, "outcome");
+      return {
+        segmentIndex: countNum(safeRead(seg, "segmentIndex"))
+          ?? i + 1,
+        outcome: (PREFLIGHT_SEGMENT_OUTCOMES as readonly string[])
+          .includes(outcome as string) ? outcome : "ended",
+        sampling: sanitizeSamplingSummary(
+          safeRead(seg, "sampling") as
+            Record<string, unknown> | null),
+        observer: sanitizeObserverExport(
+          safeRead(seg, "observer")),
+      };
+    });
+  const sessionId = get("sessionId");
+  const buildCommit = get("buildCommit");
   const base: Record<string, unknown> = {
     schemaVersion: PREFLIGHT_SCHEMA_VERSION,
-    sessionId: input.sessionId &&
-      isPseudonymousSessionId(input.sessionId) ? input.sessionId : null,
-    consentedInApp: input.consented === true,
-    collectionConsentActive: input.collectionConsentActive === true,
+    sessionId: typeof sessionId === "string" &&
+      isPseudonymousSessionId(sessionId) ? sessionId : null,
+    consentedInApp: get("consented") === true,
+    collectionConsentActive:
+      get("collectionConsentActive") === true,
     consentScope: "one-page-load-one-call; reload-or-end-" +
       "requires-fresh-consent-tap; never-stored",
-    buildCommit: typeof input.buildCommit === "string" &&
-      /^[a-z0-9._-]{1,96}$/.test(input.buildCommit)
-      ? input.buildCommit : null,
-    generatedAtMonoMs: num(input.generatedAtMonoMs),
+    buildCommit: typeof buildCommit === "string" &&
+      /^[a-z0-9._-]{1,96}$/.test(buildCommit)
+      ? buildCommit : null,
+    generatedAtMonoMs: num(get("generatedAtMonoMs")),
     label: "passive-shadow-only; mechanical-not-semantic; " +
       "not-heard-or-understood",
     semanticEligibility: SEMANTIC_ELIGIBILITY_UNAVAILABLE,
@@ -1200,14 +1356,18 @@ export function buildPreflightDiagnostic(input: {
     unsupportedSpecificPrompts: 0,
     extraProviderCalls: 0,
     mediaBytesRetained: 0,
-    sampling: sanitizeSamplingSummary(input.sampling),
-    conversationCards: sanitizeCardProgress(input.cards),
-    feedback: sanitizeFeedback(input.feedback),
-    d6ShadowPrep: sanitizeD6Summary(input.d6),
+    sampling: sanitizeSamplingSummary(
+      get("sampling") as SamplingSummary | null),
+    conversationCards: sanitizeCardProgress(
+      get("cards") as CardProgress | null),
+    feedback: sanitizeFeedback(
+      get("feedback") as FeedbackAnswers | null),
+    d6ShadowPrep: sanitizeD6Summary(
+      get("d6") as Record<string, unknown> | null),
     evidenceSegments: segments.length,
     maxBytes,
   };
-  const observer = sanitizeObserverExport(input.observerExport);
+  const observer = sanitizeObserverExport(get("observerExport"));
   const fits = (p: Record<string, unknown>) =>
     preflightExportByteLength(p) <= maxBytes;
 
