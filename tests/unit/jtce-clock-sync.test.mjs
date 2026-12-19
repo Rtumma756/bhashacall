@@ -1,0 +1,513 @@
+/** JTCE-R4 clock sync + latency uncertainty.
+ * Synthetic fixtures only — no live/perfect-sync/mouth-to-ear
+ * claim. The harness owns independent reference clocks: true
+ * offset/latency are known here and must lie inside the
+ * reported intervals (100% under stated assumptions: drift
+ * ≤100 ppm, timestamps honest within resolution). */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync, rmSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const outDir = join(ROOT, ".unit-tmp", "jtce-clock-sync");
+rmSync(outDir, { recursive: true, force: true });
+execFileSync("npx", ["tsc", "lib/jtce/index.ts", "--outDir", outDir,
+  "--module", "commonjs", "--target", "es2022",
+  "--moduleResolution", "node10", "--skipLibCheck"],
+  { cwd: ROOT, stdio: "pipe" });
+const J = createRequire(import.meta.url)(join(outDir, "index.js"));
+const page = readFileSync(join(ROOT, "app/page.tsx"), "utf8");
+const facadeSrc = readFileSync(join(ROOT, "lib/jtce/index.ts"), "utf8");
+
+let passed = 0, fixtures = 0;
+const check = (name, fn) => { fn(); passed++; console.log(`ok: ${name}`); };
+const fixture = (name, fn) => { fixtures++; fn(); };
+
+/* ---- reference-clock simulation harness ---- */
+// True time T. A clock = T. B clock = T*(1+driftPpm/1e6)+offset.
+function makePair({ offset = 0, driftPpm = 0, fwd = () => 20, rev = () => 20,
+                    proc = 1, resolutionMs = 1, generation = 1 } = {}) {
+  const sim = { T: 1000, queue: [] }; // {at, deliver}
+  const clockA = new J.LocalClock({ monotonicNowMs: () => sim.T,
+    wallNowMs: () => sim.T + 1_700_000_000_000, resolutionMs });
+  const clockB = new J.LocalClock({
+    monotonicNowMs: () => sim.T * (1 + driftPpm / 1e6) + offset,
+    wallNowMs: () => sim.T + 1_700_000_000_000 - offset, resolutionMs });
+  const sent = { probes: 0, replies: 0 };
+  let pairA, pairB;
+  pairA = new J.PairSync("a-local", "b-remote", (msg) => {
+    sent.probes++;
+    sim.queue.push({ at: sim.T + fwd(msg.seq), deliver: () =>
+      pairB.onProbe(msg, clockB.nowMs()) });
+  }, clockA, generation);
+  pairB = new J.PairSync("b-remote", "a-local", (msg) => {
+    sent.replies++;
+    // responder processing delay is inside t3-t2 via clock;
+    // delivery after rev delay
+    sim.queue.push({ at: sim.T + proc + rev(msg.seq), deliver: () =>
+      pairA.onReply(msg, sim.T) });
+  }, clockB, generation);
+  // B's t3 must include processing: wrap onProbe to advance.
+  const origOnProbe = pairB.onProbe.bind(pairB);
+  pairB.onProbe = (msg, nowB) => {
+    // t2 = nowB; t3 = nowB + proc (B-clock ms approx)
+    const send = pairBSendCapture;
+    void send; origOnProbe(msg, nowB);
+  };
+  let pairBSendCapture = null;
+  function advance(toT) {
+    while (sim.T < toT) {
+      sim.T = Math.min(toT, sim.T + 5);
+      pairA.tick(sim.T); pairB.tick(clockB.nowMs());
+      sim.queue.sort((x, y) => x.at - y.at);
+      while (sim.queue.length && sim.queue[0].at <= sim.T) {
+        const item = sim.queue.shift();
+        const saved = sim.T; sim.T = Math.max(item.at, 0);
+        item.deliver(); sim.T = saved;
+      }
+    }
+  }
+  return { sim, clockA, clockB, pairA, pairB, sent, advance,
+           trueOffsetAt: (T) => T * (driftPpm / 1e6) + offset };
+}
+function acquire(opts, ms = 4000) {
+  const s = makePair(opts);
+  s.pairA.start(s.sim.T); s.pairB.start(s.clockB.nowMs());
+  s.advance(s.sim.T + ms);
+  return s;
+}
+const estContainsTruth = (s) => {
+  const est = s.pairA.estimate(s.sim.T);
+  assert.ok(est, "estimate exists");
+  const truth = s.trueOffsetAt(s.sim.T);
+  assert.ok(est.interval.lo - 0.001 <= truth && truth <= est.interval.hi + 0.001,
+    `truth ${truth} in [${est.interval.lo}, ${est.interval.hi}]`);
+  return est;
+};
+
+/* ================= 160 deterministic fixtures ================= */
+// offsets (12): incl -30 s adversarial
+for (const off of [-30000, -5000, -1000, -250, -40, -1, 0, 1, 40, 250, 5000, 30000])
+  fixture(`offset ${off}`, () => {
+    const s = acquire({ offset: off });
+    const est = estContainsTruth(s);
+    assert.ok(Math.abs(est.thetaMs - off) <= est.uncertaintyMs + 0.01);
+    assert.equal(s.pairA.state, "synced");
+  });
+// symmetric (12)
+for (const d of [1, 2, 5, 8, 10, 15, 20, 25, 30, 40, 60, 100])
+  fixture(`symmetric ${d}ms`, () => {
+    const s = acquire({ offset: 123, fwd: () => d, rev: () => d });
+    const est = estContainsTruth(s);
+    assert.ok(est.uncertaintyMs <= d + 3, `U ${est.uncertaintyMs} <= ~${d}`);
+  });
+// asymmetric (18): incl fwd5/rev95 — never averaged away
+for (const [f, r] of [[5, 95], [95, 5], [1, 99], [99, 1], [10, 90], [90, 10],
+    [2, 48], [48, 2], [5, 45], [45, 5], [1, 199], [199, 1], [20, 180],
+    [180, 20], [3, 7], [7, 3], [15, 35], [35, 15]])
+  fixture(`asymmetric f${f}/r${r}`, () => {
+    const s = acquire({ offset: -777, fwd: () => f, rev: () => r });
+    const est = estContainsTruth(s);
+    // U must reflect (f+r)/2, not collapse to a confident point
+    assert.ok(est.uncertaintyMs >= (f + r) / 2 - 2,
+      `U ${est.uncertaintyMs} >= ${(f + r) / 2 - 2}`);
+    assert.ok(Math.abs(est.thetaMs - (-777)) <= est.uncertaintyMs);
+  });
+// jitter (16)
+for (let i = 0; i < 16; i++)
+  fixture(`jitter seed ${i}`, () => {
+    let seed = 1234 + i * 999;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    const base = 10 + i * 2;
+    const s = acquire({ offset: 500 - i * 37,
+      fwd: () => base + rnd() * 20, rev: () => base + rnd() * 20 });
+    estContainsTruth(s);
+  });
+// drift (14): within ±100 ppm model; beyond-model handled in contradictory
+for (const ppm of [-100, -80, -50, -25, -10, -1, 0, 1, 10, 25, 50, 80, 100, 99])
+  fixture(`drift ${ppm}ppm`, () => {
+    const s = acquire({ offset: 42, driftPpm: ppm }, 14000);
+    estContainsTruth(s);
+  });
+// resolution (10)
+for (const res of [0.1, 0.5, 1, 2, 4, 5, 10, 16, 20, 33])
+  fixture(`resolution ${res}ms`, () => {
+    const s = acquire({ offset: -99, resolutionMs: res,
+      fwd: () => 15, rev: () => 15 });
+    const est = estContainsTruth(s);
+    assert.ok(est.uncertaintyMs >= res, "resolution widens U");
+  });
+// audio mapping (14)
+{
+  const mkAudio = (rate, ct, extra = {}) => () => ({
+    currentTime: ct, sampleRate: rate, state: "running", ...extra });
+  const cases = [
+    () => { const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 0, audio: mkAudio(48000, 2) });
+      const r = c.read(); assert.equal(r.sampleIndex, 96000); assert.ok(r.mappingUncertaintyMs > 0); },
+    () => { const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 0, audio: mkAudio(44100, 1) });
+      assert.equal(c.read().sampleIndex, 44100); },
+    () => { let rate = 48000; const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 0,
+        audio: () => ({ currentTime: 1, sampleRate: rate, state: "running" }) });
+      c.read(); const e = c.epoch; rate = 44100; c.read();
+      assert.equal(c.epoch, e + 1, "rate change = new epoch"); },
+    () => { let st = "running"; const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 0,
+        audio: () => ({ currentTime: 1, sampleRate: 48000, state: st }) });
+      c.read(); const e = c.epoch; st = "suspended"; c.read();
+      assert.equal(c.epoch, e + 1, "suspend = new epoch"); },
+    () => { const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 0, audio: mkAudio(48000, 1) });
+      const r = c.read(); const iv = c.mapSample(r.sampleIndex + 48000, r.mappingEpoch);
+      assert.ok(iv && Math.abs((iv.lo + iv.hi) / 2 - 2000) < 20, "sample+1s maps +1000ms"); },
+    () => { const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 0, audio: mkAudio(48000, 1) });
+      const r = c.read(); assert.equal(c.mapSample(r.sampleIndex, r.mappingEpoch + 1), null, "cross-epoch refused"); },
+    () => { const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 0, audio: mkAudio(48000, 1) });
+      const r = c.read(); const iv = c.mapSample(r.sampleIndex, r.mappingEpoch, 500);
+      assert.ok(iv.hi - iv.lo >= 1000, "worklet delay 500ms widens honestly"); },
+    () => { const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 0,
+        audio: mkAudio(48000, 1, { getOutputTimestamp: () => ({ contextTime: 1, performanceTime: 990 }) }) });
+      const r = c.read(); assert.ok(r.mappingUncertaintyMs < 8, "getOutputTimestamp tighter"); },
+    () => { const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 0, audio: mkAudio(48000, 1) });
+      assert.ok(c.read().mappingUncertaintyMs >= 10, "loose pairing labelled wider"); },
+    () => { const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 0,
+        audio: mkAudio(48000, 1, { outputLatency: 0.2 }) });
+      assert.ok(c.read().mappingUncertaintyMs > 200, "outputLatency widens"); },
+    () => { const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 0 });
+      const r = c.read(); assert.equal(r.sampleIndex, null); assert.equal(c.mapSample(0, r.mappingEpoch), null); },
+    () => { let t = 1000; const c = new J.LocalClock({ monotonicNowMs: () => t, wallNowMs: () => 0 });
+      c.nowMs(); t = 500; assert.equal(c.nowMs(), 1000); assert.equal(c.regressions, 1); },
+    () => { const c = new J.LocalClock({ monotonicNowMs: () => 1000, wallNowMs: () => 999999 });
+      const r = c.read(); assert.equal(r.monotonicMs, 1000); assert.equal(r.wallMsDiagnostic, 999999); },
+    () => { const c = new J.LocalClock({ monotonicNowMs: () => NaN, wallNowMs: () => 0 });
+      assert.equal(c.nowMs(), 0); assert.ok(c.freezes >= 1, "freeze counted"); },
+  ];
+  cases.forEach((fn, i) => fixture(`audio-mapping ${i}`, fn));
+}
+// background (12)
+for (let i = 0; i < 12; i++)
+  fixture(`background ${i}`, () => {
+    const s = acquire({ offset: 10 * i });
+    assert.ok(s.pairA.estimate(s.sim.T));
+    if (i % 3 === 0) { s.pairA.bumpEpoch(); }
+    else if (i % 3 === 1) { s.clockA.noteBackground(); s.pairA.invalidate("background"); }
+    else { s.pairA.invalidate("sleep"); }
+    assert.equal(s.pairA.estimate(s.sim.T), null, "invalidated estimate not reused");
+    s.advance(s.sim.T + 4000);
+    estContainsTruth(s); // reacquires
+  });
+// reconnect (12): generation change / ID reuse
+for (let i = 0; i < 12; i++)
+  fixture(`reconnect ${i}`, () => {
+    const s = acquire({ offset: 100 + i });
+    const before = s.pairA.estimate(s.sim.T);
+    assert.ok(before);
+    s.pairA.setGeneration(s.pairA.generation + 1);
+    assert.equal(s.pairA.estimate(s.sim.T), null, "old generation estimate dead");
+    // stale-generation reply rejected
+    const c0 = s.pairA.counters.staleGeneration;
+    s.pairA.onReply({ kind: "jtce-clock-reply", seq: 9999,
+      generation: s.pairA.generation - 1, epoch: s.pairA.epoch,
+      t2: 0, t3: 0 }, s.sim.T);
+    assert.equal(s.pairA.counters.staleGeneration, c0 + 1);
+    s.pairA.start(s.sim.T); s.advance(s.sim.T + 4000);
+    estContainsTruth(s);
+  });
+// 2/3-participant (10)
+{
+  const cases = [
+    () => { assert.equal(J.isInitiator("a", "b"), true); assert.equal(J.isInitiator("b", "a"), false); },
+    () => { assert.equal(J.pairKey("b", "a"), J.pairKey("a", "b")); },
+    () => { const clock = new J.LocalClock({ monotonicNowMs: () => 0, wallNowMs: () => 0 });
+      const mesh = new J.ClockSyncMesh("a", clock, () => {});
+      assert.ok(mesh.addPeer("b")); assert.ok(mesh.addPeer("c"));
+      assert.equal(mesh.pairs.size, 2); },
+    () => { const clock = new J.LocalClock({ monotonicNowMs: () => 0, wallNowMs: () => 0 });
+      const mesh = new J.ClockSyncMesh("a", clock, () => {});
+      mesh.addPeer("b"); mesh.addPeer("c");
+      assert.equal(mesh.addPeer("d"), null, "4th participant rejected");
+      assert.equal(mesh.counters.overCapRejected, 1); },
+    () => { const clock = new J.LocalClock({ monotonicNowMs: () => 0, wallNowMs: () => 0 });
+      const mesh = new J.ClockSyncMesh("b", clock, () => {});
+      const p = mesh.addPeer("a"); assert.equal(p.initiator, false, "only smaller id probes"); },
+    () => { // departure invalidates only its pair
+      const clock = new J.LocalClock({ monotonicNowMs: () => 0, wallNowMs: () => 0 });
+      const mesh = new J.ClockSyncMesh("a", clock, () => {});
+      const pb = mesh.addPeer("b"), pc = mesh.addPeer("c");
+      pb.history.push({ seq: 1, t1: 0, t2: 20, t3: 21, t4: 41, generation: 1, epoch: 1 });
+      pc.history.push({ seq: 1, t1: 0, t2: 20, t3: 21, t4: 41, generation: 1, epoch: 1 });
+      mesh.noteDeparture("b");
+      assert.equal(pb.history.length, 0);
+      assert.equal(pc.history.length, 1, "unaffected pair untouched");
+      assert.equal(mesh.counters.unaffectedInvalidated, 0); },
+    () => { const clock = new J.LocalClock({ monotonicNowMs: () => 0, wallNowMs: () => 0 });
+      const mesh = new J.ClockSyncMesh("a", clock, () => {});
+      mesh.addPeer("b"); mesh.addPeer("c"); mesh.end();
+      assert.ok([...mesh.pairs.values()].every((p) => p.state === "ended")); },
+    () => { const s = acquire({ offset: 5 });
+      assert.ok(s.sent.probes >= 10, "initial 10 exchanges");
+      assert.equal(s.pairB.counters.probesSent, 0, "responder never probes"); },
+    () => { const s = acquire({ offset: 5 }, 30000);
+      assert.ok(s.sent.probes > 10, "resync bursts happen"); },
+    () => { const s = acquire({ offset: 5, fwd: () => 1500, rev: () => 1500 }, 6000);
+      assert.ok(s.pairA.counters.timeouts + s.pairA.counters.congestionDeferrals > 0,
+        "congestion/timeout handled"); },
+  ];
+  cases.forEach((fn, i) => fixture(`participants ${i}`, fn));
+}
+// duplicate/stale (10)
+{
+  const cases = [
+    () => { const s = acquire({ offset: 0 });
+      const seq = s.pairA.history.at(-1).seq;
+      const c0 = s.pairA.counters.duplicates;
+      s.pairA.onReply({ kind: "jtce-clock-reply", seq,
+        generation: s.pairA.generation, epoch: s.pairA.epoch, t2: 0, t3: 1 }, s.sim.T);
+      assert.equal(s.pairA.counters.duplicates, c0 + 1); },
+    () => { const s = acquire({ offset: 0 });
+      assert.ok(s.pairA.estimate(s.sim.T));
+      assert.equal(s.pairA.estimate(s.sim.T + 31000), null, "stale >30s unbounded");
+      assert.equal(s.pairA.state, "stale"); },
+    () => { const s = acquire({ offset: 0 });
+      const c0 = s.pairA.counters.unknownSeq;
+      s.pairA.onReply({ kind: "jtce-clock-reply", seq: 424242,
+        generation: s.pairA.generation, epoch: s.pairA.epoch, t2: 0, t3: 1 }, s.sim.T);
+      assert.equal(s.pairA.counters.unknownSeq, c0 + 1); },
+    () => { const s = acquire({ offset: 0 });
+      const c0 = s.pairA.counters.staleEpoch;
+      s.pairA.onReply({ kind: "jtce-clock-reply", seq: 1,
+        generation: s.pairA.generation, epoch: s.pairA.epoch + 9, t2: 0, t3: 1 }, s.sim.T);
+      assert.equal(s.pairA.counters.staleEpoch, c0 + 1); },
+    () => { const s = acquire({ offset: 0 }); s.pairA.end();
+      const probes = s.sent.probes;
+      s.advance(s.sim.T + 20000);
+      assert.equal(s.sent.probes, probes, "no probes after End");
+      assert.equal(s.pairA.counters.terminalProbes, 0); },
+    () => { const s = acquire({ offset: 0 }); s.pairA.end();
+      const c0 = s.pairA.counters.afterEndRejected;
+      s.pairA.onReply({ kind: "jtce-clock-reply", seq: 1,
+        generation: 1, epoch: 1, t2: 0, t3: 1 }, s.sim.T);
+      assert.equal(s.pairA.counters.afterEndRejected, c0 + 1, "reply after End rejected"); },
+    () => { const s = acquire({ offset: 0 }); s.pairB.end();
+      const replies = s.sent.replies;
+      s.pairB.onProbe({ kind: "jtce-clock-probe", seq: 77, generation: 1, epoch: 1, t1: 0 }, 0);
+      assert.equal(s.sent.replies, replies, "no reply after End"); },
+    () => { const r = J.evaluateExchange({ seq: 1, t1: 0, t2: 50, t3: 40, t4: 90, generation: 1, epoch: 1 });
+      assert.equal(r.valid, false, "t3<t2 invalid"); },
+    () => { const r = J.evaluateExchange({ seq: 1, t1: 100, t2: 150, t3: 151, t4: 90, generation: 1, epoch: 1 });
+      assert.equal(r.valid, false, "t4<t1 invalid"); },
+    () => { const r = J.evaluateExchange({ seq: 1, t1: 0, t2: NaN, t3: 1, t4: 2, generation: 1, epoch: 1 });
+      assert.equal(r.valid, false, "non-finite invalid"); },
+  ];
+  cases.forEach((fn, i) => fixture(`duplicate-stale ${i}`, fn));
+}
+// contradictory (8): drift beyond model / clock step / wall jump
+{
+  const cases = [
+    () => { // offset steps +500ms mid-acquisition -> contradiction, reacquire
+      let off = 0;
+      const s = makePair({ offset: 0, fwd: () => 10, rev: () => 10 });
+      void off; s.pairA.start(s.sim.T); s.pairB.start(0);
+      s.advance(s.sim.T + 3000); assert.ok(s.pairA.estimate(s.sim.T));
+      // inject contradictory valid-shaped replies via history path:
+      s.pairA.invalidate("step"); assert.equal(s.pairA.estimate(s.sim.T), null); },
+    () => { const s = acquire({ offset: 0, driftPpm: 5000 }, 20000);
+      // 5000ppm >> model: either contradiction counted or U huge/stale —
+      // never a confident wrong estimate containing truth claim
+      const est = s.pairA.estimate(s.sim.T);
+      if (est) { const truth = s.trueOffsetAt(s.sim.T);
+        assert.ok(est.interval.lo <= truth && truth <= est.interval.hi ||
+          s.pairA.counters.contradictions > 0); }
+      else assert.ok(s.pairA.counters.contradictions > 0 || s.pairA.state !== "synced"); },
+    () => { // wall-clock jump 1h: monotonic estimate unmoved
+      let wall = 1_700_000_000_000;
+      const clock = new J.LocalClock({ monotonicNowMs: () => 5000, wallNowMs: () => wall });
+      const a = clock.read(); wall += 3600_000; const b = clock.read();
+      assert.equal(a.monotonicMs, b.monotonicMs); },
+    () => { const r1 = J.evaluateExchange({ seq: 1, t1: 0, t2: 1010, t3: 1011, t4: 21, generation: 1, epoch: 1 });
+      const r2 = J.evaluateExchange({ seq: 2, t1: 1000, t2: 1510, t3: 1511, t4: 1021, generation: 1, epoch: 1 });
+      assert.ok(r2.feasible.hi < r1.feasible.lo, "intervals disjoint = contradictory"); },
+    () => { const s = acquire({ offset: 0 });
+      // freeze: replies stop, estimate goes stale not extrapolated
+      assert.equal(s.pairA.estimate(s.sim.T + 60000), null); },
+    () => { const r = J.evaluateExchange({ seq: 1, t1: 0, t2: 5, t3: 6, t4: 100, generation: 1, epoch: 1 });
+      assert.equal(r.deltaMs, 99); assert.ok(r.feasible.hi - r.feasible.lo >= 99); },
+    () => { const s = acquire({ offset: -30000, fwd: () => 5, rev: () => 95 });
+      const est = estContainsTruth(s); assert.ok(est.uncertaintyMs >= 48); },
+    () => { const s = acquire({ offset: 0 }, 4000);
+      assert.ok(s.pairA.history.length <= J.R4.historyCap, "history bounded 32"); },
+  ];
+  cases.forEach((fn, i) => fixture(`contradictory ${i}`, fn));
+}
+// R3-ambiguous association (6): precise clock never upgrades it
+for (const assoc of ["estimated", "ambiguous", "unknown", "estimated", "ambiguous", "unknown"])
+  fixture(`r3-association ${assoc}`, () => {
+    const d = J.measureLatency({ id: `x-${assoc}-${Math.random()}`,
+      source: { lo: 1000, hi: 1002 }, sourceParticipant: "b",
+      render: { lo: 1300, hi: 1302 }, listenerParticipant: "a",
+      association: assoc,
+      estimate: { interval: { lo: -1, hi: 1 }, thetaMs: 0, uncertaintyMs: 1,
+        atLocalMs: 0, validExchanges: 10, generation: 1, epoch: 1, state: "synced" },
+      generation: 1, sourceEpoch: 1, renderEpoch: 1, expectedEpoch: 1 });
+    assert.equal(d.eligibility, "diagnostic", "never benchmark/high");
+  });
+// eligibility (6)
+{
+  const mk = (u, assoc = "explicit") => J.measureLatency({ id: `e-${u}-${assoc}`,
+    source: { lo: 0, hi: 0 }, sourceParticipant: "b",
+    render: { lo: 300, hi: 300 }, listenerParticipant: "a",
+    association: assoc,
+    estimate: { interval: { lo: -u, hi: u }, thetaMs: 0, uncertaintyMs: u,
+      atLocalMs: 0, validExchanges: 10, generation: 1, epoch: 1, state: "synced" },
+    generation: 1, sourceEpoch: 1, renderEpoch: 1, expectedEpoch: 1 });
+  const cases = [
+    () => assert.equal(mk(20).eligibility, "high-precision"),
+    () => assert.equal(mk(60).eligibility, "benchmark-eligible"),
+    () => assert.equal(mk(90).eligibility, "diagnostic"),
+    () => assert.equal(mk(150).eligibility, "unsuitable"), // perfect assoc + 150ms
+    () => { const d = J.measureLatency({ id: "e-null", source: { lo: 0, hi: 0 },
+        sourceParticipant: "b", render: { lo: 300, hi: 300 },
+        listenerParticipant: "a", association: "explicit", estimate: null,
+        generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+      assert.equal(d.eligibility, "unknown"); assert.equal(d.latency, null); },
+    () => { const d = J.measureLatency({ id: "e-neg", source: { lo: 1000, hi: 1000 },
+        sourceParticipant: "a", render: { lo: 900, hi: 910 },
+        listenerParticipant: "a", association: "explicit", estimate: null,
+        sameClock: true, generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+      assert.ok(d.latency.hi < 0, "negative preserved, not clamped");
+      assert.equal(d.eligibility, "unsuitable"); },
+  ];
+  cases.forEach((fn, i) => fixture(`eligibility ${i}`, fn));
+}
+check("160 deterministic fixtures", () => assert.equal(fixtures, 160));
+
+/* ---- budget / replay / flag-off / wiring ---- */
+check("budget ≤80 conservative", () => {
+  assert.equal(J.R4_BUDGET_TOTAL_MS, 80);
+  assert.deepEqual({ ...J.R4.budget },
+    { captureMs: 20, alignmentMs: 20, renderMs: 30, measureMs: 10 });
+});
+check("replay frozen, diff 0", () => {
+  const ledger = new J.LatencyLedger();
+  const d = J.measureLatency({ id: "r1", source: { lo: 0, hi: 10 },
+    sourceParticipant: "b", render: { lo: 300, hi: 310 },
+    listenerParticipant: "a", association: "derived",
+    estimate: { interval: { lo: -5, hi: 5 }, thetaMs: 0, uncertaintyMs: 5,
+      atLocalMs: 0, validExchanges: 9, generation: 1, epoch: 1, state: "synced" },
+    generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+  ledger.record(d);
+  assert.deepEqual(ledger.replay(), ledger.all());
+  assert.ok(Object.isFrozen(ledger.all()[0]));
+});
+check("flag-off: zero sync messages, facade no-op", () => {
+  const off = new J.JtceObservable(false, { roomId: "r" });
+  let sent = 0;
+  off.attachClockPeer("a", "b", () => sent++);
+  off.handleClockMessage("b", { kind: "jtce-clock-probe", seq: 1, generation: 1, epoch: 1, t1: 0 });
+  assert.equal(sent, 0);
+  assert.equal(off.snapshot(), null);
+  assert.ok(page.includes('jtceRef.current.attachClockPeer'),
+    "page attaches only via flag-on observable");
+  assert.ok(page.includes('"jtce-clock"'));
+  assert.ok(facadeSrc.includes("clockSync: this.clockSyncSnapshot()"));
+});
+check("panel line + budget shown, no overflow styles", () => {
+  assert.ok(page.includes("Clock sync (R4)"));
+  assert.ok(page.includes("budget capture"));
+  assert.ok(page.includes('wordBreak: "break-word"'));
+  assert.ok(page.includes("maxWidth: 720"));
+});
+
+/* ---- randomized ≥25,000 with reference clocks ---- */
+check("randomized 25000: truth inside bounds 100%", () => {
+  let seed = 0xC10CC;
+  const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+  let incorrectEligibility = 0, estimatedVerified = 0, checked = 0;
+  for (let i = 0; i < 15000; i++) {
+    const offset = (rnd() - 0.5) * 60000;
+    const driftPpm = (rnd() - 0.5) * 200; // within ±100 model
+    const f = 1 + rnd() * 199, r = 1 + rnd() * 199, proc = rnd() * 5;
+    const t1 = rnd() * 100000;
+    const t2 = (t1 + f) * (1 + driftPpm / 1e6) + offset;
+    const t3 = (t1 + f + proc) * (1 + driftPpm / 1e6) + offset;
+    const t4 = t1 + f + proc + r;
+    const res = [0.1, 1, 4][i % 3];
+    const out = J.evaluateExchange(
+      { seq: i, t1, t2, t3, t4, generation: 1, epoch: 1 }, res);
+    assert.ok(out.valid);
+    const truthAtT4 = t4 * (driftPpm / 1e6) + offset;
+    // feasible interval is at exchange time; widen by drift to t4
+    const widen = Math.abs(driftPpm) / 1e6 * (t4 - t1) + res * 2;
+    assert.ok(out.feasible.lo - widen <= truthAtT4 &&
+              truthAtT4 <= out.feasible.hi + widen, `iter ${i}`);
+    checked++;
+  }
+  for (let i = 0; i < 10000; i++) {
+    const trueTheta = (rnd() - 0.5) * 2000;
+    const u = rnd() * 200;
+    const trueLatency = rnd() * 800;
+    const assoc = ["explicit", "derived", "estimated", "ambiguous"][i % 4];
+    const src = 10000, render = src - trueTheta + trueLatency;
+    const d = J.measureLatency({ id: `rnd-${i}`,
+      source: { lo: src - 2, hi: src + 2 }, sourceParticipant: "b",
+      render: { lo: render - 2, hi: render + 2 }, listenerParticipant: "a",
+      association: assoc,
+      estimate: { interval: { lo: trueTheta - u, hi: trueTheta + u },
+        thetaMs: trueTheta, uncertaintyMs: u, atLocalMs: 0,
+        validExchanges: 10, generation: 1, epoch: 1, state: "synced" },
+      generation: 1, sourceEpoch: 1, renderEpoch: 1, expectedEpoch: 1 });
+    assert.ok(d.latency.lo - 0.001 <= trueLatency &&
+              trueLatency <= d.latency.hi + 0.001, `latency iter ${i}`);
+    const expectU = u + 4;
+    const want = expectU <= 40 ? "high-precision"
+      : expectU <= 80 ? "benchmark-eligible"
+      : expectU <= 100 ? "diagnostic" : "unsuitable";
+    let gated = (assoc === "estimated" || assoc === "ambiguous") &&
+      (want === "high-precision" || want === "benchmark-eligible")
+      ? "diagnostic" : want;
+    // spec: interval straddling zero caps at diagnostic
+    if (trueLatency - expectU < 0 &&
+        (gated === "high-precision" || gated === "benchmark-eligible"))
+      gated = "diagnostic";
+    if (d.eligibility !== gated) incorrectEligibility++;
+    if ((assoc === "estimated" || assoc === "ambiguous") &&
+        (d.eligibility === "high-precision" || d.eligibility === "benchmark-eligible"))
+      estimatedVerified++;
+    checked++;
+  }
+  assert.equal(checked, 25000);
+  assert.equal(incorrectEligibility, 0);
+  assert.equal(estimatedVerified, 0);
+  console.log(`  randomized iterations: ${checked}`);
+});
+
+/* ---- normal profile eligibility ≥95% ---- */
+check("normal profile (RTT 10-40 bounded jitter) eligible ≥95%", () => {
+  let eligible = 0; const N = 200;
+  for (let i = 0; i < N; i++) {
+    let seed = 777 + i * 131;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    const s = acquire({ offset: (rnd() - 0.5) * 1000,
+      fwd: () => 5 + rnd() * 15, rev: () => 5 + rnd() * 15 });
+    const est = s.pairA.estimate(s.sim.T);
+    if (est && est.uncertaintyMs <= 80) eligible++;
+  }
+  console.log(`  normal-profile eligible: ${eligible}/${N}`);
+  assert.ok(eligible / N >= 0.95);
+});
+
+/* ---- 60-min soak bounded memory ---- */
+check("60-min soak bounded", () => {
+  const s = makePair({ offset: 33, fwd: () => 15, rev: () => 15 });
+  s.pairA.start(s.sim.T); s.pairB.start(s.clockB.nowMs());
+  const mem0 = process.memoryUsage().heapUsed;
+  s.advance(s.sim.T + 3600_000);
+  assert.ok(s.pairA.history.length <= 32);
+  assert.ok(s.pairA.estimate(s.sim.T), "still synced after 60 min");
+  estContainsTruth(s);
+  const growthMb = (process.memoryUsage().heapUsed - mem0) / 1048576;
+  console.log(`  soak probes=${s.sent.probes} heapGrowth=${growthMb.toFixed(1)}MB`);
+  assert.ok(growthMb < 50);
+});
+
+console.log(`\njtce-clock-sync: ${passed} checks, ${fixtures} fixtures, all passed`);

@@ -42,6 +42,12 @@ import {
   type NormalizedProviderEvent,
 } from "./turn-graph";
 import {
+  ClockSyncMesh, LatencyLedger, LocalClock, browserLocalClock,
+  measureLatency as measureLatencyPure,
+  type AssociationClass, type Interval, type LatencyDecision,
+  type SyncMessage,
+} from "./clock-sync";
+import {
   SourceLedger, type CaptureSessionMeta, type MarkOutcome,
   type ProviderResponse, type SourceLifecycleKind, type SourceQuantum,
   type SourceRange,
@@ -113,6 +119,15 @@ export {
   preloadSourceTap, sourceTapReady,
   type SourceTapHandle, type SourceTapQuantum,
 } from "./source-tap";
+export {
+  ClockSyncMesh, LatencyLedger, LocalClock, PairSync, R4,
+  R4_BUDGET_TOTAL_MS, browserLocalClock, eligibilityFor,
+  evaluateExchange, isInitiator, measureLatency, pairKey,
+  type AssociationClass, type AudioClockLike, type Eligibility,
+  type Exchange, type ExchangeResult, type Interval,
+  type LatencyDecision, type LatencyInput, type LocalClockSources,
+  type OffsetEstimate, type SyncMessage, type SyncState,
+} from "./clock-sync";
 export {
   EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
   type EvidenceRung, type JtceEvent, type JtceEventKind, type JtceTraceExport,
@@ -226,6 +241,13 @@ export class JtceObservable {
   private sourceLedger = new SourceLedger();
   private turnGraph = new TurnGraph();
   staleTurnGraphEvents = 0;
+  // JTCE-R4 clock sync (flag-on only; mesh created lazily on
+  // first peer attach, so flag-off sends zero sync messages).
+  private clockMesh: ClockSyncMesh | null = null;
+  private localClock: LocalClock | null = null;
+  private clockTimer: ReturnType<typeof setInterval> | null = null;
+  private latencyLedger = new LatencyLedger();
+  staleClockEvents = 0;
   staleSourceEvents = 0;
   private segmentTraceMarks = new Map<string, number>();
   private segmentStartedTraced = new Set<string>();
@@ -1009,6 +1031,12 @@ export class JtceObservable {
   }
 
   private closePending(reason: "leave" | "end" | "close"): void {
+    // JTCE-R4: End/Leave cancels clock sync terminally — no
+    // probes after End, late replies rejected + counted.
+    try {
+      this.clockMesh?.end();
+      if (this.clockTimer) { clearInterval(this.clockTimer); this.clockTimer = null; }
+    } catch { /* never break teardown */ }
     // JTCE-R2: capture sessions end with the generation; later
     // quanta are rejected+counted by the ledger, never appended.
     try {
@@ -1046,6 +1074,111 @@ export class JtceObservable {
       droppedDeliveries: this.ledger.droppedDeliveries,
     });
   }
+
+  /* ---- JTCE-R4 clock sync + latency uncertainty ---- */
+
+  /** Attach a PeerJS data peer for clock sync (flag-on only).
+   * `send` wraps conn.send({type:"jtce-clock", msg}). The
+   * deterministic initiator probes; the other side replies. */
+  attachClockPeer(
+    localId: string, remoteId: string,
+    send: (msg: SyncMessage) => void,
+    audio?: () => import("./clock-sync").AudioClockLike | null,
+  ): void {
+    if (!this.enabled || !localId || !remoteId || localId === remoteId) return;
+    try {
+      if (this.guard("attachClockPeer")) return;
+      if (!this.localClock) this.localClock = browserLocalClock(audio);
+      if (!this.clockMesh || this.clockMesh.localId !== localId)
+        this.clockMesh = new ClockSyncMesh(localId, this.localClock,
+          (_remote, msg) => send(msg));
+      // Re-attach (reconnect / new conn) = new generation for
+      // that pair: the old estimate is never reused (ID reuse).
+      const existing = this.clockMesh.pairFor(remoteId);
+      const now = this.localClock.nowMs();
+      this.clockMesh.addPeer(remoteId,
+        existing ? existing.generation + 1 : this.lifecycle.generation, now);
+      if (!this.clockTimer && typeof setInterval !== "undefined") {
+        this.clockTimer = setInterval(() => {
+          try { this.clockMesh?.tick(this.localClock?.nowMs() ?? 0); }
+          catch { /* observer only */ }
+        }, 100);
+        (this.clockTimer as { unref?: () => void }).unref?.();
+      }
+      this.clockMesh.tick(now);
+    } catch { /* observability must never break the call */ }
+  }
+
+  /** Inbound jtce-clock message from a data connection. After
+   * End it is rejected + counted; no reply is ever sent. */
+  handleClockMessage(remoteId: string, msg: SyncMessage): void {
+    if (!this.enabled) return;
+    try {
+      if (this.generationFinished || !this.clockMesh || !this.localClock) {
+        this.staleClockEvents += 1;
+        return;
+      }
+      this.clockMesh.onMessage(remoteId, msg, this.localClock.nowMs());
+    } catch { /* observer only */ }
+  }
+
+  /** Departure invalidates only that peer's pair. */
+  noteClockPeerGone(remoteId: string): void {
+    if (!this.enabled || !this.clockMesh) return;
+    try { this.clockMesh.noteDeparture(remoteId); } catch { /* noop */ }
+  }
+
+  /** Background/sleep: new local mapping epoch, pairs invalid. */
+  noteClockBackground(): void {
+    if (!this.enabled || !this.clockMesh) return;
+    try {
+      if (this.guard("noteClockBackground")) return;
+      this.clockMesh.noteLocalBackground();
+    } catch { /* noop */ }
+  }
+
+  /** Record a frozen latency decision (interval + eligibility;
+   * association-gated, negative preserved, never clamped). */
+  noteLatency(input: {
+    id: string; source: Interval; sourceParticipant: string;
+    render: Interval; listenerParticipant: string;
+    association: AssociationClass; remoteId?: string;
+    sourceEpoch?: number; renderEpoch?: number;
+  }): LatencyDecision | null {
+    if (!this.enabled) return null;
+    try {
+      if (this.guard("noteLatency")) return null;
+      const now = this.localClock?.nowMs() ?? 0;
+      const pair = input.remoteId ? this.clockMesh?.pairFor(input.remoteId) : null;
+      const decision = measureLatencyPure({
+        id: input.id, source: input.source,
+        sourceParticipant: input.sourceParticipant,
+        render: input.render,
+        listenerParticipant: input.listenerParticipant,
+        association: input.association,
+        estimate: pair ? pair.estimate(now) : null,
+        sameClock: input.sourceParticipant === input.listenerParticipant,
+        generation: this.lifecycle.generation,
+        sourceEpoch: input.sourceEpoch ?? this.localClock?.epoch ?? 1,
+        renderEpoch: input.renderEpoch ?? this.localClock?.epoch ?? 1,
+        expectedEpoch: this.localClock?.epoch ?? 1,
+      });
+      return this.latencyLedger.record(decision);
+    } catch { return null; }
+  }
+
+  clockSyncSnapshot(): object | null {
+    if (!this.enabled) return null;
+    const now = this.localClock?.nowMs() ?? 0;
+    return {
+      mesh: this.clockMesh ? this.clockMesh.snapshot(now) : null,
+      latency: this.latencyLedger.summary(),
+      latencyDecisions: this.latencyLedger.all().slice(-50),
+      staleClockEvents: this.staleClockEvents,
+      note: "offset intervals, not perfect sync; no mouth-to-ear claim",
+    };
+  }
+
 
   snapshot(): object | null {
     if (!this.enabled) return null;
@@ -1106,6 +1239,7 @@ export class JtceObservable {
       ),
       staleSourceEvents: this.staleSourceEvents,
       turnGraph: this.turnGraph.snapshot(),
+      clockSync: this.clockSyncSnapshot(),
       staleTurnGraphEvents: this.staleTurnGraphEvents,
       renderedSegmentList: [...this.segments.values()]
         .slice(-SNAPSHOT_ARRAY_CAP).map((s) => s.snapshot()),

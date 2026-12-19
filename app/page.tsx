@@ -1894,6 +1894,7 @@ export default function Home() {
     // JTCE-004: backgrounding is a disconnect (intent unknown),
     // never a Leave/End — the call continues (flag-on only).
     jtceRef.current?.noteDisconnect("me", "backgrounded");
+    jtceRef.current?.noteClockBackground();
     const sent = sendToAllDataConnsRef.current({ type: "backgrounded", at: Date.now() });
     if (!sent) {
       // D2: media-path fallback — without it a minimised guest
@@ -2177,6 +2178,7 @@ export default function Home() {
       // Explicit Leave (or group departure): survivors CONTINUE.
       // JTCE records their leave without finishing my generation.
       jtceRef.current?.noteParticipantLeft("other");
+      jtceRef.current?.noteClockPeerGone(fromId);
       if (action === "elect") handleHostLossRef.current(fromId);
       else removePeerRef.current(fromId, "bye");
       if (peersRef.current.size === 0) {
@@ -11803,6 +11805,14 @@ export default function Home() {
         // the host recognises a rejoin from the same browser
         // profile and replaces the stale roster entry instead of
         // counting a second person.
+        // JTCE-R4 clock sync (flag-on only; jtceRef is null
+        // when off, so zero sync messages flag-off). Observer
+        // only — probes ride the existing data connection.
+        if (jtceRef.current && myPeerIdRef.current) {
+          jtceRef.current.attachClockPeer(myPeerIdRef.current, id,
+            (msg) => { try { conn.send({ type: "jtce-clock", msg }); } catch { /* closing */ } },
+            () => sharedAudioCtxRef.current);
+        }
         try {
           conn.send({ type: "hello", lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current });
         } catch {
@@ -11844,7 +11854,12 @@ export default function Home() {
       conn.on("data", (data: unknown) => {
         // D2: any message from this connection is proof of life.
         notePeerSeen(id);
-        if (isFloorMessage(data)) {
+        if ((data as { type?: string })?.type === "jtce-clock") {
+          // JTCE-R4 (flag-on only): clock probe/reply. Unknown
+          // type to older builds — ignored there, harmless.
+          jtceRef.current?.handleClockMessage(id,
+            (data as { msg: never }).msg);
+        } else if (isFloorMessage(data)) {
           // Moderated mode, 1:1 only: the other side's floor claim
           // / handover. Group mode uses floor-state / floor-take
           // (host arbitration) instead — a legacy floor message
@@ -15312,6 +15327,8 @@ export default function Home() {
             Source ledger (R2): {snap.sourceLedger ? (() => { const sm = snap.sourceLedger.summary; return `sessions ${sm.sessions} · spans ${sm.spans} (speech ${sm.byClass.speech} quiet ${sm.byClass.quiet} silence ${sm.byClass.silence} muted ${sm.byClass.muted}) · submitted ${sm.byState.submitted} recognized ${sm.byState.recognized} unrecognized ${sm.byState.unrecognized} unknown ${sm.byState.unknown} · suppressed ${sm.suppressedSpans} lost ${sm.lostSpans} · submitted-unanswered ${sm.submittedUnansweredSpeechSpans} · responses ${sm.responses} (unlinked ${sm.unlinkedResponses}) · gaps ${sm.gaps} · rejected-after-end ${sm.rejectedAfterEnd} · overflow spans ${sm.overflow.spans}`; })() : "—"}
             <br />
             Turn graph (R3): {snap.turnGraph ? (() => { const g = snap.turnGraph.summary; const cov = Object.entries(snap.turnGraph.coverageByPath ?? {}).map(([path, c]: [string, any]) => `${path}[exp ${c.edgesByClass.explicit} der ${c.edgesByClass.derived} est ${c.edgesByClass.estimated} amb ${c.edgesByClass.ambiguous} unk ${c.edgesByClass.unknown} unlinkedTurns ${c.unlinkedTurns}]`).join(" "); return `nodes ${g.nodes} edges ${g.edges} verified(explicit) ${g.verifiedEdges} revisions ${g.revisions} unlinked turns ${g.unlinkedTurns} utterances ${g.unlinkedUtterances} ambiguous ${g.ambiguousEdges} uncommitted corrections ${g.uncommittedCorrections} pending lineage ${g.pendingLineage ?? 0} coalesced partials ${g.coalescedPartials ?? 0} rejected-after-end ${g.rejectedAfterEnd ?? 0} ghost renders ${g.ghostRendersRejected ?? 0} id collisions ${g.idCollisionsRejected ?? 0} replay-faithful ${g.replayFaithful ? "yes" : "NO-past-event-cap"} · overflow nodes ${g.overflow?.nodes ?? 0} edges ${g.overflow?.edges ?? 0} revisions ${g.overflow?.revisions ?? 0} renders ${g.overflow?.renders ?? 0} edge-history ${g.overflow?.edgeHistory ?? 0} events ${g.overflow?.events ?? 0} pending ${g.overflow?.pending ?? 0} · coverage ${cov || "—"} · association evidence ≠ semantic ground truth`; })() : "—"}
+            <br />
+            Clock sync (R4): {snap.clockSync ? (() => { const cs = snap.clockSync; const pairs = (cs.mesh?.pairs ?? []).map((pr: any) => `${pr.remoteId?.slice(0, 6)}:${pr.state}${pr.estimate ? ` θ${pr.estimate.thetaMs}±${pr.estimate.uncertaintyMs}ms n${pr.estimate.validExchanges}` : " θunknown"} probes ${pr.counters.probesSent} contra ${pr.counters.contradictions} stale-gen ${pr.counters.staleGeneration} after-end ${pr.counters.afterEndRejected}`).join(" · "); const b = cs.mesh?.budget; return `${pairs || "no pairs yet"} · budget capture≤${b?.captureMs} + alignment≤${b?.alignmentMs} + render≤${b?.renderMs} + measure≤${b?.measureMs} = ≤${b?.totalMs}ms · latency decisions ${cs.latency?.total ?? 0} ${JSON.stringify(cs.latency?.byEligibility ?? {})} · offset intervals, not perfect sync; no mouth-to-ear claim`; })() : "—"}
             <br />
             Four tracks: capture {snap.fourTracks?.capture?.length ?? 0} · submission {snap.fourTracks?.submission?.length ?? 0} · response {snap.fourTracks?.response?.length ?? 0} · rendered {snap.fourTracks?.rendered?.length ?? 0} · unlinked responses {snap.fourTracks?.unlinked?.responses?.length ?? 0} (semantic alignment = R3, not inferred) · captured evidence ≠ semantic ground truth · no audio retained
             <br />
