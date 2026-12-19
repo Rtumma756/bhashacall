@@ -751,10 +751,15 @@ export function measureLatency(input: LatencyInput): LatencyDecision {
   // legitimately be negative — a peer clock behind ours, e.g.
   // -30 s — so only finiteness is required of it). A malformed
   // estimate is unknown, never silently trusted.
+  // validExchanges too: NaN/undefined/non-number must not slip
+  // the D4 gate below (NaN < minValidInitial is false, so a
+  // synced-state estimate with NaN validExchanges would pass).
   if (input.estimate &&
       (!Number.isFinite(input.estimate.thetaMs) ||
        !Number.isFinite(input.estimate.uncertaintyMs) ||
-       input.estimate.uncertaintyMs < 0)) {
+       input.estimate.uncertaintyMs < 0 ||
+       typeof input.estimate.validExchanges !== "number" ||
+       !Number.isFinite(input.estimate.validExchanges))) {
     return { ...base, latency: null, uncertaintyMs: null,
       eligibility: "unknown", negative: false,
       reasons: ["malformed-estimate"] };

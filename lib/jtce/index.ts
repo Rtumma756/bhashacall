@@ -1147,6 +1147,31 @@ export class JtceObservable {
     try { this.clockMesh.noteDeparture(remoteId); } catch { /* noop */ }
   }
 
+  /** Peer-id replacement (rejoin under a NEW PeerJS id, same
+   * person): depart the OLD id (pair removed, slot freed,
+   * sender dropped, departure counted once) AND re-attach the
+   * new id if its data connection already opened. Attach order
+   * must not matter: in a 3-party call the new id's first
+   * attach is over-cap rejected while the old id still holds
+   * the slot — but attachClockPeer stored its sender before
+   * the rejection, so retrying here (after departing the old
+   * id) gives the new id its pair + probes. If replacement
+   * happens first, no sender exists yet and the later normal
+   * attach succeeds into the freed slot. If the new id
+   * already has a pair (1:1 rejoin under the cap), it is left
+   * untouched — no incarnation reset. */
+  noteClockPeerReplaced(oldId: string, newId: string): void {
+    if (!this.enabled || !oldId || oldId === newId) return;
+    try {
+      const sender = newId ? this.clockSenders.get(newId) : undefined;
+      const localId = this.clockMesh?.localId;
+      const alreadyPaired = !!(newId && this.clockMesh?.pairFor(newId));
+      this.noteClockPeerGone(oldId);
+      if (sender && localId && newId && !alreadyPaired)
+        this.attachClockPeer(localId, newId, sender);
+    } catch { /* observability must never break the call */ }
+  }
+
   /** Background/sleep: new local mapping epoch, pairs invalid. */
   noteClockBackground(): void {
     if (!this.enabled || !this.clockMesh) return;

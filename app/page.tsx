@@ -9917,6 +9917,16 @@ export default function Home() {
   // clears the stale slot so the cap does not count them twice.
   // The old peer was NOT leaving, so this never ends the call.
   const replacePeerId = useCallback((oldId: string, newId: string, lang?: Lang | null) => {
+    // JTCE-R4: replacement is a clock departure for the OLD id
+    // plus a re-attach for the new id, in either attach order.
+    // This path deletes the old peer record directly (below),
+    // bypassing removePeer — without this the old pair/slot/
+    // sender never departed, so in a 3-party call the new id
+    // was over-cap rejected with zero probes, and a 1:1 rejoin
+    // left no slot for a third participant. Before the !oldRec
+    // return so a roster-only old id departs too. Flag-off:
+    // jtceRef is null, zero sync messages.
+    jtceRef.current?.noteClockPeerReplaced(oldId, newId);
     const oldRec = peersRef.current.get(oldId);
     if (!oldRec) return;
     // QA D1: finals owed to the old id are owed to the new one
@@ -12306,6 +12316,23 @@ export default function Home() {
       const el = remoteAudioElsRef.current.get(rec.id);
       if (el) el.srcObject = null;
     }
+    // JTCE-R4 audit: teardown clears every peer record
+    // directly, and several teardown paths never pass through
+    // endCall/noteEndCall (full-room, setup errors, cancel,
+    // new-call) — depart each clock peer here so no pair keeps
+    // probing a cleared record or holds a participant slot
+    // into the next call. Idempotent: after endCall the mesh
+    // is already ended and departures count once. Explicit
+    // re-attach in a later call clears departed status.
+    if (jtceRef.current) {
+      const clockGone = new Set<string>([
+        ...peersRef.current.keys(),
+        ...rosterRef.current.map((entry) => entry.id),
+      ]);
+      clockGone.delete(myPeerIdRef.current ?? "");
+      for (const goneId of clockGone)
+        jtceRef.current.noteClockPeerGone(goneId);
+    }
     peersRef.current.clear();
     remoteAudioElsRef.current.clear();
     for (const t of redialTimersRef.current.values()) clearTimeout(t);
@@ -14040,6 +14067,10 @@ export default function Home() {
           if (lastRosterAtRef.current === 0) {
             const hostId = hostIdRef.current;
             if (hostId && rosterRef.current.some((p) => p.id === hostId)) {
+              // JTCE-R4 audit: roster prune bypassing removePeer
+              // still departs the clock peer (a retry re-dial
+              // re-attaches explicitly on data-conn open).
+              jtceRef.current?.noteClockPeerGone(hostId);
               rosterRef.current = rosterRef.current.filter((p) => p.id !== hostId);
               syncParticipants();
             }

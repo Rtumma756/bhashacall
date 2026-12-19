@@ -745,7 +745,192 @@ fixture("negative theta (-30s offset) is valid, not malformed", () => {
   assert.equal(d.eligibility, "high-precision");
   assert.ok(d.latency.lo <= 300 && 300 <= d.latency.hi);
 });
-check("181 deterministic fixtures", () => assert.equal(fixtures, 181));
+/* ===== QA fix round 3: replacePeerId bypass + validExchanges ===== */
+// Blocker: replacePeerId deleted the old peer record directly,
+// never departing the old clock pair/slot/sender. Both orders
+// must end with the new id paired + probed, old id departed
+// once, zero probes to old after replacement, pairs <=2,
+// participants <=3.
+const replaceObs = () => new J.JtceObservable(true, { roomId: "r", generation: 1 });
+const meshOf = (obs) => obs.clockSyncSnapshot().mesh;
+const remotesOf = (obs) => meshOf(obs).pairs.map((p) => p.remoteId).sort();
+fixture("replace 3-party attach-before-replace: new id paired+probed", () => {
+  const obs = replaceObs();
+  const toOld = [], toC = [], toNew = [];
+  obs.attachClockPeer("a-me", "b-old", (m) => toOld.push(m));
+  obs.attachClockPeer("a-me", "c-peer", (m) => toC.push(m));
+  // New id's data conn opens BEFORE replacePeerId runs: over-cap
+  // rejected (old id still holds slot), zero probes — but its
+  // sender is stored, so replacement must retry the attach.
+  obs.attachClockPeer("a-me", "b-new", (m) => toNew.push(m));
+  assert.equal(meshOf(obs).counters.overCapRejected, 1);
+  assert.equal(toNew.length, 0, "rejected attach sends no probes");
+  const oldAtReplace = toOld.length;
+  obs.noteClockPeerReplaced("b-old", "b-new");
+  const mesh = meshOf(obs);
+  assert.deepEqual(remotesOf(obs), ["b-new", "c-peer"]);
+  assert.deepEqual([...mesh.participants].sort(), ["a-me", "b-new", "c-peer"]);
+  assert.ok(mesh.pairs.length <= 2 && mesh.participants.length <= 3);
+  assert.ok(toNew.length >= 1, "new id probed after replacement retry");
+  assert.equal(toOld.length, oldAtReplace, "zero probes to old id after");
+  assert.equal(mesh.counters.departures, 1, "old departure counted once");
+  // Double replacement notification: no recount, no re-probe reset.
+  const newAfter = toNew.length;
+  obs.noteClockPeerReplaced("b-old", "b-new");
+  assert.equal(meshOf(obs).counters.departures, 1);
+  assert.equal(toNew.length, newAfter);
+  assert.equal(toOld.length, oldAtReplace);
+  obs.handleClockMessage("b-old",
+    { kind: "jtce-clock-probe", seq: 9, generation: 1, epoch: 1, t1: 0 });
+  assert.equal(meshOf(obs).counters.departedRejected, 1,
+    "old id inbound rejected, never answered");
+  assert.equal(toOld.length, oldAtReplace);
+});
+fixture("replace 3-party replace-before-attach: freed slot, then attach", () => {
+  const obs = replaceObs();
+  const toOld = [], toC = [], toNew = [];
+  obs.attachClockPeer("a-me", "b-old", (m) => toOld.push(m));
+  obs.attachClockPeer("a-me", "c-peer", (m) => toC.push(m));
+  const oldAtReplace = toOld.length;
+  obs.noteClockPeerReplaced("b-old", "b-new"); // no sender yet
+  assert.deepEqual(remotesOf(obs), ["c-peer"]);
+  assert.equal(meshOf(obs).counters.departures, 1);
+  obs.attachClockPeer("a-me", "b-new", (m) => toNew.push(m));
+  const mesh = meshOf(obs);
+  assert.deepEqual(remotesOf(obs), ["b-new", "c-peer"]);
+  assert.deepEqual([...mesh.participants].sort(), ["a-me", "b-new", "c-peer"]);
+  assert.ok(mesh.pairs.length <= 2 && mesh.participants.length <= 3);
+  assert.equal(mesh.counters.overCapRejected, 0, "attach into freed slot");
+  assert.ok(toNew.length >= 1, "new id probed");
+  assert.equal(toOld.length, oldAtReplace, "zero probes to old id after");
+  assert.equal(mesh.counters.departures, 1);
+});
+fixture("replace 1:1 attach-before-replace, then third joins", () => {
+  const obs = replaceObs();
+  const toOld = [], toNew = [], toThird = [];
+  obs.attachClockPeer("a-me", "b-old", (m) => toOld.push(m));
+  obs.attachClockPeer("a-me", "b-new", (m) => toNew.push(m)); // under cap
+  assert.equal(meshOf(obs).participants.length, 3);
+  const oldAtReplace = toOld.length, newAtReplace = toNew.length;
+  obs.noteClockPeerReplaced("b-old", "b-new");
+  let mesh = meshOf(obs);
+  assert.deepEqual(remotesOf(obs), ["b-new"]);
+  assert.deepEqual([...mesh.participants].sort(), ["a-me", "b-new"]);
+  assert.equal(toNew.length, newAtReplace,
+    "already-paired new id not reset/re-probed by replacement");
+  assert.equal(toOld.length, oldAtReplace, "zero probes to old id after");
+  assert.equal(mesh.counters.departures, 1);
+  obs.attachClockPeer("a-me", "c-third", (m) => toThird.push(m));
+  mesh = meshOf(obs);
+  assert.deepEqual(remotesOf(obs), ["b-new", "c-third"]);
+  assert.ok(mesh.pairs.length <= 2 && mesh.participants.length <= 3);
+  assert.equal(mesh.counters.overCapRejected, 0,
+    "third not over-cap after 1:1 rejoin replacement");
+  assert.ok(toThird.length >= 1, "third probed");
+  assert.equal(toOld.length, oldAtReplace);
+});
+fixture("replace 1:1 replace-before-attach, then third joins", () => {
+  const obs = replaceObs();
+  const toOld = [], toNew = [], toThird = [];
+  obs.attachClockPeer("a-me", "b-old", (m) => toOld.push(m));
+  const oldAtReplace = toOld.length;
+  obs.noteClockPeerReplaced("b-old", "b-new");
+  assert.deepEqual(remotesOf(obs), []);
+  assert.equal(meshOf(obs).counters.departures, 1);
+  obs.attachClockPeer("a-me", "b-new", (m) => toNew.push(m));
+  obs.attachClockPeer("a-me", "c-third", (m) => toThird.push(m));
+  const mesh = meshOf(obs);
+  assert.deepEqual(remotesOf(obs), ["b-new", "c-third"]);
+  assert.ok(mesh.pairs.length <= 2 && mesh.participants.length <= 3);
+  assert.equal(mesh.counters.overCapRejected, 0);
+  assert.ok(toNew.length >= 1 && toThird.length >= 1);
+  assert.equal(toOld.length, oldAtReplace, "zero probes to old id after");
+  assert.equal(mesh.counters.departures, 1);
+});
+// Low: validExchanges NaN/undefined + state synced bypassed the
+// D4 gate (NaN < 6 is false). Malformed counts are unknown;
+// a finite count below 6 stays pre-sync diagnostic-only.
+fixture("validExchanges malformed synced estimate unknown", () => {
+  for (const bad of [NaN, undefined, Infinity, -Infinity, "10", null]) {
+    const d = J.measureLatency({ id: "bad-vex", source: { lo: 0, hi: 0 },
+      sourceParticipant: "b", render: { lo: 300, hi: 300 },
+      listenerParticipant: "a", association: "explicit",
+      estimate: { ...syncedEst, validExchanges: bad },
+      generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+    assert.equal(d.eligibility, "unknown", String(bad));
+    assert.equal(d.latency, null);
+    assert.ok(d.reasons.includes("malformed-estimate"), String(bad));
+  }
+  const pre = J.measureLatency({ id: "vex5", source: { lo: 0, hi: 0 },
+    sourceParticipant: "b", render: { lo: 300, hi: 300 },
+    listenerParticipant: "a", association: "explicit",
+    estimate: { ...syncedEst, validExchanges: 5 },
+    generation: 1, sourceEpoch: 1, renderEpoch: 1 });
+  assert.equal(pre.eligibility, "unknown");
+  assert.ok(pre.reasons.includes("pre-sync-estimate-diagnostic-only"));
+});
+// Audit pin: EVERY direct peer-record deletion path in the page
+// funnels through a JTCE clock notification. Enumeration at
+// fix round 3: peersRef.delete x2 (removePeer, replacePeerId),
+// peersRef.clear x1 (teardown), roster filter x3 (host-loss
+// after removePeer, removeFromRoster whose callers are
+// removePeer/redial-give-up-then-removePeer, join-prune with
+// its own notify), roster reset [] in teardown (after the
+// depart-all), roster = msg.peers in applyRoster (departures
+// via removePeer for ids missing from the roster). A new
+// deletion path breaks the counts and must be funnelled here.
+fixture("audit pin: all peer-record deletions notify JTCE", () => {
+  const count = (needle) => page.split(needle).length - 1;
+  assert.equal(count("peersRef.current.delete("), 2,
+    "peer-record deletes: removePeer + replacePeerId only");
+  assert.equal(count("peersRef.current.clear()"), 1,
+    "peer-record clear: teardown only");
+  assert.equal(count("rosterRef.current = rosterRef.current.filter("), 3,
+    "roster filters: host-loss + removeFromRoster + join-prune");
+  // replacePeerId notifies before its direct delete and before
+  // the roster-only (!oldRec) early return.
+  const rStart = page.indexOf("const replacePeerId = useCallback");
+  const rEnd = page.indexOf("}, [broadcastRoster, syncParticipants]);", rStart);
+  assert.ok(rStart >= 0 && rEnd > rStart, "replacePeerId body bounded");
+  const rBody = page.slice(rStart, rEnd);
+  const rNotify = rBody.indexOf("jtceRef.current?.noteClockPeerReplaced(oldId, newId)");
+  assert.ok(rNotify >= 0, "replacePeerId notifies JTCE replacement");
+  assert.ok(rNotify < rBody.indexOf("if (!oldRec) return;"),
+    "replace notify before roster-only early return");
+  assert.ok(rNotify < rBody.indexOf("peersRef.current.delete(oldId)"),
+    "replace notify before direct peer-record delete");
+  // teardown departs every peer/roster clock id before clear.
+  const clearAt = page.indexOf("peersRef.current.clear()");
+  const beforeClear = page.slice(clearAt - 1600, clearAt);
+  assert.ok(beforeClear.includes("jtceRef.current.noteClockPeerGone(goneId)"),
+    "teardown departs clock peers before clearing records");
+  assert.ok(page.indexOf("rosterRef.current = [];") > clearAt,
+    "roster reset is inside teardown, after depart-all");
+  // join-prune roster filter carries its own notify.
+  const pruneAt = page.indexOf(
+    "rosterRef.current = rosterRef.current.filter((p) => p.id !== hostId)");
+  assert.ok(pruneAt > 0 &&
+    page.slice(pruneAt - 500, pruneAt)
+      .includes("jtceRef.current?.noteClockPeerGone(hostId)"),
+    "join-prune notifies JTCE before roster filter");
+  // host-loss roster filter runs after removePeer (which
+  // notifies centrally); removeFromRoster callers likewise.
+  assert.ok(page.includes('removePeerRef.current(deadId, "flap")'),
+    "host-loss departs via removePeer before roster filter");
+  assert.equal(count("removeFromRoster(id)"), 3,
+    "removeFromRoster callers: redial give-up + removePeer x2");
+  // applyRoster wholesale roster assignment drops missing ids
+  // through removePeer.
+  assert.ok(page.includes("rosterRef.current = msg.peers;"));
+  assert.ok(page.includes(
+    'if (!msg.peers.some((p) => p.id === id)) removePeerRef.current(id, "left");'),
+    "applyRoster departures funnel through removePeer");
+  // Facade: replacement departs old + retries stored sender.
+  assert.ok(facadeSrc.includes("noteClockPeerReplaced(oldId: string, newId: string)"));
+  assert.ok(facadeSrc.includes("this.noteClockPeerGone(oldId);"));
+  assert.ok(facadeSrc.includes("this.attachClockPeer(localId, newId, sender);"));
+});
+check("187 deterministic fixtures", () => assert.equal(fixtures, 187));
 
 
 /* ---- budget / replay / flag-off / wiring ---- */
@@ -770,6 +955,8 @@ check("flag-off: zero sync messages, facade no-op", () => {
   const off = new J.JtceObservable(false, { roomId: "r" });
   let sent = 0;
   off.attachClockPeer("a", "b", () => sent++);
+  off.noteClockPeerReplaced("b", "b2");
+  off.noteClockPeerGone("b");
   off.handleClockMessage("b", { kind: "jtce-clock-probe", seq: 1, generation: 1, epoch: 1, t1: 0 });
   assert.equal(sent, 0);
   assert.equal(off.snapshot(), null);
