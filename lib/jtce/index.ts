@@ -55,6 +55,13 @@ import {
   type RecoveryScenarioInput,
 } from "./recovery";
 import {
+  AlignmentAnalyzer, alignmentGate, alignmentSnapshot,
+  evaluateAlignmentCandidate, revalidateAlignmentGate,
+  type AlignmentGateContext, type AlignmentGateInput,
+  type AlignmentGateResult, type AlignmentPushMeta,
+  type BoundaryCandidate,
+} from "./alignment";
+import {
   SourceLedger, type CaptureSessionMeta, type MarkOutcome,
   type ProviderResponse, type SourceLifecycleKind, type SourceQuantum,
   type SourceRange,
@@ -151,6 +158,20 @@ export {
   type SegmentOutcome as RecoverySegmentOutcome, type SegmentOutcomeState, type SegmentTag,
   type ValidateDecisionState,
 } from "./recovery";
+export {
+  ALIGNMENT_TAP_PROCESSOR, ALIGNMENT_TAP_WORKLET, ALIGNMENT_VARIANTS,
+  AlignmentAnalyzer, BoundedAlignmentQueue, R55, R55_FINGERPRINT,
+  alignmentGate, alignmentSnapshot, analyzeTranscriptHazard,
+  computeFrameStats, estimatePitchHz, evaluateAlignmentCandidate,
+  isAlignmentVariant, parseAlignmentQuery, parseAlignmentSelection,
+  revalidateAlignmentGate, scoreBoundaries,
+  type AlignmentDecision, type AlignmentEvidenceClass,
+  type AlignmentGateContext, type AlignmentGateInput,
+  type AlignmentGateResult, type AlignmentPushMeta,
+  type AlignmentSnapshot, type AlignmentVariant,
+  type BoundaryCandidate, type BoundaryScore, type FrameStats,
+  type TranscriptHazard,
+} from "./alignment";
 export {
   EVIDENCE_RUNGS, JTCE_TRACE_SCHEMA, TraceRecorder, validateJtceEvent, validateJtceTrace,
   type EvidenceRung, type JtceEvent, type JtceEventKind, type JtceTraceExport,
@@ -291,6 +312,12 @@ export class JtceObservable {
   private recoveryRegistry: RecoveryExecutorRegistry | null = null;
   private recoveryLastRun: RecoveryRunResult | null = null;
   recoveryRefused = 0;
+  // JTCE-R5.5 alignment (flag-on only; analyzer created
+  // lazily on explicit harness selection, so flag-off and
+  // production never construct it and send zero messages).
+  private alignmentGateResult: AlignmentGateResult | null = null;
+  private alignmentAnalyzer: AlignmentAnalyzer | null = null;
+  alignmentRefused = 0;
   staleSourceEvents = 0;
   private segmentTraceMarks = new Map<string, number>();
   private segmentStartedTraced = new Set<string>();
@@ -1353,6 +1380,67 @@ export class JtceObservable {
       refused: this.recoveryRefused };
   }
 
+  /** JTCE-R5.5: explicit variant selection. Active only
+   * Preview + ?jtce=1 + harness + explicit variant;
+   * production ignores overrides. First accepted selection
+   * wins (same rule as R5); never drives live call audio. */
+  selectAlignment(input: AlignmentGateInput): AlignmentGateResult | null {
+    if (!this.enabled) return null;
+    try {
+      const gate = alignmentGate({ ...input, jtceFlag: input.jtceFlag && this.enabled });
+      const stored = this.alignmentGateResult;
+      if (stored?.active && stored.variant) {
+        this.alignmentRefused++;
+        return { ...gate, active: false, variant: stored.variant,
+          reason: `alignment-variant-already-active:${stored.variant}` };
+      }
+      this.alignmentGateResult = gate;
+      if (gate.active && gate.variant) {
+        this.alignmentAnalyzer = new AlignmentAnalyzer(gate.variant);
+      } else {
+        this.alignmentRefused++;
+      }
+      return gate;
+    } catch { return null; }
+  }
+
+  /** JTCE-R5.5 harness: feed PCM chunks to the analyzer.
+   * Refused unless the gate passed. PCM is consumed and
+   * dropped by the analyzer; nothing is stored or sent. */
+  runAlignmentHarness(
+    chunks: readonly Float32Array[], meta: AlignmentPushMeta,
+  ): BoundaryCandidate[] | null {
+    if (!this.enabled) return null;
+    try {
+      const gate = revalidateAlignmentGate(this.alignmentGateResult);
+      if (!gate?.active || !gate.variant || !this.alignmentAnalyzer ||
+          this.alignmentAnalyzer.variant !== gate.variant) {
+        this.alignmentRefused++;
+        return null;
+      }
+      const out: BoundaryCandidate[] = [];
+      for (const c of chunks) out.push(...this.alignmentAnalyzer.pushPcm(c, meta));
+      return out;
+    } catch { this.alignmentRefused++; return null; }
+  }
+
+  /** Evaluate a candidate against frozen eligibility.
+   * Fallback is always P0. */
+  evaluateAlignment(
+    cand: BoundaryCandidate, ctx: AlignmentGateContext,
+  ): object | null {
+    if (!this.enabled) return null;
+    const gate = revalidateAlignmentGate(this.alignmentGateResult);
+    if (!gate?.active) { this.alignmentRefused++; return null; }
+    return evaluateAlignmentCandidate(cand, ctx);
+  }
+
+  alignmentSnapshot(): object | null {
+    if (!this.enabled) return null;
+    return alignmentSnapshot(this.alignmentGateResult,
+      this.alignmentAnalyzer, this.alignmentRefused);
+  }
+
   snapshot(): object | null {
     if (!this.enabled) return null;
     const deliveries = this.ledger.all();
@@ -1414,6 +1502,7 @@ export class JtceObservable {
       turnGraph: this.turnGraph.snapshot(),
       clockSync: this.clockSyncSnapshot(),
       recovery: this.recoverySnapshot(),
+      alignment: this.alignmentSnapshot(),
       staleTurnGraphEvents: this.staleTurnGraphEvents,
       renderedSegmentList: [...this.segments.values()]
         .slice(-SNAPSHOT_ARRAY_CAP).map((s) => s.snapshot()),

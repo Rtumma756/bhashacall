@@ -49,7 +49,7 @@ import {
 } from "@/lib/call-webspeech";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
-  JtceObservable, parseRecoverySelection, readJtceFlag, withJtceFlag,
+  JtceObservable, parseAlignmentQuery, parseRecoverySelection, readJtceFlag, withJtceFlag,
   attachSourceTap, preloadSourceTap, type SourceTapHandle,
 } from "@/lib/jtce";
 import {
@@ -3195,6 +3195,21 @@ export default function Home() {
               : host.endsWith(".vercel.app") ? "preview" : "local",
             jtceFlag: true, testHarnessSession: sel.harness,
             explicitPolicy: sel.policy,
+          });
+        }
+      } catch { /* observability must never break the call */ }
+      // JTCE-R5.5 alignment selection (Preview harness only):
+      // production ignores overrides; no selection = no
+      // analyzer. Panel/snapshot only — never drives audio.
+      try {
+        const asel = parseAlignmentQuery(window.location.search);
+        if (asel.variant) {
+          const host = window.location.hostname;
+          j.selectAlignment({
+            deployment: host === "bhashacall-one.vercel.app" ? "production"
+              : host.endsWith(".vercel.app") ? "preview" : "local",
+            jtceFlag: true, harness: asel.harness,
+            selection: asel.variant,
           });
         }
       } catch { /* observability must never break the call */ }
@@ -15391,6 +15406,8 @@ export default function Home() {
             Clock sync (R4): {snap.clockSync ? (() => { const cs = snap.clockSync; const pairs = (cs.mesh?.pairs ?? []).map((pr: any) => `${pr.remoteId?.slice(0, 6)}:${pr.state}${pr.estimate ? ` θ${pr.estimate.thetaMs}±${pr.estimate.uncertaintyMs}ms n${pr.estimate.validExchanges}${pr.estimate.diagnosticOnly ? " (diagnostic pre-sync, not usable)" : ""}` : pr.initiator ? " θunknown" : " θunknown (responder by design — only initiator holds estimate)"} probes ${pr.counters.probesSent} contra ${pr.counters.contradictions} stale-gen ${pr.counters.staleGeneration} after-end ${pr.counters.afterEndRejected}`).join(" · "); const b = cs.mesh?.budget; return `${pairs || "no pairs yet"} · budget capture≤${b?.captureMs} + alignment≤${b?.alignmentMs} + render≤${b?.renderMs} + measure≤${b?.measureMs} = ≤${b?.totalMs}ms · latency decisions ${cs.latency?.total ?? 0} ${JSON.stringify(cs.latency?.byEligibility ?? {})} · offset intervals, not perfect sync; no mouth-to-ear claim`; })() : "—"}
             <br />
             Recovery (R5): {snap.recovery ? (() => { const r = snap.recovery; const lr = r.lastRun; return `gate ${r.gate.active ? "ACTIVE" : r.gate.loggingOnly ? "logging-only" : "off"} (${r.gate.reason}) policy ${r.gate.policy ?? "none"} P0-fp ${r.p0Fingerprint} refused ${r.refused}${lr ? ` · last ${lr.scenarioId}/${lr.policy}/${lr.mode} critical-heard ${lr.metrics.criticalFullyHeard}/${lr.metrics.criticalTotal} added-delay ${lr.metrics.addedDelayMs}ms unresolved ${lr.metrics.unresolvedExposed}` : " · no harness run"} · simulation/shadow only, no recovered-meaning claim`; })() : "—"}
+            <br />
+            Alignment (R5.5): {snap.alignment ? (() => { const a = snap.alignment; return `gate ${a.gate?.active ? "ACTIVE" : "off"} (${a.gate?.reason ?? "none"}) variant ${a.gate?.variant ?? "none"} fallback ${a.fallbackPolicy} comparator ${a.comparatorPolicy} refused ${a.refused}${a.analyzer ? ` · frames ${a.analyzer.framesProcessed} candidates ${a.analyzer.candidatesEmitted} raw-retained ${a.analyzer.rawAudioRetainedBytes}B provider-calls ${a.analyzer.providerCalls}` : " · no analyzer"} · acoustic evidence only, no semantic claim`; })() : "—"}
             <br />
             Four tracks: capture {snap.fourTracks?.capture?.length ?? 0} · submission {snap.fourTracks?.submission?.length ?? 0} · response {snap.fourTracks?.response?.length ?? 0} · rendered {snap.fourTracks?.rendered?.length ?? 0} · unlinked responses {snap.fourTracks?.unlinked?.responses?.length ?? 0} (semantic alignment = R3, not inferred) · captured evidence ≠ semantic ground truth · no audio retained
             <br />
