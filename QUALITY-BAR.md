@@ -900,6 +900,27 @@ Last updated: Dec 13, 2026.
     hallucination-session 14 checks + session.spec 1y/1z;
     live phone verdict final proof — NOT fixed until then.)
 
+68. **Dec 20 hardening (Gemini 502 flap + audit, Preview only)**
+    — a primary session that establishes then dies seconds
+    later does NOT refill its retry budget: refill needs 60 s
+    sustained listening, so a flapping Gemini leg exhausts
+    after 3 retries and the Groq/V4 fallback stays primary
+    instead of being pre-empted forever. Transient 5xx is
+    retryable even when the body says "model unavailable"
+    (403/404 still tier refusal). Repetition-loop/subtitle-
+    credit finals retract on Live/Gemini4 as on Groq/V4;
+    missing/NaN audio evidence fails closed (short turns
+    corroborate); zero speech-energy multi-word finals
+    corroborate at any RMS; repetition loops reject at any
+    offset. Other-person-left is terminal (tombstones the
+    dead room; moved-to-another-tab never does); tombstones
+    remember up to 8 rooms and clear per-room on explicit
+    create/join; clock-skewed stamps never auto-rejoin or
+    hold a tab lock; far-future leg cooldowns cap at 31 min.
+    (Proven by unit dec20-hardening 10 checks + full unit
+    suite + tsc + build; Rakesh realtime verdict final
+    proof — NOT fixed until then, no promotion.)
+
 ## Process rule (user, Dec 3)
 
 New fixes must never compromise the basics. Regression test cases run

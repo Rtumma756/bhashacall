@@ -421,6 +421,14 @@ export function fallbackDecision(
 export function classifyGemini4Error(e: unknown): Gemini4FailureKind {
   const msg = e instanceof Error ? e.message : String(e ?? "");
   if (/429|RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(msg)) return "rate-limited";
+  // Dec 20 hardening: a transient upstream 5xx (the Dec 20
+  // Gemini leg flapped on repeated 502s) is retryable even
+  // when its body says "model unavailable" — the old order
+  // classified that wording as a permanent tier refusal and
+  // never retried the primary for the rest of the call.
+  // Explicit 403/404 below still mean tier refusal.
+  if (/\b(500|502|503|504)\b|INTERNAL|UNAVAILABLE/i.test(msg) && !/\b(403|404)\b/.test(msg))
+    return "unavailable";
   // Session-expiry first: "session not found" contains "not
   // found" but is a dead resumption handle, not a tier refusal.
   if (/1008|session not found|session expired/i.test(msg))
@@ -771,4 +779,36 @@ export class Gemini4Instrumentation {
       latency: this.summary(),
     };
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Flap-aware retry budget (Dec 20 hardening)                          */
+/* ------------------------------------------------------------------ */
+
+/** A primary session must stay healthy this long before its
+ * retry budget refills. Dec 20: the Gemini leg flapped on
+ * repeated upstream 502s while the Groq/V4 fallback held —
+ * but the page reset the retry counter on EVERY "listening",
+ * so establish→die→retry(15 s)→establish→die looped forever,
+ * each retry pre-empting the working fallback and opening a
+ * dropped-turn gap. A brief establishment is not recovery. */
+export const SUSTAINED_HEALTHY_MS = 60_000;
+
+/**
+ * Effective retry count at failure time: refilled (0) only
+ * when the session that just died had been continuously
+ * listening for SUSTAINED_HEALTHY_MS; otherwise the spent
+ * budget carries, so fallbackDecision exhausts after
+ * GEMINI4_RETRY_MAX flaps and the fallback stays primary.
+ * Unknown listening start (null) never refills.
+ */
+export function retryCountAfterFailure(
+  spentRetries: number,
+  listeningSinceMs: number | null,
+  nowMs: number,
+): number {
+  const spent = Number.isFinite(spentRetries) && spentRetries > 0 ? Math.floor(spentRetries) : 0;
+  if (listeningSinceMs === null || !Number.isFinite(listeningSinceMs)) return spent;
+  const healthyMs = nowMs - listeningSinceMs;
+  return healthyMs >= SUSTAINED_HEALTHY_MS ? 0 : spent;
 }

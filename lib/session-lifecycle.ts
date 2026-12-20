@@ -51,28 +51,73 @@ export interface StorageLike {
   removeItem(key: string): void;
 }
 
+/** Dec 20 hardening: remember several ended rooms, not one.
+ * Ending room B used to overwrite room A's tombstone, so
+ * reopening A's link afterwards offered the dead room again.
+ * Stored as a list; the old single-object shape still reads. */
+export const TOMBSTONE_MAX_ROOMS = 8;
+/** Clock-skew allowance: a stamp further in the future than
+ * this is corrupt/skewed and must not block (or hold) forever. */
+export const CLOCK_SKEW_ALLOWANCE_MS = 5 * 60 * 1000;
+
+function readTombstones(storage: StorageLike, now: number): EndedTombstone[] {
+  try {
+    const raw = storage.getItem(ENDED_TOMBSTONE_KEY);
+    if (!raw) return [];
+    const d: unknown = JSON.parse(raw);
+    const list: unknown[] = Array.isArray(d) ? d : [d];
+    const out: EndedTombstone[] = [];
+    for (const e of list) {
+      const t = e as Partial<EndedTombstone> | null;
+      if (!t || typeof t.room !== "string" || typeof t.at !== "number") continue;
+      if (!Number.isFinite(t.at)) continue;
+      if (t.at - now > CLOCK_SKEW_ALLOWANCE_MS) continue; // future-corrupt
+      if (now - t.at > TOMBSTONE_TTL_MS) continue; // expired
+      out.push({ room: t.room.toLowerCase(), at: t.at });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function writeTombstone(storage: StorageLike, room: string, now = Date.now()): void {
   if (!room) return;
   try {
-    storage.setItem(ENDED_TOMBSTONE_KEY, JSON.stringify({ room: room.toLowerCase(), at: now }));
+    const kept = readTombstones(storage, now).filter(
+      (t) => t.room !== room.toLowerCase(),
+    );
+    kept.push({ room: room.toLowerCase(), at: now });
+    storage.setItem(
+      ENDED_TOMBSTONE_KEY,
+      JSON.stringify(kept.slice(-TOMBSTONE_MAX_ROOMS)),
+    );
   } catch {
     /* private mode — session clear still applies */
   }
 }
 
 export function readTombstone(storage: StorageLike, now = Date.now()): EndedTombstone | null {
+  const list = readTombstones(storage, now);
+  return list.length > 0 ? list[list.length - 1] : null;
+}
+
+/** Clear only one room's tombstone (explicit rejoin/create of
+ * THAT room) — other ended rooms stay tombstoned. */
+export function clearTombstoneForRoom(
+  storage: StorageLike,
+  room: string,
+  now = Date.now(),
+): void {
+  if (!room) return;
   try {
-    const raw = storage.getItem(ENDED_TOMBSTONE_KEY);
-    if (!raw) return null;
-    const d = JSON.parse(raw) as Partial<EndedTombstone>;
-    if (typeof d.room !== "string" || typeof d.at !== "number") return null;
-    if (now - d.at > TOMBSTONE_TTL_MS) {
-      storage.removeItem(ENDED_TOMBSTONE_KEY);
-      return null;
-    }
-    return { room: d.room.toLowerCase(), at: d.at };
+    const kept = readTombstones(storage, now).filter(
+      (t) => t.room !== room.toLowerCase(),
+    );
+    if (kept.length === 0) storage.removeItem(ENDED_TOMBSTONE_KEY);
+    else storage.setItem(ENDED_TOMBSTONE_KEY, JSON.stringify(kept));
   } catch {
-    return null;
+    /* ignore */
   }
 }
 
@@ -91,8 +136,9 @@ export function isTombstoned(
   now = Date.now(),
 ): boolean {
   if (!room) return false;
-  const t = readTombstone(storage, now);
-  return t !== null && t.room === room.toLowerCase();
+  return readTombstones(storage, now).some(
+    (t) => t.room === room.toLowerCase(),
+  );
 }
 
 export type RestoreDecision =
@@ -142,7 +188,9 @@ export function decideRestore(input: RestoreInputs): RestoreDecision {
   if (input.urlRoom && !input.sameTabReload) return "restore-card";
   if (input.urlOnlyRestore) return "restore-card";
   if (input.duplicateTab) return "restore-card";
-  if (input.savedAgeMs <= input.autoFreshMs) return "auto-rejoin";
+  // A negative age is clock skew/corruption, not freshness:
+  // confirm on the card instead of auto-joining a stale room.
+  if (input.savedAgeMs >= 0 && input.savedAgeMs <= input.autoFreshMs) return "auto-rejoin";
   return "restore-card";
 }
 
@@ -168,6 +216,7 @@ export function otherTabHoldsCall(
     const d = JSON.parse(raw) as { tabId?: unknown; at?: unknown };
     if (typeof d.tabId !== "string" || typeof d.at !== "number") return false;
     if (d.tabId === myTabId) return false;
+    if (!Number.isFinite(d.at) || d.at - now > CLOCK_SKEW_ALLOWANCE_MS) return false;
     return now - d.at <= TAB_LOCK_FRESH_MS;
   } catch {
     return false;
@@ -195,4 +244,26 @@ export function readTabLock(storage: StorageLike): { tabId: string; at: number }
   } catch {
     return null;
   }
+}
+
+/**
+ * Dec 20 hardening: which end-of-call reasons are TERMINAL
+ * (tombstone the room) vs a drop (session may restore).
+ * Previously only "You ended…" / host-ended tombstoned, so
+ * when the OTHER person left a 1:1 (or the last peer left a
+ * group), reopening the old link offered the dead room
+ * again. "Moved to another tab" (quiet) must NEVER
+ * tombstone: the call is live in the other tab, and a
+ * tombstone would block that tab re-saving its session.
+ * A dropped connection is not terminal here — teardown
+ * already clears the saved session, and the user may
+ * explicitly rejoin the same code.
+ */
+export function isTerminalEndReason(reason: string, quiet = false): boolean {
+  if (quiet) return false;
+  return (
+    /^You ended/.test(reason) ||
+    reason === "The host ended the call." ||
+    reason === "The other person left the call."
+  );
 }

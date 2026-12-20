@@ -28,6 +28,7 @@ import { readEngineFlag, type V5EngineFlag } from "@/lib/v5-feature-flag";
 import {
   FALLBACK_ENGINE_LABEL,
   fallbackDecision,
+  retryCountAfterFailure,
   GEMINI4_DISCLOSURE,
   GEMINI4_ENGINE_LABEL,
   GEMINI4_PAUSED_LABEL,
@@ -108,7 +109,8 @@ import { departureAction, electHost, isDuplicateDeparture, participantCount, pre
 import { isCreditPhrase, isRepetitionLoop } from "@/lib/hallucination-guard";
 import {
   clearTabLock,
-  clearTombstone,
+  clearTombstoneForRoom,
+  isTerminalEndReason,
   decideRestore,
   isTombstoned,
   otherTabHoldsCall,
@@ -1349,6 +1351,14 @@ export default function Home() {
      * V4/Live retry so the two chains never clear each other). */
     gemini4Retries: number;
     gemini4RetryTimer: ReturnType<typeof setTimeout> | null;
+    /** Dec 20 flap budget: when the current Live/Gemini4 (and
+     * V4) session entered listening. The retry budget refills
+     * only after sustained health (retryCountAfterFailure) —
+     * a session that establishes then dies on a 502 seconds
+     * later must not refill it and pre-empt the fallback
+     * forever. Null when no session is listening. */
+    liveListeningSinceAt: number | null;
+    v4ListeningSinceAt: number | null;
   };
   /** What the roster card renders: one row per participant. */
   type ParticipantView = {
@@ -7455,6 +7465,9 @@ export default function Home() {
             // fallback below starts in parallel, so translation
             // resumes in seconds via Groq and the V4 retry
             // pre-empts it when it recovers.
+            // Dec 20 flap budget: refill only on sustained health.
+            rec.liveRetries = retryCountAfterFailure(rec.liveRetries, rec.v4ListeningSinceAt, Date.now());
+            rec.v4ListeningSinceAt = null;
             if (
               (kind === "rate-limited" || kind === "unavailable") &&
               rec.liveRetries < LIVE_RETRY_MAX
@@ -7495,7 +7508,12 @@ export default function Home() {
             // the single setter (D3).
             if (state === "listening") {
               setPeerTranslationState(peerId, "live", null, "v4");
-              rec.liveRetries = 0;
+              // Dec 20: do NOT refill the retry budget on a
+              // brief establishment (flap loop) — stamp the
+              // healthy-since clock; failure decides refill.
+              if (rec.liveState !== "listening" && rec.liveState !== "speaking") {
+                rec.v4ListeningSinceAt = Date.now();
+              }
               if (isPrimary) setLiveRetryCount(0);
               if (!rec.liveStartedLogged) {
                 rec.liveStartedLogged = true;
@@ -7945,15 +7963,22 @@ export default function Home() {
           // "translation never happened" signature) and clear the
           // retry counter, so a later failure retries fresh.
           if (s === "listening") {
-            rec.liveRetries = 0;
-            // P0-3: the retry banner clears — translation is back.
+            // Dec 20 flap budget: a brief establishment does
+            // not refill retries (Gemini 502 flap loop pre-
+            // empting the held fallback). Stamp healthy-since
+            // on entry (not on speaking→listening drains);
+            // the failure path refills only after sustained
+            // health. The banner still clears — translation
+            // IS back right now.
+            if (prev !== "listening" && prev !== "speaking") {
+              rec.liveListeningSinceAt = Date.now();
+            }
             if (isPrimary) setLiveRetryCount(0);
             // Dec 5: a Live session that is LISTENING is a live
             // engine again — set the per-peer state through the
             // single setter (D3).
             setPeerTranslationState(peerId, "live", null, variant);
             if (variant === "gemini4") {
-              rec.gemini4Retries = 0;
               // M5: "started" counts ESTABLISHED sessions
               // (setupComplete → listening, incl. resumptions);
               // attempts are counted at dispatch, separately.
@@ -8044,6 +8069,15 @@ export default function Home() {
           // Dec 13 echo-hardening: played translation coming
           // back through a mic is not the peer's speech.
           if (heardIsEcho(peerId, text, isFinal === true, meta)) return;
+          // Dec 20 hardening: repetition-loop / subtitle-credit
+          // finals retract on the Live/Gemini4 path too — Groq
+          // and V4 already had this page net, the PRIMARY
+          // engine did not, so its silence inventions showed
+          // and synced as turns.
+          if (isFinal === true && (isRepetitionLoop(text) || isCreditPhrase(text))) {
+            diagRef.current?.noteEngineEvent("quiet-note", "invented final retracted at page (repetition/credit, live)", shortPeerId(peerId));
+            return;
+          }
           // Silent diagnostics: final heard turns only (interim
           // updates are cumulative repeats of the same turn) —
           // attributed to this peer, so a group call's log can
@@ -8105,6 +8139,10 @@ export default function Home() {
         },
         onTranslatedText: (text, isFinal, meta) => {
           if (translatedIsEchoTurn(peerId, meta)) return;
+          if (isFinal === true && text.trim() && (isRepetitionLoop(text) || isCreditPhrase(text))) {
+            diagRef.current?.noteEngineEvent("quiet-note", "invented translated final retracted at page (repetition/credit, live)", shortPeerId(peerId));
+            return;
+          }
           // Dec 16 Gemini 4 parity: coverage/transliteration
           // guard on the FINAL (invented number/name/negation,
           // romanised pass-through). A violating final is not
@@ -8277,6 +8315,8 @@ export default function Home() {
                 : `gemini4 failed (${kind}) — speculative fallback serving`,
               shortPeerId(peerId),
             );
+            rec.gemini4Retries = retryCountAfterFailure(rec.gemini4Retries, rec.liveListeningSinceAt, Date.now());
+            rec.liveListeningSinceAt = null;
             const decision = fallbackDecision(kind as Gemini4FailureKind, rec.gemini4Retries);
             if (decision.retryGemini4 && !tearingDownRef.current) {
               rec.gemini4Retries++;
@@ -8338,6 +8378,8 @@ export default function Home() {
           // rate-limited / unavailable failures on a backoff
           // (max 3 attempts); no-key never retries (the key is
           // missing, so a retry cannot help).
+          rec.liveRetries = retryCountAfterFailure(rec.liveRetries, rec.liveListeningSinceAt, Date.now());
+          rec.liveListeningSinceAt = null;
           if (
             (kind === "rate-limited" || kind === "unavailable") &&
             rec.liveRetries < LIVE_RETRY_MAX
@@ -8843,6 +8885,8 @@ export default function Home() {
         liveRetryTimer: null,
         gemini4Retries: 0,
         gemini4RetryTimer: null,
+        liveListeningSinceAt: null,
+        v4ListeningSinceAt: null,
         liveStartedLogged: false,
         v4: null,
         v4SttLeg: null,
@@ -12264,9 +12308,10 @@ export default function Home() {
       // clears all call state + tombstones the room so a
       // reopened link starts fresh. A dropped connection is
       // NOT an explicit end — its session stays restorable.
-      const explicitEnd =
-        !opts?.quiet &&
-        (/^You ended/.test(reason) || reason === "The host ended the call.");
+      // Dec 20: other-person-left is terminal too (reopening
+      // the dead room's link must start fresh); quiet
+      // moved-to-another-tab never tombstones.
+      const explicitEnd = isTerminalEndReason(reason, opts?.quiet === true);
       if (explicitEnd) {
         clearSessionForExplicitEnd(roomCodeRef.current);
         try {
@@ -13182,14 +13227,7 @@ export default function Home() {
   }, [addToRoster]);
 
   const createCall = useCallback(async (codeOverride?: string, attempt = 0) => {
-    // Dec 17: creating/joining is the explicit confirm that
-    // clears an ended-call tombstone.
     setEndedNotice(false);
-    try {
-      clearTombstone(localStorage);
-    } catch {
-      /* ignore */
-    }
     // A previous peer left registered answers stale rooms (round 7
     // follow-up): creating a second call without destroying the
     // first leaves the old peer id live on the server, so a joiner
@@ -13232,6 +13270,13 @@ export default function Home() {
     // from it, so the joiner can reach the same room); a fresh call
     // makes a new one.
     const code = codeOverride ?? makeRoomCode();
+    // Dec 17/20: explicit create clears only THIS room's
+    // tombstone; other ended rooms stay tombstoned.
+    try {
+      clearTombstoneForRoom(localStorage, code);
+    } catch {
+      /* ignore */
+    }
     roleRef.current = "host";
     setRoomCode(code);
     // The room rides in the URL too (round 5): a tab reload keeps
@@ -13421,11 +13466,6 @@ export default function Home() {
       recallFromOverride?: string,
     ) => {
       setEndedNotice(false);
-      try {
-        clearTombstone(localStorage);
-      } catch {
-        /* ignore */
-      }
       // Same stale-peer rule as createCall (round 7 follow-up): a
       // double-tap on a language card must not leave two live
       // joiner peers — the first one's continuation stalls harmlessly
@@ -13453,6 +13493,11 @@ export default function Home() {
       // reached (first data conn open clears it).
       if (joinRetryAttempt > 0) setJoinRetryBoth(joinRetryAttempt);
       const code = (codeOverride ?? joinCode).trim().toLowerCase();
+      try {
+        clearTombstoneForRoom(localStorage, code);
+      } catch {
+        /* ignore */
+      }
       if (!isValidRoomCode(code)) {
         setError("Enter the 6-character room code from the other person.");
         return;

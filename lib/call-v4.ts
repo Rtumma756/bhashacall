@@ -3251,7 +3251,11 @@ export class CallV4Session {
         confirmed !== null && sameTurnText(confirmed.text, heard.text, this.sourceLang);
       if (!agrees) {
         const noEnergy = turnRms < V4_QUIET_SPEECH_MIN_RMS;
-        if (confirmed && !noEnergy && hasSpeechText(confirmed.text) && classifyHeardRisk(confirmed.text, evidence).risk !== "reject") {
+        // Dec 20: a correction that is itself confirm-risk
+        // (e.g. an ambient stock phrase from the second leg)
+        // is not corroborated speech — delivering it would
+        // swap one invention for another. Risk must be none.
+        if (confirmed && !noEnergy && hasSpeechText(confirmed.text) && classifyHeardRisk(confirmed.text, evidence).risk === "none") {
           // Correction: a second leg heard different real words
           // at real energy — deliver ITS text, not the invention.
           this.callbacks.onDiagEvent?.(

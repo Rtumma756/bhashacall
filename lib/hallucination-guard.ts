@@ -98,6 +98,13 @@ const STOCK_PHRASES = new Set<string>([
   "see you", "see you later", "take care", "all right", "alright",
   "very good", "nice", "great", "perfect", "wow", "oh", "ah",
   "bello", "good evening ms", "good morning sir", "good evening sir",
+  // Dec 20 hardening: classic Whisper/Gemini silence inventions
+  // that were missing (confirm-only in ambient, never deleted
+  // at clear energy, so a genuine short reply still passes).
+  "you", "thank you so much", "okay thank you", "thank you okay",
+  "hello hello", "bye bye", "good evening everyone",
+  "good morning everyone", "please wait", "oh my god", "amen",
+  "music", "applause", "laughter", "silence",
   "ladies and gentlemen", "dear friends",
   // Romanised Hindi / Telugu / Gujarati stock
   "shukriya", "dhanyavaad", "dhanyavaadalu", "theek hai", "thik hai",
@@ -145,16 +152,22 @@ export function isCreditPhrase(text: string): boolean {
 export function isRepetitionLoop(text: string): boolean {
   const words = normalizeStockText(text).split(" ").filter(Boolean);
   if (words.length < 6) return false;
+  // Dec 20 hardening: the loop need not start at word 0 — an
+  // invented prefix ("hello teremo de deem teremo de deem ...")
+  // previously escaped. Any offset whose repeated run covers
+  // >=70% of the turn is the same non-speech signature.
   for (let n = 2; n <= 4; n++) {
     if (words.length < n * 3) continue;
-    const unit = words.slice(0, n).join(" ");
-    let repeats = 0;
-    let i = 0;
-    while (i + n <= words.length && words.slice(i, i + n).join(" ") === unit) {
-      repeats++;
-      i += n;
+    for (let start = 0; start + n * 3 <= words.length; start++) {
+      const unit = words.slice(start, start + n).join(" ");
+      let repeats = 0;
+      let i = start;
+      while (i + n <= words.length && words.slice(i, i + n).join(" ") === unit) {
+        repeats++;
+        i += n;
+      }
+      if (repeats >= 3 && (i - start) / words.length >= 0.7) return true;
     }
-    if (repeats >= 3 && i / words.length >= 0.7) return true;
   }
   return false;
 }
@@ -169,6 +182,29 @@ export function classifyHeardRisk(text: string, ev: TurnAudioEvidence): HeardRis
   if (words === 0) return { risk: "reject", reason: "no-words" };
   if (isCreditPhrase(text)) return { risk: "reject", reason: "subtitle-credit" };
   if (isRepetitionLoop(text)) return { risk: "reject", reason: "repetition-loop" };
+
+  // Dec 20 hardening: missing/NaN evidence must fail CLOSED.
+  // Comparisons against NaN are all false, so a turn whose
+  // evidence never landed previously read as risk "none" —
+  // silence inventing words with no measurement stood. Short
+  // turns corroborate; long sentences still pass (a real
+  // sentence is not a stock invention shape).
+  const evidenceValid =
+    Number.isFinite(ev.turnRms) && Number.isFinite(ev.gate) &&
+    Number.isFinite(ev.speechMs) && Number.isFinite(ev.peakRms) &&
+    ev.turnRms >= 0 && ev.speechMs >= 0 && ev.peakRms >= 0;
+  if (!evidenceValid) {
+    return words <= STOCK_MAX_WORDS
+      ? { risk: "confirm", reason: "evidence-missing" }
+      : { risk: "none" };
+  }
+  // Zero above-gate speech energy with several words is
+  // implausible at ANY turnRms (a loud constant ambient can
+  // raise turnRms while no sample ever crosses the speech
+  // gate): corroborate, never stand on energy alone.
+  if (words >= 3 && ev.speechMs === 0) {
+    return { risk: "confirm", reason: `no-speech-energy words=${words} rms=${ev.turnRms.toFixed(4)}` };
+  }
 
   const ambient = ev.turnRms < AMBIENT_BAND_MAX_RMS;
   const stock = isStockPhrase(text);

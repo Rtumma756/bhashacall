@@ -23,6 +23,12 @@ export const LEG_COOLDOWN_STORAGE_KEY = "justalk-leg-cooldown-v1";
 export const DETERMINISTIC_LEG_COOLDOWN_MS = 600_000;
 /** All-legs-502 backoff (unchanged from Dec 9). */
 export const ALL_LEGS_502_COOLDOWN_MS = 60_000;
+/** Dec 20 hardening: no stored cooldown may extend further
+ * than this from now (longest legitimate arm is the 30 min
+ * daily-quota cool). A clock-skewed/corrupt far-future
+ * expiry previously cooled a leg effectively forever,
+ * silently killing that fallback leg on the device. */
+export const MAX_LEG_COOLDOWN_MS = 31 * 60_000;
 
 export interface CooldownStorage {
   getItem(key: string): string | null;
@@ -75,10 +81,11 @@ function refreshFromStorage(nowMs: number): void {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return;
     for (const [name, until] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof until === "number" && until > nowMs) {
+      if (typeof until === "number" && Number.isFinite(until) && until > nowMs) {
+        const capped = Math.min(until, nowMs + MAX_LEG_COOLDOWN_MS);
         const key = canonicalLegName(name);
         const existing = moduleCoolUntil.get(key) ?? 0;
-        if (until > existing) moduleCoolUntil.set(key, until);
+        if (capped > existing) moduleCoolUntil.set(key, capped);
       }
     }
   } catch {
@@ -108,7 +115,8 @@ function persist(nowMs: number): void {
 export function coolLeg(name: string, ms: number, nowMs = Date.now()): number {
   refreshFromStorage(nowMs);
   const key = canonicalLegName(name);
-  const until = nowMs + ms;
+  const boundedMs = Number.isFinite(ms) ? Math.min(Math.max(ms, 0), MAX_LEG_COOLDOWN_MS) : 0;
+  const until = nowMs + boundedMs;
   const existing = moduleCoolUntil.get(key) ?? 0;
   if (until > existing) moduleCoolUntil.set(key, until);
   persist(nowMs);
