@@ -111,10 +111,19 @@ const STOCK_PHRASES = new Set<string>([
   "accha", "acha", "haan", "nahi", "sari", "avunu", "kaadu",
   "bagundi", "chaala bagundi", "namaste", "namaskaram",
   "aabhar", "saras", "barabar", "ha", "na",
+  // Gujarati greeting stock (Dec 20 tester: "kem cho" at
+  // ambient energy passed as none — the canonical Gujarati
+  // silence invention, same confirm-only treatment).
+  "kem cho", "kem chho", "kemcho", "kem cho majama",
+  "majama", "maja ma", "majama chhu", "maja ma chhu",
+  "saras che", "badhu barabar", "aavjo", "avjo",
+  "jai shree krishna", "jay shree krishna",
   // Native script HI / TE / GU
   "धन्यवाद", "शुक्रिया", "ठीक है", "अच्छा", "हाँ", "नहीं", "नमस्ते",
   "ధన్యవాదాలు", "సరే", "అవును", "కాదు", "బాగుంది", "నమస్కారం",
   "આભાર", "બરાબર", "સારું", "હા", "ના", "નમસ્તે",
+  "કેમ છો", "મજામાં", "મજામાં છું", "સરસ છે", "આવજો",
+  "જય શ્રી કૃષ્ણ",
 ]);
 
 /** Subtitle / video-credit inventions — reject at any energy.

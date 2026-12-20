@@ -95,6 +95,23 @@ check("hallucination: missing silence-stock variants corroborate in ambient only
   }
 });
 
+check("hallucination: Gujarati greeting stock corroborates in ambient only", () => {
+  // Dec 20 tester probe: "kem cho" at ambient returned none.
+  for (const t of [
+    "Kem cho?", "kem chho", "Kemcho.", "Kem cho, majama?",
+    "Majama.", "Maja ma chhu.", "Saras che.", "Aavjo.",
+    "Jai Shree Krishna.", "કેમ છો?", "મજામાં.", "આવજો.",
+  ]) {
+    assert.equal(H.classifyHeardRisk(t, ambient).risk, "confirm", t);
+    assert.equal(H.classifyHeardRisk(t, clear).risk, "none", `${t} at clear energy is real speech`);
+  }
+  // Longer Gujarati sentence containing the greeting is not stock.
+  assert.equal(
+    H.classifyHeardRisk("kem cho tame aaje office aavso ke nahi", ambient).risk,
+    "none",
+  );
+});
+
 check("session: multi-room tombstones, per-room clear, legacy shape reads", () => {
   const store = new Map();
   const storage = {
