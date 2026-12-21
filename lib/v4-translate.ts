@@ -95,6 +95,11 @@ export interface V4TranslateOpts {
    * silently dropped and the authoritative final translation
    * runs the full B→D chain as today. */
   groqOnly?: boolean;
+  /** Dec 20 final-429 retry: skip the Groq leg (its RPM budget
+   * just refused) and serve from the alternate legs
+   * (OpenRouter -> Gemini Flash-Lite) instead of re-hitting the
+   * throttled leg. Ignored when Groq is the only keyed leg. */
+  skipGroq?: boolean;
 }
 
 async function runWithTimeout<T>(
@@ -136,6 +141,14 @@ function noteGroqResult(b: { ok: boolean; rateLimited?: boolean; errorDetail?: s
 }
 function groqDailyCooled(): boolean {
   return Date.now() < groqDailyCoolUntilMs;
+}
+
+/** Groq key actually usable this call (skipGroq on a final-429
+ * retry, unless Groq is the only leg that could serve). */
+function effectiveGroqKey(opts: V4TranslateOpts): string | null {
+  if (!opts.groqKey) return null;
+  if (opts.skipGroq && (opts.openRouterKey || opts.geminiKey)) return null;
+  return opts.groqKey;
 }
 
 interface SoftCandidate { text: string; via: V4TranslateVia; score: number; reason: string }
@@ -235,16 +248,20 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
   const legDetails: string[] = [];
   const candidates: SoftCandidate[] = [];
 
-  if (opts.groqKey && groqDailyCooled()) {
+  const groqKey = effectiveGroqKey(opts);
+  if (opts.skipGroq && opts.groqKey && !groqKey) {
+    legDetails.push("groq-b:skipped-alternate-leg");
+    nonCoverageFailure = true;
+  } else if (groqKey && groqDailyCooled()) {
     legDetails.push("groq-b:daily-cooldown");
     sawRateLimit = true;
     rateLimitedLeg = "groq-b";
     nonCoverageFailure = true;
-  } else if (opts.groqKey) {
+  } else if (groqKey) {
     const b = await runWithTimeout(
       (signal) =>
         groqTranslateLlama({
-          apiKey: opts.groqKey as string,
+          apiKey: groqKey,
           systemPrompt: opts.systemPrompt,
           userText: opts.userText,
           fetchFn,
@@ -353,16 +370,20 @@ export async function translateV4Stream(
   const legDetails: string[] = [];
   const candidates: SoftCandidate[] = [];
 
-  if (opts.groqKey && groqDailyCooled()) {
+  const groqKey = effectiveGroqKey(opts);
+  if (opts.skipGroq && opts.groqKey && !groqKey) {
+    legDetails.push("groq-b:skipped-alternate-leg");
+    nonCoverageFailure = true;
+  } else if (groqKey && groqDailyCooled()) {
     legDetails.push("groq-b:daily-cooldown");
     sawRateLimit = true;
     rateLimitedLeg = "groq-b";
     nonCoverageFailure = true;
-  } else if (opts.groqKey) {
+  } else if (groqKey) {
     const b = await runWithTimeout(
       (signal) =>
         groqTranslateLlamaStream({
-          apiKey: opts.groqKey as string,
+          apiKey: groqKey,
           systemPrompt: opts.systemPrompt,
           userText: opts.userText,
           fetchFn,

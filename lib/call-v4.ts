@@ -101,6 +101,8 @@ import {
   shouldSpeculate,
   speculativeMaxPerMin,
   SPEC_429_SHED_MS,
+  FINAL_429_RETRY_DELAYS_MS,
+  FINAL_SPEC_SHED_MS,
   speculativeBlockedReason,
   recordSpeculativeCall,
   resetSpeculativeTurn,
@@ -1224,15 +1226,18 @@ export class CallV4Session {
   /** Dec 16: first 429 of ANY kind sheds speculation device-wide
    * (shared persistent cooldown — every engine on this phone,
    * and after reload) for 60 s. Finals keep the whole budget. */
-  private shedSpeculative(reason: string): void {
-    coolLeg("speculative-translate", SPEC_429_SHED_MS);
-    this.specGate.shedUntilMs = Date.now() + SPEC_429_SHED_MS;
+  private shedSpeculative(reason: string, ms: number = SPEC_429_SHED_MS): void {
+    const alreadyShed = this.speculativeShed();
+    coolLeg("speculative-translate", ms);
+    this.specGate.shedUntilMs = Math.max(this.specGate.shedUntilMs, Date.now() + ms);
     this.specInFlight?.abort();
     this.specInFlight = null;
-    this.callbacks.onDiagEvent?.(
-      "quiet-note",
-      `v4 speculative shed 60s (${reason}) — finals keep the quota budget`,
-    );
+    if (!alreadyShed) {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `v4 speculative shed ${Math.round(ms / 1000)}s (${reason}) — finals keep the quota budget`,
+      );
+    }
   }
 
   private speculativeShed(): boolean {
@@ -3380,13 +3385,12 @@ export class CallV4Session {
     // speculative call still in flight for it and drop its
     // result if it lands anyway (finalTranslateStartedIds).
     this.finalTranslateStartedIds.add(turnId);
-    // Dec 16 finals priority: a final translation aborts ANY
-    // speculative call in flight (not only its own turn's) —
-    // speculation never competes with a final for the 10 RPM.
-    if (this.specInFlight) {
-      this.specInFlight.abort();
-      this.specInFlight = null;
-    }
+    // Dec 16 finals priority + Dec 20: a final translation
+    // aborts ANY speculative call in flight (not only its own
+    // turn's) AND sheds speculation device-wide for a short
+    // window — speculative is shed BEFORE finals compete for
+    // the 10 RPM budget, never the other way round.
+    this.shedSpeculative("final translate priority", FINAL_SPEC_SHED_MS);
     // Dec 11 (B+D): streaming final translation. Interim text
     // emits as it generates (throttled in translate()); the
     // first complete clause enqueues for speech immediately
@@ -4054,6 +4058,48 @@ export class CallV4Session {
     onInterim?: (interim: string) => void,
     onStreamReset?: () => void,
   ): Promise<string | null> {
+    // Dec 20 21:19: a final translate 429 (Groq gpt-oss-120b
+    // RPM 10 exhausted, speculative had burned the budget) was
+    // dropped on the spot and the turn stuck in "Translating…".
+    // Finals now retry bounded with backoff, requesting the
+    // ALTERNATE legs (route alternateLeg -> skipGroq:
+    // OpenRouter/Gemini) from the first retry, speculation shed
+    // for the whole window. A retry never re-runs after interim
+    // text was emitted (clauses may already have sounded).
+    let interimEmitted = false;
+    const trackingInterim = onInterim
+      ? (interim: string): void => {
+          if (interim.trim()) interimEmitted = true;
+          onInterim(interim);
+        }
+      : undefined;
+    for (let attempt = 0; attempt <= FINAL_429_RETRY_DELAYS_MS.length; attempt++) {
+      const retryable = attempt < FINAL_429_RETRY_DELAYS_MS.length;
+      const result = await this.translateAttempt(
+        text, record, trackingInterim, onStreamReset,
+        { alternateLeg: attempt > 0, deferRateLimitFailure: retryable },
+      );
+      if (!result.rateLimited || !retryable || interimEmitted) return result.text;
+      if (this.ended || this.failed) return result.text;
+      const delayMs = FINAL_429_RETRY_DELAYS_MS[attempt];
+      this.shedSpeculative("final translate 429 retry");
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `v4 final translate 429 — retry ${attempt + 1}/${FINAL_429_RETRY_DELAYS_MS.length} via alternate leg after ${delayMs}ms (speculative shed)`,
+      );
+      await new Promise((r) => setTimeout(r, delayMs));
+      if (this.ended || this.failed) return null;
+    }
+    return null;
+  }
+
+  private async translateAttempt(
+    text: string,
+    record: V5TurnRecord | undefined,
+    onInterim: ((interim: string) => void) | undefined,
+    onStreamReset: (() => void) | undefined,
+    opts: { alternateLeg: boolean; deferRateLimitFailure: boolean },
+  ): Promise<{ text: string | null; rateLimited: boolean }> {
     const timeoutMs = v4TestOverrides().translateTimeoutMs ?? V4_TRANSLATE_TIMEOUT_MS;
     const controller = new AbortController();
     let timedOut = false;
@@ -4081,6 +4127,7 @@ export class CallV4Session {
             // both identically today.
             engine: this.v5Mode ? "v5" : "v4",
             stream: true,
+            ...(opts.alternateLeg ? { alternateLeg: true } : {}),
           }),
         },
         timeoutMs,
@@ -4088,12 +4135,12 @@ export class CallV4Session {
       );
       if (res === null) {
         this.callbacks.onDiagEvent?.("quiet-note", "v4 translate timeout (10 s)");
-        return this.countTurnFailure("translate", record);
+        return { text: this.countTurnFailure("translate", record), rateLimited: false };
       }
       if (!res.ok) {
         if (res.status === 503) {
           this.fail("no-key", "v4 translate chain not configured", "translate");
-          return null;
+          return { text: null, rateLimited: false };
         }
         // Dec 10 (guest-stall fix, item 7 — DEMOTED): a single
         // 429 is a TURN failure, not a session death (see the
@@ -4101,8 +4148,11 @@ export class CallV4Session {
         // "Translation unavailable — tap to retry", the rescue
         // can re-translate it, and the engine budget fails the
         // session only after three consecutive failures.
-        if (res.status === 429) this.shedSpeculative("final translate 429");
-        return this.countTurnFailure("translate", record);
+        if (res.status === 429) {
+          this.shedSpeculative("final translate 429");
+          if (opts.deferRateLimitFailure) return { text: null, rateLimited: true };
+        }
+        return { text: this.countTurnFailure("translate", record), rateLimited: res.status === 429 };
       }
       const contentType = res.headers?.get?.("content-type") ?? "";
       if (!contentType.includes("ndjson") || !res.body) {
@@ -4112,7 +4162,7 @@ export class CallV4Session {
           this.lastTranslateLeg = data.via;
           this.callbacks.onLegUsed?.("translate", data.via);
         }
-        return typeof data.translated === "string" ? data.translated : "";
+        return { text: typeof data.translated === "string" ? data.translated : "", rateLimited: false };
       }
       const parser = createNdjsonEventParser();
       const decoder = new TextDecoder();
@@ -4172,21 +4222,27 @@ export class CallV4Session {
         if (resetPending) onInterim?.("");
         if (finalStreamError.status === 503) {
           this.fail("no-key", "v4 translate chain not configured", "translate");
-          return null;
+          return { text: null, rateLimited: false };
         }
-        if (finalStreamError.status === 429) this.shedSpeculative("final translate 429");
-        return this.countTurnFailure("translate", record);
+        if (finalStreamError.status === 429) {
+          this.shedSpeculative("final translate 429");
+          if (opts.deferRateLimitFailure) return { text: null, rateLimited: true };
+        }
+        return {
+          text: this.countTurnFailure("translate", record),
+          rateLimited: finalStreamError.status === 429,
+        };
       }
       if (via === "groq-b" || via === "openrouter-d" || via === "gemini-lite") {
         this.lastTranslateLeg = via;
         this.callbacks.onLegUsed?.("translate", via);
       }
-      return assembled;
+      return { text: assembled, rateLimited: false };
     } catch {
       if (timedOut) {
         this.callbacks.onDiagEvent?.("quiet-note", "v4 translate timeout (10 s)");
       }
-      return this.countTurnFailure("translate", record);
+      return { text: this.countTurnFailure("translate", record), rateLimited: false };
     } finally {
       clearTimeout(timer);
     }

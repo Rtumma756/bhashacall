@@ -182,7 +182,7 @@ check("speculative parity TE->EN = EN->TE coverage; caption in 400-700ms target 
     373,
   );
   assert.equal(te.fires, en.fires, `coverage parity te=${te.fires} en=${en.fires}`);
-  assert.ok(te.fires >= 2, "rolling speculative fires");
+  assert.ok(te.fires >= 1, "speculative fires (Dec 20 cap 1/min/engine, finals first)");
   assert.ok(te.firstCaptionMs <= 700 && en.firstCaptionMs <= 700,
     `first caption te=${te.firstCaptionMs} en=${en.firstCaptionMs} within 700ms target`);
   assert.equal(L.SPEC_MIN_GAP_MS, 300);

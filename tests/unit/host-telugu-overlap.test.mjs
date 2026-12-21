@@ -88,15 +88,17 @@ const ok = (name) => { checks++; console.log(`ok: ${name}`); };
 
 // 1. Mic gate: voice-over never holds the mic.
 assert.equal(typeof policy.micTrackEnabled, "function", "micTrackEnabled helper exists");
-assert.equal(policy.micTrackEnabled({ userMuted: false, mode: "translated", floor: "open", voiceOverPlaying: true }), true,
-  "Hear mode: mic stays live while voice-over plays (overlap speech leaves the phone)");
-assert.equal(policy.micTrackEnabled({ userMuted: false, mode: "translated", floor: "theirs", voiceOverPlaying: true }), true,
+assert.equal(policy.micTrackEnabled({ userMuted: false, mode: "translated", floor: "open", voiceOverPlaying: true }), false,
+  "Dec 20: mic held while TTS audibly plays (+300ms tail) — echo both ways");
+assert.equal(policy.micTrackEnabled({ userMuted: false, mode: "translated", floor: "open", voiceOverPlaying: false }), true,
+  "mic resumes after audible TTS + tail; generation/queue never holds");
+assert.equal(policy.micTrackEnabled({ userMuted: false, mode: "translated", floor: "theirs", voiceOverPlaying: false }), true,
   "floor state outside Moderated never holds the mic");
 assert.equal(policy.micTrackEnabled({ userMuted: false, mode: "moderated", floor: "theirs", voiceOverPlaying: false }), false,
   "Moderated waiting side still held (explicit take-turns)");
 assert.equal(policy.micTrackEnabled({ userMuted: true, mode: "translated", floor: "open", voiceOverPlaying: false }), false,
   "user mute still holds");
-ok("voice-over never holds mic; mute + moderated floor still do");
+ok("audible TTS holds mic +300ms tail; mute + moderated floor still do");
 
 // 2. Overlap interleaving: both speakers, interims interleaved,
 //    guest finalises while host still speaking, host final after.

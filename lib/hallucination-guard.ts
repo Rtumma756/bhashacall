@@ -182,6 +182,38 @@ export function isRepetitionLoop(text: string): boolean {
 }
 
 /**
+ * Dec 20 21:19: exact repetition x2 — a unit of >=3 words
+ * repeated exactly twice covering 100% of the turn ("the train
+ * leaves at five the train leaves at five"). The >=3 loop rule
+ * above never caught x2, and the host hallucination arrived
+ * doubled. A genuine emphatic repeat has this shape too, so a
+ * final classifies `confirm` (second leg must agree on the same
+ * doubled words, else retract) rather than reject outright;
+ * page paths with no confirm leg reject it like a loop, and
+ * interims display deduped to one unit (dedupeRepetitionX2).
+ * Unit <3 ("thank you thank you") and coverage <100% (a repeat
+ * inside a real sentence) are genuine speech shapes — untouched.
+ */
+export function isExactRepetitionX2(text: string): boolean {
+  const words = normalizeStockText(text).split(" ").filter(Boolean);
+  if (words.length < 6 || words.length % 2 !== 0) return false;
+  const half = words.length / 2;
+  if (half < 3) return false;
+  return words.slice(0, half).join(" ") === words.slice(half).join(" ");
+}
+
+/** Interim display dedupe: exact x2 shows one unit. Preserves the
+ * first unit's original words/casing; non-x2 text is unchanged. */
+export function dedupeRepetitionX2(text: string): string {
+  if (!isExactRepetitionX2(text)) return text;
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  // Word counts can differ from normalised (punctuation-only
+  // tokens); only collapse when the halves line up exactly.
+  if (words.length % 2 !== 0) return text;
+  return words.slice(0, words.length / 2).join(" ");
+}
+
+/**
  * Classify one heard final against the turn's measured audio
  * evidence. `confirm` = a second leg must agree with the same
  * words or the turn retracts; `reject` = never shown.
@@ -191,6 +223,14 @@ export function classifyHeardRisk(text: string, ev: TurnAudioEvidence): HeardRis
   if (words === 0) return { risk: "reject", reason: "no-words" };
   if (isCreditPhrase(text)) return { risk: "reject", reason: "subtitle-credit" };
   if (isRepetitionLoop(text)) return { risk: "reject", reason: "repetition-loop" };
+  // Dec 20: exact x2 (unit>=3, 100% coverage) must corroborate
+  // at ANY energy — ambient/other-phone energy delivered the
+  // doubled hallucination, and clear energy alone cannot tell a
+  // doubled invention from an emphatic repeat. A second leg
+  // agreeing on the same doubled words delivers it whole.
+  if (isExactRepetitionX2(text)) {
+    return { risk: "confirm", reason: "repetition-x2" };
+  }
 
   // Dec 20 hardening: missing/NaN evidence must fail CLOSED.
   // Comparisons against NaN are all false, so a turn whose

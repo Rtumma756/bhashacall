@@ -170,7 +170,7 @@ check("interim echo withheld only at the strict bar; interim quoting retained", 
   );
 });
 
-check("overlap: genuine speech during playback passes; mic never held", () => {
+check("overlap: genuine speech passes guard; mic held only during audible TTS (Dec 20)", () => {
   const r = registryWith("మనం రేపు ఉదయం ఆఫీసులో కలుద్దాం", "peer-tts");
   // Host talks over the Telugu voice-over with NEW Telugu.
   assert.equal(
@@ -178,8 +178,9 @@ check("overlap: genuine speech during playback passes; mic never held", () => {
     false,
   );
   // Last round's forbidden regression, re-pinned:
-  assert.equal(policy.micTrackEnabled({ userMuted: false, mode: "translated", floor: "open", voiceOverPlaying: true }), true);
-  assert.equal(policy.micTrackEnabled({ userMuted: false, mode: "moderated", floor: "mine", voiceOverPlaying: true }), true);
+  assert.equal(policy.micTrackEnabled({ userMuted: false, mode: "translated", floor: "open", voiceOverPlaying: true }), false);
+  assert.equal(policy.micTrackEnabled({ userMuted: false, mode: "translated", floor: "open", voiceOverPlaying: false }), true);
+  assert.equal(policy.TTS_MIC_TAIL_MS, 300);
 });
 
 check("registry: peer-tts + local-tts both recognised; clear() empties", () => {
@@ -248,8 +249,8 @@ check("page wiring: register all playback, check all engines + sync, diag counts
     "echo turn's translated side dropped in all engines");
   assert.match(page, /echo: \{/, "echo counts in diag snapshot");
   assert.match(page, /echoGuardRef\.current\.clear\(\)/, "teardown clears registry");
-  // Forbidden regression guard: no voice-over mic hold anywhere.
-  assert.ok(!/track\.enabled = .*voiceOver/.test(page), "mic never held by voice-over");
+  // Dec 20: mic hold keys off AUDIBLE playback + tail only.
+  assert.match(page, /micHeldForAudibleTts\(\s*audibleVoiceOverSourcesRef/);
 });
 
 
@@ -371,8 +372,7 @@ check("QA D1/D4/D5 wiring: early registration, audible bar, stale-evidence clear
   assert.match(page, /audibleVoiceOverSourcesRef\.current\.clear\(\)/);
   // Stale rung restore on failed acquisition.
   assert.match(page, /micConstraintRungRef\.current = prevRung/);
-  // Forbidden regression guard, re-pinned.
-  assert.ok(!/track\.enabled = .*voiceOver/.test(page), "mic never held by voice-over");
+  assert.match(page, /TTS_MIC_TAIL_MS/);
 });
 
 console.log(`echo-guard: ${n} checks pass`);

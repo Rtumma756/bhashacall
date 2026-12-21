@@ -692,18 +692,19 @@ Last updated: Dec 13, 2026.
 56. **A voice that goes quiet gets a plain-language state (Dec 6 UAT)** — in Original voice / Text only, when remote sound was heard before and has now been absent for 10 s, the call shows "Their voice has gone quiet — they may have stepped away or their app went to the background. The call is still connected." (auto-clears when sound returns; dismissible). The WebKit re-prime kick also fires again in that case (it used to fire only when sound was NEVER heard). The mode-switch mute/duck path itself is verified correct (setVoiceMode → syncRemoteAudioDuck un-mutes and ramps to 1); the Dec 6 silence itself was most likely the guest backgrounding (diag: "backgrounded: peer stepped away" at ~87 s) with the in-app webview suspending mic capture — a platform limit, not a code bug. (Proven by test 1aj.)
 57. **The "mic sounds very quiet" suggestion fires only in the AEC gray zone (Dec 6 UAT)** — raw mic level present right now (RMS in (0.003, 0.01], below audibility). Pure silence (RMS ≈ 0) is a listener, not a broken mic — suggesting Take turns to someone quietly listening was a false positive (the Dec 6 call showed it while the user was listening). The gate reads the raw level, not the peak-held mic state (the speaking dot holds "live" for 3 s after the last sound, which let a silent mic read "live" with RMS ≈ 0). The mic re-acquire still runs on silence (bounded, inaudible); only the suggestion is gated. (Proven by test 1ai.)
 
-58. **Overlap speech completes both sides (Dec 13)** — even if
-    the other person talks over me, my STT completes and theirs
-    is picked up too; both transcripts are retained with correct
-    attribution. Voice-over playback NEVER holds the local mic
-    (the Dec 4 hold deleted host Telugu during the translated
-    voice-over — Dec 13 phone test); only user mute and the
-    Moderated floor hold it. Finals hold across later turns and
+58. **Overlap speech completes both sides (Dec 13; mic-hold
+    amended Dec 20 #69)** — even if the other person talks over
+    me, my STT completes and theirs is picked up too; both
+    transcripts are retained with correct attribution. Audible
+    TTS playback holds the local mic +300 ms tail (#69 trade-off:
+    speech overlapping the audible TTS itself is held for that
+    window, resuming right after; generation/queue never holds).
+    Finals hold across later turns and
     turn-sync replay; a heard-final landing after the
     translated-final still shows the original. (Proven by unit
     host-telugu-overlap; phone test is final proof.)
-59. **Echo never becomes a turn (Dec 13)** — with the mic open
-    during voice-over (#58), the played translation coming
+59. **Echo never becomes a turn (Dec 13; Dec 20 #69)** — the
+    played translation coming
     back through a same-room speakerphone mic is recognised
     against the recently played text (both phones' playback)
     and suppressed before it becomes a row or re-translates;
@@ -921,6 +922,32 @@ Last updated: Dec 13, 2026.
     (Proven by unit dec20-hardening 10 checks + full unit
     suite + tsc + build; Rakesh realtime verdict final
     proof — NOT fixed until then, no promotion.)
+
+69. **Dec 20 21:19 systemic round (Preview only)** — log:
+    Groq gpt-oss-120b RPM 10 exhausted, speculative 429, final
+    translate dropped, echo both ways (TTS self-pickup +
+    same-room cross-talk), host hallucination repeated x2, both
+    phones stuck "Translating…". Fixes: (1) mic mute during
+    AUDIBLE TTS +300 ms tail (micTrackEnabled voiceOverPlaying
+    false; generation/queue never holds) — trade-off: overlap
+    during audible TTS is held, resumes after; (2) fingerprint
+    registry registers peer source + peer translated text
+    (applyTurnSync/update, peer-source/peer-translated,
+    identity-scoped per turn) so incoming transcripts matching
+    peer speech/TTS suppress interim+final, never self;
+    (3) exact repetition x2 (unit>=3, 100% coverage) classifies
+    confirm on V4 (second leg agrees or retract), rejects on
+    Groq/Live finals, interim display dedupes to one unit;
+    (4) stale Translating watchdog: interim 12 s promote+rescue,
+    heard-final 75 s / own-copy 45 s terminal failed, shown
+    interim translation 30 s closes on shown text — never
+    infinite; final translate 429 retries bounded (1.5 s/4 s)
+    via alternate legs (skipGroq), speculative cap 1/min/engine
+    and shed before finals; (5) mixed source kept as spoken,
+    translation pure target (existing guard re-verified).
+    (Proven by unit dec20-evening 7 checks + full unit suite +
+    tsc + build; Rakesh realtime verdict final proof — NOT
+    fixed until then, no promotion.)
 
 ## Process rule (user, Dec 3)
 

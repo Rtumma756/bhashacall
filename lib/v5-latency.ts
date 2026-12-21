@@ -35,13 +35,16 @@ export const SPEC_MIN_GAP_MS = 300; // Dec 20: 450->300 pickup, cap unchanged //
  * 30/min the Dec 11 math assumed. At 6 speculative/min/engine
  * speculation alone (6 of 7 translate 429s were speculative)
  * starved finals. Finals are the budget; speculation is a
- * luxury rationed to 2/min/engine in 1:1 (both directions = 4,
- * leaving >=6/min of the 10 for finals/rescue) and DISABLED at
+ * luxury rationed to 1/min/engine in 1:1 (both directions = 2,
+ * leaving >=8/min of the 10 for finals/rescue — Dec 20 21:19:
+ * speculative 429s still starved finals at 2/min/engine, so the
+ * cap halves again; finals shed speculation before they run)
+ * and DISABLED at
  * >=3 participants, where designated-translator finals for
  * several speakers already consume the whole budget. After the
  * first 429 of any kind the caller sheds speculation for 60 s
  * (shared leg cooldown, lib/call-v4.ts) — finals keep priority. */
-export const SPEC_MAX_PER_MIN = 2;
+export const SPEC_MAX_PER_MIN = 1;
 export const SPEC_GROUP_DISABLE_PARTICIPANTS = 3;
 export const SPEC_429_SHED_MS = 60_000;
 
@@ -710,6 +713,79 @@ export function createConcurrencyLimiter(limit: number): {
  * turn was being translated by definition, whatever pair was
  * declared; the rescue always runs from:"auto".
  */
+// ----------------------------------------------------------------
+// Stale "Translating…" watchdog (Dec 20 21:19: both phones stuck)
+// ----------------------------------------------------------------
+
+/** Interim heard with no patch this long: the engine died or its
+ * final was dropped — promote to heard-final and rescue (bounded),
+ * never spin in "Translating…" forever. */
+export const STALE_INTERIM_MS = 12_000;
+/** Heard-final hard deadline: rescue attempts/backoff/429 parks
+ * are bounded inside this; past it the turn is terminal failed. */
+export const STALE_HEARD_FINAL_MS = 75_000;
+/** My own synced turn (listener owns rescue): if no translated
+ * final syncs back within this, my copy fails terminally instead
+ * of spinning — the listener's late final can still land first. */
+export const STALE_OWN_TURN_MS = 45_000;
+/** Shown interim translation with no final this long: close the
+ * turn on the shown text (held-final semantics), never spin. */
+export const STALE_SHOWN_TRANSLATION_MS = 30_000;
+
+export type StaleTurnAction =
+  | "none"
+  | "promote-and-rescue" // interim -> heard-final, bounded rescue
+  | "close-shown" // interim translation shown -> final on shown text
+  | "fail"; // terminal failed (retry UI), never infinite
+
+/**
+ * Decide the watchdog action for one open turn. Pure: the page
+ * supplies last-activity (last patch time for the turn) and
+ * whether this phone owns rescue for it (peer turn) or not
+ * (my synced turn). Terminal states never act.
+ */
+export function staleTurnAction(
+  turn: {
+    final: boolean;
+    failed?: boolean;
+    guardDropped?: boolean;
+    heard: string;
+    translated: string;
+    heardFinal?: boolean;
+    heardFinalAt?: number;
+    at: number;
+    sameLanguage?: boolean;
+  },
+  opts: { nowMs: number; lastActivityAt: number; ownsRescue: boolean },
+): StaleTurnAction {
+  if (turn.final || turn.failed || turn.guardDropped || turn.sameLanguage) return "none";
+  if (!turn.heard.trim() && !turn.translated.trim()) return "none";
+  const idleMs = opts.nowMs - Math.max(opts.lastActivityAt, turn.at);
+  if (turn.translated.trim()) {
+    return idleMs >= STALE_SHOWN_TRANSLATION_MS ? "close-shown" : "none";
+  }
+  if (turn.heardFinal) {
+    const sinceFinal = opts.nowMs - (turn.heardFinalAt ?? turn.at);
+    if (!opts.ownsRescue) {
+      return sinceFinal >= STALE_OWN_TURN_MS ? "fail" : "none";
+    }
+    // Rescue owns it until the hard deadline; the bounded rescue
+    // normally fails it long before this.
+    return sinceFinal >= STALE_HEARD_FINAL_MS ? "fail" : "none";
+  }
+  // Interim heard, never finalised.
+  if (idleMs < STALE_INTERIM_MS) return "none";
+  return opts.ownsRescue ? "promote-and-rescue" : "fail";
+}
+
+/** Final-translate 429 retry: bounded backoff before each retry
+ * (alternate leg requested from the first retry — see
+ * lib/call-v4.ts / route alternateLeg). Speculation is shed for
+ * the whole window so finals own the RPM budget. */
+export const FINAL_429_RETRY_DELAYS_MS = [1500, 4000];
+/** Speculative shed window opened when a final starts. */
+export const FINAL_SPEC_SHED_MS = 8000;
+
 export function isRescuableHeardFinal(
   turn: {
     id?: string;

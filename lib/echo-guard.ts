@@ -54,6 +54,13 @@
  * as echo; that is the stated trade, bounded by the time
  * window (playback + estimated duration + STT latency tail).
  *
+ * Dec 20 21:19: the registry also fingerprints the PEER's source
+ * speech and translated text (applyTurnSync / update path, sources
+ * peer-source / peer-translated, identity-scoped per turn), so an
+ * incoming transcript matching peer speech/TTS — same-room
+ * cross-talk attributed to either phone — suppresses interim+final.
+ * Layered with the audible-TTS mic hold (lib/v5-mode-policy.ts).
+ *
  * Pure: no DOM, no env — unit-tested in node
  * (tests/unit/echo-guard.test.mjs).
  */
@@ -64,7 +71,9 @@ export type EchoPlayedSource =
   | "peer-tts" // my turn's translation, played on the peer phone
   | "conference-tts" // fan-out device TTS on this phone
   | "repeat" // Repeat button / synth re-speak on this phone
-  | "ws-tts"; // peer Web Speech text voiced on this phone
+  | "ws-tts" // peer Web Speech text voiced on this phone
+  | "peer-source" // peer's own spoken source text (Dec 20 fingerprint)
+  | "peer-translated"; // peer turn's translated text (Dec 20 fingerprint)
 
 export interface EchoVerdict {
   suppress: boolean;
@@ -350,6 +359,18 @@ interface PlayedEntry {
   source: EchoPlayedSource;
   startedAt: number;
   endsAt: number;
+  /** Dec 20 fingerprint identity: whose speech this is and which
+   * turn it belongs to, so the turn itself (growing interims,
+   * its final) never suppresses itself while a DIFFERENT turn
+   * carrying the same words (cross-talk / TTS pickup attributed
+   * to either phone) does. */
+  speakerId?: string;
+  turnKey?: string;
+}
+
+export interface EchoFingerprintIdentity {
+  speakerId?: string;
+  turnKey?: string;
 }
 
 /**
@@ -375,7 +396,12 @@ export class EchoGuardRegistry {
    * A genuinely new playback after the window expired counts
    * again (prune runs first).
    */
-  recordPlayed(text: string, source: EchoPlayedSource, atMs = Date.now()): void {
+  recordPlayed(
+    text: string,
+    source: EchoPlayedSource,
+    atMs = Date.now(),
+    identity?: EchoFingerprintIdentity,
+  ): void {
     const clean = (text ?? "").trim();
     const tokens = normalizeEchoTokens(clean).length;
     if (tokens === 0) return;
@@ -384,6 +410,12 @@ export class EchoGuardRegistry {
     const cleanTokens = normalizeEchoTokens(clean).join(" ");
     for (const e of this.entries) {
       if (e.source !== source) continue;
+      // Dec 20: an identified fingerprint merges only with its
+      // own turn — a different turn repeating the words is a new
+      // entry with its own window/identity, never folded into
+      // (and thereby exempted by) the earlier turn.
+      if ((e.turnKey ?? null) !== (identity?.turnKey ?? null)) continue;
+      if ((e.speakerId ?? null) !== (identity?.speakerId ?? null)) continue;
       const entryTokens = normalizeEchoTokens(e.text).join(" ");
       if (entryTokens === cleanTokens) {
         e.startedAt = Math.min(e.startedAt, atMs);
@@ -407,16 +439,19 @@ export class EchoGuardRegistry {
         return;
       }
     }
-    this.entries.push({ text: clean, tokens, source, startedAt: atMs, endsAt });
+    this.entries.push({
+      text: clean, tokens, source, startedAt: atMs, endsAt,
+      speakerId: identity?.speakerId, turnKey: identity?.turnKey,
+    });
     this.registeredTotal++;
-    while (this.entries.length > 24) this.entries.shift();
+    while (this.entries.length > 40) this.entries.shift();
   }
 
   private prune(nowMs: number): void {
     this.entries = this.entries.filter(
       (e) => nowMs <= e.endsAt + ECHO_WINDOW_TAIL_MS,
     );
-    while (this.entries.length > 24) this.entries.shift();
+    while (this.entries.length > 40) this.entries.shift();
   }
 
   /** Entries still inside their match window (diag). Prunes
@@ -438,12 +473,20 @@ export class EchoGuardRegistry {
    * show how close a kept turn came (threshold tuning evidence
    * from the phone test, not guesswork).
    */
-  check(candidate: string, opts: { isFinal: boolean; nowMs?: number }): EchoVerdict {
+  check(
+    candidate: string,
+    opts: { isFinal: boolean; nowMs?: number } & EchoFingerprintIdentity,
+  ): EchoVerdict {
     const now = opts.nowMs ?? Date.now();
     this.prune(now);
     if (!candidate?.trim() || this.entries.length === 0) return { ...NO_SUPPRESS };
     let best: EchoVerdict = { ...NO_SUPPRESS };
     for (const entry of this.entries) {
+      // Dec 20: a turn never matches its OWN fingerprint (its
+      // growing interims / final are the speech itself). Any
+      // other turn — attributed to me (same-room cross-talk) or
+      // to the peer (their mic picking up TTS) — is judged.
+      if (entry.turnKey && opts.turnKey && entry.turnKey === opts.turnKey) continue;
       if (now < entry.startedAt - ECHO_WINDOW_LEAD_MS) continue;
       if (now > entry.endsAt + ECHO_WINDOW_TAIL_MS) continue;
       const strongWindow = now <= entry.endsAt + ECHO_STRONG_TAIL_MS;
@@ -479,7 +522,9 @@ export class EchoGuardRegistry {
  * shape). The bar rises ONLY for the local-speech signal; the
  * mic track is never disabled and STT capture is untouched, so
  * genuine overlapping speech still transcribes and is retained
- * (overlap rule). Close-mic genuine speech clears 0.05 RMS;
+ * outside the audible window (Dec 20 trade-off: the mic track
+ * itself is held during audible TTS + 300 ms tail). Close-mic
+ * genuine speech clears 0.05 RMS;
  * speaker echo at the same phone's mic, post-AEC, sits below
  * it. The instant playback stops the bar is back at 0.02 —
  * computed per call, no timer, no tail.

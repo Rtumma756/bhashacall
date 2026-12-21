@@ -66,32 +66,32 @@ check("speculative: throttle gap + new-words rule + same text", () => {
   const st = latency.newSpeculativeGateState();
   latency.recordSpeculativeCall(st, "kal meeting hai subah das", 1000);
   // Too soon (gap 300ms, Dec 20 pickup).
-  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje", st, 1250), false);
-  // 1 new word re-arms (Dec 13 parity).
-  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje", st, 3000), true);
+  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje", st, 1250, { maxPerMin: 10 }), false);
+  // 1 new word re-arms (Dec 13 parity; cap lifted to isolate gap rule).
+  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje", st, 3000, { maxPerMin: 10 }), true);
   // 2 new words.
-  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje office", st, 3000), true);
+  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje office", st, 3000, { maxPerMin: 10 }), true);
   // Clause closed re-arms even with 1 new word.
-  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje.", st, 3000), true);
+  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje.", st, 3000, { maxPerMin: 10 }), true);
   // Same text never re-fires.
   assert.equal(latency.shouldSpeculate("kal meeting hai subah das", st, 9000), false);
 });
-check("speculative: rolling cap 2/min (Dec 16 quota) + 429 shed + turn reset keeps cap+gap", () => {
+check("speculative: rolling cap 1/min (Dec 20 quota) + 429 shed + turn reset keeps cap+gap", () => {
   // Dec 16 math: shared Groq gpt-oss is 10 RPM (not 30). Both
   // directions speculative = 2 x 2 = 4/min, leaving >=6/min for
   // finals/rescue; group calls disable speculation entirely.
-  assert.equal(latency.SPEC_MAX_PER_MIN, 2);
-  assert.equal(latency.speculativeMaxPerMin(2), 2);
+  assert.equal(latency.SPEC_MAX_PER_MIN, 1);
+  assert.equal(latency.speculativeMaxPerMin(2), 1);
   assert.equal(latency.speculativeMaxPerMin(3), 0);
-  assert.ok(2 * latency.SPEC_MAX_PER_MIN <= 4, "speculative <=4/min of the 10 RPM budget");
+  assert.ok(2 * latency.SPEC_MAX_PER_MIN <= 2, "speculative <=2/min of the 10 RPM budget");
   const st = latency.newSpeculativeGateState();
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 1; i++) {
     latency.recordSpeculativeCall(st, `word one two three ${i} extra words here`, i * 2000);
   }
   assert.equal(
     latency.shouldSpeculate("completely new sentence with enough words", st, 20000),
     false,
-    "3rd speculative call inside a minute is capped",
+    "2nd speculative call inside a minute is capped",
   );
   assert.equal(
     latency.shouldSpeculate("completely new sentence with more than enough words in it now", st, 70000),
@@ -109,7 +109,7 @@ check("speculative: rolling cap 2/min (Dec 16 quota) + 429 shed + turn reset kee
   latency.recordSpeculativeCall(st2, "kal meeting hai subah das", 1000);
   latency.resetSpeculativeTurn(st2);
   assert.equal(latency.shouldSpeculate("dusri baat hai abhi suno", st2, 1200), false);
-  assert.equal(latency.shouldSpeculate("dusri baat hai abhi suno", st2, 2300), true);
+  assert.equal(latency.shouldSpeculate("dusri baat hai abhi suno", st2, 2300, { maxPerMin: 10 }), true);
 });
 
 // --- D. Clause splitter --------------------------------------------
@@ -502,7 +502,7 @@ check("D2 rescue eligibility: declared-language match never blocks rescue", () =
   // Dec 13 translation-quality: rescue still detects from
   // "auto" (code-mix), now anchored by the speaker's selected
   // language so the pair never flips on a mixed opening.
-  assert.ok(page.includes('body: JSON.stringify({ text: turn.heard, from: "auto", speakerLang: turn.fromLang ?? undefined, to, context })'),
+  assert.ok(page.includes('text: turn.heard, from: "auto"') && page.includes("speakerLang: turn.fromLang ?? undefined"),
     "rescue runs from auto + speakerLang anchor");
   // (b) watchdog sweep is engine-independent: no live/v4 gate
   // on the rescue call, parked rescue re-fires after fail-over.

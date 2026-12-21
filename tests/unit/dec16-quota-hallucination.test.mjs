@@ -38,9 +38,9 @@ const check = (name, fn) => { fn(); checks++; console.log(`ok ${checks} - ${name
 const checkAsync = async (name, fn) => { await fn(); checks++; console.log(`ok ${checks} - ${name}`); };
 
 // --- 1. Quota budgeting -------------------------------------------
-check("quota: speculative 2/min 1:1, disabled >=3 participants", () => {
-  assert.equal(L.SPEC_MAX_PER_MIN, 2);
-  assert.equal(L.speculativeMaxPerMin(2), 2);
+check("quota: speculative 1/min 1:1 (Dec 20), disabled >=3 participants", () => {
+  assert.equal(L.SPEC_MAX_PER_MIN, 1); // Dec 20: halved again, finals first
+  assert.equal(L.speculativeMaxPerMin(2), 1);
   assert.equal(L.speculativeMaxPerMin(3), 0);
   assert.equal(L.speculativeMaxPerMin(4), 0);
   const st = L.newSpeculativeGateState();
@@ -53,10 +53,10 @@ check("quota: speculative 2/min 1:1, disabled >=3 participants", () => {
 });
 check("quota: first 429 sheds speculation device-wide; final aborts speculative", () => {
   assert.match(v4, /shedSpeculative\("speculative translate 429"\)/);
-  assert.match(v4, /coolLeg\("speculative-translate", SPEC_429_SHED_MS\)/);
+  assert.match(v4, /coolLeg\("speculative-translate", ms\)/);
   assert.match(v4, /if \(this\.speculativeShed\(\)\) return;/);
   // Finals priority: any in-flight speculative aborted at final start.
-  assert.match(v4, /finals priority: a final translation aborts ANY/);
+  assert.match(v4, /shedSpeculative\("final translate priority", FINAL_SPEC_SHED_MS\)/);
   // Delayed Whisper confirm skipped in group / while shed.
   assert.match(v4, /participantCount\(\) >= 3 \|\| this\.speculativeShed\(\)/);
 });

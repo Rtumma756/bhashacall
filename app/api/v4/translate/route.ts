@@ -155,6 +155,12 @@ export async function POST(req: Request): Promise<NextResponse> {
     !!body && typeof body === "object" && (body as { stream?: unknown }).stream === true;
   const speculative =
     !!body && typeof body === "object" && (body as { speculative?: unknown }).speculative === true;
+  // Dec 20 final-429 retry: the client asks for the alternate
+  // legs (skip the throttled Groq RPM budget). Finals only —
+  // a speculative call never gets alternate legs.
+  const alternateLeg =
+    !speculative &&
+    !!body && typeof body === "object" && (body as { alternateLeg?: unknown }).alternateLeg === true;
   if (wantStream) {
     // Dec 11 latency-first stream mode: NDJSON events, one per
     // line — {"t":"delta","text":…} as Groq generates,
@@ -185,6 +191,7 @@ export async function POST(req: Request): Promise<NextResponse> {
             validate,
             fetchFn: fetch,
             groqOnly: speculative,
+            skipGroq: alternateLeg,
             onDelta: (delta) => send({ t: "delta", text: delta }),
             onReset: () => send({ t: "reset" }),
           });
@@ -237,6 +244,7 @@ export async function POST(req: Request): Promise<NextResponse> {
       validate,
       fetchFn: fetch,
       groqOnly: speculative,
+      skipGroq: alternateLeg,
     });
   } catch {
     return NextResponse.json(

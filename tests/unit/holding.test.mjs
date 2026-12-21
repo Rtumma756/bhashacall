@@ -143,7 +143,7 @@ check("quiet speech rms 0.005 passes gate; silence still gated", () => {
 });
 
 // 3. Overlap both retained.
-check("overlap: both complete, attribution + order held, mic never held", () => {
+check("overlap: both complete, attribution + order held (Dec 20 audible-TTS mic hold)", () => {
   let turns = [];
   turns = apply(turns, "host", "te", { heard: "నేను చెప్తున్నాను", turnId: "v4-e-10" }).turns;
   turns = apply(turns, "guest", "en", { heard: "I am speaking over you now", turnId: "v4-e-11" }).turns;
@@ -167,7 +167,7 @@ check("overlap: both complete, attribution + order held, mic never held", () => 
   // hallucination guard (rms~0 retracts; real-energy holds).
   assert.match(v4, /retract-invented/);
   assert.doesNotMatch(v4, /speculativeShown && turnRms > 0/);
-  // Mic never held by voice-over (QUALITY-BAR #58 re-pin).
+  // Mic held only during audible TTS (Dec 20, QUALITY-BAR #69).
   const policy = readFileSync("lib/v5-mode-policy.ts", "utf8");
   assert.match(policy, /micTrackEnabled/);
   assert.doesNotMatch(page, /voiceOverSources.*enabled = false/);

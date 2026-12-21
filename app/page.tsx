@@ -17,7 +17,9 @@ import {
 } from "@/lib/v5-outcome-ledger";
 import {
   applyModePolicy,
+  micHeldForAudibleTts,
   micTrackEnabled,
+  TTS_MIC_TAIL_MS,
   newRecipientState,
   type V5Floor,
   type V5ModeApplied,
@@ -68,6 +70,7 @@ import {
   createConcurrencyLimiter,
   deriveStatusBanner,
   isRescuableHeardFinal,
+  staleTurnAction,
   isTranslationQuiet,
   RAW_DUCKED_VOLUME,
   RESCUE_MAX_CONCURRENT,
@@ -107,7 +110,7 @@ import {
 } from "@/lib/conference";
 import { warmUpVoices, pickVoiceForLang, pitchForSpeaker } from "@/lib/voice-warmup";
 import { departureAction, electHost, isDuplicateDeparture, participantCount, presenceNotice, shouldTakeRoomAlias } from "@/lib/multi-call-drop";
-import { isCreditPhrase, isRepetitionLoop } from "@/lib/hallucination-guard";
+import { dedupeRepetitionX2, isCreditPhrase, isExactRepetitionX2, isRepetitionLoop } from "@/lib/hallucination-guard";
 import {
   clearTabLock,
   clearTombstoneForRoom,
@@ -523,13 +526,15 @@ const RESCUE_MAX_ATTEMPTS = 3;
  * heard-final, then marked failed. */
 const RESCUE_BACKOFF_BASE_MS = 5000;
 /** Dec 10: a 429 parks the turn for a full burst window
- * (the guard's burst window is 60 s) instead of re-firing next
+ * (Dec 20: 15 s, alternate leg on retry — bounded terminal
+ * inside the stale watchdog deadline, never a 3-minute spin)
+ * instead of re-firing next
  * second — the old loop tripped the route's own 10/min burst
  * cap and rate-limited itself (and the engine) into 429s. The
  * parked attempt still counts toward RESCUE_MAX_ATTEMPTS, so a
  * persistently throttled turn still reaches a terminal failed
  * state (after at most 3 parks) instead of parking forever. */
-const RESCUE_429_PARK_MS = 60000;
+const RESCUE_429_PARK_MS = 15000;
 /** Per-peer jitter, 0–3 s, stable per peer id: three sessions
  * failing together used to retry at the same instant and 429
  * again as one — the jitter spreads the retries so they do not
@@ -2538,25 +2543,31 @@ export default function Home() {
   }>({ count: 0, last: null, lastSent: false, sent: [] });
   // Voice-over sources currently playing on this phone (Dec 4):
   // "live" (the model's audio), "groq" (Groq TTS / synth), "synth"
-  // (speechSynthesis voice-overs + Repeat). Dec 13: sources drive
-  // remote-audio ducking only — they NEVER hold the local mic
-  // (overlap speech must complete; see micTrackEnabled).
+  // (speechSynthesis voice-overs + Repeat). Sources drive
+  // remote-audio ducking; the AUDIBLE subset below holds the
+  // local mic while TTS sounds + 300 ms tail (Dec 20 echo both
+  // ways; see micTrackEnabled trade-off).
   const voiceOverSourcesRef = useRef(new Set<string>());
   // QA Dec 13 D4: sources AUDIBLY sounding right now (first
   // audio to drain), narrower than voiceOverSourcesRef (which
   // brackets generation + queue + gate + drain for ducking).
-  // Only the playback-aware local-speech bar keys off this —
-  // genuine speech during generation/queue wait is judged at
-  // the normal bar. Signal only; the mic is never held.
+  // The playback-aware local-speech bar and the Dec 20 mic hold
+  // key off this — genuine speech during generation/queue wait
+  // is judged at the normal bar and still leaves the phone;
+  // only audible playback (+300 ms tail) holds the mic.
   const audibleVoiceOverSourcesRef = useRef(new Set<string>());
+  // Dec 20: mic held during audible TTS + 300 ms tail.
+  const ttsMicTailUntilRef = useRef(0);
+  const ttsMicTailTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Dec 20 stale watchdog: last patch time per turn id.
+  const turnActivityAtRef = useRef(new Map<string, number>());
   const voiceOverUnmuteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Dec 13 echo-hardening: registry of recently played
   // translated text (this phone's voice-overs + my turns'
   // translations played on the peer phone). Heard transcripts
   // matching it are echo coming back through a mic, not the
   // mic owner's speech — suppressed before they become a turn
-  // or re-translate (lib/echo-guard). The mic is NEVER held
-  // for this (overlap rule); counts surface in the diag
+  // or re-translate (lib/echo-guard). Counts surface in the diag
   // snapshot for the phone test.
   const echoGuardRef = useRef(new EchoGuardRegistry());
   const echoSuppressedRef = useRef<{
@@ -4921,16 +4932,13 @@ export default function Home() {
   //   depth for a raced floor message or a failed sender gate).
   // - voice-over: Translated-only and Moderated turns are
   //   uninterruptible — they play to completion (the bursts fix).
-  // - voice-over NEVER holds the mic (Dec 13, supersedes the
-  //   Dec 4 voice-over mute): the hold disabled the track for
-  //   the whole generation + queue + drain, so the host's
-  //   Telugu during/overlapping the translated voice-over never
-  //   left the phone ("not picking host talking in Telugu"), and
-  //   talking over the other person cut my STT off. Overlap rule:
-  //   both sides' speech completes and is retained. Echo is
-  //   handled by mic echoCancellation, the receiver session's
-  //   input gate during its own playback, bleed/dedup guards and
-  //   echoTargetLanguage:false — not by deleting my speech.
+  // - audible TTS holds the mic (Dec 20 21:19, supersedes Dec 13
+  //   in part): echo ran both ways (TTS self-pickup + same-room
+  //   cross-talk) despite AEC + fingerprints. The hold keys off
+  //   AUDIBLE playback only (+300 ms tail), never generation /
+  //   queue / drain — speech while a translation generates still
+  //   leaves the phone. Trade-off: speech overlapping the audible
+  //   TTS itself is held for that window, resuming right after.
   const syncModeratedGates = useCallback(() => {
     const mode = voiceModeRef.current;
     const f = floorRef.current;
@@ -4940,7 +4948,11 @@ export default function Home() {
         userMuted: mutedRef.current,
         mode,
         floor: f,
-        voiceOverPlaying: voiceOverSourcesRef.current.size > 0,
+        voiceOverPlaying: micHeldForAudibleTts(
+          audibleVoiceOverSourcesRef.current.size,
+          ttsMicTailUntilRef.current,
+          Date.now(),
+        ),
       });
     }
     // Every peer's session gets the same gates (the receiver-side
@@ -4968,16 +4980,31 @@ export default function Home() {
     liveRef.current?.setUninterruptiblePlayback(uninterruptible);
   }, []);
 
-  // Voice-over source tracking (Dec 4, re-scoped Dec 13): mark
-  // one voice-over source playing or stopped for remote-audio
-  // ducking. The mic is never held by a voice-over (overlap
-  // rule); the 150 ms tail re-syncs gates/ducking after the
-  // last source stops so back-to-back voice-overs don't flap
-  // the duck.
+  // Voice-over source tracking: ducking + Dec 20 audible-TTS mic
+  // hold. Audible start holds the mic at once; audible end of the
+  // LAST source opens the 300 ms tail, then the mic resumes.
   const setAudibleVoiceOverSource = useCallback((source: string, playing: boolean) => {
-    if (playing) audibleVoiceOverSourcesRef.current.add(source);
-    else audibleVoiceOverSourcesRef.current.delete(source);
-  }, []);
+    if (playing) {
+      audibleVoiceOverSourcesRef.current.add(source);
+      if (ttsMicTailTimerRef.current) {
+        clearTimeout(ttsMicTailTimerRef.current);
+        ttsMicTailTimerRef.current = null;
+      }
+      ttsMicTailUntilRef.current = 0;
+      syncModeratedGates();
+      return;
+    }
+    const wasAudible = audibleVoiceOverSourcesRef.current.delete(source);
+    if (!wasAudible || audibleVoiceOverSourcesRef.current.size > 0) return;
+    ttsMicTailUntilRef.current = Date.now() + TTS_MIC_TAIL_MS;
+    syncModeratedGates();
+    if (ttsMicTailTimerRef.current) clearTimeout(ttsMicTailTimerRef.current);
+    ttsMicTailTimerRef.current = setTimeout(() => {
+      ttsMicTailTimerRef.current = null;
+      ttsMicTailUntilRef.current = 0;
+      syncModeratedGates();
+    }, TTS_MIC_TAIL_MS);
+  }, [syncModeratedGates]);
 
   const setVoiceOverSource = useCallback((source: string, playing: boolean) => {
     if (voiceOverUnmuteTimerRef.current) {
@@ -4993,15 +5020,16 @@ export default function Home() {
       return;
     }
     voiceOverSourcesRef.current.delete(source);
-    // Safety: a source that stopped brackets no audible audio.
-    audibleVoiceOverSourcesRef.current.delete(source);
+    // Safety: a source that stopped brackets no audible audio —
+    // route through the audible path so the 300 ms tail applies.
+    setAudibleVoiceOverSource(source, false);
     syncRemoteAudioDuck();
     if (voiceOverSourcesRef.current.size > 0) return;
     voiceOverUnmuteTimerRef.current = setTimeout(() => {
       voiceOverUnmuteTimerRef.current = null;
       if (voiceOverSourcesRef.current.size === 0) syncModeratedGates();
     }, 150);
-  }, [syncModeratedGates, syncRemoteAudioDuck]);
+  }, [setAudibleVoiceOverSource, syncModeratedGates, syncRemoteAudioDuck]);
 
   // Live voice-over playing (Dec 4): the aggregate liveState is
   // "speaking" while any Live session's model audio plays — that
@@ -5030,6 +5058,11 @@ export default function Home() {
     }
     voiceOverSourcesRef.current.clear();
     audibleVoiceOverSourcesRef.current.clear();
+    if (ttsMicTailTimerRef.current) {
+      clearTimeout(ttsMicTailTimerRef.current);
+      ttsMicTailTimerRef.current = null;
+    }
+    ttsMicTailUntilRef.current = 0;
     try {
       window.speechSynthesis?.cancel();
     } catch {
@@ -5112,7 +5145,18 @@ export default function Home() {
   // notes for a dropped patch, so a re-delivery is never counted
   // or shown twice.
   const updateTranscriptTurn = useCallback(
-    (peerId: string, fromLang: Lang | null, patch: TranscriptTurnPatch): boolean => {
+    (peerId: string, fromLang: Lang | null, origPatch: TranscriptTurnPatch): boolean => {
+      // Dec 20: interim exact-repetition x2 displays one unit
+      // (finals classify confirm/reject in the guards).
+      const patch: TranscriptTurnPatch = {
+        ...origPatch,
+        ...(origPatch.heard !== undefined && origPatch.heardFinal !== true
+          ? { heard: dedupeRepetitionX2(origPatch.heard) }
+          : {}),
+        ...(origPatch.translated !== undefined && origPatch.translatedFinal !== true
+          ? { translated: dedupeRepetitionX2(origPatch.translated) }
+          : {}),
+      };
       // D5/D8 tombstone: a terminal guard drop stays dropped —
       // late patches for its id never recreate the row. (The
       // remove/guardDropped patch itself is what tombstones it,
@@ -5139,6 +5183,31 @@ export default function Home() {
       transcriptTurnsRef.current = turns;
       setTranscriptTurns(turns);
       if (dropped) return true;
+      // Dec 20 stale watchdog activity + peer fingerprint: every
+      // applied patch stamps the turn; a peer turn's source and
+      // translated text register into the echo guard (identity-
+      // scoped to this turn) so same-room cross-talk / TTS pickup
+      // carrying those words on a DIFFERENT turn suppresses.
+      if (patched.id && patched.id !== "none") {
+        turnActivityAtRef.current.set(patched.id, Date.now());
+        if (turnActivityAtRef.current.size > 500) {
+          turnActivityAtRef.current = new Map(
+            [...turnActivityAtRef.current].slice(-250),
+          );
+        }
+      }
+      // Only with a turn id: an id-less writer (legacy Live)
+      // cannot prove a later interim is the same turn, and its
+      // own growing interim must never self-suppress.
+      if (peerId !== myPeerIdRef.current && patch.turnId) {
+        const identity = { speakerId: peerId, turnKey: `${peerId}|${patch.turnId}` };
+        if (patch.heard?.trim()) {
+          echoGuardRef.current.recordPlayed(patch.heard.trim(), "peer-source", Date.now(), identity);
+        }
+        if (patch.translated?.trim()) {
+          echoGuardRef.current.recordPlayed(patch.translated.trim(), "peer-translated", Date.now(), identity);
+        }
+      }
       // Dec 11 (E): on turn final, push the compact both-sides
       // context (last ~4 turns, speaker-tagged) to every engine
       // session — precomputed here, off the critical path, so
@@ -5390,10 +5459,34 @@ export default function Home() {
   // whole (lib/echo-guard; overlap rule QUALITY-BAR #58).
   // The mic is never held for echo.
   const registerPlayedEchoText = useCallback(
-    (text: string, source: EchoPlayedSource) => {
-      echoGuardRef.current.recordPlayed(text, source);
+    (
+      text: string,
+      source: EchoPlayedSource,
+      identity?: { speakerId?: string; turnKey?: string },
+    ) => {
+      echoGuardRef.current.recordPlayed(text, source, Date.now(), identity);
     },
     [],
+  );
+  // Dec 20 fingerprint registry: peer source + peer translated
+  // text from a synced turn (applyTurnSync), identity-scoped so
+  // the turn itself never self-suppresses. My own turns are not
+  // peer fingerprints (their peer-tts registration covers them).
+  const registerPeerFingerprint = useCallback(
+    (
+      speakerId: string,
+      heard: string | undefined,
+      translated: string | undefined,
+      syncId: string,
+    ) => {
+      if (speakerId === myPeerIdRef.current) return;
+      const identity = { speakerId, turnKey: `${speakerId}|${syncId}` };
+      if (heard?.trim()) registerPlayedEchoText(heard.trim(), "peer-source", identity);
+      if (translated?.trim()) {
+        registerPlayedEchoText(translated.trim(), "peer-translated", identity);
+      }
+    },
+    [registerPlayedEchoText],
   );
   const heardIsEcho = useCallback(
     (
@@ -5406,7 +5499,11 @@ export default function Home() {
       if (!text.trim()) return false;
       const turnKey = meta?.turnId ? `${peerId}|${meta.turnId}` : null;
       if (turnKey && echoSuppressedTurnKeysRef.current.has(turnKey)) return true;
-      const verdict = echoGuardRef.current.check(text, { isFinal });
+      const verdict = echoGuardRef.current.check(text, {
+        isFinal,
+        speakerId: peerId,
+        turnKey: meta?.turnId ? `${peerId}|${meta.turnId}` : undefined,
+      });
       if (!verdict.suppress) return false;
       const detail =
         `echo suppressed (${verdict.source ?? "played"}, ` +
@@ -5635,6 +5732,7 @@ export default function Home() {
           // listener) gets a DISPLAY copy of the translation.
           // No voice duplicate: this branch never enqueues TTS,
           // and the original voice stays unmuted for them.
+          registerPeerFingerprint(msg.speaker, msg.heard, msg.translated, syncId);
           updateTranscriptTurn(msg.speaker, sourceLang, {
             heard: msg.heard,
             heardFinal: msg.heardFinal,
@@ -5667,6 +5765,7 @@ export default function Home() {
         ) {
           return;
         }
+        registerPeerFingerprint(msg.speaker, msg.heard, msg.translated, syncId);
         updateTranscriptTurn(msg.speaker, sourceLang, {
           heard: msg.heard,
           heardFinal: msg.heardFinal,
@@ -5752,6 +5851,7 @@ export default function Home() {
       ) {
         registerPlayedEchoText(msg.translated.trim(), "peer-tts");
       }
+      registerPeerFingerprint(msg.speaker, msg.heard, msg.translated, syncId);
       updateTranscriptTurn(localPeerId, fromLang, {
         heard: msg.heard,
         heardFinal: msg.heardFinal,
@@ -5773,7 +5873,7 @@ export default function Home() {
             clearTranslated: msg.clearTranslated,
       });
     },
-    [updateTranscriptTurn, confParticipants, drainConfVoiceQueue, heardIsEcho, registerPlayedEchoText],
+    [updateTranscriptTurn, confParticipants, drainConfVoiceQueue, heardIsEcho, registerPlayedEchoText, registerPeerFingerprint],
   );
 
   // Missed-turn rescue (Dec 3 catch-up, Dec 4 lag watchdog): an
@@ -5943,7 +6043,13 @@ export default function Home() {
               // language the peer actually spoke — never assume the
               // declared one (the wrong pin returns an empty
               // translation).
-              body: JSON.stringify({ text: turn.heard, from: "auto", speakerLang: turn.fromLang ?? undefined, to, context }),
+              body: JSON.stringify({
+                text: turn.heard, from: "auto",
+                speakerLang: turn.fromLang ?? undefined, to, context,
+                // Dec 20: rescue retry after a 429 asks for the
+                // alternate legs, not the throttled Groq budget.
+                ...(attempts > 1 ? { alternateLeg: true } : {}),
+              }),
             });
           } finally {
             clearTimeout(timer);
@@ -6141,6 +6247,50 @@ export default function Home() {
         "watchdog: call mode, no translator — rescue sweep for pending turns only",
         "—",
       );
+    }
+    // Dec 20 stale-"Translating…" watchdog: interim/heard-final
+    // turns with no patch activity reach a bounded terminal
+    // state (promote+rescue, close on shown text, or failed) —
+    // never infinite, on either phone (own synced copies too).
+    {
+      const nowMs = Date.now();
+      for (const t of [...transcriptTurnsRef.current]) {
+        const ownsRescue =
+          t.peerId !== myPeerIdRef.current && !t.id.startsWith("sync-");
+        const action = staleTurnAction(t, {
+          nowMs,
+          lastActivityAt: turnActivityAtRef.current.get(t.id) ?? t.at,
+          ownsRescue,
+        });
+        if (action === "none") continue;
+        diagRef.current?.noteEngineEvent(
+          "lag-rescue",
+          `stale watchdog: turn ${t.id} ${action} (heardFinal=${t.heardFinal === true}, idle ${Math.round((nowMs - (turnActivityAtRef.current.get(t.id) ?? t.at)) / 1000)}s)`,
+          shortPeerId(t.peerId),
+        );
+        if (action === "promote-and-rescue") {
+          updateTranscriptTurn(t.peerId, t.fromLang, {
+            heard: t.heard, heardFinal: true, turnId: t.id,
+          });
+          sendTurnSync(t.peerId, { turnId: t.id }, { heard: t.heard, heardFinal: true });
+          void rescuePendingTurns(t.peerId, { reason: "lag-rescue" });
+        } else if (action === "close-shown") {
+          updateTranscriptTurn(t.peerId, t.fromLang, {
+            translated: t.translated, translatedFinal: true, turnId: t.id,
+          });
+          if (ownsRescue) {
+            sendTurnSync(t.peerId, { turnId: t.id }, {
+              heard: t.heard, heardFinal: true,
+              translated: t.translated, translatedFinal: true,
+            });
+          }
+        } else {
+          rescueAttemptsRef.current.delete(t.id);
+          rescueClaimedRef.current.delete(t.id);
+          updateTranscriptTurn(t.peerId, t.fromLang, { failed: true, turnId: t.id });
+          if (ownsRescue) sendTurnSync(t.peerId, { turnId: t.id }, { failed: true });
+        }
+      }
     }
     for (const rec of peersRef.current.values()) {
       if (!rec.live && !rec.v4) {
@@ -7185,7 +7335,7 @@ export default function Home() {
             // Dec 13 echo-hardening: played translation coming
             // back through a mic is not the peer's speech.
             if (heardIsEcho(peerId, text, isFinal === true, meta)) return;
-            if (isFinal === true && (isRepetitionLoop(text) || isCreditPhrase(text))) {
+            if (isFinal === true && (isRepetitionLoop(text) || isExactRepetitionX2(text) || isCreditPhrase(text))) {
               diagRef.current?.noteEngineEvent("quiet-note", "invented final retracted at page (repetition/credit)", shortPeerId(peerId));
               return;
             }
@@ -8078,7 +8228,7 @@ export default function Home() {
           // and V4 already had this page net, the PRIMARY
           // engine did not, so its silence inventions showed
           // and synced as turns.
-          if (isFinal === true && (isRepetitionLoop(text) || isCreditPhrase(text))) {
+          if (isFinal === true && (isRepetitionLoop(text) || isExactRepetitionX2(text) || isCreditPhrase(text))) {
             diagRef.current?.noteEngineEvent("quiet-note", "invented final retracted at page (repetition/credit, live)", shortPeerId(peerId));
             return;
           }
@@ -8143,7 +8293,7 @@ export default function Home() {
         },
         onTranslatedText: (text, isFinal, meta) => {
           if (translatedIsEchoTurn(peerId, meta)) return;
-          if (isFinal === true && text.trim() && (isRepetitionLoop(text) || isCreditPhrase(text))) {
+          if (isFinal === true && text.trim() && (isRepetitionLoop(text) || isExactRepetitionX2(text) || isCreditPhrase(text))) {
             diagRef.current?.noteEngineEvent("quiet-note", "invented translated final retracted at page (repetition/credit, live)", shortPeerId(peerId));
             return;
           }
