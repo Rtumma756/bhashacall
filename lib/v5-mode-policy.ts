@@ -162,40 +162,28 @@ export function applyModePolicy(
 /**
  * May the local mic track be enabled right now?
  *
- * Dec 20 21:19 EST log (supersedes Dec 13 #58 in part): echo ran
- * BOTH ways — TTS self-pickup plus same-room cross-talk — despite
- * AEC + fingerprint suppression, and each echo turn burned the
- * shared 10 RPM translate budget. The mic is now held ONLY while
- * TTS is AUDIBLY sounding on this phone, plus a 300 ms tail for
- * speaker/room decay (the page passes audible-playback state,
- * never generation/queue state — speech while a translation is
- * still generating or queued still leaves the phone).
- *
- * Stated trade-off: genuine speech overlapping the audible TTS
- * itself is held for that window and resumes the instant playback
- * + tail ends; overlap before/after playback completes as before.
- * User mute and the Moderated floor hold as before.
+ * QA NO SHIP on d6faf61 (Dec 20 late): the audible-TTS mic hold
+ * deleted genuine speech in NORMAL remote calls — every
+ * translation voice-over (seconds long, often back-to-back)
+ * disabled the sender track, so overlap/barge-in never left the
+ * phone, exactly the Dec 13 host-Telugu failure (#58). There is
+ * no reliable same-room signal to scope the hold by, and a held
+ * track also blinds the local analyser, so no barge-in release
+ * is possible while held. Voice-over playback therefore NEVER
+ * holds the mic again; same-room echo is suppressed at the text
+ * layer (lib/echo-guard fingerprints + played-text registry),
+ * AEC, and the playback-aware local-speech bar. Only the user's
+ * own mute and the Moderated floor (explicit take-turns) hold.
  */
-export const TTS_MIC_TAIL_MS = 300;
-
-/** Is the mic held for audible TTS (sounding now or in the tail)? */
-export function micHeldForAudibleTts(
-  audibleSourceCount: number,
-  tailUntilMs: number,
-  nowMs: number,
-): boolean {
-  return audibleSourceCount > 0 || nowMs < tailUntilMs;
-}
-
 export function micTrackEnabled(opts: {
   userMuted: boolean;
   mode: V5VoiceMode;
   floor: V5Floor;
-  /** Audible TTS sounding on this phone (incl. 300 ms tail). */
+  /** Accepted for call-site clarity; deliberately never holds. */
   voiceOverPlaying?: boolean;
 }): boolean {
+  void opts.voiceOverPlaying;
   if (opts.userMuted) return false;
-  if (opts.voiceOverPlaying) return false;
   if (opts.mode === "moderated" && opts.floor === "theirs") return false;
   return true;
 }

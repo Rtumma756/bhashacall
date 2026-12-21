@@ -49,6 +49,13 @@ import { AdaptiveSpeechGate, isBleedSegment } from "./v4-routing";
 import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
 import { buildSttFormData, captureWorkletSource, Pcm16kResampler, TurnPcmBuffer, blobToWav16kBounded } from "./stt-capture";
 import { coolLeg, isDeterministicShapeRefusal, isLegCooled, DETERMINISTIC_LEG_COOLDOWN_MS } from "./leg-cooldown";
+import {
+  sharedFinalTranslateScheduler,
+  final429DelayMs,
+  parseRetryAfterMs,
+  turnClosureAction,
+  FINAL_429_RETRY_DELAYS_MS,
+} from "./v5-latency";
 
 export type GroqState = "connecting" | "listening" | "failed" | "ended";
 
@@ -476,9 +483,18 @@ export class CallGroqSession {
       this.silentMs = speech ? 0 : this.silentMs + 100;
       const turnAgeMs = Date.now() - this.turnStartedAt;
       if (turnAgeMs < minTurnMs) return;
-      if ((this.silentMs >= silenceMs || turnAgeMs >= maxTurnMs) && this.turnHadSpeech) {
+      // Astra Dec 20 bounded closure: 6 s checkpoint finalizes
+      // an incomplete turn even without VAD silence (chunked
+      // engine has no interim text for no-progress).
+      const closure = turnClosureAction({
+        turnAgeMs, silentMs: this.silentMs, silenceMs, maxTurnMs,
+        hasSpeechOrText: this.turnHadSpeech,
+        hasInterimText: false,
+        msSinceProgress: turnAgeMs,
+      });
+      if (closure !== "none" && closure !== "roll-silent") {
         this.flushTurn();
-      } else if (this.silentMs >= silenceMs || turnAgeMs >= maxTurnMs) {
+      } else if (closure === "roll-silent") {
         // Silent window is not a turn — roll it, burn no leg
         // calls on silence (214 no-speech segments in 3 min).
         this.turnBlobs = [];
@@ -668,7 +684,7 @@ export class CallGroqSession {
       return;
     }
     this.callbacks.onHeardText(heard, true, meta);
-    const translated = await this.translate(heard);
+    const translated = await this.translate(heard, turnId);
     if (translated === null) return;
     if (!translated.trim()) return;
     if (this.ended || this.failed) return;
@@ -860,32 +876,50 @@ export class CallGroqSession {
     return null;
   }
 
-  private async translate(text: string): Promise<string | null> {
-    try {
-      const res = await this.fetchFn("/api/groq-translate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        // "auto" (Dec 3): the transcript may be in any language
-        // (or mixed) — the route detects it instead of trusting
-        // the peer's declared language. Context is the last two
-        // turns, so a fragment resolves against the conversation.
-        body: JSON.stringify({ text, from: "auto", speakerLang: this.sourceLang, to: this.targetLang, context: this.effectiveContext() }),
-      });
-      if (!res.ok) {
-        return this.handleTurnHttpError(res.status, "translate");
+  private async translate(text: string, turnId?: string): Promise<string | null> {
+    // Astra Dec 20: final scheduler budget (8 finals / 2
+    // retries) + bounded 429 retry respecting retry-after,
+    // visible Delayed — a final is never dropped on first 429.
+    for (let attempt = 0; attempt <= FINAL_429_RETRY_DELAYS_MS.length; attempt++) {
+      try {
+        const res = await sharedFinalTranslateScheduler.run(
+          attempt === 0 ? "final" : "retry",
+          () =>
+            this.fetchFn("/api/groq-translate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ text, from: "auto", speakerLang: this.sourceLang, to: this.targetLang, context: this.effectiveContext() }),
+            }),
+        );
+        if (!res.ok) {
+          if (res.status === 429 && attempt < FINAL_429_RETRY_DELAYS_MS.length && !this.ended && !this.failed) {
+            const retryAfterMs =
+              parseRetryAfterMs(res.headers?.get?.("retry-after")) ??
+              parseRetryAfterMs(await res.clone().json().catch(() => null));
+            if (turnId) {
+              this.callbacks.onTranslatedText("", false, { turnId, delayed: true });
+            }
+            const delayMs = final429DelayMs(attempt, retryAfterMs);
+            this.callbacks.onDiagEvent?.(
+              "quiet-note",
+              `groq final translate 429 — retry ${attempt + 1}/${FINAL_429_RETRY_DELAYS_MS.length} after ${delayMs}ms`,
+            );
+            await new Promise((r) => setTimeout(r, delayMs));
+            continue;
+          }
+          return this.handleTurnHttpError(res.status, "translate");
+        }
+        const data = (await res.json()) as { translated?: string; via?: string };
+        if (data.via === "groq" || data.via === "ernie" || data.via === "gemini") {
+          this.lastTranslateLeg = data.via;
+          this.callbacks.onLegUsed?.("translate", data.via);
+        }
+        return typeof data.translated === "string" ? data.translated : "";
+      } catch {
+        return this.handleTurnError("translate");
       }
-      const data = (await res.json()) as { translated?: string; via?: string };
-      // Dec 6: the route reports which leg served the turn
-      // ("groq" | "ernie" | "gemini") — the page shows a
-      // fallback leg plainly instead of silently switching.
-      if (data.via === "groq" || data.via === "ernie" || data.via === "gemini") {
-        this.lastTranslateLeg = data.via;
-        this.callbacks.onLegUsed?.("translate", data.via);
-      }
-      return typeof data.translated === "string" ? data.translated : "";
-    } catch {
-      return this.handleTurnError("translate");
     }
+    return null;
   }
 
   /** A turn-level HTTP failure on the translate chain: no-key

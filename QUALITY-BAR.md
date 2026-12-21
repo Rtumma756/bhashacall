@@ -692,13 +692,13 @@ Last updated: Dec 13, 2026.
 56. **A voice that goes quiet gets a plain-language state (Dec 6 UAT)** — in Original voice / Text only, when remote sound was heard before and has now been absent for 10 s, the call shows "Their voice has gone quiet — they may have stepped away or their app went to the background. The call is still connected." (auto-clears when sound returns; dismissible). The WebKit re-prime kick also fires again in that case (it used to fire only when sound was NEVER heard). The mode-switch mute/duck path itself is verified correct (setVoiceMode → syncRemoteAudioDuck un-mutes and ramps to 1); the Dec 6 silence itself was most likely the guest backgrounding (diag: "backgrounded: peer stepped away" at ~87 s) with the in-app webview suspending mic capture — a platform limit, not a code bug. (Proven by test 1aj.)
 57. **The "mic sounds very quiet" suggestion fires only in the AEC gray zone (Dec 6 UAT)** — raw mic level present right now (RMS in (0.003, 0.01], below audibility). Pure silence (RMS ≈ 0) is a listener, not a broken mic — suggesting Take turns to someone quietly listening was a false positive (the Dec 6 call showed it while the user was listening). The gate reads the raw level, not the peak-held mic state (the speaking dot holds "live" for 3 s after the last sound, which let a silent mic read "live" with RMS ≈ 0). The mic re-acquire still runs on silence (bounded, inaudible); only the suggestion is gated. (Proven by test 1ai.)
 
-58. **Overlap speech completes both sides (Dec 13; mic-hold
-    amended Dec 20 #69)** — even if the other person talks over
+58. **Overlap speech completes both sides (Dec 13; QA NO SHIP
+    d6faf61 restored)** — even if the other person talks over
     me, my STT completes and theirs is picked up too; both
-    transcripts are retained with correct attribution. Audible
-    TTS playback holds the local mic +300 ms tail (#69 trade-off:
-    speech overlapping the audible TTS itself is held for that
-    window, resuming right after; generation/queue never holds).
+    transcripts are retained with correct attribution. Voice-over
+    playback NEVER holds the local mic (the Dec 20 audible-TTS
+    hold deleted genuine overlap in normal remote calls and was
+    removed; only user mute + Moderated floor hold).
     Finals hold across later turns and
     turn-sync replay; a heard-final landing after the
     translated-final still shows the original. (Proven by unit
@@ -927,14 +927,19 @@ Last updated: Dec 13, 2026.
     Groq gpt-oss-120b RPM 10 exhausted, speculative 429, final
     translate dropped, echo both ways (TTS self-pickup +
     same-room cross-talk), host hallucination repeated x2, both
-    phones stuck "Translating…". Fixes: (1) mic mute during
-    AUDIBLE TTS +300 ms tail (micTrackEnabled voiceOverPlaying
-    false; generation/queue never holds) — trade-off: overlap
-    during audible TTS is held, resumes after; (2) fingerprint
-    registry registers peer source + peer translated text
-    (applyTurnSync/update, peer-source/peer-translated,
-    identity-scoped per turn) so incoming transcripts matching
-    peer speech/TTS suppress interim+final, never self;
+    phones stuck "Translating…". Fixes: (1) ~~mic mute during
+    AUDIBLE TTS +300 ms tail~~ REMOVED by QA NO SHIP d6faf61 —
+    it deleted genuine overlap in normal remote calls; mic
+    never held by voice-over (#58 restored), echo handled at
+    the text layer; (2) fingerprint registry registers peer
+    source + peer translated text (applyTurnSync/update,
+    peer-source/peer-translated, identity-scoped per turn,
+    voice modes only) so a CONCURRENT near-verbatim duplicate
+    (same-room cross-talk) suppresses interim+final, never
+    self — QA NO SHIP narrowed it from duration+12 s tail at
+    played-TTS thresholds (deleted genuine repeats/quotes/
+    code-mix seconds later) to near-verbatim (>=90%
+    containment, >=4 matched) expiring 2.5 s after sounding;
     (3) exact repetition x2 (unit>=3, 100% coverage) classifies
     confirm on V4 (second leg agrees or retract), rejects on
     Groq/Live finals, interim display dedupes to one unit;
@@ -948,6 +953,42 @@ Last updated: Dec 13, 2026.
     (Proven by unit dec20-evening 7 checks + full unit suite +
     tsc + build; Rakesh realtime verdict final proof — NOT
     fixed until then, no promotion.)
+
+70. **Astra fix Dec 20 22:11 (Preview only, Rakesh approved
+    mic-open + fingerprint)** — (1) provider speculative
+    translation 0 RPM ALL participants (SPEC_MAX_PER_MIN=0,
+    route refuses speculative), interim local only; final
+    scheduler device-wide: 8 finals + 2 retries of the 10 RPM
+    concept budget, finals before queued retries, <=2 in
+    flight, over-budget waits never drops (cross-device key
+    sharing remains: alternate-leg + retry-after is the net).
+    (2) Final 429 never dropped: bounded alternate-leg retry
+    (even after streamed interim, clause state reset first),
+    retry-after respected (header/body/stream event, capped
+    30 s), visible "Delayed — retrying…" state (feed + sync),
+    terminal failed after bounded retries/rescue, late final
+    reconciles a failed row idempotently (exact re-delivery
+    drops, no duplicate TTS). (3) Watchdog authoritative job
+    state: Delayed at 4 s, interim 8 s promote+rescue,
+    heard-final 45 s / own-copy 30 s terminal failed, shown
+    translation 15 s closes — no indefinite "Translating…".
+    (4) Validation gateway (lib/validation-gateway) interim+
+    final both sides at store + engine + Live callbacks:
+    script leakage stripped/withheld interim, all-foreign
+    final rejects to rescue (guardTranslation no longer
+    restores leakage), repetition x2 dedupe/reject (V4 confirm
+    exempt), loop/credit withhold/reject, stock heard interim
+    withheld (final to evidence guard), echo fingerprint
+    near-verbatim concurrent voice-only (#69 narrowing kept).
+    (5) Bounded turn closure: 6 s checkpoint / 2.5 s
+    no-progress finalize incomplete (V4 + Groq tick), VAD
+    silence not the only closer; mic never held, overlap
+    preserved. Residuals: checkpoint can split a >6 s
+    sentence (continuation is a new turn); scheduler is
+    per-device not cross-device; Gemini4/Live closure relies
+    on page watchdog promote. (Proven by unit astra-dec20
+    7 checks + full unit suite + tsc + build; Rakesh realtime
+    verdict final proof — NOT fixed until then, no promotion.)
 
 ## Process rule (user, Dec 3)
 

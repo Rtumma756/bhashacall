@@ -82,6 +82,11 @@ export interface TranscriptTurn {
    * never promoted. Rows are normally removed; the flag is the
    * store-level net if a copy survives. */
   guardDropped?: boolean;
+  /** Astra Dec 20: authoritative job state — the final is
+   * delayed (429 retry / rescue park / scheduler wait) but
+   * still coming. Feed shows "Delayed — retrying…" instead of
+   * an indefinite "Translating…". Cleared by final/failed. */
+  delayed?: boolean;
 }
 
 export interface TranscriptTurnPatch {
@@ -136,6 +141,9 @@ export interface TranscriptTurnPatch {
    * the invented streamed text must not remain or promote.
    * Only ever clears a NON-final turn. */
   clearTranslated?: boolean;
+  /** Astra Dec 20: mark/clear the Delayed job state (existing
+   * non-final turn by id only; never creates a row). */
+  delayed?: boolean;
 }
 
 /** Dec 9: the engine turn id carried through a callback, plus
@@ -152,6 +160,7 @@ export interface EngineTurnMeta {
   /** Fix round 2 (D5): abandon the shown interim translation
    * (stream reset, all legs rejected) — see clearTranslated. */
   clearTranslated?: boolean;
+  delayed?: boolean;
 }
 
 /** Dec 9: a turn's two feed lines. Line 1 is always
@@ -198,7 +207,7 @@ export function engineTurnOrderKey(id: string): [string, number] | null {
   return null;
 }
 
-export type TurnFeedState = "complete" | "translating" | "heard-only" | "hidden" | "failed";
+export type TurnFeedState = "complete" | "translating" | "delayed" | "heard-only" | "hidden" | "failed";
 
 export function turnFeedState(t: TranscriptTurn): TurnFeedState {
   // Dec 13: a turn with NO text on either side never renders —
@@ -225,6 +234,7 @@ export function turnFeedState(t: TranscriptTurn): TurnFeedState {
   if (t.final && t.heard.trim()) return "failed";
   if (t.final) return "hidden";
   if (t.translated.trim()) return "complete";
+  if (t.delayed && t.heard.trim()) return "delayed";
   if (t.heard.trim()) return "translating";
   return "hidden";
 }
@@ -466,7 +476,7 @@ export function twoLineFeedLines(t: TranscriptTurn, heardLangName: string): stri
   const line1 = stripLangLabelPrefix(t.heard);
   const line2 = stripLangLabelPrefix(t.translated);
   if (state === "heard-only") return line1 ? [line1] : [];
-  if (state === "translating") return line1 ? [line1] : [];
+  if (state === "translating" || state === "delayed") return line1 ? [line1] : [];
   // Dec 11 hold fix round 2 (D4): a FAILED turn keeps showing a
   // speculative translation the user already read, under the
   // retry block the render adds — terminal failure must not
@@ -853,6 +863,27 @@ export function applyTranscriptTurnPatch(
     const [removed] = next.splice(ridx, 1);
     return { turns: next, patched: removed };
   }
+  // Astra Dec 20: Delayed job-state patch — existing non-final
+  // turn by id only, never creates a row, never un-closes one.
+  if (patch.delayed !== undefined && patch.heard === undefined && patch.translated === undefined && patch.failed === undefined) {
+    const didx = patch.turnId
+      ? next.findIndex((t) => t.peerId === peerId && t.id === patch.turnId)
+      : -1;
+    if (didx < 0) {
+      const last = next[next.length - 1];
+      return {
+        turns: next,
+        patched: last ?? { id: "none", peerId, fromLang, heard: "", translated: "", final: false, at: Date.now() },
+        dropped: true,
+      };
+    }
+    const dtarget = next[didx];
+    if (dtarget.final || dtarget.guardDropped) {
+      return { turns: next, patched: dtarget, dropped: true };
+    }
+    dtarget.delayed = patch.delayed;
+    return { turns: next, patched: dtarget };
+  }
   // Dec 10 (guest-stall fix): a failed / un-failed patch only
   // ever touches an EXISTING turn, by id. It never creates one
   // — a failed patch for an unknown id is dropped (no-speech /
@@ -880,10 +911,12 @@ export function applyTranscriptTurnPatch(
       if (ftarget.final) return { turns: next, patched: ftarget, dropped: true };
       ftarget.failed = true;
       ftarget.final = true;
+      ftarget.delayed = false;
     } else {
       if (!ftarget.failed) return { turns: next, patched: ftarget, dropped: true };
       ftarget.failed = false;
       ftarget.final = false;
+      ftarget.delayed = false;
     }
     // A failed patch carries no heard/translated half — return
     // here. (No caller combines failed with text today; if one
@@ -1116,7 +1149,24 @@ export function applyTranscriptTurnPatch(
         }
       }
       if (target.final) {
-        return { turns: next, patched: target, dropped: true };
+        // Astra Dec 20: a LATE translated-final reconciles a
+        // terminal-failed row (watchdog/rescue bound fired, then
+        // the retry/alternate leg landed). Idempotent: the
+        // delivered-pair check above already dropped an exact
+        // re-delivery, and a completed (non-failed) final still
+        // drops below — so reconciliation can never duplicate
+        // text or re-voice TTS. Guard-dropped rows never revive.
+        const reconciles =
+          target.failed === true &&
+          !target.guardDropped &&
+          patch.translatedFinal === true &&
+          patch.translated.trim() !== "";
+        if (!reconciles) {
+          return { turns: next, patched: target, dropped: true };
+        }
+        target.failed = false;
+        target.delayed = false;
+        target.final = false; // re-closed by the final below
       }
     } else if (patch.turnId) {
       target = newTurn(patch.turnId);
@@ -1210,6 +1260,8 @@ export function applyTranscriptTurnPatch(
     // speculative translation already on screen — it holds.
     if (patch.translatedFinal === true) {
       target.final = true;
+      target.delayed = false;
+      if (target.failed) target.failed = false;
       if (delivered && patch.translated.trim()) {
         // Prune stale entries so the map never grows, then
         // record this final for the duplicate check above.

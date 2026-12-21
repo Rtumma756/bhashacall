@@ -39,8 +39,8 @@ const checkAsync = async (name, fn) => { await fn(); checks++; console.log(`ok $
 
 // --- 1. Quota budgeting -------------------------------------------
 check("quota: speculative 1/min 1:1 (Dec 20), disabled >=3 participants", () => {
-  assert.equal(L.SPEC_MAX_PER_MIN, 1); // Dec 20: halved again, finals first
-  assert.equal(L.speculativeMaxPerMin(2), 1);
+  assert.equal(L.SPEC_MAX_PER_MIN, 0); // Astra Dec 20: speculation 0 RPM, finals own budget
+  assert.equal(L.speculativeMaxPerMin(2), 0);
   assert.equal(L.speculativeMaxPerMin(3), 0);
   assert.equal(L.speculativeMaxPerMin(4), 0);
   const st = L.newSpeculativeGateState();

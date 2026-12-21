@@ -161,6 +161,15 @@ export async function POST(req: Request): Promise<NextResponse> {
   const alternateLeg =
     !speculative &&
     !!body && typeof body === "object" && (body as { alternateLeg?: unknown }).alternateLeg === true;
+  // Astra Dec 20: provider speculative translation is 0 RPM —
+  // enforced server-side too, so a stale cached client cannot
+  // burn the finals budget. Interim text stays local.
+  if (speculative) {
+    return NextResponse.json(
+      { error: "rate_limited", reason: "speculative_disabled", retryAfterMs: 60_000 },
+      { status: 429, headers: { "Retry-After": "60" } },
+    );
+  }
   if (wantStream) {
     // Dec 11 latency-first stream mode: NDJSON events, one per
     // line — {"t":"delta","text":…} as Groq generates,
@@ -215,6 +224,7 @@ export async function POST(req: Request): Promise<NextResponse> {
               status: result.status,
               ms: Date.now() - started,
               ...(result.rateLimitedLeg ? { rateLimitedLeg: result.rateLimitedLeg } : {}),
+              ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
             });
           }
         } catch {
@@ -262,8 +272,14 @@ export async function POST(req: Request): Promise<NextResponse> {
         ms: Date.now() - started,
         ...(result.rateLimitedLeg ? { rateLimitedLeg: result.rateLimitedLeg } : {}),
         ...(result.detail ? { detail: result.detail } : {}),
+        ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
       },
-      { status: result.status },
+      {
+        status: result.status,
+        ...(result.retryAfterMs !== undefined
+          ? { headers: { "Retry-After": String(Math.ceil(result.retryAfterMs / 1000)) } }
+          : {}),
+      },
     );
   }
   if (result.coverageFallback) {

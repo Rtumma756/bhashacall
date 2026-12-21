@@ -1015,6 +1015,9 @@ export type TurnSyncMessage = {
    * translation (stream reset, all legs rejected) — receiver
    * clears its copy; the heard row stands for rescue. */
   clearTranslated?: boolean;
+  /** Astra Dec 20: Delayed job state sync (visible retrying,
+   * never indefinite Translating…). */
+  delayed?: boolean;
   /** Dec 11 conference fan-out: this turn was translated ONCE by
    * the designated listener for `targetLang` and broadcast to the
    * room. Receivers whose language is targetLang render + voice

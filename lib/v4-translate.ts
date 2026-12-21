@@ -38,6 +38,7 @@
 import { openRouterTranslateText } from "./openrouter-client";
 import { geminiTranslateText } from "./gemini-client";
 import { groqTranslateLlama, groqTranslateLlamaStream } from "./v4-trial";
+import { parseRetryAfterMs } from "./v5-latency";
 
 export const V4_LEG_TIMEOUT_MS = 4000;
 
@@ -69,6 +70,10 @@ export type V4TranslateResult =
       /** Dec 13 parity: per-leg upstream status/detail so a
        * rescue 502/429 is diagnosable (quota vs shape). */
       detail?: string;
+      /** Astra Dec 20: provider retry-after hint (ms) parsed
+       * from the leg detail ("try again in 6s") — the client
+       * final-429 retry waits at least this long (capped). */
+      retryAfterMs?: number;
     };
 
 export interface V4TranslateOpts {
@@ -335,6 +340,9 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
     status: sawRateLimit ? 429 : 502,
     ...(rateLimitedLeg ? { rateLimitedLeg } : {}),
     ...(legDetails.length ? { detail: legDetails.join("; ").slice(0, 300) } : {}),
+    ...(sawRateLimit && parseRetryAfterMs(legDetails.join("; ")) !== null
+      ? { retryAfterMs: parseRetryAfterMs(legDetails.join("; ")) as number }
+      : {}),
   };
 }
 
@@ -404,6 +412,7 @@ export async function translateV4Stream(
         noteGroqResult(b);
         sawRateLimit = b.rateLimited;
         if (b.rateLimited) rateLimitedLeg = "groq-b";
+        legDetails.push(`groq-b:${b.status ?? "thrown"}${b.errorDetail ? ` ${b.errorDetail}` : ""}`);
       }
       // Empty answer or leg timeout (the abort may land
       // mid-stream after deltas went out — same reset rule).
@@ -471,5 +480,8 @@ export async function translateV4Stream(
     status: sawRateLimit ? 429 : 502,
     ...(rateLimitedLeg ? { rateLimitedLeg } : {}),
     ...(legDetails.length ? { detail: legDetails.join("; ").slice(0, 300) } : {}),
+    ...(sawRateLimit && parseRetryAfterMs(legDetails.join("; ")) !== null
+      ? { retryAfterMs: parseRetryAfterMs(legDetails.join("; ")) as number }
+      : {}),
   };
 }

@@ -17,9 +17,7 @@ import {
 } from "@/lib/v5-outcome-ledger";
 import {
   applyModePolicy,
-  micHeldForAudibleTts,
   micTrackEnabled,
-  TTS_MIC_TAIL_MS,
   newRecipientState,
   type V5Floor,
   type V5ModeApplied,
@@ -75,9 +73,12 @@ import {
   RAW_DUCKED_VOLUME,
   RESCUE_MAX_CONCURRENT,
   TRANSLATION_TTS_VOLUME,
+  sharedFinalTranslateScheduler,
+  parseRetryAfterMs,
 } from "@/lib/v5-latency";
+import { validateHeardText, validateTranslatedText } from "@/lib/validation-gateway";
 import { ConferenceStage, InviteQr, ParticipantAvatar, type ConferenceTile } from "@/components/conference/ConferenceStage";
-import { enforceTargetScript, translationCoverageViolations, transliterationViolation } from "@/lib/translation-quality";
+import { translationCoverageViolations, transliterationViolation } from "@/lib/translation-quality";
 import { JustTalkHero, JustTalkWaveMark, type JustTalkHeroState } from "@/components/justtalk/JustTalkHero";
 import { LanguageDropdown } from "@/components/justtalk/LanguageDropdown";
 import {
@@ -110,7 +111,7 @@ import {
 } from "@/lib/conference";
 import { warmUpVoices, pickVoiceForLang, pitchForSpeaker } from "@/lib/voice-warmup";
 import { departureAction, electHost, isDuplicateDeparture, participantCount, presenceNotice, shouldTakeRoomAlias } from "@/lib/multi-call-drop";
-import { dedupeRepetitionX2, isCreditPhrase, isExactRepetitionX2, isRepetitionLoop } from "@/lib/hallucination-guard";
+import { isCreditPhrase, isExactRepetitionX2, isRepetitionLoop } from "@/lib/hallucination-guard";
 import {
   clearTabLock,
   clearTombstoneForRoom,
@@ -2525,7 +2526,7 @@ export default function Home() {
     (
       speakerPeerId: string,
       meta: EngineTurnMeta | undefined,
-      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce" | "patchSeq" | "guardDropped" | "clearTranslated">,
+      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce" | "patchSeq" | "guardDropped" | "clearTranslated" | "delayed">,
     ) => void
   >(() => {});
   // Dec 9 (P2, turn sync): the last turn-sync send attempt —
@@ -2544,21 +2545,17 @@ export default function Home() {
   // Voice-over sources currently playing on this phone (Dec 4):
   // "live" (the model's audio), "groq" (Groq TTS / synth), "synth"
   // (speechSynthesis voice-overs + Repeat). Sources drive
-  // remote-audio ducking; the AUDIBLE subset below holds the
-  // local mic while TTS sounds + 300 ms tail (Dec 20 echo both
-  // ways; see micTrackEnabled trade-off).
+  // remote-audio ducking only — they NEVER hold the local mic
+  // (overlap rule #58; QA NO SHIP d6faf61 removed the Dec 20
+  // audible-TTS hold that deleted genuine remote speech).
   const voiceOverSourcesRef = useRef(new Set<string>());
   // QA Dec 13 D4: sources AUDIBLY sounding right now (first
   // audio to drain), narrower than voiceOverSourcesRef (which
   // brackets generation + queue + gate + drain for ducking).
-  // The playback-aware local-speech bar and the Dec 20 mic hold
-  // key off this — genuine speech during generation/queue wait
-  // is judged at the normal bar and still leaves the phone;
-  // only audible playback (+300 ms tail) holds the mic.
+  // Only the playback-aware local-speech bar keys off this —
+  // genuine speech during generation/queue wait is judged at
+  // the normal bar. Signal only; the mic is never held.
   const audibleVoiceOverSourcesRef = useRef(new Set<string>());
-  // Dec 20: mic held during audible TTS + 300 ms tail.
-  const ttsMicTailUntilRef = useRef(0);
-  const ttsMicTailTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Dec 20 stale watchdog: last patch time per turn id.
   const turnActivityAtRef = useRef(new Map<string, number>());
   const voiceOverUnmuteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -4932,13 +4929,10 @@ export default function Home() {
   //   depth for a raced floor message or a failed sender gate).
   // - voice-over: Translated-only and Moderated turns are
   //   uninterruptible — they play to completion (the bursts fix).
-  // - audible TTS holds the mic (Dec 20 21:19, supersedes Dec 13
-  //   in part): echo ran both ways (TTS self-pickup + same-room
-  //   cross-talk) despite AEC + fingerprints. The hold keys off
-  //   AUDIBLE playback only (+300 ms tail), never generation /
-  //   queue / drain — speech while a translation generates still
-  //   leaves the phone. Trade-off: speech overlapping the audible
-  //   TTS itself is held for that window, resuming right after.
+  // - voice-over NEVER holds the mic (#58; QA NO SHIP d6faf61:
+  //   the Dec 20 audible-TTS hold deleted genuine overlap in
+  //   normal remote calls). Same-room echo is suppressed at the
+  //   text layer (echo-guard), not by disabling the sender track.
   const syncModeratedGates = useCallback(() => {
     const mode = voiceModeRef.current;
     const f = floorRef.current;
@@ -4948,11 +4942,7 @@ export default function Home() {
         userMuted: mutedRef.current,
         mode,
         floor: f,
-        voiceOverPlaying: micHeldForAudibleTts(
-          audibleVoiceOverSourcesRef.current.size,
-          ttsMicTailUntilRef.current,
-          Date.now(),
-        ),
+        voiceOverPlaying: audibleVoiceOverSourcesRef.current.size > 0,
       });
     }
     // Every peer's session gets the same gates (the receiver-side
@@ -4980,31 +4970,13 @@ export default function Home() {
     liveRef.current?.setUninterruptiblePlayback(uninterruptible);
   }, []);
 
-  // Voice-over source tracking: ducking + Dec 20 audible-TTS mic
-  // hold. Audible start holds the mic at once; audible end of the
-  // LAST source opens the 300 ms tail, then the mic resumes.
+  // Voice-over source tracking: ducking + the playback-aware
+  // local-speech bar. Audible state is a signal only — it never
+  // holds the mic (#58).
   const setAudibleVoiceOverSource = useCallback((source: string, playing: boolean) => {
-    if (playing) {
-      audibleVoiceOverSourcesRef.current.add(source);
-      if (ttsMicTailTimerRef.current) {
-        clearTimeout(ttsMicTailTimerRef.current);
-        ttsMicTailTimerRef.current = null;
-      }
-      ttsMicTailUntilRef.current = 0;
-      syncModeratedGates();
-      return;
-    }
-    const wasAudible = audibleVoiceOverSourcesRef.current.delete(source);
-    if (!wasAudible || audibleVoiceOverSourcesRef.current.size > 0) return;
-    ttsMicTailUntilRef.current = Date.now() + TTS_MIC_TAIL_MS;
-    syncModeratedGates();
-    if (ttsMicTailTimerRef.current) clearTimeout(ttsMicTailTimerRef.current);
-    ttsMicTailTimerRef.current = setTimeout(() => {
-      ttsMicTailTimerRef.current = null;
-      ttsMicTailUntilRef.current = 0;
-      syncModeratedGates();
-    }, TTS_MIC_TAIL_MS);
-  }, [syncModeratedGates]);
+    if (playing) audibleVoiceOverSourcesRef.current.add(source);
+    else audibleVoiceOverSourcesRef.current.delete(source);
+  }, []);
 
   const setVoiceOverSource = useCallback((source: string, playing: boolean) => {
     if (voiceOverUnmuteTimerRef.current) {
@@ -5020,8 +4992,7 @@ export default function Home() {
       return;
     }
     voiceOverSourcesRef.current.delete(source);
-    // Safety: a source that stopped brackets no audible audio —
-    // route through the audible path so the 300 ms tail applies.
+    // Safety: a source that stopped brackets no audible audio.
     setAudibleVoiceOverSource(source, false);
     syncRemoteAudioDuck();
     if (voiceOverSourcesRef.current.size > 0) return;
@@ -5058,11 +5029,6 @@ export default function Home() {
     }
     voiceOverSourcesRef.current.clear();
     audibleVoiceOverSourcesRef.current.clear();
-    if (ttsMicTailTimerRef.current) {
-      clearTimeout(ttsMicTailTimerRef.current);
-      ttsMicTailTimerRef.current = null;
-    }
-    ttsMicTailUntilRef.current = 0;
     try {
       window.speechSynthesis?.cancel();
     } catch {
@@ -5146,16 +5112,59 @@ export default function Home() {
   // or shown twice.
   const updateTranscriptTurn = useCallback(
     (peerId: string, fromLang: Lang | null, origPatch: TranscriptTurnPatch): boolean => {
-      // Dec 20: interim exact-repetition x2 displays one unit
-      // (finals classify confirm/reject in the guards).
+      // Astra Dec 20 validation gateway at the store boundary —
+      // every writer (V4/Groq/Live/Gemini4/sync/rescue) passes
+      // the same interim+final rules: stock/loop/credit interim
+      // withholds, exact x2 interim dedupes, loop/credit final
+      // drops. (Script leakage + echo fingerprint are judged at
+      // the engine callbacks, which know the target language /
+      // registry; x2 heard finals pass here because the V4
+      // confirm leg may have corroborated them — page callbacks
+      // reject x2 finals on paths with no confirm leg.)
+      const heardGateway =
+        origPatch.heard !== undefined && origPatch.heard.trim()
+          ? validateHeardText(origPatch.heard, {
+              isFinal: origPatch.heardFinal === true,
+              x2Final: "pass",
+            })
+          : null;
+      if (heardGateway && heardGateway.action !== "pass" && origPatch.translated === undefined) {
+        return true; // withheld/rejected interim/final: no row, no sync echo
+      }
+      const translatedGateway =
+        origPatch.translated !== undefined && origPatch.translated.trim()
+          ? validateTranslatedText(origPatch.translated, {
+              isFinal: origPatch.translatedFinal === true,
+              // Store boundary does not know a synced turn's
+              // target language; script is enforced at callbacks.
+              // Repetition/credit rules are language-independent:
+              // enforceTargetScript against the heard script would
+              // be wrong, so only non-script verdicts apply here
+              // (script verdicts carry those reason names).
+              targetLang: myLangRef.current,
+            })
+          : null;
+      const translatedBlocked =
+        translatedGateway !== null &&
+        translatedGateway.action !== "pass" &&
+        !translatedGateway.reasons.includes("script-leakage");
+      if (translatedBlocked && origPatch.heard === undefined) {
+        return true;
+      }
       const patch: TranscriptTurnPatch = {
         ...origPatch,
-        ...(origPatch.heard !== undefined && origPatch.heardFinal !== true
-          ? { heard: dedupeRepetitionX2(origPatch.heard) }
-          : {}),
-        ...(origPatch.translated !== undefined && origPatch.translatedFinal !== true
-          ? { translated: dedupeRepetitionX2(origPatch.translated) }
-          : {}),
+        ...(heardGateway?.action === "pass" && origPatch.heard !== undefined
+          ? { heard: heardGateway.text }
+          : heardGateway && origPatch.heard !== undefined
+            ? { heard: undefined }
+            : {}),
+        ...(translatedGateway?.action === "pass" &&
+        origPatch.translated !== undefined &&
+        !translatedGateway.reasons.includes("script-leakage-stripped")
+          ? { translated: translatedGateway.text }
+          : translatedBlocked
+            ? { translated: undefined, translatedFinal: undefined }
+            : {}),
       };
       // D5/D8 tombstone: a terminal guard drop stays dropped —
       // late patches for its id never recreate the row. (The
@@ -5199,7 +5208,15 @@ export default function Home() {
       // Only with a turn id: an id-less writer (legacy Live)
       // cannot prove a later interim is the same turn, and its
       // own growing interim must never self-suppress.
-      if (peerId !== myPeerIdRef.current && patch.turnId) {
+      if (
+        peerId !== myPeerIdRef.current &&
+        patch.turnId &&
+        // Voice modes only: in Text/Call nothing sounds in the
+        // room, so a fingerprint could only delete genuine
+        // quoting/repeats (QA NO SHIP d6faf61).
+        (voiceModeRef.current === "translated" ||
+          voiceModeRef.current === "moderated")
+      ) {
         const identity = { speakerId: peerId, turnKey: `${peerId}|${patch.turnId}` };
         if (patch.heard?.trim()) {
           echoGuardRef.current.recordPlayed(patch.heard.trim(), "peer-source", Date.now(), identity);
@@ -5256,7 +5273,7 @@ export default function Home() {
     (
       speakerPeerId: string,
       meta: EngineTurnMeta | undefined,
-      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce" | "patchSeq" | "guardDropped" | "clearTranslated">,
+      patch: Pick<TranscriptTurnPatch, "heard" | "heardFinal" | "translated" | "translatedFinal" | "failed" | "remove" | "removeForce" | "patchSeq" | "guardDropped" | "clearTranslated" | "delayed">,
     ): void => {
       const turnId = meta?.turnId;
       if (!turnId) return;
@@ -5316,7 +5333,8 @@ export default function Home() {
         patch.guardDropped === true ||
         // D5: abandoning an invented stream is terminal for
         // that interim — sync at once, never throttled behind it.
-        patch.clearTranslated === true;
+        patch.clearTranslated === true ||
+        patch.delayed !== undefined;
       if (!isFinal) {
         const throttleKey = `${speakerPeerId}|${turnId}`;
         const last = turnSyncThrottleRef.current.get(throttleKey) ?? 0;
@@ -5364,6 +5382,7 @@ export default function Home() {
           : {}),
         ...(patch.guardDropped !== undefined ? { guardDropped: patch.guardDropped } : {}),
         ...(patch.clearTranslated !== undefined ? { clearTranslated: patch.clearTranslated } : {}),
+        ...(patch.delayed !== undefined ? { delayed: patch.delayed } : {}),
         ...(meta?.detectedLang !== undefined ? { detectedLang: meta.detectedLang } : {}),
         ...(meta?.turnRms !== undefined ? { turnRms: meta.turnRms } : {}),
         ...(meta?.sameLanguage !== undefined ? { sameLanguage: meta.sameLanguage } : {}),
@@ -5480,6 +5499,11 @@ export default function Home() {
       syncId: string,
     ) => {
       if (speakerId === myPeerIdRef.current) return;
+      if (
+        voiceModeRef.current !== "translated" &&
+        voiceModeRef.current !== "moderated"
+      )
+        return;
       const identity = { speakerId, turnKey: `${speakerId}|${syncId}` };
       if (heard?.trim()) registerPlayedEchoText(heard.trim(), "peer-source", identity);
       if (translated?.trim()) {
@@ -5750,6 +5774,7 @@ export default function Home() {
             remove: msg.remove,
             removeForce: msg.removeForce,
             clearTranslated: msg.clearTranslated,
+            delayed: msg.delayed,
           });
           return;
         }
@@ -5781,6 +5806,7 @@ export default function Home() {
           remove: msg.remove,
           removeForce: msg.removeForce,
             clearTranslated: msg.clearTranslated,
+            delayed: msg.delayed,
         });
         if (
           msg.translatedFinal === true &&
@@ -5871,6 +5897,7 @@ export default function Home() {
         remove: msg.remove,
         removeForce: msg.removeForce,
             clearTranslated: msg.clearTranslated,
+            delayed: msg.delayed,
       });
     },
     [updateTranscriptTurn, confParticipants, drainConfVoiceQueue, heardIsEcho, registerPlayedEchoText, registerPeerFingerprint],
@@ -5989,7 +6016,7 @@ export default function Home() {
         // park), release the claim, and mark the turn FAILED
         // when the attempts run out — the terminal state that
         // ends the loop instead of spinning forever.
-        const recordFailure = (status?: number): void => {
+        const recordFailure = (status?: number, retryAfterMs?: number): void => {
           const parked = status === 429;
           if (attempts >= RESCUE_MAX_ATTEMPTS) {
             rescueAttemptsRef.current.delete(turn.id);
@@ -6002,17 +6029,23 @@ export default function Home() {
               shortPeerId(peerId),
             );
           } else {
+            // Astra Dec 20: visible Delayed while parked/backed
+            // off; a 429 park respects retry-after (capped),
+            // never re-fires into the throttled window.
+            const parkMs = parked
+              ? Math.min(Math.max(retryAfterMs ?? RESCUE_429_PARK_MS, 1000), 30_000)
+              : RESCUE_BACKOFF_BASE_MS * 2 ** (attempts - 1);
             rescueAttemptsRef.current.set(turn.id, {
               attempts,
-              nextAt:
-                Date.now() +
-                (parked ? RESCUE_429_PARK_MS : RESCUE_BACKOFF_BASE_MS * 2 ** (attempts - 1)),
+              nextAt: Date.now() + parkMs,
             });
             rescueClaimedRef.current.delete(turn.id);
+            updateTranscriptTurn(peerId, labelLang, { delayed: true, turnId: turn.id });
+            sendTurnSync(peerId, { turnId: turn.id }, { delayed: true });
             if (parked) {
               diagRef.current?.noteEngineEvent(
                 opts?.reason ?? "catch-up",
-                `rescue 429 — turn ${turn.id} parked ${Math.round(RESCUE_429_PARK_MS / 1000)}s (attempt ${attempts}/${RESCUE_MAX_ATTEMPTS})`,
+                `rescue 429 — turn ${turn.id} delayed, parked ${Math.round(parkMs / 1000)}s (attempt ${attempts}/${RESCUE_MAX_ATTEMPTS})`,
                 shortPeerId(peerId),
               );
             }
@@ -6027,32 +6060,43 @@ export default function Home() {
           // function cap is 10 s) so a hung route releases the
           // claim and the turn can be retried — a fetch that
           // never settles must not hold the claim forever.
-          const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 8000);
           let res: Response;
           try {
-            // V4 (Dec 8): the rescue translates through the V4
-            // B→D chain (/api/v4/translate), not the old
-            // Groq→ERNIE→Gemini route — B is the same Groq model
-            // as the old primary, D is the OpenRouter fallback.
-            res = await fetch("/api/v4/translate", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              signal: ctrl.signal,
-              // "auto" (Dec 3): the pending turn may be in any
-              // language the peer actually spoke — never assume the
-              // declared one (the wrong pin returns an empty
-              // translation).
-              body: JSON.stringify({
-                text: turn.heard, from: "auto",
-                speakerLang: turn.fromLang ?? undefined, to, context,
-                // Dec 20: rescue retry after a 429 asks for the
-                // alternate legs, not the throttled Groq budget.
-                ...(attempts > 1 ? { alternateLeg: true } : {}),
-              }),
-            });
-          } finally {
-            clearTimeout(timer);
+            // Astra Dec 20 scheduler: rescue first attempt draws
+            // the finals budget, retries the retry budget —
+            // finals elsewhere keep priority, no speculation.
+            res = await sharedFinalTranslateScheduler.run(
+              attempts === 1 ? "final" : "retry",
+              async () => {
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 8000);
+                try {
+                  return await fetch("/api/v4/translate", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    signal: ctrl.signal,
+                    body: JSON.stringify({
+                      text: turn.heard, from: "auto",
+                      speakerLang: turn.fromLang ?? undefined, to, context,
+                      ...(attempts > 1 ? { alternateLeg: true } : {}),
+                    }),
+                  });
+                } finally {
+                  clearTimeout(timer);
+                }
+              },
+            );
+          } catch (err) {
+            // Scheduler/fetch throw = failed attempt (bound below
+            // via the outer catch's recordFailure path is not
+            // reachable from here, so record and return).
+            diagRef.current?.noteEngineEvent(
+              opts?.reason ?? "catch-up",
+              `rescue fetch threw — turn ${turn.id} (${err instanceof Error && err.name === "AbortError" ? "aborted after 8s" : "network"})`,
+              shortPeerId(peerId),
+            );
+            recordFailure();
+            return;
           }
           if (!res.ok) {
             // Dec 9 (phone-test #2, P0): a dead rescue is
@@ -6066,7 +6110,13 @@ export default function Home() {
               `rescue fetch failed — turn ${turn.id} via /api/v4/translate HTTP ${res.status}`,
               shortPeerId(peerId),
             );
-            recordFailure(res.status);
+            const retryAfterMs =
+              parseRetryAfterMs(res.headers?.get?.("retry-after")) ??
+              parseRetryAfterMs(
+                await res.clone().json().catch(() => null),
+              ) ??
+              undefined;
+            recordFailure(res.status, retryAfterMs);
             return;
           }
           const data = (await res.json()) as { translated?: unknown; via?: string };
@@ -6096,8 +6146,24 @@ export default function Home() {
           // rescue result never lands on the NEXT open turn as a
           // mis-pairing (FIFO pairing keys on the open turn, and
           // the open turn is now a different sentence).
+          const rescueGateway = validateTranslatedText(translated, {
+            isFinal: true,
+            targetLang: to,
+          });
+          if (rescueGateway.action !== "pass") {
+            diagRef.current?.noteEngineEvent(
+              opts?.reason ?? "catch-up",
+              `rescue final rejected by validation gateway (${rescueGateway.reasons.join(",")}) — turn ${turn.id}`,
+              shortPeerId(peerId),
+            );
+            recordFailure();
+            return;
+          }
           const liveTurn = transcriptTurnsRef.current.find((t) => t.id === turn.id);
-          if (!liveTurn || liveTurn.final) {
+          // Astra Dec 20: a rescue final reconciles a row the
+          // watchdog already marked failed — late final wins,
+          // idempotently (store drops exact re-deliveries).
+          if (!liveTurn || (liveTurn.final && !liveTurn.failed)) {
             // V5 Phase 3 (§7.7 OBS-1): the rescue POST was
             // wasted — the engine's own translation landed while
             // the fetch was in flight. Counted, never hidden;
@@ -6268,7 +6334,10 @@ export default function Home() {
           `stale watchdog: turn ${t.id} ${action} (heardFinal=${t.heardFinal === true}, idle ${Math.round((nowMs - (turnActivityAtRef.current.get(t.id) ?? t.at)) / 1000)}s)`,
           shortPeerId(t.peerId),
         );
-        if (action === "promote-and-rescue") {
+        if (action === "delayed") {
+          updateTranscriptTurn(t.peerId, t.fromLang, { delayed: true, turnId: t.id });
+          if (ownsRescue) sendTurnSync(t.peerId, { turnId: t.id }, { delayed: true });
+        } else if (action === "promote-and-rescue") {
           updateTranscriptTurn(t.peerId, t.fromLang, {
             heard: t.heard, heardFinal: true, turnId: t.id,
           });
@@ -6829,6 +6898,7 @@ export default function Home() {
               const heardLang = turnBadgeLang(t);
               const lines = twoLineFeedLines(t, heardLang ? LANG_NAME[heardLang] : "");
               const translating = turnFeedState(t) === "translating";
+              const delayed = turnFeedState(t) === "delayed";
               // Dec 10 (guest-stall fix): a failed turn is final
               // with no translation — it renders the failure
               // block with a per-turn retry, never the spinner.
@@ -6891,16 +6961,16 @@ export default function Home() {
                         </span>
                         <span>{renderRichText(lines[1])}</span>
                       </div>
-                    ) : translating ? (
+                    ) : translating || delayed ? (
                       <div
                         className="ref-bubble ref-bubble-translated"
-                        data-testid={isLiveLine ? "translated-caption" : "feed-turn-text"}
+                        data-testid={delayed ? "feed-turn-delayed" : isLiveLine ? "translated-caption" : "feed-turn-text"}
                       >
-                        Translating…
+                        {delayed ? "Delayed — retrying…" : "Translating…"}
                         <span
                           className="spinner-grow spinner-grow-sm text-success ms-2"
                           role="status"
-                          aria-label="Still translating"
+                          aria-label={delayed ? "Translation delayed, retrying" : "Still translating"}
                         />
                       </div>
                     ) : null}
@@ -7363,6 +7433,33 @@ export default function Home() {
           },
           onTranslatedText: (text, isFinal, meta) => {
             if (translatedIsEchoTurn(peerId, meta)) return;
+            // Astra Dec 20: Delayed job state from the engine's
+            // 429 retry — visible, synced, never Translating…
+            if (meta?.delayed !== undefined && meta?.turnId) {
+              updateTranscriptTurn(peerId, from, { delayed: meta.delayed, turnId: meta.turnId });
+              sendTurnSync(peerId, meta, { delayed: meta.delayed });
+              return;
+            }
+            // Astra validation gateway (interim+final, script
+            // leakage / repetition / credit) before display/sync.
+            const gateway = text.trim()
+              ? validateTranslatedText(text, {
+                  isFinal: isFinal === true,
+                  targetLang: myLangRef.current,
+                })
+              : null;
+            if (gateway && gateway.action !== "pass") {
+              diagRef.current?.noteEngineEvent(
+                "quiet-note",
+                `translated ${isFinal ? "final" : "interim"} withheld by validation gateway (${gateway.reasons.join(",")})`,
+                shortPeerId(peerId),
+              );
+              if (isFinal === true && meta?.turnId) {
+                updateTranscriptTurn(peerId, from, { delayed: true, turnId: meta.turnId });
+              }
+              return;
+            }
+            const displayText = gateway ? gateway.text : text;
             if (text.trim() && isFinal === true) setSpokeAny(true);
             if (text.trim()) {
               lastSpokeAtRef.current = Date.now();
@@ -7375,7 +7472,7 @@ export default function Home() {
             // "Listening — nothing to translate yet" note clears.
             if (isFinal === true && text.trim()) setListeningEmpty(false);
             updateTranscriptTurn(peerId, from, {
-              translated: isFinal === true ? text : enforceTargetScript(text, myLangRef.current),
+              translated: displayText,
               translatedFinal: isFinal === true,
               patchSeq: meta?.patchSeq,
               turnId: meta?.turnId,
@@ -7388,7 +7485,7 @@ export default function Home() {
             // — see the heard half above. D5 clear syncs too, so
             // the speaker's phone drops the abandoned stream.
             sendTurnSync(peerId, meta, {
-              translated: isFinal === true ? text : enforceTargetScript(text, myLangRef.current),
+              translated: displayText,
               translatedFinal: isFinal === true,
               clearTranslated: meta?.clearTranslated,
             });
@@ -7549,6 +7646,33 @@ export default function Home() {
           },
           onTranslatedText: (text, isFinal, meta) => {
             if (translatedIsEchoTurn(peerId, meta)) return;
+            // Astra Dec 20: Delayed job state from the engine's
+            // 429 retry — visible, synced, never Translating…
+            if (meta?.delayed !== undefined && meta?.turnId) {
+              updateTranscriptTurn(peerId, from, { delayed: meta.delayed, turnId: meta.turnId });
+              sendTurnSync(peerId, meta, { delayed: meta.delayed });
+              return;
+            }
+            // Astra validation gateway (interim+final, script
+            // leakage / repetition / credit) before display/sync.
+            const gateway = text.trim()
+              ? validateTranslatedText(text, {
+                  isFinal: isFinal === true,
+                  targetLang: myLangRef.current,
+                })
+              : null;
+            if (gateway && gateway.action !== "pass") {
+              diagRef.current?.noteEngineEvent(
+                "quiet-note",
+                `translated ${isFinal ? "final" : "interim"} withheld by validation gateway (${gateway.reasons.join(",")})`,
+                shortPeerId(peerId),
+              );
+              if (isFinal === true && meta?.turnId) {
+                updateTranscriptTurn(peerId, from, { delayed: true, turnId: meta.turnId });
+              }
+              return;
+            }
+            const displayText = gateway ? gateway.text : text;
             if (text.trim() && isFinal === true) setSpokeAny(true);
             if (text.trim()) {
               lastSpokeAtRef.current = Date.now();
@@ -7561,7 +7685,7 @@ export default function Home() {
             // "Listening — nothing to translate yet" note clears.
             if (isFinal === true && text.trim()) setListeningEmpty(false);
             updateTranscriptTurn(peerId, from, {
-              translated: isFinal === true ? text : enforceTargetScript(text, myLangRef.current),
+              translated: displayText,
               translatedFinal: isFinal === true,
               patchSeq: meta?.patchSeq,
               turnId: meta?.turnId,
@@ -7574,7 +7698,7 @@ export default function Home() {
             // — see the heard half above. D5 clear syncs too, so
             // the speaker's phone drops the abandoned stream.
             sendTurnSync(peerId, meta, {
-              translated: isFinal === true ? text : enforceTargetScript(text, myLangRef.current),
+              translated: displayText,
               translatedFinal: isFinal === true,
               clearTranslated: meta?.clearTranslated,
             });
@@ -8332,7 +8456,22 @@ export default function Home() {
           // coverage-checked on the RAW text, so a leaking final
           // rejects and rescue re-translates the whole code-mix
           // instead of delivering the stripped fragment as done.
-          const displayText = isFinal === true ? text : enforceTargetScript(text, to); // final passed guard raw (quoted word stands, QA D3); interim pure-script
+          // Astra validation gateway, interim+final same rules:
+          // interim pure target script / loop / credit withheld,
+          // x2 deduped; all-foreign final rejects to rescue.
+          const gateway = text.trim()
+            ? validateTranslatedText(text, { isFinal: isFinal === true, targetLang: to })
+            : null;
+          if (gateway && gateway.action !== "pass") {
+            diagRef.current?.noteEngineEvent(
+              "quiet-note",
+              `live translated ${isFinal ? "final" : "interim"} withheld by validation gateway (${gateway.reasons.join(",")})`,
+              shortPeerId(peerId),
+            );
+            if (isFinal === true) void catchUpPendingTurns(peerId);
+            return;
+          }
+          const displayText = gateway ? gateway.text : text;
           // Dec 2 round 3: "Translation spoke" flips ONLY on a
           // FINAL translated turn, in every mode. Interim text
           // (a fragment, or the model's "<no speech detected>"

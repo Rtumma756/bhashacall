@@ -30,29 +30,26 @@
  * below is the real rate guard; the gap only de-dupes bursts). */
 export const SPEC_MIN_GAP_MS = 300; // Dec 20: 450->300 pickup, cap unchanged // Dec 13 parity: 700 -> 450 (caption target 400-700 ms; cap below is the quota guard)
 /** Rolling cap on speculative calls per minute (one engine).
- * Dec 16 3-person EN<->TE call (room 6v94xu): the shared Groq
- * key is 10 RPM for Whisper AND 10 RPM for gpt-oss — not the
- * 30/min the Dec 11 math assumed. At 6 speculative/min/engine
- * speculation alone (6 of 7 translate 429s were speculative)
- * starved finals. Finals are the budget; speculation is a
- * luxury rationed to 1/min/engine in 1:1 (both directions = 2,
- * leaving >=8/min of the 10 for finals/rescue — Dec 20 21:19:
- * speculative 429s still starved finals at 2/min/engine, so the
- * cap halves again; finals shed speculation before they run)
- * and DISABLED at
- * >=3 participants, where designated-translator finals for
- * several speakers already consume the whole budget. After the
- * first 429 of any kind the caller sheds speculation for 60 s
- * (shared leg cooldown, lib/call-v4.ts) — finals keep priority. */
-export const SPEC_MAX_PER_MIN = 1;
+ * Astra fix Dec 20 22:11 (Rakesh approved): provider speculative
+ * translation is 0 RPM for ALL participants. Dec 20 21:19 the
+ * shared Groq gpt-oss-120b 10 RPM budget was exhausted and even
+ * 1/min/engine speculation (2/min both directions) competed with
+ * finals, which then 429-dropped. Interim heard text is local
+ * only (STT partials + validation gateway, no provider POST);
+ * the whole 10 RPM concept budget belongs to finals (8/min)
+ * + bounded retries (2/min) — see the final scheduler below.
+ * shouldSpeculate stays as the pure gate so re-enabling is a
+ * one-constant change, but its default cap is now 0 and
+ * speculativeMaxPerMin returns 0 at every participant count. */
+export const SPEC_MAX_PER_MIN = 0;
 export const SPEC_GROUP_DISABLE_PARTICIPANTS = 3;
 export const SPEC_429_SHED_MS = 60_000;
 
 /** Speculative budget for a call of `participants` people.
- * 0 = speculation disabled (group call); finals only. */
+ * Astra Dec 20: always 0 — finals own the provider budget. */
 export function speculativeMaxPerMin(participants: number): number {
-  if (!Number.isFinite(participants) || participants < 2) return SPEC_MAX_PER_MIN;
-  return participants >= SPEC_GROUP_DISABLE_PARTICIPANTS ? 0 : SPEC_MAX_PER_MIN;
+  void participants;
+  return 0;
 }
 /** A partial needs at least this many words (or a clause-ending
  * punctuation mark) before it is worth translating. */
@@ -426,7 +423,7 @@ export type TranslateStreamEvent =
   | { t: "delta"; text: string }
   | { t: "reset" }
   | { t: "done"; via: string; translated?: string }
-  | { t: "error"; error: string; status?: number };
+  | { t: "error"; error: string; status?: number; retryAfterMs?: number };
 
 /**
  * Incremental parser for the /api/v4/translate NDJSON stream:
@@ -720,20 +717,26 @@ export function createConcurrencyLimiter(limit: number): {
 /** Interim heard with no patch this long: the engine died or its
  * final was dropped — promote to heard-final and rescue (bounded),
  * never spin in "Translating…" forever. */
-export const STALE_INTERIM_MS = 12_000;
+export const STALE_INTERIM_MS = 8_000;
 /** Heard-final hard deadline: rescue attempts/backoff/429 parks
  * are bounded inside this; past it the turn is terminal failed. */
-export const STALE_HEARD_FINAL_MS = 75_000;
+export const STALE_HEARD_FINAL_MS = 45_000;
 /** My own synced turn (listener owns rescue): if no translated
  * final syncs back within this, my copy fails terminally instead
  * of spinning — the listener's late final can still land first. */
-export const STALE_OWN_TURN_MS = 45_000;
+export const STALE_OWN_TURN_MS = 30_000;
 /** Shown interim translation with no final this long: close the
  * turn on the shown text (held-final semantics), never spin. */
-export const STALE_SHOWN_TRANSLATION_MS = 30_000;
+export const STALE_SHOWN_TRANSLATION_MS = 15_000;
+
+/** Heard-final (or interim) with no translation this long is
+ * visibly Delayed — never a silent indefinite "Translating…".
+ * The job keeps retrying/rescuing behind the Delayed state. */
+export const DELAYED_TURN_MS = 4_000;
 
 export type StaleTurnAction =
   | "none"
+  | "delayed" // visible Delayed state; rescue/retry continues
   | "promote-and-rescue" // interim -> heard-final, bounded rescue
   | "close-shown" // interim translation shown -> final on shown text
   | "fail"; // terminal failed (retry UI), never infinite
@@ -755,6 +758,7 @@ export function staleTurnAction(
     heardFinalAt?: number;
     at: number;
     sameLanguage?: boolean;
+    delayed?: boolean;
   },
   opts: { nowMs: number; lastActivityAt: number; ownsRescue: boolean },
 ): StaleTurnAction {
@@ -767,15 +771,23 @@ export function staleTurnAction(
   if (turn.heardFinal) {
     const sinceFinal = opts.nowMs - (turn.heardFinalAt ?? turn.at);
     if (!opts.ownsRescue) {
-      return sinceFinal >= STALE_OWN_TURN_MS ? "fail" : "none";
+      if (sinceFinal >= STALE_OWN_TURN_MS) return "fail";
+    } else if (sinceFinal >= STALE_HEARD_FINAL_MS) {
+      // Rescue owns it until the hard deadline; the bounded
+      // rescue normally fails it long before this.
+      return "fail";
     }
-    // Rescue owns it until the hard deadline; the bounded rescue
-    // normally fails it long before this.
-    return sinceFinal >= STALE_HEARD_FINAL_MS ? "fail" : "none";
+    // Authoritative job state: past the delay threshold the
+    // turn is Delayed (visible), not stuck "Translating…".
+    if (sinceFinal >= DELAYED_TURN_MS && !turn.delayed) return "delayed";
+    return "none";
   }
   // Interim heard, never finalised.
-  if (idleMs < STALE_INTERIM_MS) return "none";
-  return opts.ownsRescue ? "promote-and-rescue" : "fail";
+  if (idleMs >= STALE_INTERIM_MS) {
+    return opts.ownsRescue ? "promote-and-rescue" : "fail";
+  }
+  if (idleMs >= DELAYED_TURN_MS && !turn.delayed) return "delayed";
+  return "none";
 }
 
 /** Final-translate 429 retry: bounded backoff before each retry
@@ -785,6 +797,242 @@ export function staleTurnAction(
 export const FINAL_429_RETRY_DELAYS_MS = [1500, 4000];
 /** Speculative shed window opened when a final starts. */
 export const FINAL_SPEC_SHED_MS = 8000;
+
+// ----------------------------------------------------------------
+// Astra Dec 20: final-translate scheduler (8 finals + 2 retries
+// of the shared 10 RPM concept budget; speculation 0). One
+// scheduler per DEVICE (module singleton below) shared by every
+// engine instance + the page rescue, so parallel detached finals
+// and rescues cannot burst past the budget together. Finals run
+// before queued retries (priority), FIFO within a kind, at most
+// FINAL_MAX_CONCURRENT provider calls in flight. A job over its
+// rolling-minute budget WAITS for the oldest slot to expire —
+// it is never dropped by the scheduler; the watchdog shows it
+// Delayed and, past the hard deadline, terminal failed, and a
+// late final still reconciles the failed row (transcript-turns).
+// Cross-device coordination is impossible client-side (two
+// phones share one provider key): the alternate-leg 429 retry
+// + retry-after backoff below is the cross-device net.
+// ----------------------------------------------------------------
+export const FINAL_BUDGET_PER_MIN = 8;
+export const RETRY_BUDGET_PER_MIN = 2;
+export const FINAL_MAX_CONCURRENT = 2;
+export type FinalJobKind = "final" | "retry";
+
+export interface FinalSchedulerStats {
+  finalsLastMin: number;
+  retriesLastMin: number;
+  queued: number;
+  active: number;
+}
+
+export function createFinalTranslateScheduler(opts?: {
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  finalPerMin?: number;
+  retryPerMin?: number;
+  maxConcurrent?: number;
+}): {
+  run<T>(kind: FinalJobKind, job: () => Promise<T>): Promise<T>;
+  stats(): FinalSchedulerStats;
+} {
+  const now = opts?.now ?? (() => Date.now());
+  const sleep =
+    opts?.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const caps: Record<FinalJobKind, number> = {
+    final: opts?.finalPerMin ?? FINAL_BUDGET_PER_MIN,
+    retry: opts?.retryPerMin ?? RETRY_BUDGET_PER_MIN,
+  };
+  const maxConcurrent = opts?.maxConcurrent ?? FINAL_MAX_CONCURRENT;
+  const startedAt: Record<FinalJobKind, number[]> = { final: [], retry: [] };
+  interface Queued {
+    kind: FinalJobKind;
+    seq: number;
+    grant: () => void;
+  }
+  const queue: Queued[] = [];
+  let active = 0;
+  let seq = 0;
+  const prune = (kind: FinalJobKind): void => {
+    const t = now();
+    startedAt[kind] = startedAt[kind].filter((x) => t - x < 60_000);
+  };
+  const budgetWaitMs = (kind: FinalJobKind): number => {
+    prune(kind);
+    if (startedAt[kind].length < caps[kind]) return 0;
+    return Math.max(0, startedAt[kind][0] + 60_000 - now());
+  };
+  let wakeScheduled = false;
+  const pump = (): void => {
+    // Finals before retries, FIFO within kind. A budget-blocked
+    // head does not block the other kind (separate budgets).
+    const ordered = [...queue].sort(
+      (a, b) =>
+        (a.kind === b.kind ? a.seq - b.seq : a.kind === "final" ? -1 : 1),
+    );
+    for (const q of ordered) {
+      if (active >= maxConcurrent) return;
+      const w = budgetWaitMs(q.kind);
+      if (w > 0) {
+        if (!wakeScheduled) {
+          wakeScheduled = true;
+          void sleep(Math.min(w, 60_000)).then(() => {
+            wakeScheduled = false;
+            pump();
+          });
+        }
+        continue;
+      }
+      queue.splice(queue.indexOf(q), 1);
+      active += 1;
+      startedAt[q.kind].push(now());
+      q.grant();
+    }
+  };
+  return {
+    async run<T>(kind: FinalJobKind, job: () => Promise<T>): Promise<T> {
+      for (;;) {
+        const wait = budgetWaitMs(kind);
+        if (wait <= 0 && active < maxConcurrent && queue.length === 0) {
+          active += 1;
+          startedAt[kind].push(now());
+          break;
+        }
+        if (wait > 0 && queue.length === 0 && active < maxConcurrent) {
+          // Over budget: wait out the window, then re-compete.
+          // Never drop the final.
+          await sleep(Math.min(wait, 60_000));
+          continue;
+        }
+        await new Promise<void>((resolve) => {
+          queue.push({ kind, seq: seq++, grant: resolve });
+          pump();
+        });
+        break; // granted by pump (slot + budget already counted)
+      }
+      try {
+        return await job();
+      } finally {
+        active -= 1;
+        pump();
+      }
+    },
+    stats(): FinalSchedulerStats {
+      prune("final");
+      prune("retry");
+      return {
+        finalsLastMin: startedAt.final.length,
+        retriesLastMin: startedAt.retry.length,
+        queued: queue.length,
+        active,
+      };
+    },
+  };
+}
+
+/** The device-wide scheduler every final/rescue shares. */
+export const sharedFinalTranslateScheduler = createFinalTranslateScheduler();
+
+/** Parse a provider/route retry-after hint: header seconds or
+ * HTTP-date, a JSON retryAfterMs / retry_after field, or a
+ * Groq-style "try again in 6.5s" detail string. Null = no hint. */
+export function parseRetryAfterMs(
+  hint: unknown,
+  nowMs: number = Date.now(),
+): number | null {
+  if (hint === null || hint === undefined) return null;
+  if (typeof hint === "number" && Number.isFinite(hint) && hint >= 0) {
+    return Math.round(hint);
+  }
+  if (typeof hint === "object") {
+    const o = hint as Record<string, unknown>;
+    for (const k of ["retryAfterMs", "retry_after_ms"]) {
+      const v = parseRetryAfterMs(o[k], nowMs);
+      if (v !== null) return v;
+    }
+    for (const k of ["retryAfter", "retry_after"]) {
+      const v = o[k];
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+        return Math.round(v * 1000);
+      }
+      const parsed = parseRetryAfterMs(v, nowMs);
+      if (parsed !== null) return parsed;
+    }
+    return null;
+  }
+  const text = String(hint).trim();
+  if (!text) return null;
+  const groq = /try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|m)\b/i.exec(text);
+  if (groq) {
+    const n = Number(groq[1]);
+    return Math.round(groq[2].toLowerCase() === "ms" ? n : groq[2].toLowerCase() === "m" ? n * 60_000 : n * 1000);
+  }
+  if (/^[0-9]+(?:\.[0-9]+)?$/.test(text)) return Math.round(Number(text) * 1000);
+  const date = Date.parse(text);
+  if (Number.isFinite(date)) return Math.max(0, date - nowMs);
+  return null;
+}
+
+/** Bounded 429 retry delay: the backoff floor, raised to the
+ * provider's retry-after when present, capped so a hostile or
+ * daily-limit hint cannot park a turn past the watchdog. */
+export const FINAL_429_MAX_DELAY_MS = 30_000;
+export function final429DelayMs(
+  attempt: number,
+  retryAfterMs?: number | null,
+): number {
+  const base =
+    FINAL_429_RETRY_DELAYS_MS[
+      Math.min(Math.max(attempt, 0), FINAL_429_RETRY_DELAYS_MS.length - 1)
+    ] ?? 4000;
+  const hinted = retryAfterMs ?? 0;
+  return Math.min(Math.max(base, hinted), FINAL_429_MAX_DELAY_MS);
+}
+
+// ----------------------------------------------------------------
+// Astra Dec 20: bounded turn closure. VAD silence is not the
+// only closer: an open turn checkpoints at 6 s (finalize the
+// incomplete text as its own turn; speech continues into the
+// next window — overlap/mic untouched) and finalizes after
+// 2.5 s with interim text but no progress (STT stalled or room
+// noise holding the VAD open). Silence + the 15 s hard max
+// remain. Pure: the engine tick supplies the measurements.
+// ----------------------------------------------------------------
+export const TURN_CHECKPOINT_MS = 6_000;
+export const TURN_NO_PROGRESS_MS = 2_500;
+export type TurnClosureAction =
+  | "none"
+  | "silence"
+  | "checkpoint"
+  | "no-progress"
+  | "max-age"
+  | "roll-silent";
+export function turnClosureAction(opts: {
+  turnAgeMs: number;
+  silentMs: number;
+  silenceMs: number;
+  maxTurnMs: number;
+  hasSpeechOrText: boolean;
+  hasInterimText: boolean;
+  msSinceProgress: number;
+  checkpointMs?: number;
+  noProgressMs?: number;
+}): TurnClosureAction {
+  const checkpointMs = opts.checkpointMs ?? TURN_CHECKPOINT_MS;
+  const noProgressMs = opts.noProgressMs ?? TURN_NO_PROGRESS_MS;
+  if (!opts.hasSpeechOrText) {
+    return opts.silentMs >= opts.silenceMs || opts.turnAgeMs >= opts.maxTurnMs
+      ? "roll-silent"
+      : "none";
+  }
+  if (opts.silentMs >= opts.silenceMs) return "silence";
+  if (opts.turnAgeMs >= opts.maxTurnMs) return "max-age";
+  if (opts.turnAgeMs >= checkpointMs) return "checkpoint";
+  if (opts.hasInterimText && opts.msSinceProgress >= noProgressMs) {
+    return "no-progress";
+  }
+  return "none";
+}
 
 export function isRescuableHeardFinal(
   turn: {

@@ -122,7 +122,12 @@ import {
   estimateUtteranceMs,
   VOICE_QUEUE_STALL_MS,
   type SpeculativeGateState,
+  sharedFinalTranslateScheduler,
+  final429DelayMs,
+  parseRetryAfterMs,
+  turnClosureAction,
 } from "./v5-latency";
+import { validateHeardText, validateTranslatedText } from "./validation-gateway";
 import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
 import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
 import { stripStrayTrailingToken } from "./translation-quality";
@@ -740,6 +745,10 @@ export class CallV4Session {
   private turnBlobs: Blob[] = [];
   private turnStartedAt = 0;
   private silentMs = 0;
+  /** Astra Dec 20 bounded closure: last interim-text progress
+   * in this window (checkpoint/no-progress flush, tick below). */
+  private lastInterimProgressAt = 0;
+  private lastInterimProgressText = "";
   /** RMS samples (one per 100 ms tick) for the current turn — the
    * silence gate reads the turn's energy, not a single instant. */
   private turnRmsSamples: number[] = [];
@@ -1776,8 +1785,17 @@ export class CallV4Session {
     }
     const detectedLang = this.interimLid.lang;
     const codeSwitch = this.interimLid.codeSwitch;
+    // Astra Dec 20 validation gateway (interim = final rules):
+    // stock/loop/credit interims withhold, exact x2 dedupes.
+    // The raw partial stays in livePartial for the final flush.
+    const gateway = validateHeardText(text, { isFinal: false });
+    if (gateway.action !== "pass") return;
+    if (gateway.text !== this.lastInterimProgressText) {
+      this.lastInterimProgressText = gateway.text;
+      this.lastInterimProgressAt = Date.now();
+    }
     this.latestInterim = { turnId, text, detectedLang, codeSwitch };
-    this.callbacks.onHeardText(normalizeDisplayText(stripStrayTrailingToken(text), this.sourceLang), false, {
+    this.callbacks.onHeardText(normalizeDisplayText(stripStrayTrailingToken(gateway.text), this.sourceLang), false, {
       turnId,
       detectedLang,
       patchSeq: this.nextPatchSeq(),
@@ -1807,6 +1825,10 @@ export class CallV4Session {
     detectedLang: Lang | null,
     codeSwitch: boolean,
   ): void {
+    // Astra Dec 20: provider speculation is 0 RPM for all
+    // participants — interim text is local only, finals own
+    // the budget. (Gate kept for a one-constant re-enable.)
+    if (speculativeMaxPerMin(this.participantCount()) <= 0) return;
     if (this.ended || this.failed) return;
     if (this.translatedFinalIds.has(turnId)) return;
     // D7: the final translation owns this turn now — no new
@@ -2170,9 +2192,31 @@ export class CallV4Session {
       const turnAgeMs = Date.now() - this.turnStartedAt;
       if (turnAgeMs < minTurnMs) return;
       const hasLiveText = this.liveFinals.length > 0 || this.livePartial.trim() !== "";
-      if ((this.silentMs >= silenceMs && (this.turnHadSpeech || hasLiveText)) || (turnAgeMs >= maxTurnMs && (this.turnHadSpeech || hasLiveText))) {
+      // Astra Dec 20 bounded closure: silence is not the only
+      // closer — 6 s checkpoint / 2.5 s no-progress finalize the
+      // incomplete turn (speech continues into the next window;
+      // mic never held, overlap preserved).
+      const closure = turnClosureAction({
+        turnAgeMs,
+        silentMs: this.silentMs,
+        silenceMs,
+        maxTurnMs,
+        hasSpeechOrText: this.turnHadSpeech || hasLiveText,
+        hasInterimText: hasLiveText,
+        msSinceProgress:
+          this.lastInterimProgressAt > 0
+            ? Date.now() - this.lastInterimProgressAt
+            : turnAgeMs,
+      });
+      if (closure !== "none" && closure !== "roll-silent") {
+        if (closure === "checkpoint" || closure === "no-progress") {
+          this.callbacks.onDiagEvent?.(
+            "quiet-note",
+            `v4 turn closure ${closure} at ${Math.round(turnAgeMs / 1000)}s (bounded, incomplete finalize)`,
+          );
+        }
         this.flushTurn();
-      } else if (this.silentMs >= silenceMs || turnAgeMs >= maxTurnMs) {
+      } else if (closure === "roll-silent") {
         // Dec 13 parity: a silent window is NOT a turn. The old
         // code minted ~1 dropped-no-speech record/sec (214 in
         // the 3-min log) — churn that consumed sequence numbers,
@@ -2183,6 +2227,8 @@ export class CallV4Session {
         this.turnStartedAt = Date.now();
         this.silentMs = 0;
         this.turnHadSpeech = false;
+        this.lastInterimProgressAt = 0;
+        this.lastInterimProgressText = "";
       }
     }, 100);
   }
@@ -2342,6 +2388,8 @@ export class CallV4Session {
     this.turnHadSpeech = false;
     this.turnStartedAt = Date.now();
     this.silentMs = 0;
+    this.lastInterimProgressAt = 0;
+    this.lastInterimProgressText = "";
     // V5 Phase 3 (S2): finals are snapshotted on EVERY flush,
     // blobs or not. The old code returned early on zero blobs
     // without snapshotting `liveFinals` — finals accumulated
@@ -3415,15 +3463,25 @@ export class CallV4Session {
         }
         return;
       }
+      // Astra Dec 20 validation gateway on the streamed interim
+      // (script leakage stripped/withheld, loop/credit withheld,
+      // x2 deduped) — same rules as the final, before display,
+      // sync, or clause TTS.
+      const gateway = validateTranslatedText(interim, {
+        isFinal: false,
+        targetLang: this.targetLang,
+      });
+      if (gateway.action !== "pass" || !gateway.text.trim()) return;
+      const shown = gateway.text;
       if (!this.translatedFinalIds.has(turnId)) {
-        this.callbacks.onTranslatedText(interim, false, { ...meta, patchSeq: this.nextPatchSeq() });
+        this.callbacks.onTranslatedText(shown, false, { ...meta, patchSeq: this.nextPatchSeq() });
       }
       if (!this.speakTranslation) return;
       for (;;) {
-        const found = nextClause(interim, clauseScanFrom);
+        const found = nextClause(shown, clauseScanFrom);
         if (!found) break;
         clauseScanFrom = found.endIndex;
-        spokenPrefix = interim.slice(0, found.endIndex).trim();
+        spokenPrefix = shown.slice(0, found.endIndex).trim();
         this.enqueueVoiceClause(seq, found.clause, turnId);
       }
     };
@@ -3465,6 +3523,24 @@ export class CallV4Session {
       return;
     }
     if (this.ended || this.failed) {
+      skipSpeech();
+      return;
+    }
+    // Astra Dec 20 validation gateway on the final: all-foreign
+    // script / loop / x2 / credit never delivers as the turn —
+    // the heard-final row stands for page rescue re-translation.
+    const finalGateway = validateTranslatedText(translated, {
+      isFinal: true,
+      targetLang: this.targetLang,
+    });
+    if (finalGateway.action !== "pass") {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `v4 final rejected by validation gateway (${finalGateway.reasons.join(",")}) — rescue re-translates`,
+      );
+      if (rec && rec.outcome === null) {
+        this.terminateTurn(rec, "dropped-translate-failed", `validation gateway: ${finalGateway.reasons.join(",")}`);
+      }
       skipSpeech();
       return;
     }
@@ -4064,8 +4140,9 @@ export class CallV4Session {
     // Finals now retry bounded with backoff, requesting the
     // ALTERNATE legs (route alternateLeg -> skipGroq:
     // OpenRouter/Gemini) from the first retry, speculation shed
-    // for the whole window. A retry never re-runs after interim
-    // text was emitted (clauses may already have sounded).
+    // for the whole window. Astra Dec 20: scheduler budget,
+    // retry-after backoff, Delayed state, retry even after
+    // streamed interim (clause state reset first).
     let interimEmitted = false;
     const trackingInterim = onInterim
       ? (interim: string): void => {
@@ -4075,17 +4152,43 @@ export class CallV4Session {
       : undefined;
     for (let attempt = 0; attempt <= FINAL_429_RETRY_DELAYS_MS.length; attempt++) {
       const retryable = attempt < FINAL_429_RETRY_DELAYS_MS.length;
-      const result = await this.translateAttempt(
-        text, record, trackingInterim, onStreamReset,
-        { alternateLeg: attempt > 0, deferRateLimitFailure: retryable },
+      // Astra Dec 20 final scheduler: first attempts draw the
+      // 8/min finals budget, 429 retries the separate 2/min
+      // retry budget, finals before queued retries, <=2 in
+      // flight device-wide. Over-budget jobs wait, never drop.
+      const result = await sharedFinalTranslateScheduler.run(
+        attempt === 0 ? "final" : "retry",
+        () =>
+          this.translateAttempt(
+            text, record, trackingInterim, onStreamReset,
+            { alternateLeg: attempt > 0, deferRateLimitFailure: retryable },
+          ),
       );
-      if (!result.rateLimited || !retryable || interimEmitted) return result.text;
+      if (!result.rateLimited || !retryable) return result.text;
       if (this.ended || this.failed) return result.text;
-      const delayMs = FINAL_429_RETRY_DELAYS_MS[attempt];
+      // Never drop a final on 429 — even after streamed interim
+      // (the old interimEmitted block abandoned it to rescue).
+      // Reset clause state + clear the abandoned interim first,
+      // so the alternate-leg retry cannot double-voice queued
+      // clauses (an already-audible clause may repeat its
+      // opening in the replacement wording — D4 trade-off).
+      if (interimEmitted) {
+        onStreamReset?.();
+        trackingInterim?.("");
+        interimEmitted = false;
+      }
+      const delayMs = final429DelayMs(attempt, result.retryAfterMs);
       this.shedSpeculative("final translate 429 retry");
+      // Visible Delayed job state, not stuck "Translating…".
+      if (record?.turnId) {
+        this.callbacks.onTranslatedText("", false, {
+          turnId: record.turnId,
+          delayed: true,
+        });
+      }
       this.callbacks.onDiagEvent?.(
         "quiet-note",
-        `v4 final translate 429 — retry ${attempt + 1}/${FINAL_429_RETRY_DELAYS_MS.length} via alternate leg after ${delayMs}ms (speculative shed)`,
+        `v4 final translate 429 — retry ${attempt + 1}/${FINAL_429_RETRY_DELAYS_MS.length} via alternate leg after ${delayMs}ms (retry-after ${result.retryAfterMs ?? "none"}, speculative 0 RPM)`,
       );
       await new Promise((r) => setTimeout(r, delayMs));
       if (this.ended || this.failed) return null;
@@ -4099,7 +4202,7 @@ export class CallV4Session {
     onInterim: ((interim: string) => void) | undefined,
     onStreamReset: (() => void) | undefined,
     opts: { alternateLeg: boolean; deferRateLimitFailure: boolean },
-  ): Promise<{ text: string | null; rateLimited: boolean }> {
+  ): Promise<{ text: string | null; rateLimited: boolean; retryAfterMs?: number }> {
     const timeoutMs = v4TestOverrides().translateTimeoutMs ?? V4_TRANSLATE_TIMEOUT_MS;
     const controller = new AbortController();
     let timedOut = false;
@@ -4150,9 +4253,18 @@ export class CallV4Session {
         // session only after three consecutive failures.
         if (res.status === 429) {
           this.shedSpeculative("final translate 429");
-          if (opts.deferRateLimitFailure) return { text: null, rateLimited: true };
+          const retryAfterMs =
+            parseRetryAfterMs(res.headers?.get?.("retry-after")) ?? undefined;
+          if (opts.deferRateLimitFailure) {
+            return { text: null, rateLimited: true, retryAfterMs };
+          }
+          return {
+            text: this.countTurnFailure("translate", record),
+            rateLimited: true,
+            retryAfterMs,
+          };
         }
-        return { text: this.countTurnFailure("translate", record), rateLimited: res.status === 429 };
+        return { text: this.countTurnFailure("translate", record), rateLimited: false };
       }
       const contentType = res.headers?.get?.("content-type") ?? "";
       if (!contentType.includes("ndjson") || !res.body) {
@@ -4169,7 +4281,7 @@ export class CallV4Session {
       const reader = res.body.getReader();
       let assembled = "";
       let via: string | null = null;
-      let streamError: { error: string; status?: number } | null = null;
+      let streamError: { error: string; status?: number; retryAfterMs?: number } | null = null;
       let lastInterimAt = 0;
       let resetPending = false;
       const handleEvent = (event: ReturnType<typeof parser.push>[number]): void => {
@@ -4199,7 +4311,7 @@ export class CallV4Session {
             assembled = event.translated;
           }
         } else if (event.t === "error") {
-          streamError = { error: event.error, status: event.status };
+          streamError = { error: event.error, status: event.status, retryAfterMs: event.retryAfterMs };
         }
       };
       for (;;) {
@@ -4214,7 +4326,7 @@ export class CallV4Session {
       for (const event of parser.push(decoder.decode())) handleEvent(event);
       for (const event of parser.flush()) handleEvent(event);
       // (cast: TS cannot see handleEvent's closure assignment)
-      const finalStreamError = streamError as { error: string; status?: number } | null;
+      const finalStreamError = streamError as { error: string; status?: number; retryAfterMs?: number } | null;
       if (finalStreamError) {
         // D5: reset with no replacement delta — the streamed
         // partial was abandoned (all legs rejected/failed);
@@ -4226,11 +4338,14 @@ export class CallV4Session {
         }
         if (finalStreamError.status === 429) {
           this.shedSpeculative("final translate 429");
-          if (opts.deferRateLimitFailure) return { text: null, rateLimited: true };
+          if (opts.deferRateLimitFailure) {
+            return { text: null, rateLimited: true, retryAfterMs: finalStreamError.retryAfterMs };
+          }
         }
         return {
           text: this.countTurnFailure("translate", record),
           rateLimited: finalStreamError.status === 429,
+          retryAfterMs: finalStreamError.retryAfterMs,
         };
       }
       if (via === "groq-b" || via === "openrouter-d" || via === "gemini-lite") {

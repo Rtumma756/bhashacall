@@ -157,7 +157,7 @@ check("dropped-fallback-dead x5 never exhausts budget; all-legs-failed does", ()
 
 // 5. Speculative parity, fixed phrases both directions, mock timing.
 // Fixed phrases: TE "మనం రేపు ఉదయం ఆఫీసుకి వెళ్దాం" / EN "We will go to the office tomorrow morning".
-check("speculative parity TE->EN = EN->TE coverage; caption in 400-700ms target (mock)", () => {
+check("speculative parity TE->EN = EN->TE at 0 RPM Astra; interim local only", () => {
   const runDirection = (partials, mockTranslateMs) => {
     const state = L.newSpeculativeGateState();
     let firedAt = null;
@@ -182,9 +182,8 @@ check("speculative parity TE->EN = EN->TE coverage; caption in 400-700ms target 
     373,
   );
   assert.equal(te.fires, en.fires, `coverage parity te=${te.fires} en=${en.fires}`);
-  assert.ok(te.fires >= 1, "speculative fires (Dec 20 cap 1/min/engine, finals first)");
-  assert.ok(te.firstCaptionMs <= 700 && en.firstCaptionMs <= 700,
-    `first caption te=${te.firstCaptionMs} en=${en.firstCaptionMs} within 700ms target`);
+  assert.equal(te.fires, 0, "Astra: provider speculation 0 RPM both directions");
+  assert.equal(L.SPEC_MAX_PER_MIN, 0);
   assert.equal(L.SPEC_MIN_GAP_MS, 300);
   // Source-script partial mis-tagged as target is not blocked.
   assert.equal(L.speculativeBlockedReason({

@@ -182,16 +182,19 @@ function openHeardTurn(heard) {
   assert.equal(r.turns[0].translated, "चौथा परीक्षण वाक्य।");
 }
 
-// 2e. A late translation for an already-failed turn is dropped —
-//     it must never overwrite the failure with a stale result.
+// 2e. Astra Dec 20: a late translation RECONCILES an
+//     already-failed turn (watchdog bound fired, then the
+//     retry/alternate leg landed) — idempotently, exact
+//     re-delivery still drops (astra-dec20 test).
 {
   let turns = openHeardTurn("Fifth test sentence.");
   let r = applyTranscriptTurnPatch(turns, peer, "en", { failed: true, turnId: turns[0].id }, makeId);
   turns = r.turns;
   r = applyTranscriptTurnPatch(turns, peer, "en", { translated: "पाँचवाँ परीक्षण वाक्य।", translatedFinal: true, turnId: turns[0].id }, makeId);
-  assert.equal(r.dropped, true, "translation for a failed turn is dropped");
-  assert.equal(r.turns[0].translated, "");
-  assert.equal(r.turns[0].failed, true);
+  assert.equal(r.dropped, undefined, "late final reconciles failed turn");
+  assert.equal(r.turns[0].translated, "पाँचवाँ परीक्षण वाक्य।");
+  assert.equal(r.turns[0].failed, false);
+  assert.equal(turnFeedState(r.turns[0]), "complete");
 }
 
 // --- 3. Recalibrated expensive-route guard -----------------------

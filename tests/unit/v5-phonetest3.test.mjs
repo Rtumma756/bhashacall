@@ -224,7 +224,10 @@ const sinePcm = (amp = 0.1, n = 16000) => {
     const translated = [];
     const heard = [];
     const diags = [];
-    const longTranslation = `Hello, how are you? `.repeat(30).trim(); // ~600 chars -> ~55 s safety timeout
+    // Astra gateway: a literal x30 repeat is a repetition loop
+    // and now rejects — long fixture must be varied text.
+    const longTranslation = Array.from({ length: 30 }, (_, i) =>
+      `Sentence number ${i + 1} explains the plan for tomorrow morning in detail.`).join(" "); // ~1900 chars
     const session = new CallV4Session({
       inputStream: fakeStream,
       audioCtx: fakeAudioCtx,

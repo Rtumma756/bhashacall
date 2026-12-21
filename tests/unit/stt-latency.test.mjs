@@ -200,8 +200,8 @@ check("groq fallback: 5s leg timeout, 250ms backoff, peak RMS", () => {
 check("speculative gate + interim sync keep pace with partials", () => {
   assert.equal(L.SPEC_MIN_GAP_MS, 300); // Dec 13 parity
   assert.equal(L.SPEC_MIN_WORDS, 3);
-  assert.equal(L.SPEC_MAX_PER_MIN, 1); // Dec 20: shared 10 RPM, finals first
-  assert.ok(2 * L.SPEC_MAX_PER_MIN <= 2, "speculative <=2/min, finals keep >=8/min");
+  assert.equal(L.SPEC_MAX_PER_MIN, 0); // Astra Dec 20: speculation 0 RPM
+  assert.equal(L.SPEC_MAX_PER_MIN, 0, "speculative 0/min, finals+retries keep 10/min");
   assert.equal(L.speculativeMaxPerMin(3), 0, "group speculation disabled");
   assert.match(page, /const throttleMs = 60;/);
 });

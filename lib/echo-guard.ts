@@ -59,7 +59,20 @@
  * peer-source / peer-translated, identity-scoped per turn), so an
  * incoming transcript matching peer speech/TTS — same-room
  * cross-talk attributed to either phone — suppresses interim+final.
- * Layered with the audible-TTS mic hold (lib/v5-mode-policy.ts).
+ *
+ * QA NO SHIP on d6faf61 (Dec 20 late): as shipped, fingerprints
+ * reused the played-TTS window (estimated duration + 12 s tail,
+ * refreshed by every growing patch) and thresholds, so in a
+ * NORMAL remote call a genuine repeat / agreement / code-mixed
+ * quote of the peer's words seconds later was deleted as echo.
+ * Fingerprints are now narrow by construction: near-verbatim
+ * only (>=90% containment, >=4 matched final), concurrent only
+ * (peer-source anchored to the last patch, not +duration; both
+ * expire 2.5 s after sounding ends — no 12 s tail), voice modes
+ * only (page gate). A genuine reply after the window, a quote
+ * with new words, code-mix, or a short phrase survives; only a
+ * concurrent near-verbatim duplicate — the same-room cross-talk
+ * shape — suppresses.
  *
  * Pure: no DOM, no env — unit-tested in node
  * (tests/unit/echo-guard.test.mjs).
@@ -352,6 +365,46 @@ export const ECHO_WINDOW_LEAD_MS = 2_500;
 export const ECHO_WINDOW_TAIL_MS = 12_000;
 /** Strong window tail: playback sounding or just ended. */
 export const ECHO_STRONG_TAIL_MS = 3_000;
+/** Fingerprint (peer-source/peer-translated) tail after sounding
+ * ends — STT lag for a concurrent duplicate, NOT the 12 s
+ * played-TTS tail (QA NO SHIP d6faf61: that tail deleted genuine
+ * repeats/agreements in normal remote calls). */
+export const FINGERPRINT_TAIL_MS = 2_500;
+/** Peer-source anchor: the source speech is sounding while its
+ * patches arrive; endsAt = last patch + this, never +estimated
+ * duration (which pushed the window far past the speech). */
+export const FINGERPRINT_SOURCE_ANCHOR_MS = 900;
+export const FINGERPRINT_FINAL_MIN_MATCHED = 4;
+export const FINGERPRINT_FINAL_CONTAINMENT = 0.9;
+export const FINGERPRINT_FINAL_COVERAGE = 0.7;
+export const FINGERPRINT_INTERIM_MIN_MATCHED = 5;
+export const FINGERPRINT_INTERIM_CONTAINMENT = 0.95;
+
+export function isFingerprintSource(source: EchoPlayedSource): boolean {
+  return source === "peer-source" || source === "peer-translated";
+}
+
+/** Near-verbatim bar for fingerprints — stricter than played
+ * TTS, because the peer's own words are exactly what a genuine
+ * reply repeats, agrees with, quotes, or code-mixes. */
+export function fingerprintShouldSuppress(
+  sim: EchoSimilarity,
+  opts: { isFinal: boolean },
+): boolean {
+  if (!opts.isFinal) {
+    return (
+      sim.matchedTokens >= FINGERPRINT_INTERIM_MIN_MATCHED &&
+      sim.containment >= FINGERPRINT_INTERIM_CONTAINMENT &&
+      sim.longestRun >= 4
+    );
+  }
+  return (
+    sim.matchedTokens >= FINGERPRINT_FINAL_MIN_MATCHED &&
+    sim.containment >= FINGERPRINT_FINAL_CONTAINMENT &&
+    sim.coverage >= FINGERPRINT_FINAL_COVERAGE &&
+    sim.longestRun >= sim.matchedTokens - 1
+  );
+}
 
 interface PlayedEntry {
   text: string;
@@ -406,7 +459,10 @@ export class EchoGuardRegistry {
     const tokens = normalizeEchoTokens(clean).length;
     if (tokens === 0) return;
     this.prune(atMs);
-    const endsAt = atMs + estimatePlayedDurationMs(clean);
+    const endsAt =
+      source === "peer-source"
+        ? atMs + FINGERPRINT_SOURCE_ANCHOR_MS
+        : atMs + estimatePlayedDurationMs(clean);
     const cleanTokens = normalizeEchoTokens(clean).join(" ");
     for (const e of this.entries) {
       if (e.source !== source) continue;
@@ -449,7 +505,12 @@ export class EchoGuardRegistry {
 
   private prune(nowMs: number): void {
     this.entries = this.entries.filter(
-      (e) => nowMs <= e.endsAt + ECHO_WINDOW_TAIL_MS,
+      (e) =>
+        nowMs <=
+        e.endsAt +
+          (isFingerprintSource(e.source)
+            ? FINGERPRINT_TAIL_MS
+            : ECHO_WINDOW_TAIL_MS),
     );
     while (this.entries.length > 40) this.entries.shift();
   }
@@ -488,10 +549,17 @@ export class EchoGuardRegistry {
       // to the peer (their mic picking up TTS) — is judged.
       if (entry.turnKey && opts.turnKey && entry.turnKey === opts.turnKey) continue;
       if (now < entry.startedAt - ECHO_WINDOW_LEAD_MS) continue;
-      if (now > entry.endsAt + ECHO_WINDOW_TAIL_MS) continue;
+      const fingerprint = isFingerprintSource(entry.source);
+      if (
+        now >
+        entry.endsAt + (fingerprint ? FINGERPRINT_TAIL_MS : ECHO_WINDOW_TAIL_MS)
+      )
+        continue;
       const strongWindow = now <= entry.endsAt + ECHO_STRONG_TAIL_MS;
       const sim = echoSimilarity(candidate, entry.text);
-      const suppress = echoShouldSuppress(sim, { isFinal: opts.isFinal, strongWindow });
+      const suppress = fingerprint
+        ? fingerprintShouldSuppress(sim, { isFinal: opts.isFinal })
+        : echoShouldSuppress(sim, { isFinal: opts.isFinal, strongWindow });
       const verdict: EchoVerdict = {
         suppress,
         containment: sim.containment,
@@ -522,8 +590,8 @@ export class EchoGuardRegistry {
  * shape). The bar rises ONLY for the local-speech signal; the
  * mic track is never disabled and STT capture is untouched, so
  * genuine overlapping speech still transcribes and is retained
- * outside the audible window (Dec 20 trade-off: the mic track
- * itself is held during audible TTS + 300 ms tail). Close-mic
+ * (the mic track is never held for voice-over — QA NO SHIP
+ * d6faf61 restored #58). Close-mic
  * genuine speech clears 0.05 RMS;
  * speaker echo at the same phone's mic, post-AEC, sits below
  * it. The instant playback stops the bar is back at 0.02 —

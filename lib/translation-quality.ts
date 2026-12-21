@@ -284,7 +284,11 @@ export function guardTranslation(
   let out = stripStrayTrailingToken(translated);
   out = enforceTargetScript(out, target);
   out = fixSpeakerGender(out, sourceText, target);
-  return out.trim() ? out : translated;
+  // Astra Dec 20: all-foreign output is script leakage, never a
+  // translation — return "" so the leg fails and the next leg /
+  // rescue serves the turn. (The old restore-the-original rule
+  // delivered the leaked source script as the final.)
+  return out;
 }
 
 // ----------------------------------------------------------------

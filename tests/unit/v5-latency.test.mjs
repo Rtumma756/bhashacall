@@ -56,10 +56,11 @@ async function checkAsync(name, fn) {
 // --- A. Speculative gate -------------------------------------------
 check("speculative: first of turn at 2 words, then >=3 or clause (Dec 13 parity)", () => {
   const st = latency.newSpeculativeGateState();
-  assert.equal(latency.shouldSpeculate("kal meeting", st, 1000), true);
-  assert.equal(latency.shouldSpeculate("kal meeting hai", st, 1000), true);
-  assert.equal(latency.shouldSpeculate("kal meeting hai subah", st, 1000), true);
-  assert.equal(latency.shouldSpeculate("theek hai.", st, 1000), true);
+  assert.equal(latency.shouldSpeculate("kal meeting", st, 1000), false, "Astra: default cap 0 RPM");
+  assert.equal(latency.shouldSpeculate("kal meeting", st, 1000, { maxPerMin: 10 }), true, "gate logic isolated");
+  assert.equal(latency.shouldSpeculate("kal meeting hai", st, 1000, { maxPerMin: 10 }), true);
+  assert.equal(latency.shouldSpeculate("kal meeting hai subah", st, 1000, { maxPerMin: 10 }), true);
+  assert.equal(latency.shouldSpeculate("theek hai.", st, 1000, { maxPerMin: 10 }), true);
   assert.equal(latency.shouldSpeculate("", st, 1000), false);
 });
 check("speculative: throttle gap + new-words rule + same text", () => {
@@ -76,14 +77,14 @@ check("speculative: throttle gap + new-words rule + same text", () => {
   // Same text never re-fires.
   assert.equal(latency.shouldSpeculate("kal meeting hai subah das", st, 9000), false);
 });
-check("speculative: rolling cap 1/min (Dec 20 quota) + 429 shed + turn reset keeps cap+gap", () => {
+check("speculative: cap 0/min Astra + gate cap logic + 429 shed + turn reset", () => {
   // Dec 16 math: shared Groq gpt-oss is 10 RPM (not 30). Both
   // directions speculative = 2 x 2 = 4/min, leaving >=6/min for
   // finals/rescue; group calls disable speculation entirely.
-  assert.equal(latency.SPEC_MAX_PER_MIN, 1);
-  assert.equal(latency.speculativeMaxPerMin(2), 1);
+  assert.equal(latency.SPEC_MAX_PER_MIN, 0);
+  assert.equal(latency.speculativeMaxPerMin(2), 0);
   assert.equal(latency.speculativeMaxPerMin(3), 0);
-  assert.ok(2 * latency.SPEC_MAX_PER_MIN <= 2, "speculative <=2/min of the 10 RPM budget");
+  assert.equal(latency.speculativeMaxPerMin(1), 0);
   const st = latency.newSpeculativeGateState();
   for (let i = 0; i < 1; i++) {
     latency.recordSpeculativeCall(st, `word one two three ${i} extra words here`, i * 2000);
@@ -94,7 +95,7 @@ check("speculative: rolling cap 1/min (Dec 20 quota) + 429 shed + turn reset kee
     "2nd speculative call inside a minute is capped",
   );
   assert.equal(
-    latency.shouldSpeculate("completely new sentence with more than enough words in it now", st, 70000),
+    latency.shouldSpeculate("completely new sentence with more than enough words in it now", st, 70000, { maxPerMin: 1 }),
     true,
     "cap window slides",
   );
@@ -517,7 +518,7 @@ check("D3 speculative guards: filler/same-language blocked, code-mix exempt", ()
   // Filler partial: gate alone would fire ("um um um um" is 4
   // words) — the guard blocks it, so 0 POSTs.
   const st = latency.newSpeculativeGateState();
-  assert.equal(latency.shouldSpeculate("um um um um", st, 10000), true, "pure gate alone would fire");
+  assert.equal(latency.shouldSpeculate("um um um um", st, 10000, { maxPerMin: 10 }), true, "pure gate alone would fire");
   assert.equal(latency.speculativeBlockedReason({ ...base, fillerOnly: true }), "filler-only");
   assert.equal(
     latency.speculativeBlockedReason({ ...base, detectedLang: "en" }),
