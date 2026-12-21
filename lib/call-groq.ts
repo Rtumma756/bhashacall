@@ -56,6 +56,7 @@ import {
   turnClosureAction,
   FINAL_429_RETRY_DELAYS_MS,
 } from "./v5-latency";
+import { validateHeardText, validateTranslatedText } from "./validation-gateway";
 
 export type GroqState = "connecting" | "listening" | "failed" | "ended";
 
@@ -642,6 +643,25 @@ export class CallGroqSession {
     // engine (lib/peer.ts isFillerOnly).
     if (!hasSpeechText(heard) || isFillerOnly(heard)) return;
     if (this.ended || this.failed) return;
+    // QA Dec 20 D1 (NO SHIP 3ac89b8): validation gateway INSIDE
+    // this engine, before the heard-final emit / translate /
+    // voiceOver. The page callback gateway can only withhold
+    // display/sync — it cannot stop this engine translating and
+    // VOICING a loop/x2/credit final (double-voice against the
+    // rescue result). Heard x2 rejects by default here: this
+    // engine has no confirm leg to judge a doubled final (the
+    // V4 x2Final:"pass" exemption does not apply). A rejected
+    // heard final is never emitted, translated, or voiced; the
+    // legs proved alive, so it is not a turn failure.
+    const heardGateway = validateHeardText(heard, { isFinal: true });
+    if (heardGateway.action !== "pass") {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `groq heard final rejected by validation gateway (${heardGateway.reasons.join(",")}) — no emit, no translate, no voice-over`,
+      );
+      this.consecutiveTurnFailures = 0;
+      return;
+    }
     // Dec 9: LID-tag the heard text — the feed label reads the
     // detected language, never the peer's declared language.
     const lid = tagStableSegment(heard, { priorSegments: this.lidPriorSegments });
@@ -688,13 +708,35 @@ export class CallGroqSession {
     if (translated === null) return;
     if (!translated.trim()) return;
     if (this.ended || this.failed) return;
+    // QA Dec 20 D1: translated-side gateway before the
+    // translated-final emit / context / voiceOver — a loop/x2/
+    // credit/all-foreign-script final is never displayed,
+    // synced, or spoken by this engine. The heard-final row
+    // stands; Delayed is emitted (same shape as the 429 path)
+    // so the page shows "Delayed — retrying…" and its bounded
+    // rescue re-translates whole — no double-voice, because
+    // this engine never voiced the rejected text.
+    const translatedGateway = validateTranslatedText(translated, {
+      isFinal: true,
+      targetLang: this.targetLang,
+    });
+    if (translatedGateway.action !== "pass") {
+      this.callbacks.onDiagEvent?.(
+        "quiet-note",
+        `groq translated final rejected by validation gateway (${translatedGateway.reasons.join(",")}) — delayed, rescue re-translates, no voice-over`,
+      );
+      this.callbacks.onTranslatedText("", false, { turnId, delayed: true });
+      this.consecutiveTurnFailures = 0;
+      return;
+    }
+    const delivered = translatedGateway.text;
     this.processedTurns++;
-    this.callbacks.onTranslatedText(translated, true, meta);
-    this.recentContext.push(`${heard.trim().slice(0, 120)} => ${translated.trim().slice(0, 120)}`);
+    this.callbacks.onTranslatedText(delivered, true, meta);
+    this.recentContext.push(`${heard.trim().slice(0, 120)} => ${delivered.trim().slice(0, 120)}`);
     while (this.recentContext.length > 2) this.recentContext.shift();
     if (this.speakTranslation) {
-      await this.voiceOver(translated, turnId);
-      if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(translated);
+      await this.voiceOver(delivered, turnId);
+      if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(delivered);
     }
     this.consecutiveTurnFailures = 0;
   }

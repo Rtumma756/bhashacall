@@ -2693,13 +2693,26 @@ export class CallV4Session {
       this.voiceOverDraining = false;
       // A turn may have settled between the drain's last check
       // and this flag clearing — re-drain if the next sequence
-      // is now available, or nobody ever will.
+      // is now available, or nobody ever will. Only when work
+      // can actually progress (parts to speak, a complete entry
+      // to close, or a skipped seq to advance past): an
+      // incomplete gate entry with no parts is WAITING on its
+      // final, and re-draining it recursed synchronously to a
+      // stack overflow (QA Dec 20 D2 test: clause spoken, final
+      // still translating). Enqueue/skip call drain themselves
+      // when that entry settles.
+      const ready = (seq: number): boolean => {
+        const entry = this.voiceOverPending.get(seq);
+        return !!entry && (entry.parts.length > 0 || entry.complete);
+      };
       if (
         !this.ended &&
         !this.failed &&
-        (this.voiceOverPending.has(this.voiceGate.nextSeq) ||
+        (ready(this.voiceGate.nextSeq) ||
           this.voiceGate.skipped.has(this.voiceGate.nextSeq) ||
-          [...this.voiceOverPending.keys()].some((seq) => seq < this.voiceGate.nextSeq))
+          [...this.voiceOverPending.keys()].some(
+            (seq) => seq < this.voiceGate.nextSeq && ready(seq),
+          ))
       ) {
         void this.drainVoiceOverQueue();
       }
@@ -3534,9 +3547,18 @@ export class CallV4Session {
       targetLang: this.targetLang,
     });
     if (finalGateway.action !== "pass") {
+      // QA Dec 20 D2: drop this turn's QUEUED streamed clauses
+      // before terminate/skip — both complete the voice entry
+      // and drain it, so a queued clause of the rejected final
+      // would otherwise still speak (skipVoiceOverSeq completes
+      // an entry, it does not clear it; cf. the 429-reset path).
+      // Clear must precede terminateTurn: its skip drains
+      // synchronously up to the first voiceOver await. A clause
+      // already audible cannot be un-played.
+      this.clearQueuedVoiceClauses(seq);
       this.callbacks.onDiagEvent?.(
         "quiet-note",
-        `v4 final rejected by validation gateway (${finalGateway.reasons.join(",")}) — rescue re-translates`,
+        `v4 final rejected by validation gateway (${finalGateway.reasons.join(",")}) — queued clauses cleared, rescue re-translates`,
       );
       if (rec && rec.outcome === null) {
         this.terminateTurn(rec, "dropped-translate-failed", `validation gateway: ${finalGateway.reasons.join(",")}`);

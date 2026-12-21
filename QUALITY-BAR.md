@@ -980,6 +980,15 @@ Last updated: Dec 13, 2026.
     exempt), loop/credit withhold/reject, stock heard interim
     withheld (final to evidence guard), echo fingerprint
     near-verbatim concurrent voice-only (#69 narrowing kept).
+    QA NO SHIP 3ac89b8 D1/D2 fix: gateway also INSIDE the Groq
+    fallback engine (lib/call-groq processTurn) before heard-
+    final emit/translate and before translated-final emit/
+    voiceOver — heard x2 rejects there (no confirm leg),
+    translated reject emits Delayed for page rescue and is
+    never voiced (page callbacks alone could not stop engine
+    TTS); V4 final gateway-reject clears queued streamed
+    clauses before terminate/skip drains them (already-audible
+    clause cannot be un-played).
     (5) Bounded turn closure: 6 s checkpoint / 2.5 s
     no-progress finalize incomplete (V4 + Groq tick), VAD
     silence not the only closer; mic never held, overlap
@@ -987,8 +996,10 @@ Last updated: Dec 13, 2026.
     sentence (continuation is a new turn); scheduler is
     per-device not cross-device; Gemini4/Live closure relies
     on page watchdog promote. (Proven by unit astra-dec20
-    7 checks + full unit suite + tsc + build; Rakesh realtime
-    verdict final proof — NOT fixed until then, no promotion.)
+    9 checks incl. D1 no-voice-on-reject + D2 queued-clause
+    clear, full unit suite + tsc + build; independent re-QA,
+    then Rakesh realtime verdict final proof — NOT fixed
+    until then, no promotion.)
 
 ## Process rule (user, Dec 3)
 
