@@ -288,8 +288,8 @@ export function buildGemini4Config(opts: {
       automaticActivityDetection: {
         startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
         endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-        prefixPaddingMs: 300,
-        silenceDurationMs: 500,
+        prefixPaddingMs: 300, // onset padding retained (QA Dec20: not a latency knob)
+        silenceDurationMs: 400, // Dec 20 continuous pickup both directions
       },
     },
   };

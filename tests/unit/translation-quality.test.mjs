@@ -110,7 +110,7 @@ check("tq script: translation pure target script, whole utterance", () => {
   assert.equal(Q.enforceTargetScript("I will come tomorrow. నేను", "en"), "I will come tomorrow.");
   // Latin names/words inside Hindi stand; empty-guard never blanks.
   assert.equal(Q.enforceTargetScript("Rakesh कल 5:30 बजे आएगा।", "hi"), "Rakesh कल 5:30 बजे आएगा।");
-  assert.equal(Q.enforceTargetScript("બોલી", "hi"), "બોલી");
+  assert.equal(Q.enforceTargetScript("બોલી", "hi"), ""); // all-foreign interim never displays (QA Dec20)
 });
 
 // 4. Gender preserved both directions; addressee forms untouched.
@@ -208,12 +208,12 @@ check("tq wiring: routes/clients/tiles carry the fix", () => {
 check("tq accent: language hint + onset padding + silence window", () => {
   const v4 = readFileSync("lib/call-v4.ts", "utf8");
   assert.match(v4, /languageCodes: asrLanguageCodes\(this\.sourceLang, \[this\.sourceLang, this\.targetLang\]\)/);
-  assert.match(v4, /export const V4_SILENCE_MS = 500;/);
+  assert.match(v4, /export const V4_SILENCE_MS = 400;/);
   assert.match(v4, /prefixPaddingMs: 300,/);
   for (const f of ["lib/call-live.ts", "lib/gemini4-live-translate.ts", "lib/v4-live-chunk.ts"]) {
     assert.match(readFileSync(f, "utf8"), /prefixPaddingMs: 300,/, f);
   }
-  assert.match(readFileSync("lib/call-groq.ts", "utf8"), /export const GROQ_SILENCE_MS = 500;/);
+  assert.match(readFileSync("lib/call-groq.ts", "utf8"), /export const GROQ_SILENCE_MS = 400;/);
   const capture = readFileSync("lib/stt-capture.ts", "utf8");
   assert.match(capture, /fields\.speakerLang = speakerLang/);
   assert.match(capture, /noiseSuppression: false/); // NS off: consonants intact
@@ -415,6 +415,50 @@ check("tq QA-R2: नेता-class -ता nouns neither vote nor flip", () => 
     Q.fixSpeakerGender("मैं गुजराती बोलता हूँ।", "હું ગુજરાતી બોલતી છું.", "hi"),
     "मैं गुजराती बोलती हूँ।",
   );
+});
+
+// 17. Dec 20 realtime: partial English fused with untranslated
+// Gujarati tail is source leakage — reject for full re-translate;
+// interim strip leaves pure English; one quoted word stands.
+check("tq Dec20: code-mix source-script leakage rejects, strip is pure target", () => {
+  const mixed = "How is the translation coming along? એ જ તો તને કીધું ગુજરાતીમાં વાત કરતા હોઈએ ને તો બહુ";
+  assert.match(Q.transliterationViolation(mixed, "en") ?? "", /source leakage/);
+  assert.equal(Q.enforceTargetScript(mixed, "en"), "How is the translation coming along?");
+  assert.equal(Q.transliterationViolation("She said નમસ્તે to everyone today.", "en"), null);
+  // Split-utterance final + duplicate LIVE merge to one card.
+  const t0 = 1_700_000_000_000;
+  const merged = T.dedupeFeedTurns([
+    { id: "a", peerId: "g", fromLang: "gu", heard: "એ જ તો તને કીધું ગુજરાતીમાં વાત કરતા હોઈએ ને તો બહુ", translated: mixed, final: true, heardFinal: true, at: t0 },
+    { id: "b", peerId: "g", fromLang: "gu", heard: "એ જ તો તને કીધું ગુજરાતીમાં વાત કરતા હોઈએ ને તો બહુ શું કહેવાય પ્રોપર બોલવું", translated: "", final: false, at: t0 + 5_000 },
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].final, false, "merged card still translating until extension lands");
+  assert.match(merged[0].heard, /પ્રોપર બોલવું/);
+  assert.equal(merged[0].translated, "How is the translation coming along?");
+  // Genuine repeat minutes later and other peer never merge.
+  const repeat = T.dedupeFeedTurns([
+    { id: "a", peerId: "g", fromLang: "gu", heard: "એ જ તો તને કીધું ગુજરાતીમાં વાત કરતા હોઈએ", translated: "x", final: true, at: t0 },
+    { id: "b", peerId: "g", fromLang: "gu", heard: "એ જ તો તને કીધું ગુજરાતીમાં વાત કરતા હોઈએ", translated: "", final: false, at: t0 + 300_000 },
+    { id: "c", peerId: "h", fromLang: "gu", heard: "એ જ તો તને કીધું ગુજરાતીમાં વાત કરતા હોઈએ", translated: "", final: false, at: t0 + 301_000 },
+  ]);
+  assert.equal(repeat.length, 3);
+  // QA Dec20: quoted 2-word phrase mid-sentence stands; negation
+  // pair and genuine repeat at +20s never merge.
+  assert.equal(Q.transliterationViolation("He said કેમ છો to me today.", "en"), null);
+  const neg = T.dedupeFeedTurns([
+    { id: "a", peerId: "g", fromLang: "gu", heard: "આજે સાંજે આપણે બજારમાં જવાનું છે", translated: "We have to go", final: true, at: t0 },
+    { id: "b", peerId: "g", fromLang: "gu", heard: "આજે સાંજે આપણે બજારમાં જવાનું નથી", translated: "We do not have to go", final: true, at: t0 + 9_000 },
+    { id: "c", peerId: "g", fromLang: "en", heard: "please call me when you reach home", translated: "x", final: true, at: t0 + 20_000 },
+    { id: "d", peerId: "g", fromLang: "en", heard: "please call me when you reach home", translated: "x", final: true, at: t0 + 40_000 },
+  ]);
+  assert.equal(neg.length, 4);
+  assert.equal(Q.transliterationViolation('She replied, "કેમ છો તમે."', "en"), null);
+  const chain = T.dedupeFeedTurns([
+    { id: "a", peerId: "g", fromLang: "en", heard: "one two three four five", translated: "1", final: true, at: t0 },
+    { id: "b", peerId: "g", fromLang: "en", heard: "one two three four five six", translated: "", final: false, at: t0 + 3000 },
+    { id: "c", peerId: "g", fromLang: "en", heard: "one two three four five six seven", translated: "full", final: true, at: t0 + 6000 },
+  ]);
+  assert.equal(chain.length, 1); assert.equal(chain[0].final, true); assert.equal(chain[0].translated, "full");
 });
 
 console.log(`translation-quality: ${checks} checks passed`);

@@ -69,7 +69,7 @@ check("config: translationConfig target + echo off, AUDIO, transcriptions, resum
   assert.deepEqual(cfg.sessionResumption, { handle: "handle-1" });
   assert.deepEqual(cfg.inputAudioTranscription, { languageCodes: ["hi-IN", "en-IN"] });
   assert.deepEqual(cfg.outputAudioTranscription, { languageCodes: ["te-IN"] });
-  assert.equal(cfg.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 500);
+  assert.equal(cfg.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 400);
   assert.equal(G.GEMINI4_MODEL, "gemini-4-live-translate");
   // No tools/thinking/text-input fields for the translate model.
   assert.equal("tools" in cfg, false);

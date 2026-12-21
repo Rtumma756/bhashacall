@@ -93,7 +93,7 @@ export const LIVE_MAX_SESSION_MS = 9 * 60 * 1000;
  * silence signal, not just a pause). Pinned: see README
  * "Translation quality guardrails" — do not raise without
  * re-measuring turn latency (CallDiag translationLatenciesMs). */
-export const TURN_SILENCE_MS = 500;
+export const TURN_SILENCE_MS = 400; // Dec 20 both-sides slow: 500->400, dedupe merge protects split cards
 /** After the last model buffer drains, hold the input gate this long
  * so the speaker echo dies before frames flow again. */
 export const MIC_GATE_TAIL_MS = 250;
@@ -1673,7 +1673,7 @@ export class CallLiveSession {
         automaticActivityDetection: {
           startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
           endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-          prefixPaddingMs: 300,
+          prefixPaddingMs: 300, // onset padding retained (QA Dec20: not a latency knob)
           silenceDurationMs: TURN_SILENCE_MS,
         },
       },

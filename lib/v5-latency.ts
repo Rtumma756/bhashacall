@@ -28,7 +28,7 @@
  * Dec 12 STT fix: 1100 -> 700 ms so the rolling translation
  * keeps pace with the rolling partials (the per-minute cap
  * below is the real rate guard; the gap only de-dupes bursts). */
-export const SPEC_MIN_GAP_MS = 450; // Dec 13 parity: 700 -> 450 (caption target 400-700 ms; cap below is the quota guard)
+export const SPEC_MIN_GAP_MS = 300; // Dec 20: 450->300 pickup, cap unchanged // Dec 13 parity: 700 -> 450 (caption target 400-700 ms; cap below is the quota guard)
 /** Rolling cap on speculative calls per minute (one engine).
  * Dec 16 3-person EN<->TE call (room 6v94xu): the shared Groq
  * key is 10 RPM for Whisper AND 10 RPM for gpt-oss — not the

@@ -185,7 +185,7 @@ check("speculative parity TE->EN = EN->TE coverage; caption in 400-700ms target 
   assert.ok(te.fires >= 2, "rolling speculative fires");
   assert.ok(te.firstCaptionMs <= 700 && en.firstCaptionMs <= 700,
     `first caption te=${te.firstCaptionMs} en=${en.firstCaptionMs} within 700ms target`);
-  assert.equal(L.SPEC_MIN_GAP_MS, 450);
+  assert.equal(L.SPEC_MIN_GAP_MS, 300);
   // Source-script partial mis-tagged as target is not blocked.
   assert.equal(L.speculativeBlockedReason({
     fillerOnly: false, detectedLang: "en", targetLang: "en",

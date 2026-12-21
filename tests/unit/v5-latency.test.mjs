@@ -65,8 +65,8 @@ check("speculative: first of turn at 2 words, then >=3 or clause (Dec 13 parity)
 check("speculative: throttle gap + new-words rule + same text", () => {
   const st = latency.newSpeculativeGateState();
   latency.recordSpeculativeCall(st, "kal meeting hai subah das", 1000);
-  // Too soon (gap 450ms, Dec 13 parity).
-  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje", st, 1400), false);
+  // Too soon (gap 300ms, Dec 20 pickup).
+  assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje", st, 1250), false);
   // 1 new word re-arms (Dec 13 parity).
   assert.equal(latency.shouldSpeculate("kal meeting hai subah das baje", st, 3000), true);
   // 2 new words.

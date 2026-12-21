@@ -239,6 +239,79 @@ export function turnFeedState(t: TranscriptTurn): TurnFeedState {
  * as the app translating the wrong way. Detected/script is
  * only a fallback when the speaker's selection is unknown.
  */
+/**
+ * Dec 20 realtime dedupe: one utterance split by engine
+ * segmentation rendered as a final card PLUS a duplicate LIVE
+ * card still "Translating…" — the live heard text repeated the
+ * final card's Gujarati tail and extended it ("…વાત કરતા હોઈએ
+ * ને તો બહુ" -> "…વાત કરતા હોઈએ ને તો બહુ શું કહેવાય પ્રોપર
+ * બોલવું"). Adjacent same-peer turns whose text overlaps
+ * substantially (containment or a >=4-word shared sequence
+ * covering >=60% of the shorter side, within 60 s) are ONE
+ * turn for display: heard = the longer original, translated =
+ * the final's translation with the leaked overlapping source
+ * segment removed (or the live translation when it lands),
+ * final only when both are final — so the merged card shows
+ * Translating… until the extension's translation arrives, then
+ * completes in place. Genuine repeats minutes later, other
+ * peers, and non-overlapping turns never merge. Store is
+ * untouched; this is the feed projection only.
+ */
+function feedWords(text: string): string[] {
+  return text.trim().toLowerCase().replace(/[.,!?;:।॥"“”‘’()]/g, " ").split(/\s+/).filter(Boolean); // no cap: truncating hid divergent tails >80 words (QA r2)
+}
+/** True extension only (QA Dec 20 NO-SHIP D1): the shorter
+ * heard text is strictly contained in the longer (split
+ * utterance re-heard whole). Divergent tails (negation flip,
+ * market vs office), identical genuine repeats, and formulaic
+ * shared openings never merge. String containment on capped
+ * word lists keeps render cost bounded and position-free. */
+function isExtension(a: string, b: string): boolean {
+  const wa = feedWords(a); const wb = feedWords(b);
+  if (wa.length < 4 || wb.length < 4 || wa.length === wb.length) return false;
+  const [shorter, longer] = wa.length < wb.length ? [wa, wb] : [wb, wa];
+  return (" " + longer.join(" ") + " ").includes(" " + shorter.join(" ") + " ");
+}
+function stripLeakedTail(text: string, other: string): string {
+  // Only a leaked segment that is the translation's TAIL is
+  // stripped; quoted text mid-sentence stands (QA D1/D3).
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  const norm = words.map((w) => w.toLowerCase().replace(/[.,!?;:।॥"“”‘’()]/g, ""));
+  const otherWords = feedWords(other);
+  for (let len = Math.min(norm.length, otherWords.length); len >= 4; len--) {
+    if (norm.slice(norm.length - len).join(" ") === otherWords.slice(0, len).join(" ") ||
+        norm.slice(norm.length - len).join(" ") === otherWords.slice(otherWords.length - len).join(" ")) {
+      return words.slice(0, words.length - len).join(" ").trim();
+    }
+  }
+  return text;
+}
+export function dedupeFeedTurns(turns: TranscriptTurn[]): TranscriptTurn[] {
+  const out: TranscriptTurn[] = [];
+  for (const t of turns) {
+    const prev = out[out.length - 1];
+    const overlaps =
+      prev !== undefined &&
+      prev.peerId === t.peerId &&
+      Math.abs(t.at - prev.at) <= 60_000 &&
+      isExtension(prev.heard, t.heard);
+    if (!prev || !overlaps) { out.push({ ...t }); continue; }
+    const heard = feedWords(t.heard).length > feedWords(prev.heard).length ? t.heard : prev.heard;
+    let translated = prev.translated;
+    if (t.translated.trim() && (t.final || !translated.trim())) translated = t.translated;
+    translated = stripLeakedTail(translated, t.heard);
+    out[out.length - 1] = {
+      ...prev, heard, translated,
+      final: t.final, // latest constituent decides (QA r2 R1: chain A final + B interim + C final completes)
+      at: Math.max(prev.at, t.at),
+      heardFinal: prev.heardFinal || t.heardFinal,
+      failed: prev.failed && t.failed ? true : undefined,
+      sameLanguage: prev.sameLanguage && t.sameLanguage ? true : undefined,
+    };
+  }
+  return out;
+}
+
 export function turnBadgeLang(
   t: Pick<TranscriptTurn, "heard" | "detectedLang" | "fromLang">,
 ): Lang | null {

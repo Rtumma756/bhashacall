@@ -770,8 +770,9 @@ Last updated: Dec 13, 2026.
     speaker's selected language as a hint (Live candidate
     list selected-first, chunked legs prompt-primed, never
     pinned — code-mix stands), 300 ms onset prefix padding,
-    500 ms end-of-turn silence so natural clause pauses do
-    not split fast sentences; NS stays off, anti-aliased
+    400 ms end-of-turn silence (Dec 20 continuous pickup,
+    supersedes 500 ms; dedupe extension-merge rejoins splits
+    without swallowing divergent utterances); NS stays off, anti-aliased
     16 kHz capture unchanged. QA round 1 (Dec 13 evening,
     NO-SHIP) added: Gujarati masculine progressive (કરી રહ્યો
     છું — neutral participle must not vote feminine), Hindi

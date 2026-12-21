@@ -51,6 +51,7 @@ import {
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
 import {
   applyTranscriptTurnPatch,
+  dedupeFeedTurns,
   enrichSyncPatch,
   holdActionForDroppedTurn,
   shouldAutoScrollFeed,
@@ -73,7 +74,7 @@ import {
   TRANSLATION_TTS_VOLUME,
 } from "@/lib/v5-latency";
 import { ConferenceStage, InviteQr, ParticipantAvatar, type ConferenceTile } from "@/components/conference/ConferenceStage";
-import { translationCoverageViolations, transliterationViolation } from "@/lib/translation-quality";
+import { enforceTargetScript, translationCoverageViolations, transliterationViolation } from "@/lib/translation-quality";
 import { JustTalkHero, JustTalkWaveMark, type JustTalkHeroState } from "@/components/justtalk/JustTalkHero";
 import { LanguageDropdown } from "@/components/justtalk/LanguageDropdown";
 import {
@@ -5255,7 +5256,7 @@ export default function Home() {
         // the window is re-sent when it passes (latest patch
         // wins), never dropped: if the speaker pauses there,
         // the speaker's screen still catches up to the partial.
-        const throttleMs = 150;
+        const throttleMs = 60; // Dec 20: interim sync 150->60 both directions
         const waitMs = throttleMs - (Date.now() - last);
         if (waitMs > 0) {
           const existing = turnSyncTrailingRef.current.get(throttleKey);
@@ -6439,7 +6440,10 @@ export default function Home() {
     // lines exist (or the heard line with a translating spinner)
     // — a final turn with no translation and no same-language
     // flag is hidden, never paired with another turn's text.
-    const ready = turns.filter((t) => turnFeedState(t) !== "hidden");
+    // Dec 20: split-utterance final+LIVE duplicates merge to
+    // one card (dedupeFeedTurns) — never two cards, one still
+    // Translating, for the same overlapping speech.
+    const ready = dedupeFeedTurns(turns.filter((t) => turnFeedState(t) !== "hidden"));
     if (feedFilter === "all") return ready;
     const recentMs =
       (window as unknown as { __BHASHACALL_TEST__?: { feedRecentMs?: number } })
@@ -7221,7 +7225,7 @@ export default function Home() {
             // "Listening — nothing to translate yet" note clears.
             if (isFinal === true && text.trim()) setListeningEmpty(false);
             updateTranscriptTurn(peerId, from, {
-              translated: text,
+              translated: isFinal === true ? text : enforceTargetScript(text, myLangRef.current),
               translatedFinal: isFinal === true,
               patchSeq: meta?.patchSeq,
               turnId: meta?.turnId,
@@ -7234,7 +7238,7 @@ export default function Home() {
             // — see the heard half above. D5 clear syncs too, so
             // the speaker's phone drops the abandoned stream.
             sendTurnSync(peerId, meta, {
-              translated: text,
+              translated: isFinal === true ? text : enforceTargetScript(text, myLangRef.current),
               translatedFinal: isFinal === true,
               clearTranslated: meta?.clearTranslated,
             });
@@ -7407,7 +7411,7 @@ export default function Home() {
             // "Listening — nothing to translate yet" note clears.
             if (isFinal === true && text.trim()) setListeningEmpty(false);
             updateTranscriptTurn(peerId, from, {
-              translated: text,
+              translated: isFinal === true ? text : enforceTargetScript(text, myLangRef.current),
               translatedFinal: isFinal === true,
               patchSeq: meta?.patchSeq,
               turnId: meta?.turnId,
@@ -7420,7 +7424,7 @@ export default function Home() {
             // — see the heard half above. D5 clear syncs too, so
             // the speaker's phone drops the abandoned stream.
             sendTurnSync(peerId, meta, {
-              translated: text,
+              translated: isFinal === true ? text : enforceTargetScript(text, myLangRef.current),
               translatedFinal: isFinal === true,
               clearTranslated: meta?.clearTranslated,
             });
@@ -8171,6 +8175,14 @@ export default function Home() {
               return;
             }
           }
+          // Dec 20 realtime: interim Live output fused partial
+          // English with the untranslated Gujarati tail in one
+          // bubble. Interim display/sync is pure target script
+          // (source-script tokens stripped); the FINAL above is
+          // coverage-checked on the RAW text, so a leaking final
+          // rejects and rescue re-translates the whole code-mix
+          // instead of delivering the stripped fragment as done.
+          const displayText = isFinal === true ? text : enforceTargetScript(text, to); // final passed guard raw (quoted word stands, QA D3); interim pure-script
           // Dec 2 round 3: "Translation spoke" flips ONLY on a
           // FINAL translated turn, in every mode. Interim text
           // (a fragment, or the model's "<no speech detected>"
@@ -8192,15 +8204,15 @@ export default function Home() {
           // Silent diagnostics: the translated-final timestamp is
           // the start of the voice-over delay measurement.
           if (isFinal === true && text.trim()) diagTranslatedFinalAtRef.current = Date.now();
-          diagRef.current?.noteTranslated(text, isFinal === true, shortPeerId(peerId));
+          diagRef.current?.noteTranslated(displayText, isFinal === true, shortPeerId(peerId));
           updateTranscriptTurn(peerId, from, {
-            translated: text,
+            translated: displayText,
             translatedFinal: isFinal === true,
             turnId: meta?.turnId,
             patchSeq: meta?.patchSeq,
           });
           if (variant === "gemini4") {
-            sendTurnSync(peerId, meta, { translated: text, translatedFinal: isFinal === true });
+            sendTurnSync(peerId, meta, { translated: displayText, translatedFinal: isFinal === true });
             if (meta?.turnId && isFinal === true && text.trim()) {
               const started = claimGemini4TurnStart(peerId, meta.turnId);
               gemini4InstrRef.current.record(`${from}->${to}`, "translated-final", Date.now() - started);

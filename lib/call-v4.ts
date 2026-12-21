@@ -263,7 +263,7 @@ export const V4_TRANSCRIBE_MODEL = "gemini-3.5-transcribe-live";
  * the +150 ms final delay costs little; whole sentences are
  * worth more. The same value feeds the Live server VAD
  * (silenceDurationMs below, prefixPaddingMs 300 for onsets). */
-export const V4_SILENCE_MS = 500;
+export const V4_SILENCE_MS = 400; // Dec 20 both-sides slow: 500->400, dedupe merge protects split cards
 /** Minimum audio in a turn — shorter blips are noise, not speech.
  * Dec 11: 1000 -> 600 ms so a short reply ("हाँ, ठीक है") flushes
  * on its silence instead of waiting out a full second. */
@@ -1298,7 +1298,7 @@ export class CallV4Session {
         automaticActivityDetection: {
           startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
           endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-          prefixPaddingMs: 300,
+          prefixPaddingMs: 300, // onset padding retained (QA Dec20: not a latency knob)
           silenceDurationMs: V4_SILENCE_MS,
         },
       },

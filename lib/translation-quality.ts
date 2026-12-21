@@ -146,7 +146,9 @@ export function enforceTargetScript(text: string, target: Lang): string {
     .replace(/\s+([.!?।॥,;:])/g, "$1")
     .replace(/\s{2,}/g, " ")
     .trim();
-  return out || text;
+  // Dec 20 QA: all-foreign interim must not display as the
+  // translation — empty reads as Translating, rescue owns final.
+  return out;
 }
 
 // Hindi -ता NOUNS (नेता/देवता class, QA R2 Dec 13): the generic
@@ -901,6 +903,30 @@ export function transliterationViolation(
     return sc !== null && sc !== "latin" && sc !== wantScript;
   });
   const targetScriptWords = words.filter((w) => dominantScript(w) === wantScript);
+  // Dec 20 realtime (GU guest -> EN host): a PARTIAL translation
+  // fused with the untranslated source tail ("How is the
+  // translation coming along? એ જ તો તને કીધું ગુજરાતીમાં વાત
+  // કરતા હોઈએ ને તો બહુ") passed because the old rule required
+  // foreign words to outnumber target+Latin (double-counting
+  // English). Pure target script is the bar: 2+ foreign-script
+  // words is source leakage, however much correct target text
+  // precedes it — reject so rescue re-translates the WHOLE
+  // code-mixed utterance. One quoted/name word still stands.
+  // QA Dec 20: quoted names/phrases mid-sentence stand
+  // (QUALITY-BAR foreign minority code-mix). Leakage is the
+  // screenshot shape: a contiguous foreign TAIL (>=2 words at
+  // the end, the untranslated remainder) or foreign majority.
+  let foreignTail = 0;
+  for (let i = words.length - 1; i >= 0; i--) {
+    const sc = dominantScript(words[i]);
+    if (sc !== null && sc !== "latin" && sc !== wantScript) foreignTail++;
+    else break;
+  }
+  const tailWords = words.slice(words.length - foreignTail);
+  const quotedTail = foreignTail >= 2 && (/["“‘]/.test(tailWords.join(" ")) || /["“‘]\s*$/.test(words.slice(0, words.length - foreignTail).join(" ")));
+  if (!quotedTail && (foreignTail >= 2 || foreignWords.length > words.length / 2)) {
+    return `foreign-script source leakage in ${target} output (${foreignWords.length} words)`;
+  }
   if (foreignWords.length > 0 &&
       foreignWords.length >= targetScriptWords.length + (target === "en" ? latinWords.length : 0)) {
     return `foreign-script output for ${target} target (language lock)`;

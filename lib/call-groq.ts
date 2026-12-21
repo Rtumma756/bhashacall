@@ -110,7 +110,7 @@ export interface CallGroqSessionOpts {
  * lib/call-v4.ts V4_SILENCE_MS for the splitting-risk note).
  * This engine is chunked-only — no partials, so no speculative
  * translation here; the earlier flush is its latency win. */
-export const GROQ_SILENCE_MS = 500;
+export const GROQ_SILENCE_MS = 400; // Dec 20 both-sides slow: 500->400
 /** Minimum audio in a turn — shorter blips are noise, not speech.
  * Dec 11: 1000 -> 600 ms, matching V4. */
 export const GROQ_MIN_TURN_MS = 600;
