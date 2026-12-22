@@ -57,6 +57,9 @@ check("CSP + headers configured, mic allowed, poweredBy off", () => {
   for (const s of ["Content-Security-Policy", "microphone=(self)",
     "X-Content-Type-Options", "frame-ancestors 'none'",
     "poweredByHeader: false", "worker-src 'self' blob:",
+    // AudioWorklet.addModule(blob:) is governed by script-src, not
+    // worker-src — regression guard for Dec 22 tester defect.
+    "script-src 'self' 'unsafe-inline' blob:",
     "media-src 'self' blob: data:"]) assert.ok(cfg.includes(s), s);
   assert.ok(!cfg.includes("'unsafe-eval'"));
 });

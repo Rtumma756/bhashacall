@@ -10,11 +10,15 @@ import type { NextConfig } from "next";
  * as a residual. script-src keeps 'unsafe-inline' (Next inline
  * bootstrap, no nonce plumbing yet) — also a residual. No eval
  * allowance. blob:/data: allowed for recorded/TTS audio and
- * workers so mic capture and playback keep working.
+ * workers so mic capture and playback keep working. script-src
+ * MUST include blob:: AudioWorklet.addModule(blob:) (call-live,
+ * call-groq, call-v4 capture) is governed by script-src, not
+ * worker-src — without it capture silently degrades to the
+ * ScriptProcessor fallback (independent-tester defect, Dec 22).
  */
 const CSP = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline'",
+  "script-src 'self' 'unsafe-inline' blob:",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:",
   "media-src 'self' blob: data:",

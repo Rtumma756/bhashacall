@@ -20,6 +20,12 @@ Rakesh's verdict on voice behaviour still applies to this lineage.
 
 ## Changes (audit only)
 - `next.config.ts`: security headers on all routes — CSP (no eval;
+  `script-src 'self' 'unsafe-inline' blob:` — blob: REQUIRED because
+  `AudioWorklet.addModule(blob:)` in call-live/call-groq/call-v4 is
+  governed by script-src, not worker-src; missing it in 7b9260f
+  silently degraded capture to the ScriptProcessor fallback vs
+  78180fa — independent-tester defect, fixed in follow-up commit,
+  regression assertion added to audit-guard test;
   `script-src 'unsafe-inline'` residual; broad `connect-src https: wss:`
   residual so PeerJS signaling/Gemini Live/Deepgram/TURN keep working;
   `media-src`/`worker-src` blob: for recorded/TTS audio + workers),
@@ -57,9 +63,16 @@ tests/unit/audit-guard.test.mjs (new), this report.
   403/413).
 - Full `test:unit`: exit 0 (379 `ok` lines, incl. new audit-guard 15).
 - Live Preview probes (minimal, Fluid CPU): recorded in builder final report; Preview URL added below after deploy.
+- Fix round (independent-tester CSP defect): `script-src` blob: added;
+  audit-guard 15/15 (incl. new script-src blob: assertion), tsc clean,
+  build green re-run locally; one Preview deploy + single live header
+  GET to verify. Zero voice diff vs 78180fa unchanged. Voice still
+  NOT claimed fixed — Rakesh realtime verdict remains the gate.
 
 ## Residuals / not tested
-- CSP `script-src 'unsafe-inline'` and broad `connect-src https: wss:`
+- CSP `script-src 'unsafe-inline' blob:` (blob: is load-bearing for
+  AudioWorklet capture — see above; removing it reintroduces the
+  silent capture degradation) and broad `connect-src https: wss:`
   (narrowing risks PeerJS/Gemini-Live/Deepgram/TURN; needs nonce plumbing
   + endpoint inventory, ideally after voice verdict).
 - Body cap is Content-Length based; chunked bodies without it pass the
