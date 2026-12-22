@@ -1787,3 +1787,16 @@ body {
   .ref-lang-card { gap: 4px; }
   .ref-flag { font-size: 18px; }
 }
+
+/* Dec 22, 2026 audit: Beta badge, overflow guard, 44px touch targets. */
+.jt-beta-badge {
+  position: fixed; left: 10px; bottom: calc(10px + env(safe-area-inset-bottom));
+  z-index: 1080; pointer-events: none;
+  padding: 3px 10px; border-radius: 999px;
+  background: rgba(20, 30, 40, 0.72); color: #fff;
+  font-size: 12px; font-weight: 600; letter-spacing: 0.04em;
+}
+html, body { overflow-x: clip; }
+@media (pointer: coarse) {
+  button, [role="button"], a.btn { min-height: 44px; }
+}
