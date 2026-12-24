@@ -6160,7 +6160,7 @@ export default function Home() {
                   body: JSON.stringify({
                     text: turn.heard, from: "auto",
                     speakerLang: turn.fromLang ?? undefined, to, context,
-                    alternateLeg: true,
+                    alternateLeg: attempts === 1,
                   }),
                 });
               } finally {

@@ -4239,9 +4239,14 @@ export class CallV4Session {
           text, record, trackingInterim, onStreamReset,
           { alternateLeg: attempt > 0, deferRateLimitFailure: retryable },
         );
-      const result = attempt === 0
-        ? await sharedFinalTranslateScheduler.run("final", runAttempt)
-        : await runAttempt();
+      let result;
+      try {
+        result = attempt === 0
+          ? await sharedFinalTranslateScheduler.run("final", runAttempt)
+          : await runAttempt();
+      } catch {
+        return null; // scheduler deadline: rescue owns turn
+      }
       if (!result.rateLimited || !retryable) return result.text;
       if (this.ended || this.failed) return result.text;
       // Never drop a final on 429 — even after streamed interim
