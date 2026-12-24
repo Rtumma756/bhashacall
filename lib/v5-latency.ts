@@ -910,9 +910,21 @@ export function createFinalTranslateScheduler(opts?: {
         });
         break; // granted by pump (slot + budget already counted)
       }
+      // Dec 24 slot-leak: a stalled stream/fetch held a slot
+      // forever; 2 leaked = every final+rescue Delayed forever.
+      // Job deadline frees slot; late settlement ignored.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const jobPromise = job();
+      jobPromise.catch(() => { /* late settlement after deadline */ });
       try {
-        return await job();
+        return await Promise.race([
+          jobPromise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("final-translate job timeout")), 12_000);
+          }),
+        ]);
       } finally {
+        if (timer) clearTimeout(timer);
         active -= 1;
         pump();
       }

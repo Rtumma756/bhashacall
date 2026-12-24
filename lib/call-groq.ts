@@ -950,12 +950,13 @@ export class CallGroqSession {
         const res = await sharedFinalTranslateScheduler.run(
           attempt === 0 ? "final" : "retry",
           () =>
-            this.fetchFn("/api/groq-translate", {
+            fetchWithTimeout(this.fetchFn, "/api/groq-translate", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ text, from: "auto", speakerLang: this.sourceLang, to: this.targetLang, context: this.effectiveContext() }),
-            }),
+            }, 8000),
         );
+        if (!res) return this.handleTurnError("translate");
         if (!res.ok) {
           if (res.status === 429 && attempt < FINAL_429_RETRY_DELAYS_MS.length && !this.ended && !this.failed) {
             const retryAfterMs =

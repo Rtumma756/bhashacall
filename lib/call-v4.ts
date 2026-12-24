@@ -563,6 +563,8 @@ export class CallV4Session {
   private lastLiveMessageAt = 0;
   private lastLiveFinalAt = 0;
   private lastAudioFlowAt = 0;
+  private lastPcmRms = 0;
+  private lastPcmRmsAt = 0;
   /** V5 Phase 3 (S3): live-exhaustion state machine — on the 3rd
    * Live failure the engine enters `live-exhausted`: Live is not
    * retried immediately, the chunked legs serve, and a slow
@@ -2186,7 +2188,11 @@ export class CallV4Session {
     const maxTurnMs = overrides.maxTurnMs ?? V4_MAX_TURN_MS;
     this.tickTimer = setInterval(() => {
       if (this.ended || this.failed) return;
-      const rms = this.currentRms();
+      // Dec 24: PCM-frame RMS backs the sparse analyser —
+      // English speech between analyser snapshots must still
+      // hold the turn open (Speaking with no card).
+      const pcmRms = Date.now() - this.lastPcmRmsAt < 300 ? this.lastPcmRms : 0;
+      const rms = Math.max(this.currentRms(), pcmRms);
       // Dec 13 parity: adaptive per-device gate (host speech
       // 0.001-0.002 over a ~0.0002 floor is speech here).
       // QA D2: when Live is producing text, these samples ARE
@@ -2315,6 +2321,12 @@ export class CallV4Session {
     // turn PCM buffer — chunked legs slice WAV from here,
     // never headerless recorder slices.
     this.turnPcm.push(pcm);
+    if (pcm.length > 0) {
+      let sum = 0;
+      for (let i = 0; i < pcm.length; i++) { const v = pcm[i] / 0x8000; sum += v * v; }
+      this.lastPcmRms = Math.sqrt(sum / pcm.length);
+      this.lastPcmRmsAt = Date.now();
+    }
     if (!this.liveSession) {
       // Buffer while connecting (bounded — 8 s of audio); the
       // flush on open sends it into the fresh session.
@@ -2400,11 +2412,15 @@ export class CallV4Session {
   private flushTurn(): void {
     const blobs = this.turnBlobs;
     this.turnBlobs = [];
-    const turnRms = turnSpeechRms(this.turnRmsSamples);
+    const analyserRms = turnSpeechRms(this.turnRmsSamples);
+    const pcmStats = this.turnPcm.statsFrom(this.turnStartedAt, this.speechGate.threshold);
+    const turnRms = Math.max(analyserRms, pcmStats.rms);
+    const analyserEvidence = turnAudioEvidence(this.turnRmsSamples, this.speechGate.threshold);
     const evidence: TurnAudioEvidence = {
       turnRms,
       gate: this.speechGate.threshold,
-      ...turnAudioEvidence(this.turnRmsSamples, this.speechGate.threshold),
+      speechMs: Math.max(analyserEvidence.speechMs, pcmStats.speechMs),
+      peakRms: Math.max(analyserEvidence.peakRms, pcmStats.peakRms),
     };
     this.turnRmsSamples = [];
     const windowStartedAt = this.turnStartedAt;
@@ -4214,14 +4230,18 @@ export class CallV4Session {
       // 8/min finals budget, 429 retries the separate 2/min
       // retry budget, finals before queued retries, <=2 in
       // flight device-wide. Over-budget jobs wait, never drop.
-      const result = await sharedFinalTranslateScheduler.run(
-        attempt === 0 ? "final" : "retry",
-        () =>
-          this.translateAttempt(
-            text, record, trackingInterim, onStreamReset,
-            { alternateLeg: attempt > 0, deferRateLimitFailure: retryable },
-          ),
-      );
+      // Dec 24: alternate-leg retry is a DIFFERENT provider
+      // (OpenRouter/Gemini) — queueing it behind the Groq
+      // scheduler's 2/min retry budget parked TE->EN turns
+      // Delayed for up to a minute. First attempt keeps budget.
+      const runAttempt = () =>
+        this.translateAttempt(
+          text, record, trackingInterim, onStreamReset,
+          { alternateLeg: attempt > 0, deferRateLimitFailure: retryable },
+        );
+      const result = attempt === 0
+        ? await sharedFinalTranslateScheduler.run("final", runAttempt)
+        : await runAttempt();
       if (!result.rateLimited || !retryable) return result.text;
       if (this.ended || this.failed) return result.text;
       // Never drop a final on 429 — even after streamed interim
@@ -4269,10 +4289,13 @@ export class CallV4Session {
       controller.abort();
     }, timeoutMs);
     try {
-      const res = await fetchWithTimeoutAndSignal(
-        this.fetchFn,
+      // Dec 24: signal DIRECT to fetch, timer armed until body
+      // fully read — wrapper disarmed abort at headers, stalled
+      // NDJSON body hung forever holding scheduler slot.
+      const res = await this.fetchFn(
         "/api/v4/translate",
         {
+          signal: controller.signal,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -4291,13 +4314,7 @@ export class CallV4Session {
             ...(opts.alternateLeg ? { alternateLeg: true } : {}),
           }),
         },
-        timeoutMs,
-        controller.signal,
       );
-      if (res === null) {
-        this.callbacks.onDiagEvent?.("quiet-note", "v4 translate timeout (10 s)");
-        return { text: this.countTurnFailure("translate", record), rateLimited: false };
-      }
       if (!res.ok) {
         if (res.status === 503) {
           this.fail("no-key", "v4 translate chain not configured", "translate");

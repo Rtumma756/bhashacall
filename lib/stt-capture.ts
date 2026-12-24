@@ -658,6 +658,28 @@ export class TurnPcmBuffer {
     return out;
   }
 
+  /** Dec 24 EN pickup: speech evidence from the ACTUAL PCM
+   * frames (every sample), not the analyser's sparse 10 ms
+   * snapshot every 100 ms — that read rms 0.0004 while Live
+   * heard "My translation is not working", so the guard
+   * retracted real English. speechMs = 100 ms windows at/above
+   * gate. */
+  statsFrom(startMs: number, gate: number): { rms: number; peakRms: number; speechMs: number } {
+    const pcm = this.sliceFrom(startMs);
+    if (pcm.length === 0) return { rms: 0, peakRms: 0, speechMs: 0 };
+    const win = STT_CAPTURE_RATE / 10;
+    let peakRms = 0; let speechMs = 0;
+    for (let start = 0; start < pcm.length; start += win) {
+      const end = Math.min(pcm.length, start + win);
+      let sum = 0;
+      for (let i = start; i < end; i++) { const v = pcm[i] / 0x8000; sum += v * v; }
+      const r = Math.sqrt(sum / (end - start));
+      if (r > peakRms) peakRms = r;
+      if (r >= gate) speechMs += 100;
+    }
+    return { rms: speechWindowRms(pcm, win, 0x8000), peakRms, speechMs };
+  }
+
   /** Gain-normalised WAV for the turn window, or null when no
    * PCM was captured (capture node dead) — the caller must NOT
    * substitute a headerless recorder blob. */

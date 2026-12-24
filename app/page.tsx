@@ -6144,27 +6144,29 @@ export default function Home() {
             // Astra Dec 20 scheduler: rescue first attempt draws
             // the finals budget, retries the retry budget —
             // finals elsewhere keep priority, no speculation.
-            res = await sharedFinalTranslateScheduler.run(
-              attempts === 1 ? "final" : "retry",
-              async () => {
-                const ctrl = new AbortController();
-                const timer = setTimeout(() => ctrl.abort(), 8000);
-                try {
-                  return await fetch("/api/v4/translate", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    signal: ctrl.signal,
-                    body: JSON.stringify({
-                      text: turn.heard, from: "auto",
-                      speakerLang: turn.fromLang ?? undefined, to, context,
-                      ...(attempts > 1 ? { alternateLeg: true } : {}),
-                    }),
-                  });
-                } finally {
-                  clearTimeout(timer);
-                }
-              },
-            );
+            // Dec 24: rescue goes alternate-leg FIRST
+            // (OpenRouter/Gemini, probed ~1-2s both EN<->TE)
+            // and bypasses the Groq scheduler — rescue queued
+            // behind the 2/min retry budget was the Delayed
+            // TE->EN stall. Concurrency limiter above remains.
+            {
+              const ctrl = new AbortController();
+              const timer = setTimeout(() => ctrl.abort(), 8000);
+              try {
+                res = await fetch("/api/v4/translate", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  signal: ctrl.signal,
+                  body: JSON.stringify({
+                    text: turn.heard, from: "auto",
+                    speakerLang: turn.fromLang ?? undefined, to, context,
+                    alternateLeg: true,
+                  }),
+                });
+              } finally {
+                clearTimeout(timer);
+              }
+            }
           } catch (err) {
             // Scheduler/fetch throw = failed attempt (bound below
             // via the outer catch's recordFailure path is not

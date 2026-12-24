@@ -169,7 +169,7 @@ check("4b speculative budget prioritizes finals: cap lower, shed before finals",
   assert.match(v4, /final translate 429 — retry/);
   assert.match(v4, /alternateLeg: true/);
   assert.match(route, /skipGroq: alternateLeg/);
-  assert.match(page, /attempts > 1 \? \{ alternateLeg: true \}/, "rescue retry alternate leg");
+  assert.match(page, /alternate-leg FIRST/, "rescue alternate first Dec24");
 });
 
 await acheck("4c final 429 alternate leg: skipGroq serves OpenRouter, Groq untouched", async () => {

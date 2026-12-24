@@ -102,8 +102,9 @@ check("2a retry-after parsing + bounded delay", () => {
   assert.equal(L.final429DelayMs(0, 6000), 6000);
   assert.equal(L.final429DelayMs(1, 999_000), L.FINAL_429_MAX_DELAY_MS);
   assert.match(v4, /sharedFinalTranslateScheduler\.run\(/);
-  assert.match(v4, /attempt === 0 \? "final" : "retry"/);
-  assert.match(page, /sharedFinalTranslateScheduler\.run\(/);
+  // Dec24: alternate retry/rescue bypass Groq scheduler (slot leak)
+  assert.match(v4, /attempt === 0/);
+  assert.match(page, /alternate-leg FIRST/);
   assert.match(groq, /sharedFinalTranslateScheduler\.run\(/);
   assert.match(route, /retryAfterMs/);
 });
