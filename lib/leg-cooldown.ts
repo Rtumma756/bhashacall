@@ -155,6 +155,63 @@ export function isDeterministicShapeRefusal(
   );
 }
 
+/** Dec 24 te/gu fallback audit: a PLAIN 502 (route 502 that is
+ * neither a deterministic shape refusal nor a 429) previously
+ * cooled nothing, so every turn re-probed the dead leg serially.
+ * For te/gu that meant BOTH backup legs — live-chunk and
+ * gemini-transcribe, both Google — burning a timeout/502 each
+ * per turn while OpenRouter was cooled: no transcript, dropped
+ * turns. A plain 502 now cools the leg for 60 s (fail fast to
+ * the next provider, re-probe after the window — seamless, no
+ * turn waits on a known-dead leg). */
+export const PLAIN_502_LEG_COOLDOWN_MS = 60_000;
+
+/** The two Google STT backup legs (same provider + key): a plain
+ * 502 from one is a provider-outage signal, so the sibling is
+ * cooled too and skipped while cooled instead of being probed
+ * serially on the same turn. Deterministic/429 cools stay
+ * per-leg — a shape refusal or quota on one Google surface does
+ * not prove the other is dead. */
+export const GOOGLE_STT_LEGS = ["live-chunk", "gemini-transcribe"] as const;
+
+export function isGoogleSttLeg(name: string): boolean {
+  return (GOOGLE_STT_LEGS as readonly string[]).includes(canonicalLegName(name));
+}
+
+/** Plain 502: route answered 502 and it is not a deterministic
+ * shape refusal (400/415 upstream — 10 min cool) and not a 429
+ * (quota — its own cool). Upstream 5xx / absent upstream status
+ * (timeout-or-unreachable thrown upstream) both count. */
+export function isPlain502(
+  status: number | null | undefined,
+  upstreamStatus?: number | null,
+): boolean {
+  return (
+    status === 502 &&
+    upstreamStatus !== 429 &&
+    !isDeterministicShapeRefusal(status, upstreamStatus)
+  );
+}
+
+/** Cool `name` 60 s on a plain 502; a Google STT leg also cools
+ * its Google sibling so the second Google leg is skipped while
+ * cooled. Returns the canonical leg names cooled ([] when the
+ * response was not a plain 502 — deterministic/429 handling is
+ * the caller's, unchanged). Never shortens a longer cooldown
+ * (coolLeg keeps the max expiry). */
+export function coolLegOnPlain502(
+  name: string,
+  status: number | null | undefined,
+  upstreamStatus?: number | null,
+  nowMs = Date.now(),
+): string[] {
+  if (!isPlain502(status, upstreamStatus)) return [];
+  const canonical = canonicalLegName(name);
+  const legs = isGoogleSttLeg(canonical) ? [...GOOGLE_STT_LEGS] : [canonical];
+  for (const leg of legs) coolLeg(leg, PLAIN_502_LEG_COOLDOWN_MS, nowMs);
+  return legs;
+}
+
 /** Test seam: inject storage + reset module state (simulates a
  * page reload when storage is kept, a fresh device when not). */
 export function resetLegCooldownsForTest(store?: CooldownStorage | null): void {

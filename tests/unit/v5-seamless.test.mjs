@@ -414,17 +414,19 @@ const sinePcm = (amp = 0.1, n = 16000) => {
   });
   // Turn 1: quiet final, every chunked leg 502 → confirmation
   // fails, cooldown arms (Dec 16 confirm chain: live-chunk +
-  // OpenRouter + Whisper + Gemini Flash-Lite = 4 probes).
+  // OpenRouter + Whisper + Gemini Flash-Lite; Dec 24 te/gu
+  // audit: live-chunk's plain 502 cools its Google sibling, so
+  // Gemini is skipped on the same turn = 3 probes).
   session.injectTestTurn(sinePcm(0.001), "Okay. Main us par ja raha hun.");
   for (let i = 0; i < 100 && outcomes.length === 0; i++) await sleep(20);
-  assert.equal(sttCalls, 4, "turn 1 probed all confirm legs incl. Gemini");
+  assert.equal(sttCalls, 3, "turn 1 probed confirm legs, Gemini skipped (Google sibling cooled)");
   assert.equal(session.debug().chunked502CoolingDown, true, "all-502 confirmation armed the cooldown");
   assert.deepEqual(outcomes, [{ turnId: outcomes[0].turnId, outcome: "dropped-quiet-speech" }]);
   // Turn 2: same quiet shape inside the window — no re-probe
   // of dead legs, and Dec 16: unconfirmed never stands.
   session.injectTestTurn(sinePcm(0.001), "Okay. Main us par ja raha hun.");
   for (let i = 0; i < 100 && outcomes.length < 2; i++) await sleep(20);
-  assert.equal(sttCalls, 4, "turn 2 probed nothing while cooling down");
+  assert.equal(sttCalls, 3, "turn 2 probed nothing while cooling down");
   assert.equal(session.debug().chunked502CoolingDown, true, "the drop did not re-arm or clear the window");
   assert.equal(outcomes[0].outcome, "dropped-quiet-speech");
   assert.equal(outcomes[1].outcome, "dropped-quiet-speech", "dead confirm legs: unconfirmed never stands");

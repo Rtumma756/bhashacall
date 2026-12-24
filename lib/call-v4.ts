@@ -132,7 +132,7 @@ import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./tran
 import { normalizeDisplayText, sameTurnText } from "./v4-normalize";
 import { stripStrayTrailingToken } from "./translation-quality";
 import { appendTranscriptionDelta, buildSttFormData, mergeInterimTranscript, TurnPcmBuffer, audioFilenameForMime, blobToWav16kBounded, captureWorkletSource, encodeWav16kMono, Pcm16kResampler } from "./stt-capture";
-import { allLegsCooled, coolLeg, isDeterministicShapeRefusal, isLegCooled, legCoolUntilMs, DETERMINISTIC_LEG_COOLDOWN_MS } from "./leg-cooldown";
+import { allLegsCooled, coolLeg, coolLegOnPlain502, isDeterministicShapeRefusal, isLegCooled, legCoolUntilMs, DETERMINISTIC_LEG_COOLDOWN_MS } from "./leg-cooldown";
 import { classifyHeardRisk, turnAudioEvidence, rmsBucket, wordCount, type TurnAudioEvidence } from "./hallucination-guard";
 // Dec 13 holding: WAV encode/decode+gain live in stt-capture
 // (shared with the Groq engine); re-exported for existing tests.
@@ -3876,7 +3876,11 @@ export class CallV4Session {
 
   /** Record a leg response: deterministic shape refusal cools
    * the leg persistently (10 min, survives restart); 429 cools
-   * 60 s. Returns nothing — callers fail fast to the next leg. */
+   * 60 s; plain 502 cools 60 s (Dec 24 te/gu audit — a Google
+   * leg's plain 502 also cools its Google sibling, so the
+   * second Google leg is skipped while cooled instead of
+   * burning a serial probe per turn). Returns nothing —
+   * callers fail fast to the next leg. */
   private async noteLegResponse(name: string, res: Response | null): Promise<void> {
     if (!res || res.ok) return;
     let upstreamStatus: number | null = null;
@@ -3900,6 +3904,14 @@ export class CallV4Session {
       coolLeg(`v4:${name}`, daily ? 30 * 60_000 : 60_000);
       this.callbacks.onDiagEvent?.("quiet-note", `v4 ${name} leg 429${daily ? " daily-limit" : ""} — cooled ${daily ? "30min" : "60s"}`);
       if (name.includes("groq")) this.shedSpeculative(`${name} 429`);
+    } else {
+      const cooled = coolLegOnPlain502(`v4:${name}`, res.status, upstreamStatus);
+      if (cooled.length > 0) {
+        this.callbacks.onDiagEvent?.(
+          "quiet-note",
+          `v4 ${name} leg plain 502 — cooled 60s${cooled.length > 1 ? " (+ Google sibling skipped while cooled)" : ""}, failing fast${detail ? ` — ${detail}` : ""}`,
+        );
+      }
     }
   }
 

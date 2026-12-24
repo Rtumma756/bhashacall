@@ -48,7 +48,7 @@ import { tagStableSegment, hasRomanTeGuMarkers, type LidContextSegment } from ".
 import { AdaptiveSpeechGate, isBleedSegment } from "./v4-routing";
 import { engineTurnId, newEngineSessionEpoch, type EngineTurnMeta } from "./transcript-turns";
 import { buildSttFormData, captureWorkletSource, Pcm16kResampler, TurnPcmBuffer, blobToWav16kBounded } from "./stt-capture";
-import { coolLeg, isDeterministicShapeRefusal, isLegCooled, DETERMINISTIC_LEG_COOLDOWN_MS } from "./leg-cooldown";
+import { coolLeg, coolLegOnPlain502, isDeterministicShapeRefusal, isLegCooled, DETERMINISTIC_LEG_COOLDOWN_MS } from "./leg-cooldown";
 import {
   sharedFinalTranslateScheduler,
   final429DelayMs,
@@ -863,6 +863,11 @@ export class CallGroqSession {
         if (isDeterministicShapeRefusal(res.status, upstreamStatus)) {
           this.geminiCoolUntilMs = coolLeg("groq:gemini-transcribe", DETERMINISTIC_LEG_COOLDOWN_MS);
           this.callbacks.onDiagEvent?.("quiet-note", `gemini transcribe deterministic ${upstreamStatus ?? res.status} — leg cooled 10 min (persistent)`);
+        } else if (coolLegOnPlain502("groq:gemini-transcribe", res.status, upstreamStatus).length > 0) {
+          // Dec 24 te/gu audit: plain 502 cools 60 s (+ Google
+          // sibling live-chunk) — no serial re-probe per turn.
+          this.geminiCoolUntilMs = Date.now() + 60_000;
+          this.callbacks.onDiagEvent?.("quiet-note", "gemini transcribe plain 502 — cooled 60s (+ Google sibling skipped while cooled)");
         }
       }
     } catch {
@@ -890,6 +895,10 @@ export class CallGroqSession {
       );
     } else if (res.status === 429 || upstreamStatus === 429) {
       coolLeg(name, 60_000);
+    } else if (coolLegOnPlain502(name, res.status, upstreamStatus).length > 0) {
+      // Dec 24 te/gu audit: plain 502 cools the leg 60 s so the
+      // next turn fails fast to the other provider.
+      this.callbacks.onDiagEvent?.("quiet-note", `${name} plain 502 — cooled 60s, failing fast`);
     }
   }
 
