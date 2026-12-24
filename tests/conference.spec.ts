@@ -17,10 +17,11 @@ async function joinAs(
   code: string,
   name: string,
   lang: string,
+  hostLang = "hi",
 ): Promise<Page> {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const page = await ctx.newPage();
-  await page.goto(`/?room=${code}&hostLang=hi`);
+  await page.goto(`/?room=${code}&hostLang=${hostLang}`);
   await page.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
   await page.getByTestId("joiner-name-input").fill(name);
   await page.getByTestId(`joiner-lang-${lang}`).click();
@@ -303,4 +304,67 @@ test("conference: fan-out receive, mute, language change, host mute, leave/rejoi
   await waitForHook(cid2, (h) => h.peerCount >= 4, 60_000);
   const names = (await hook(host)).participants.map((p) => p.displayName).join(" ");
   expect(names).toContain("Cid");
+});
+
+test("conference: 3 people (host en, guest en, guest te) — every direction hears", async ({
+  browser,
+}) => {
+  // Dec 23 2026 live test regression: host+guest heard each
+  // other, the 3rd person could not hear, translation did not
+  // come up. Synthetic: fake mics, local PeerJS, no provider
+  // spend, no real-phone claim. Asserts the mesh/routing/audio
+  // structure that carries every direction on every phone.
+  test.setTimeout(240_000);
+  const hostCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const host = await hostCtx.newPage();
+  await host.goto("/");
+  await host.getByTestId("name-input").fill("Rakesh Tumma");
+  await host.getByTestId("your-lang-btn").click();
+  await host.getByTestId("lang-en").click();
+  await host.getByTestId("create-btn").click();
+  await host.getByTestId("room-code").waitFor({ timeout: 15_000 });
+  const code = ((await host.getByTestId("room-code").textContent()) ?? "")
+    .trim()
+    .toLowerCase();
+  const guestEn = await joinAs(browser, code, "Guest En", "en", "en");
+  const guestTe = await joinAs(browser, code, "Guest Te", "te", "en");
+  const pages = [host, guestEn, guestTe];
+  for (const page of pages) {
+    await waitForHook(page, (h) => h.peerCount >= 3, 60_000);
+  }
+  const hostId = (await hook(host)).myPeerId!;
+  const enId = (await hook(guestEn)).myPeerId!;
+  const teId = (await hook(guestTe)).myPeerId!;
+  const ids = [hostId, enId, teId];
+
+  for (const page of pages) {
+    const h = await hook(page);
+    // Routing sees all 3 people on every phone (roster lag must
+    // not drop the designated fan-out as "not a conference").
+    expect(h.conference.participants.map((p) => p.id).sort()).toEqual([...ids].sort());
+    // One hidden audio element per remote peer: primary + extra.
+    const audioEls = await page.locator("audio[data-testid^='remote-audio']").count();
+    expect(audioEls).toBe(2);
+    // No horizontal overflow at 390px.
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(1);
+  }
+
+  // Every direction has exactly one hearing path.
+  const routingOf = async (page: Page) => (await hook(page)).conference.routing;
+  // Telugu guest speaking: exactly one English listener is
+  // designated translator, the other receives fan-out (no
+  // duplicate engine, no silent third person).
+  const hostAction = (await routingOf(host))[teId]?.action;
+  const enAction = (await routingOf(guestEn))[teId]?.action;
+  expect([hostAction, enAction].sort()).toEqual(["receive-fanout", "translate"]);
+  // English speakers: Telugu guest translates both; the other
+  // English listener hears the original.
+  const teRouting = await routingOf(guestTe);
+  expect(teRouting[hostId]?.action).toBe("translate");
+  expect(teRouting[enId]?.action).toBe("translate");
+  expect((await routingOf(guestEn))[hostId]?.action).toBe("original");
+  expect((await routingOf(host))[enId]?.action).toBe("original");
 });

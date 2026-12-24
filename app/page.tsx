@@ -97,6 +97,7 @@ import {
   FanoutRegistry,
   initialsFor,
   LATENCY_STAGE_LABELS,
+  mergeConferenceParticipants,
   myRoutingAction,
   parsePeerUnavailableId,
   PRESENCE_HEARTBEAT_MS,
@@ -2410,6 +2411,24 @@ export default function Home() {
   // primary plays through remoteAudioRef above). Callback refs
   // fill this map; teardown clears it.
   const remoteAudioElsRef = useRef(new Map<string, HTMLAudioElement>());
+  // Dec 23: media-connected non-primary peers who must have a
+  // hidden audio element even if my roster copy has not caught
+  // up — elements rendered from participants (roster only) left
+  // the 3rd person with NO element to hear through on the phone
+  // whose roster lagged ("only host and guest can hear").
+  const [extraAudioPeerIds, setExtraAudioPeerIds] = useState<string[]>([]);
+  const refreshExtraAudioPeers = useCallback(() => {
+    const ids: string[] = [];
+    for (const rec of peersRef.current.values()) {
+      if (rec.id === primaryPeerIdRef.current) continue;
+      if (!rec.mediaConn && !rec.stream) continue;
+      ids.push(rec.id);
+      if (ids.length >= 3) break; // room max 4 minus primary
+    }
+    setExtraAudioPeerIds((prev) =>
+      prev.length === ids.length && prev.every((id, i) => id === ids[i]) ? prev : ids,
+    );
+  }, []);
   // Re-dial timers for a peer whose media conn flapped (the peer
   // is still on the roster — they may re-dial us, or we re-dial
   // them; glare is settled by peer-id order).
@@ -2723,7 +2742,29 @@ export default function Home() {
         muted: mutedRef.current, isHost: myId === hostIdRef.current,
       });
     }
-    return list;
+    // Dec 23 3-person test: a media-connected peer missing from
+    // my roster copy (host broadcast lagged/lost) is still in
+    // the room for routing — otherwise this phone reads "2
+    // people", runs an engine under the 1:1 rule, and
+    // sendTurnSync drops its fan-out, so the designated
+    // translator never serves the room and a duplicate engine
+    // self-designates. Media-connected only (a data-only record
+    // for a turned-away joiner must not be elected), capped at
+    // the room max inside the merge.
+    const connected: ConfParticipant[] = [];
+    for (const rec of peersRef.current.values()) {
+      if (!rec.mediaConn && !rec.stream) continue;
+      connected.push({
+        id: rec.id,
+        lang: rec.lang,
+        langCode: rec.langCode ?? null,
+        name: rec.name,
+        muted: rec.muted,
+        isHost: rec.id === hostIdRef.current,
+        deviceId: rec.deviceId,
+      });
+    }
+    return mergeConferenceParticipants(list, connected);
   }, []);
   const startRecoveryRef = useRef<(reason: string) => void>(() => {});
   const endRecoveryEpisodeRef = useRef<() => void>(() => {});
@@ -3675,19 +3716,25 @@ export default function Home() {
    * gesture. Elements with no stream attached are skipped.
    */
   const tryPlayRemoteAudio = useCallback(() => {
+    const plays: Array<Promise<void>> = [];
     for (const el of allRemoteAudioEls()) {
       if (!el.srcObject) continue;
-      let p: Promise<void> | undefined;
       try {
-        p = el.play();
+        const p = el.play();
+        if (p) plays.push(p);
       } catch {
         setRemoteAudioBlocked(true);
         return;
       }
-      if (p) {
-        p.then(() => setRemoteAudioBlocked(false)).catch(() => setRemoteAudioBlocked(true));
-      }
     }
+    if (plays.length === 0) return;
+    // Dec 23: one element resolving must not clear the blocked
+    // flag another element just raised — in a 3-person call the
+    // primary resolving masked the extra peer's rejected play()
+    // and the "Tap to hear them" heal never showed.
+    void Promise.allSettled(plays).then((results) => {
+      setRemoteAudioBlocked(results.some((r) => r.status === "rejected"));
+    });
   }, []);
 
   /**
@@ -3701,22 +3748,33 @@ export default function Home() {
    * blocked. Never pauses an element with no stream attached.
    */
   const kickRemoteAudio = useCallback(() => {
-    const el = remoteAudioRef.current;
-    if (!el || !el.srcObject) return;
-    try {
-      el.pause();
-    } catch {
-      /* already paused — play() below still re-primes */
+    // Dec 23: kick EVERY peer's element, not only the primary.
+    // The wedged-silent element in the 3-person test was the
+    // extra peer's — host<->guest (primary) heard fine while
+    // guest<->guest (extra element) stayed silent, and the old
+    // primary-only kick could never heal it.
+    const els = allRemoteAudioEls().filter((el) => el.srcObject);
+    if (els.length === 0) return;
+    for (const el of els) {
+      try {
+        el.pause();
+      } catch {
+        /* already paused — play() below still re-primes */
+      }
     }
-    let p: Promise<void> | undefined;
-    try {
-      p = el.play();
-    } catch {
-      setRemoteAudioBlocked(true);
-      return;
+    const plays: Array<Promise<void>> = [];
+    for (const el of els) {
+      try {
+        const p = el.play();
+        if (p) plays.push(p);
+      } catch {
+        setRemoteAudioBlocked(true);
+      }
     }
-    if (p) {
-      p.then(() => setRemoteAudioBlocked(false)).catch(() => setRemoteAudioBlocked(true));
+    if (plays.length > 0) {
+      void Promise.allSettled(plays).then((results) => {
+        setRemoteAudioBlocked(results.some((r) => r.status === "rejected"));
+      });
     }
     audioKickCountRef.current += 1;
     setAudioKicks(audioKickCountRef.current);
@@ -3866,7 +3924,10 @@ export default function Home() {
     const ttsSpeaking =
       (liveFailedRef.current === null && liveStateRef.current === "speaking") ||
       voiceOverSourcesRef.current.size > 0;
-    const isConference = rosterRef.current.length >= 3;
+    // Dec 23: roster lag must not mute a same-language peer in
+    // translated mode — media-connected peers count too.
+    const isConference =
+      rosterRef.current.length >= 3 || peersRef.current.size >= 2;
     const targetFor = (peerId: string | null): number => {
       if (!speakerOnRef.current) return 0;
       const rec = peerId ? peersRef.current.get(peerId) : undefined;
@@ -3964,7 +4025,7 @@ export default function Home() {
     if (!id) return;
     remoteAudioElsRef.current.set(id, el);
     const rec = peersRef.current.get(id);
-    if (rec?.stream && !el.srcObject) {
+    if (rec?.stream && el.srcObject !== rec.stream) {
       el.srcObject = rec.stream;
       syncRemoteAudioDuck();
       tryPlayRemoteAudio();
@@ -4283,6 +4344,24 @@ export default function Home() {
       // backgrounding does). Re-play it at once; the blocked flag
       // only rises if play() actually rejects. (All elements —
       // a backgrounded tab pauses every peer's element.)
+      // Dec 23: every peer's element must carry THAT peer's
+      // current stream. A glare/replacement stream swap could
+      // leave the extra peer's element bound to the dead first
+      // stream (or nothing) while their engine captured the new
+      // one — captions without audible voice. Re-attach on
+      // mismatch, then re-play anything paused.
+      refreshExtraAudioPeers();
+      for (const rec of peersRef.current.values()) {
+        if (!rec.stream) continue;
+        const elForPeer =
+          rec.id === primaryPeerIdRef.current
+            ? remoteAudioRef.current
+            : remoteAudioElsRef.current.get(rec.id);
+        if (elForPeer && elForPeer.srcObject !== rec.stream) {
+          elForPeer.srcObject = rec.stream;
+          syncRemoteAudioDuck();
+        }
+      }
       for (const el2 of allRemoteAudioEls()) {
         if (el2.srcObject && el2.paused) {
           tryPlayRemoteAudio();
@@ -10334,6 +10413,16 @@ export default function Home() {
         maybeStartTranslatorFor(p.id);
       }
       if (!rec || !rec.mediaConn) {
+        // NOTE Dec 23: a deterministic one-dialer mesh (lower
+        // guest id dials, other waits + fallback) was tried for
+        // the guest<->guest silence and REVERTED same night: it
+        // broke 4-person room formation in the synthetic suite
+        // (guests pruned silent, then told "call is full") while
+        // the both-dial mesh passes. Glare stream replacement is
+        // instead healed where it lands: onRemoteStream retargets
+        // engines, the diagnostics tick re-attaches any element
+        // bound to a superseded stream, and kick/heal cover every
+        // peer's element, not only the primary.
         dialPeerRef.current(p.id, p.lang ?? null);
         const dialed = peersRef.current.get(p.id);
         if (dialed && isJustTalkLanguageCode(p.langCode)) dialed.langCode = p.langCode;
@@ -10700,6 +10789,7 @@ export default function Home() {
       }
       rec.stream = stream;
       rec.isFake = isFake;
+      refreshExtraAudioPeers();
       rec.dialing = false;
       rec.redialAttempts = 0; // they are back — the flap is over
       // Dec 5 follow-up: media arriving from this peer proves
@@ -10841,7 +10931,7 @@ export default function Home() {
     // out of the deps: it is defined below this callback (TDZ at
     // render time) and is stable — its own deps never change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [maybeStartTranslatorFor, removePeer, scheduleRedial, isGroupCall, startTimer, syncRemoteAudioDuck, tryPlayRemoteAudio, notePeerSeen],
+    [maybeStartTranslatorFor, removePeer, scheduleRedial, isGroupCall, startTimer, syncRemoteAudioDuck, tryPlayRemoteAudio, notePeerSeen, refreshExtraAudioPeers],
   );
 
   // TEST ONLY (no production effect unless the suite calls it):
@@ -14270,6 +14360,15 @@ export default function Home() {
       if (opts?.broadcast !== false) lastLocalTapAtRef.current = Date.now();
       voiceModeRef.current = mode;
       setVoiceModeState(mode);
+      // Dec 23: Read/text on a core language is speculative-first
+      // (H3) — say so at the switch. If this phone is designated
+      // for nobody, startPrimaryFor never runs and the label kept
+      // claiming Gemini 4 (conference suite flake by peer-id
+      // election). A non-core Gemini 4 session re-sets the label
+      // when it reaches listening.
+      if (mode === "text" && isCoreLanguageCode(myLangCodeRef.current)) {
+        setEngineUi("speculative");
+      }
       // Dec 5 round 3: a mode set here is mine (local tap) or a
       // peer's (a switch arriving over the wire) — never the
       // host's. applyModeMessage sets modeFromHost true again
@@ -15298,20 +15397,24 @@ export default function Home() {
           primary plays through remote-audio above). The ref callback
           attaches a stream that arrived before the element rendered
           (participants state updates async after the stream). */}
-      {participants
-        .filter((p) => !p.isMe && !p.isPrimary)
-        .map((p) => (
-          <audio
-            key={p.id}
-            data-testid={`remote-audio-${p.id}`}
-            data-peer-id={p.id}
-            autoPlay
-            playsInline
-            aria-hidden="true"
-            style={{ position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }}
-            ref={remoteAudioElRef}
-          />
-        ))}
+      {/* Dec 23: union roster participants with media-connected
+          peers — a roster-lagged 3rd person still gets an element
+          (the ref callback attaches their stored stream). */}
+      {[...new Set([
+        ...participants.filter((p) => !p.isMe && !p.isPrimary).map((p) => p.id),
+        ...extraAudioPeerIds,
+      ])].map((id) => (
+        <audio
+          key={id}
+          data-testid={`remote-audio-${id}`}
+          data-peer-id={id}
+          autoPlay
+          playsInline
+          aria-hidden="true"
+          style={{ position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }}
+          ref={remoteAudioElRef}
+        />
+      ))}
       {screen !== "home" && (
         <JustTalkHero state={heroState} speakingSide={heroSpeakingSide} variant="call" />
       )}

@@ -430,12 +430,17 @@ export class CallGroqSession {
 
   private startCapture(): void {
     const stream = this.inputStream;
-    // Silence detector: an AnalyserNode on the remote stream
-    // (never connected to the destination — no feedback).
+    // Silence detector: an AnalyserNode on the remote stream.
+    // Dec 23: zero-gain sink to the destination, as in call-v4 —
+    // a graph that never reaches it reads flat zero on Safari.
     const analyser = this.audioCtx.createAnalyser();
     analyser.fftSize = 512;
     const source = this.audioCtx.createMediaStreamSource(stream);
     source.connect(analyser);
+    const analyserSink = this.audioCtx.createGain();
+    analyserSink.gain.value = 0;
+    analyser.connect(analyserSink);
+    analyserSink.connect(this.audioCtx.destination);
     this.analyser = analyser;
     this.analyserSource = source;
     this.analyserData = new Float32Array(analyser.fftSize);
@@ -523,6 +528,10 @@ export class CallGroqSession {
           this.turnPcm.push(new Int16Array(e.data as ArrayBuffer));
         };
         source.connect(node);
+        const sink = this.audioCtx.createGain();
+        sink.gain.value = 0;
+        node.connect(sink);
+        sink.connect(this.audioCtx.destination);
         this.captureNode = node;
       } catch {
         const node = this.audioCtx.createScriptProcessor(4096, 1, 1);
@@ -533,7 +542,10 @@ export class CallGroqSession {
           if (pcm.length) this.turnPcm.push(pcm);
         };
         source.connect(node);
-        node.connect(this.audioCtx.destination);
+        const sink = this.audioCtx.createGain();
+        sink.gain.value = 0;
+        node.connect(sink);
+        sink.connect(this.audioCtx.destination);
         this.captureNode = node;
       }
     } catch {
@@ -557,6 +569,7 @@ export class CallGroqSession {
     this.turnBlobs = [];
     try { this.captureSource?.disconnect(); } catch { /* already */ }
     this.captureSource = null;
+    try { this.captureNode?.disconnect(); } catch { /* already */ }
     this.captureNode = null;
     try {
       this.analyserSource?.disconnect();
@@ -564,6 +577,7 @@ export class CallGroqSession {
       /* already disconnected */
     }
     this.analyserSource = null;
+    try { this.analyser?.disconnect(); } catch { /* already */ }
     this.analyser = null;
     this.analyserData = null;
   }

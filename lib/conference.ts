@@ -195,6 +195,36 @@ export function routingPlan(
   };
 }
 
+/**
+ * Dec 23: routing must see the people actually media-connected,
+ * not only the host roster. A guest whose roster update lagged
+ * still had both media peers, so confParticipants() said "2
+ * people": its engine ran (1:1 rule) but sendTurnSync returned
+ * early (2 peer records, not a conference) — the designated
+ * translator's fan-out never reached the host, the host
+ * self-designated a duplicate engine, and two engines burned
+ * the shared free Groq/Gemini budget into 429s ("translation
+ * is not coming up"). Union roster + media-connected peers
+ * (roster entry wins; caller filters to media-connected records
+ * and this caps at the room max so a turned-away 5th record can
+ * never be elected designated translator).
+ */
+export function mergeConferenceParticipants(
+  roster: ConfParticipant[],
+  connected: ConfParticipant[],
+  max: number = CONFERENCE_MAX_PEOPLE,
+): ConfParticipant[] {
+  const out = [...roster];
+  const seen = new Set(out.map((p) => p.id));
+  for (const p of connected) {
+    if (out.length >= max) break;
+    if (seen.has(p.id)) continue;
+    seen.add(p.id);
+    out.push(p);
+  }
+  return out;
+}
+
 export type MyRoutingAction =
   | "translate" // I run the engine for this speaker (1:1, or designated)
   | "receive-fanout" // a same-language listener translates; I render + voice theirs

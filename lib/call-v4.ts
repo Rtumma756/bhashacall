@@ -2117,11 +2117,23 @@ export class CallV4Session {
   private startCapture(): void {
     const stream = this.inputStream;
     // Silence detector + turn RMS: an AnalyserNode on the remote
-    // stream (never connected to the destination — no feedback).
+    // stream. Dec 23 3-person test: this graph never reached
+    // the destination, and on Safari an analyser/worklet graph
+    // that does not reach it reads flat zero (the page's own
+    // analysers carry a zero-gain sink for exactly this) — turn
+    // RMS measured 0.000 while the chunked legs heard speech at
+    // >=0.01, so Live finals were retracted as invented, Live
+    // went silent, every turn fell to Groq Whisper, and the
+    // shared 10 RPM budget 429'd: "translation is not coming
+    // up". Zero-gain sink: graph is pulled, nothing sounds.
     const analyser = this.audioCtx.createAnalyser();
     analyser.fftSize = 512;
     const analyserSource = this.audioCtx.createMediaStreamSource(stream);
     analyserSource.connect(analyser);
+    const analyserSink = this.audioCtx.createGain();
+    analyserSink.gain.value = 0;
+    analyser.connect(analyserSink);
+    analyserSink.connect(this.audioCtx.destination);
     this.analyser = analyser;
     this.analyserSource = analyserSource;
     this.analyserData = new Float32Array(analyser.fftSize);
@@ -2245,6 +2257,13 @@ export class CallV4Session {
         this.sendPcm(pcm);
       };
       source.connect(node);
+      // Dec 23: pull the worklet graph through a zero-gain sink
+      // (see startCapture) — an unconnected worklet can receive
+      // no frames on Safari, starving Live of PCM.
+      const sink = this.audioCtx.createGain();
+      sink.gain.value = 0;
+      node.connect(sink);
+      sink.connect(this.audioCtx.destination);
       this.captureNode = node;
     } catch {
       // Worklet unavailable — ScriptProcessor fallback (same
@@ -2258,7 +2277,10 @@ export class CallV4Session {
           if (pcm.length) this.sendPcm(pcm);
         };
         source.connect(node);
-        node.connect(this.audioCtx.destination);
+        const sink = this.audioCtx.createGain();
+        sink.gain.value = 0;
+        node.connect(sink);
+        sink.connect(this.audioCtx.destination);
         this.captureNode = node;
       } catch {
         /* capture unavailable — file legs still work */
@@ -2341,6 +2363,7 @@ export class CallV4Session {
       /* already disconnected */
     }
     this.captureSource = null;
+    try { this.captureNode?.disconnect(); } catch { /* already */ }
     this.captureNode = null;
     try {
       this.analyserSource?.disconnect();
@@ -2348,6 +2371,7 @@ export class CallV4Session {
       /* already disconnected */
     }
     this.analyserSource = null;
+    try { this.analyser?.disconnect(); } catch { /* already */ }
     this.analyser = null;
     this.analyserData = null;
   }
