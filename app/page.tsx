@@ -6134,11 +6134,15 @@ export default function Home() {
         // flight across every peer/invocation; the claim above
         // is held while waiting, so duplicates still no-op.
         await rescueLimiterRef.current.acquire();
+        // Dec 24: abort timer stays armed until the body is
+        // fully read (finally below) — clearing it on headers
+        // left res.json() unbounded while holding the claim +
+        // a limiter slot; 3 stalled bodies leaked every rescue.
+        // 14s > server worst case (3 legs x 4s) so a late
+        // fallback answer is not aborted before it can land.
+        const rescueCtrl = new AbortController();
+        const rescueTimer = setTimeout(() => rescueCtrl.abort(), 14_000);
         try {
-          // Dec 5: the fetch is time-boxed to 8 s (the Vercel
-          // function cap is 10 s) so a hung route releases the
-          // claim and the turn can be retried — a fetch that
-          // never settles must not hold the claim forever.
           let res: Response;
           try {
             // Astra Dec 20 scheduler: rescue first attempt draws
@@ -6149,31 +6153,23 @@ export default function Home() {
             // and bypasses the Groq scheduler — rescue queued
             // behind the 2/min retry budget was the Delayed
             // TE->EN stall. Concurrency limiter above remains.
-            {
-              const ctrl = new AbortController();
-              const timer = setTimeout(() => ctrl.abort(), 8000);
-              try {
-                res = await fetch("/api/v4/translate", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  signal: ctrl.signal,
-                  body: JSON.stringify({
-                    text: turn.heard, from: "auto",
-                    speakerLang: turn.fromLang ?? undefined, to, context,
-                    alternateLeg: attempts === 1,
-                  }),
-                });
-              } finally {
-                clearTimeout(timer);
-              }
-            }
+            res = await fetch("/api/v4/translate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: rescueCtrl.signal,
+              body: JSON.stringify({
+                text: turn.heard, from: "auto",
+                speakerLang: turn.fromLang ?? undefined, to, context,
+                alternateLeg: attempts === 1,
+              }),
+            });
           } catch (err) {
             // Scheduler/fetch throw = failed attempt (bound below
             // via the outer catch's recordFailure path is not
             // reachable from here, so record and return).
             diagRef.current?.noteEngineEvent(
               opts?.reason ?? "catch-up",
-              `rescue fetch threw — turn ${turn.id} (${err instanceof Error && err.name === "AbortError" ? "aborted after 8s" : "network"})`,
+              `rescue fetch threw — turn ${turn.id} (${err instanceof Error && err.name === "AbortError" ? "aborted after 14s" : "network"})`,
               shortPeerId(peerId),
             );
             recordFailure();
@@ -6319,13 +6315,14 @@ export default function Home() {
              dead rescue from a rescue that never ran. */
           diagRef.current?.noteEngineEvent(
             opts?.reason ?? "catch-up",
-            `rescue fetch threw — turn ${turn.id} via /api/v4/translate (${err instanceof Error && err.name === "AbortError" ? "aborted after 8s" : "network"})`,
+            `rescue fetch threw — turn ${turn.id} via /api/v4/translate (${err instanceof Error && err.name === "AbortError" ? "aborted after 14s" : "network"})`,
             shortPeerId(peerId),
           );
           // Dec 10: a throw is a failed attempt (same bound as
           // an HTTP failure), not a free retry next second.
           recordFailure();
         } finally {
+          clearTimeout(rescueTimer);
           rescueLimiterRef.current.release();
         }
       }));

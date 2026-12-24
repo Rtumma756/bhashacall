@@ -27,4 +27,9 @@ check("page rescue alternate-first, no Groq scheduler queue",()=>{
   assert.match(page,/rescue goes alternate-leg FIRST/);
   assert.ok(!page.includes('attempts === 1 ? "final" : "retry"'));
 });
+check("rescue abort armed through body read, 14s",()=>{
+  const page=readFileSync("app/page.tsx","utf8");
+  assert.match(page,/rescueTimer = setTimeout\(\(\) => rescueCtrl\.abort\(\), 14_000\)/);
+  assert.match(page,/clearTimeout\(rescueTimer\);\s+rescueLimiterRef\.current\.release\(\);/);
+});
 console.log(`${n} checks pass`);
