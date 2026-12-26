@@ -17516,7 +17516,7 @@ export default function Home() {
           <div className="card mb-3" data-testid="in-call-invite">
             <div className="card-body py-2 text-center">
               <div className="small text-muted mb-2">
-                Room code{" "}
+                <span className="jt-invite-label">Room code </span>
                 <strong data-testid="in-call-room-code">{roomCode.toUpperCase()}</strong>
                 <span className="jt-invite-hint"> — tell them the code, or share the link</span>
               </div>
