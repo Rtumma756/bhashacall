@@ -203,7 +203,7 @@ check("speculative gate + interim sync keep pace with partials", () => {
   assert.equal(L.SPEC_MAX_PER_MIN, 0); // Astra Dec 20: speculation 0 RPM
   assert.equal(L.SPEC_MAX_PER_MIN, 0, "speculative 0/min, finals+retries keep 10/min");
   assert.equal(L.speculativeMaxPerMin(3), 0, "group speculation disabled");
-  assert.match(page, /const throttleMs = 60;/);
+  assert.match(page, /const throttleMs = 350;/);
 });
 
 check("mime normalisation: codecs stripped, unknown mapped", () => {

@@ -77,6 +77,11 @@ import {
   parseRetryAfterMs,
 } from "@/lib/v5-latency";
 import { validateHeardText, validateTranslatedText } from "@/lib/validation-gateway";
+import {
+  UtteranceRegistry,
+  VOICE_QUEUE_MAX_AGE_MS,
+  isSyncTurnId,
+} from "@/lib/utterance-registry";
 import { ConferenceStage, InviteQr, ParticipantAvatar, type ConferenceTile } from "@/components/conference/ConferenceStage";
 import { translationCoverageViolations, transliterationViolation } from "@/lib/translation-quality";
 import { JustTalkHero, JustTalkWaveMark, type JustTalkHeroState } from "@/components/justtalk/JustTalkHero";
@@ -2503,6 +2508,11 @@ export default function Home() {
   // translation is a re-delivery, not a new translation — the
   // turn store drops it instead of pairing it onto the next turn.
   const deliveredFinalsRef = useRef<DeliveredFinals>(new Map());
+  // Dec 26 utterance registry: ONE canonical identity + ONE voice
+  // claim per utterance across local/sync/fanout/rescue/late-final
+  // (lib/utterance-registry). Every writer crosses
+  // updateTranscriptTurn, so identity resolves there, once.
+  const utteranceRegistryRef = useRef(new UtteranceRegistry());
   // Turns already claimed by the lag rescue / catch-up (Dec 4):
   // the rescue fires from two places (the 1 s watchdog and the
   // session-end catch-up) and must never translate the same turn
@@ -3554,6 +3564,7 @@ export default function Home() {
         latency: confLatencyRef.current.summary(),
         takeoverSpeakers: [...takeoverSpeakersRef.current],
         peerLastSeen: Object.fromEntries(peerLastSeenRef.current),
+        utteranceRegistry: utteranceRegistryRef.current.snapshot(),
         voiceQueueSize: confVoiceQueueRef.current.size,
         voiceQueueOrder: confVoiceQueueRef.current.peekOrder(),
       },
@@ -5292,6 +5303,36 @@ export default function Home() {
       ) {
         return true;
       }
+      // Dec 26 utterance registry at the boundary: resolve this
+      // patch to its canonical utterance; a duplicate final (sync
+      // twin / rescue row / translated-only late final for an
+      // utterance that already finalised) is dropped here, so it
+      // can neither re-show nor (via callers honouring the drop)
+      // re-voice. Genuine same-path repeats resolve as new.
+      let canonicalId: string | undefined;
+      if (
+        patch.remove !== true && patch.guardDropped !== true &&
+        patch.failed === undefined &&
+        (patch.heard?.trim() || patch.translated?.trim())
+      ) {
+        const resolved = utteranceRegistryRef.current.resolve({
+          speakerId: peerId,
+          turnId: patch.turnId,
+          heard: patch.heard,
+          translated: patch.translated,
+          isFinal: patch.heardFinal === true || patch.translatedFinal === true,
+          source: patch.turnId && isSyncTurnId(peerId, patch.turnId) ? "sync" : "local",
+        });
+        canonicalId = resolved.canonicalId;
+        if (resolved.duplicateFinal) {
+          diagRef.current?.noteEngineEvent(
+            "quiet-note",
+            `duplicate-suppressed: utterance ${resolved.canonicalId} final copy dropped (turn ${patch.turnId ?? "id-less"})`,
+            shortPeerId(peerId),
+          );
+          return true;
+        }
+      }
       if (patch.heard !== undefined && patch.heard.trim() && patch.heardFinal !== true) {
         lastHeardInterimAtRef.current = Date.now();
       }
@@ -5299,7 +5340,7 @@ export default function Home() {
         transcriptTurnsRef.current,
         peerId,
         fromLang,
-        patch,
+        canonicalId ? { ...patch, canonicalId } : patch,
         () => `${peerId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         deliveredFinalsRef.current,
       );
@@ -5457,7 +5498,7 @@ export default function Home() {
         // the window is re-sent when it passes (latest patch
         // wins), never dropped: if the speaker pauses there,
         // the speaker's screen still catches up to the partial.
-        const throttleMs = 60; // Dec 20: interim sync 150->60 both directions
+        const throttleMs = 350; // Dec 26: coalesce interim sync/display (was 60ms — words shook/swapped); finals sync immediately
         const waitMs = throttleMs - (Date.now() - last);
         if (waitMs > 0) {
           const existing = turnSyncTrailingRef.current.get(throttleKey);
@@ -5723,6 +5764,12 @@ export default function Home() {
     confVoiceDrainingRef.current = true;
     try {
       while (confVoiceQueueRef.current.size > 0) {
+        // Delay budget: cancel stale queued voice, never speak it
+        // minutes later over fresh turns.
+        const pruned = confVoiceQueueRef.current.pruneStale(Date.now(), VOICE_QUEUE_MAX_AGE_MS);
+        if (pruned > 0) {
+          diagRef.current?.noteEngineEvent("queue-drop", `voice queue: ${pruned} stale item(s) cancelled (>${VOICE_QUEUE_MAX_AGE_MS / 1000}s old)`, "—");
+        }
         let waited = 0;
         while (
           [...voiceOverSourcesRef.current].some((src) => src !== "conference") &&
@@ -5751,6 +5798,18 @@ export default function Home() {
         }
         const item = confVoiceQueueRef.current.next();
         if (!item) break;
+        // One voice claim per utterance: if the local engine (or
+        // another path) already voiced this utterance/text, the
+        // queued fan-out copy stands down.
+        if (!utteranceRegistryRef.current.claimVoice({
+          speakerId: item.speakerId,
+          canonicalId: item.canonicalId,
+          text: item.text,
+          source: "fanout",
+        })) {
+          diagRef.current?.noteEngineEvent("quiet-note", `voice-claim suppressed: fanout copy of ${item.canonicalId ?? item.turnId} already voiced`, shortPeerId(item.speakerId));
+          continue;
+        }
         setVoiceOverSource("conference", true);
         syncRemoteAudioDuck();
         const queuedAt = item.at;
@@ -5761,6 +5820,9 @@ export default function Home() {
             onStart: () => {
               confLatencyRef.current.record(item.speakerId, item.lang, "voice", Date.now() - queuedAt);
               voiceOverStartedTotalRef.current += 1;
+              // Dec 26: fan-out TTS was audible but turnsPlayed
+              // stayed 0 — count it like every other voice path.
+              diagRef.current?.noteTurnPlayed(item.text, Date.now() - queuedAt);
               registerPlayedEchoText(item.text, "conference-tts");
               setAudibleVoiceOverSource("conference", true);
             },
@@ -5905,7 +5967,7 @@ export default function Home() {
           return;
         }
         registerPeerFingerprint(msg.speaker, msg.heard, msg.translated, syncId);
-        updateTranscriptTurn(msg.speaker, sourceLang, {
+        const fanoutDropped = updateTranscriptTurn(msg.speaker, sourceLang, {
           heard: msg.heard,
           heardFinal: msg.heardFinal,
           translated: msg.translated,
@@ -5923,6 +5985,7 @@ export default function Home() {
             delayed: msg.delayed,
         });
         if (
+          !fanoutDropped &&
           msg.translatedFinal === true &&
           msg.translated?.trim() &&
           msg.sameLanguage !== true &&
@@ -5931,6 +5994,7 @@ export default function Home() {
           registerPlayedEchoText(msg.translated.trim(), "conference-tts");
           confVoiceQueueRef.current.enqueue({
             turnId: syncId,
+            canonicalId: `${msg.speaker}|${msg.turnId}`,
             speakerId: msg.speaker,
             text: msg.translated.trim(),
             lang: myLangRef.current,
@@ -6068,6 +6132,10 @@ export default function Home() {
       const now = Date.now();
       const staleMs = opts?.onlyStaleMs;
       const pending = transcriptTurnsRef.current.filter((t) => {
+        // Stale-work cancellation: a copy of this utterance
+        // already finalised (sync twin / late final) — spending a
+        // provider call here only queues delay + a duplicate.
+        if (t.canonicalId && utteranceRegistryRef.current.alreadyFinal(peerId, t.id) && t.final) return false;
         if (!isRescuableHeardFinal(t, peerId, now, staleMs)) return false;
         // Dec 5: a turn whose TRANSLATED side already carries
         // interim text is still rescuable — only a FINAL
@@ -6434,6 +6502,15 @@ export default function Home() {
     {
       const nowMs = Date.now();
       for (const t of [...transcriptTurnsRef.current]) {
+        // One utterance, one watchdog owner: a sync copy whose
+        // canonical utterance already finalised locally needs no
+        // stale action (the feed merges it into the local row).
+        if (
+          t.id.startsWith("sync-") && t.canonicalId &&
+          transcriptTurnsRef.current.some(
+            (o) => o !== t && o.peerId === t.peerId && o.canonicalId === t.canonicalId && o.final,
+          )
+        ) continue;
         const ownsRescue =
           t.peerId !== myPeerIdRef.current && !t.id.startsWith("sync-");
         const action = staleTurnAction(t, {
@@ -6684,6 +6761,7 @@ export default function Home() {
         // Dec 4: the repeat is a voice-over on this phone too —
         // mute the mic while it plays, so it is never picked up
         // and translated again.
+        registerPlayedEchoText(text, "repeat");
         u.onstart = () => {
           setVoiceOverSource("synth", true);
           setAudibleVoiceOverSource("synth", true);
@@ -6820,9 +6898,15 @@ export default function Home() {
   const scrollTranscriptToLive = useCallback((): void => {
     const el = transcriptScrollRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    // Smooth rolling only when already near the bottom; a new
+    // final pins instantly so the latest turn is never below fold.
+    if (isTranscriptNearBottom()) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
     setTranscriptBehind(false);
-  }, []);
+  }, [isTranscriptNearBottom]);
   const prevFeedCountsRef = useRef({ finalCount: 0, turnCount: 0 });
   useEffect(() => {
     if (transcriptRafRef.current !== null) {
@@ -7299,8 +7383,11 @@ export default function Home() {
       const fromLang = rec?.lang ?? null;
       if (msg.translated) {
         diagRef.current?.noteTranslated(msg.text, true, shortPeerId(fromId));
-        updateTranscriptTurn(fromId, fromLang, { translated: msg.text, translatedFinal: true });
-        if (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") {
+        const wsDropped = updateTranscriptTurn(fromId, fromLang, { translated: msg.text, translatedFinal: true });
+        if (!wsDropped && (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") &&
+            utteranceRegistryRef.current.claimVoice({ speakerId: fromId, text: msg.text, source: "ws" })) {
+          // Echo registration BEFORE speaking, not only onStart.
+          registerPlayedEchoText(msg.text, "ws-tts");
           // Dec 4: the peer-side voice-over mutes the local mic
           // while it plays — same feedback-loop guard as Live
           // and Groq (the app's own TTS must never re-enter the
@@ -7644,9 +7731,11 @@ export default function Home() {
               /* ignore */
             }
             playedTurnsTotalRef.current += 1;
+            utteranceRegistryRef.current.claimVoice({ speakerId: peerId, text, source: "local", registerOnly: true });
             registerPlayedEchoText(text, "local-tts");
             playedTurnTextsRef.current.push(text);
             while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
+            diagRef.current?.noteTurnPlayed(text);
           },
           // Dec 4: Groq's voice-over (Orpheus / speechSynthesis)
           // mutes the local mic while it plays — the app's own
@@ -7938,6 +8027,7 @@ export default function Home() {
               /* ignore */
             }
             playedTurnsTotalRef.current += 1;
+            utteranceRegistryRef.current.claimVoice({ speakerId: peerId, text, source: "local", registerOnly: true });
             registerPlayedEchoText(text, "local-tts");
             playedTurnTextsRef.current.push(text);
             while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
@@ -8849,6 +8939,7 @@ export default function Home() {
             /* ignore */
           }
           playedTurnsTotalRef.current += 1;
+          utteranceRegistryRef.current.claimVoice({ speakerId: peerId, text, source: "local", registerOnly: true });
           registerPlayedEchoText(text, "local-tts");
           playedTurnTextsRef.current.push(text);
           while (playedTurnTextsRef.current.length > 50) playedTurnTextsRef.current.shift();
@@ -12524,6 +12615,7 @@ export default function Home() {
     hostIdRef.current = null;
     rosterRef.current = [];
     confVoiceQueueRef.current.clear();
+    utteranceRegistryRef.current.clear();
     peerLastSeenRef.current.clear();
     peerUnavailableRef.current.clear();
     takeoverSpeakersRef.current.clear();
@@ -16530,6 +16622,8 @@ export default function Home() {
                 type="button"
                 className="ref-lang-chevron"
                 data-testid="peer-lang-btn"
+                disabled={callState === "connected"}
+                title={callState === "connected" ? "Language is picked once at join and locked for this call" : undefined}
                 aria-label="Change their language"
                 aria-expanded={langMenuOpen === "peer"}
                 onClick={() => setLangMenuOpen((v) => (v === "peer" ? null : "peer"))}
@@ -16561,7 +16655,7 @@ export default function Home() {
               data-testid="swap-lang-btn"
               aria-label="Swap languages"
               title="Swap languages"
-              disabled={!cardPeerLang || cardPeerLang === myLang}
+              disabled={callState === "connected" || !cardPeerLang || cardPeerLang === myLang}
               onClick={swapLanguages}
             >
               ⇄
@@ -16585,6 +16679,8 @@ export default function Home() {
                 type="button"
                 className="ref-lang-chevron"
                 data-testid="my-lang-btn"
+                disabled={callState === "connected"}
+                title={callState === "connected" ? "Language is picked once at join and locked for this call" : undefined}
                 aria-label="Change my language"
                 aria-expanded={langMenuOpen === "mine"}
                 onClick={() => setLangMenuOpen((v) => (v === "mine" ? null : "mine"))}

@@ -87,6 +87,11 @@ export interface TranscriptTurn {
    * still coming. Feed shows "Delayed — retrying…" instead of
    * an indefinite "Translating…". Cleared by final/failed. */
   delayed?: boolean;
+  /** Dec 26 utterance registry: canonical utterance id
+   * (speaker|baseTurnId, alias-resolved). Local and sync copies
+   * of one utterance share it; the feed renders one row per
+   * canonical id at the first copy's position. */
+  canonicalId?: string;
 }
 
 export interface TranscriptTurnPatch {
@@ -144,6 +149,8 @@ export interface TranscriptTurnPatch {
   /** Astra Dec 20: mark/clear the Delayed job state (existing
    * non-final turn by id only; never creates a row). */
   delayed?: boolean;
+  /** Canonical utterance id from lib/utterance-registry. */
+  canonicalId?: string;
 }
 
 /** Dec 9: the engine turn id carried through a callback, plus
@@ -299,6 +306,28 @@ function stripLeakedTail(text: string, other: string): string {
 export function dedupeFeedTurns(turns: TranscriptTurn[]): TranscriptTurn[] {
   const out: TranscriptTurn[] = [];
   for (const t of turns) {
+    // Dec 26: one display row per canonical utterance. A later
+    // copy (sync twin / rescue / late final alias) merges into
+    // the FIRST row's position — visible rows never reposition,
+    // swap or double; missing sides fill in, final wins.
+    if (t.canonicalId) {
+      const idx = out.findIndex(
+        (o) => o.peerId === t.peerId && o.canonicalId === t.canonicalId,
+      );
+      if (idx >= 0) {
+        const prev = out[idx];
+        out[idx] = {
+          ...prev,
+          heard: prev.heard.trim() ? prev.heard : t.heard,
+          translated: prev.translated.trim() ? prev.translated : t.translated,
+          final: prev.final || t.final,
+          heardFinal: prev.heardFinal || t.heardFinal,
+          failed: prev.final || t.final ? undefined : prev.failed && t.failed ? true : undefined,
+          delayed: prev.final || t.final ? false : prev.delayed || t.delayed,
+        };
+        continue;
+      }
+    }
     const prev = out[out.length - 1];
     const overlaps =
       prev !== undefined &&
@@ -1011,6 +1040,7 @@ export function applyTranscriptTurnPatch(
     }
     if (patch.turnRms !== undefined) target.turnRms = patch.turnRms;
     if (patch.sameLanguage === true) target.sameLanguage = true;
+    if (patch.canonicalId) target.canonicalId = patch.canonicalId;
   };
   if (patch.heard !== undefined) {
     let target: TranscriptTurn;

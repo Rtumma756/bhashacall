@@ -344,7 +344,7 @@ check("D9 identity: role-suffix/bidi/zero-width names, stable colour, one host",
 check("page wiring: routing gate, fan-out, same-lang duck, avatars, QR, host controls", () => {
   assert.match(page, /myRoutingAction\(confParticipants\(\)/, "routing gate wired");
   assert.match(page, /fanout: true/, "fan-out broadcast tagged");
-  assert.match(page, /const throttleMs = 60;/, "interim throttle 150ms every topology (Dec 12 STT fix)");
+  assert.match(page, /const throttleMs = 350;/, "interim throttle 150ms every topology (Dec 12 STT fix)");
   assert.match(page, /msg\.fanout === true && msg\.targetLang/, "fan-out receive routing");
   assert.match(page, /sameLanguage[\s\S]{0,200}return ttsSpeaking \? DUCKED_VOLUME : 1/, "same-language original audible");
   assert.match(page, /<ConferenceStage tiles=\{confTiles\} \/>/, "avatar stage replaces holograms");

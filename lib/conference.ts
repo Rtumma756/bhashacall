@@ -362,6 +362,10 @@ export class FanoutRegistry {
 export type QueuedVoice = {
   turnId: string;
   speakerId: string;
+  /** Canonical utterance id (lib/utterance-registry) — the drain
+   * claims voice by this, so a local-engine voicing of the same
+   * utterance suppresses the queued fan-out copy. */
+  canonicalId?: string;
   text: string;
   lang: Lang;
   at: number;
@@ -441,6 +445,16 @@ export class ConferenceVoiceQueue {
       order.push(copy.splice(idx, 1)[0].turnId);
     }
     return order;
+  }
+
+  /** Dec 26 delay budget: cancel stale queued voice instead of
+   * speaking it minutes later over fresh turns. Fresh items
+   * (age <= maxAgeMs) are never pruned; returns how many stale
+   * items were cancelled so the caller can diag it. */
+  pruneStale(nowMs: number, maxAgeMs: number): number {
+    const before = this.items.length;
+    this.items = this.items.filter((i) => nowMs - i.at <= maxAgeMs);
+    return before - this.items.length;
   }
 
   get size(): number {

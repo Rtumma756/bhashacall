@@ -1797,3 +1797,48 @@ body {
 .ref-bubble-translated { min-height: 3.4em; }
 .ref-bubble-heard { min-height: 2.6em; }
 .ref-turn-live .ref-bubble { max-height: 9em; overflow: hidden; }
+
+/* Dec 26 one-box call screen: language/voice picked once at join
+   (locked in-call), ONE conversation box dominates, duplicate
+   caption/status boxes hidden or compact, controls reachable. */
+.ref-feed-list {
+  height: 60vh;
+  height: 60dvh;
+  max-height: 60dvh;
+  scroll-behavior: smooth;
+  overscroll-behavior: contain;
+}
+.jt-call-shell { padding-top: calc(8px + env(safe-area-inset-top)); padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+.ref-call-header { margin-bottom: 4px; }
+.ref-live-status-row { margin: 0 0 4px; }
+.ref-live-status-row .badge { font-size: 11px; padding: 2px 8px; }
+.jt-call-shell [data-testid="engine-label"],
+.jt-call-shell [data-testid="mode-description"] { display: none; }
+.ref-mode-pills { margin-bottom: 2px; gap: 6px; }
+.ref-mode-pill { padding: 6px 10px; font-size: 13px; min-height: 44px; }
+.ref-lang-row { margin: 4px 0; }
+.ref-lang-card { padding: 4px 8px; border-radius: 12px; }
+.ref-flag { font-size: 16px; }
+.ref-lang-name { font-size: 14px; }
+.ref-lang-chevron:disabled { opacity: .35; }
+.ref-swap-btn { width: 32px; height: 32px; }
+.ref-swap-btn:disabled { opacity: .35; }
+.ref-toggle-row { margin-bottom: 4px; }
+.ref-transcription-toggle { font-size: 13px; }
+.conf-stage { gap: 6px; margin: 4px 0; }
+.conf-tile { padding: 4px 2px; border-radius: 10px; }
+.conf-avatar { width: 32px !important; height: 32px !important; font-size: 12px !important; }
+.conf-tile-name { font-size: .8rem; }
+.conf-tile-chip { font-size: .68rem; }
+.conf-tile-status { display: none; }
+.ref-feed { margin-bottom: 6px; }
+.ref-turn { padding: 8px; margin-bottom: 8px; }
+@media (max-width: 991.98px) {
+  /* Duplicate boxes on phone: participants card repeats the
+     conference tiles; flow bar repeats the status pill. */
+  .jt-call-shell [data-testid="participants-list"],
+  .jt-call-shell .ref-flow-bar { display: none; }
+}
+@media (min-width: 992px) {
+  .ref-feed-list { height: 58vh; height: 58dvh; max-height: 58dvh; }
+}
