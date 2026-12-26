@@ -303,7 +303,7 @@ export interface CallLiveCallbacks {
    * May fire repeatedly for one turn; page registration is
    * idempotent. No counting side effects (onTurnPlayed owns
    * the count). */
-  onVoiceOverText?: (text: string) => void;
+  onVoiceOverText?: (text: string, turnId?: string) => void;
   /** QA Dec 13 D4: audible playback actually sounding (first
    * scheduled buffer / last buffer drained), narrower than
    * state "speaking" (generation + queue + drain). The page's
@@ -2235,7 +2235,7 @@ export class CallLiveSession {
     ).trim();
     if (!text) return;
     try {
-      this.opts.callbacks.onVoiceOverText?.(text);
+      this.opts.callbacks.onVoiceOverText?.(text, this.turnMeta().turnId);
     } catch {
       /* echo registration only — never break playback */
     }

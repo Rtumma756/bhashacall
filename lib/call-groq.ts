@@ -84,6 +84,12 @@ export interface GroqSessionCallbacks {
    * voice-over start / chunk audible start — onTurnPlayed
    * fires only after the utterance ends. Idempotent. */
   onVoiceOverText?(text: string): void;
+  /** Dec 26 fix round 2: speak-gate claim at the voice-over
+   * boundary (see call-v4). False = another path already
+   * claimed this utterance's voice; do not speak. */
+  onVoiceClaim?(text: string, turnId?: string): boolean;
+  /** TTS produced no audio: release the gate claim. */
+  onVoiceClaimRelease?(text: string, turnId?: string): void;
   /** QA Dec 13 D4: audible playback sounding, narrower than
    * onVoiceOverPlaying (generation + gate + drain). */
   onAudiblePlayback?(playing: boolean): void;
@@ -749,8 +755,8 @@ export class CallGroqSession {
     this.recentContext.push(`${heard.trim().slice(0, 120)} => ${delivered.trim().slice(0, 120)}`);
     while (this.recentContext.length > 2) this.recentContext.shift();
     if (this.speakTranslation) {
-      await this.voiceOver(delivered, turnId);
-      if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(delivered);
+      const voiced = await this.voiceOver(delivered, turnId);
+      if (voiced && !this.ended && !this.failed) this.callbacks.onTurnPlayed?.(delivered);
     }
     this.consecutiveTurnFailures = 0;
   }
@@ -1024,7 +1030,7 @@ export class CallGroqSession {
 
   // -- voice-over ---------------------------------------------------
 
-  private async voiceOver(text: string, turnId?: string): Promise<void> {
+  private async voiceOver(text: string, turnId?: string): Promise<boolean> {
     // QA D1: register before generation/gate wait, not after
     // the utterance ends (onTurnPlayed). Chunk audible starts
     // refresh it; registration is idempotent page-side.
@@ -1037,10 +1043,23 @@ export class CallGroqSession {
     // (the next turn's text must not wait behind the utterance):
     // its promise resolves when the utterance actually ends, and
     // that is what fires the end signal.
+    // Dec 26 fix round 2: claim the utterance's one voice at
+    // the speak boundary before generating any audio.
+    let claimed = true;
+    try {
+      claimed = this.callbacks.onVoiceClaim?.(text, turnId) ?? true;
+    } catch { claimed = true; }
+    if (!claimed) return false;
     this.callbacks.onVoiceOverPlaying?.(true);
     try {
       if (this.targetLang === "en") {
-        await this.voiceOverOrpheus(text, turnId);
+        const played = await this.voiceOverOrpheus(text, turnId);
+        if (!played) {
+          try {
+            this.callbacks.onVoiceClaimRelease?.(text, turnId);
+          } catch { /* claim release only */ }
+        }
+        return played;
       } else {
         // Groq's TTS is English/Arabic only — Telugu, Hindi and
         // Gujarati voice-over uses the phone's own voices.
@@ -1051,8 +1070,11 @@ export class CallGroqSession {
         // end() can release the page's mic-mute bracket at once
         // instead of waiting out the synth promise.
         this.voiceOverActive = true;
+        let started = false;
+        const speakStartedAt = Date.now();
         speakWithSpeechSynthesis(text, this.targetLang, {
           onStart: () => {
+            started = true;
             this.callbacks.onDiagEvent?.("voice-over-started", `groq voice-over started${turnId ? ` — turn ${turnId}` : ""}`);
             try {
               this.callbacks.onVoiceOverText?.(text);
@@ -1063,6 +1085,11 @@ export class CallGroqSession {
           () => {
             this.voiceOverActive = false;
             this.callbacks.onVoiceOverPlaying?.(false);
+            if (!started && Date.now() - speakStartedAt < 1000) {
+              try {
+                this.callbacks.onVoiceClaimRelease?.(text, turnId);
+              } catch { /* claim release only */ }
+            }
           },
           () => {
             this.voiceOverActive = false;
@@ -1073,6 +1100,7 @@ export class CallGroqSession {
     } finally {
       if (this.targetLang === "en") this.callbacks.onVoiceOverPlaying?.(false);
     }
+    return true;
   }
 
   /** Orpheus TTS (English only): chunk the translation into
@@ -1081,10 +1109,11 @@ export class CallGroqSession {
    * peer's speech (max 8 s), so the voice-over never talks over
    * them. Dec 9: the hold is skipped when uninterruptible
    * playback is set (translated/moderated modes). */
-  private async voiceOverOrpheus(text: string, turnId?: string): Promise<void> {
+  private async voiceOverOrpheus(text: string, turnId?: string): Promise<boolean> {
     const chunks = chunkForTts(text, GROQ_TTS_CHUNK_CHARS);
+    let playedAny = false;
     for (const chunk of chunks) {
-      if (this.ended || this.failed) return;
+      if (this.ended || this.failed) return playedAny;
       let wav: ArrayBuffer | null = null;
       try {
         const res = await this.fetchFn("/api/groq-tts", {
@@ -1098,7 +1127,7 @@ export class CallGroqSession {
             // session cannot speak translations without it, so
             // the step reported is "translate".
             this.fail("no-key", `groq tts HTTP ${res.status}`, "translate");
-            return;
+            return playedAny;
           }
           // A single TTS failure must not kill the translation —
           // the text is already on screen; skip the voice.
@@ -1114,10 +1143,12 @@ export class CallGroqSession {
       try {
         const buffer = await this.audioCtx.decodeAudioData(wav.slice(0));
         await this.playGated(buffer, turnId, chunk);
+        playedAny = true;
       } catch {
         /* un-decodable chunk — skip it, keep the next one */
       }
     }
+    return playedAny;
   }
 
   /** Hold the buffer until the peer pauses (>=300 ms of silence)

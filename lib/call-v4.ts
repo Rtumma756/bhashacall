@@ -181,6 +181,15 @@ export interface V4SessionCallbacks {
    * fires only when the utterance ENDS, too late for an echo
    * final during a long voice-over. Idempotent page-side. */
   onVoiceOverText?(text: string): void;
+  /** Dec 26 fix round 2: speak-gate claim at the voice-over
+   * boundary. Return false when another path (conference
+   * fan-out) already claimed this utterance's voice — the part
+   * is not spoken. Clause parts of one turn claim under the
+   * same turn id and continue. */
+  onVoiceClaim?(text: string, turnId?: string): boolean;
+  /** TTS produced no audio: release the gate claim so the
+   * other path can still speak — never consume it forever. */
+  onVoiceClaimRelease?(text: string, turnId?: string): void;
   /** QA Dec 13 D4: audible utterance sounding (synth onStart /
    * utterance end), narrower than onVoiceOverPlaying (which
    * brackets queue + pause-gate hold + drain). */
@@ -671,9 +680,13 @@ export class CallV4Session {
       /** True once the first part started speaking (later parts
        * skip the pause gate — they are the same utterance). */
       started: boolean;
+      /** True once a part actually claimed + spoke (gate
+       * suppression leaves this false, so onPlayed does not
+       * count a voice that never sounded here). */
+      voiced: boolean;
       turnId: string;
       ttsStarted: number;
-      onPlayed: (() => void) | null;
+      onPlayed: ((voiced: boolean) => void) | null;
     }
   >();
   private voiceOverDraining = false;
@@ -2583,7 +2596,7 @@ export class CallV4Session {
     seq: number,
     text: string,
     turnId: string,
-    opts: { ttsStarted: number; onPlayed: () => void },
+    opts: { ttsStarted: number; onPlayed: (voiced: boolean) => void },
   ): void {
     if (this.ended || this.failed) return;
     const existing = this.voiceOverPending.get(seq);
@@ -2596,6 +2609,7 @@ export class CallV4Session {
         parts: text.trim() ? [text] : [],
         complete: true,
         started: false,
+        voiced: false,
         turnId,
         ttsStarted: opts.ttsStarted,
         onPlayed: opts.onPlayed,
@@ -2622,6 +2636,7 @@ export class CallV4Session {
         parts: [clause],
         complete: false,
         started: false,
+        voiced: false,
         turnId,
         ttsStarted: Date.now(),
         onPlayed: null,
@@ -2696,11 +2711,11 @@ export class CallV4Session {
               "quiet-note",
               `v4 voice catch-up: joined ${contiguous.length} queued voice-overs into one utterance`,
             );
-            if (joined) await this.voiceOver(joined, next.turnId);
+            const joinedVoiced = joined ? await this.voiceOver(joined, next.turnId) : false;
             this.lastVoiceProgressAt = Date.now();
             for (const c of contiguous) {
               try {
-                c.entry.onPlayed?.();
+                c.entry.onPlayed?.(joinedVoiced || c.entry.voiced);
               } catch {
                 /* a turn-close callback must never break the drain */
               }
@@ -2714,7 +2729,7 @@ export class CallV4Session {
           this.lastVoiceProgressAt = Date.now();
           if (gateSeq === this.voiceGate.nextSeq) this.voiceGate.nextSeq += 1;
           try {
-            next.onPlayed?.();
+            next.onPlayed?.(next.voiced);
           } catch {
             /* a turn-close callback must never break the drain */
           }
@@ -2723,7 +2738,7 @@ export class CallV4Session {
         const part = next.parts.shift() as string;
         const skipGate = next.started;
         next.started = true;
-        await this.voiceOver(part, next.turnId, skipGate);
+        if (await this.voiceOver(part, next.turnId, skipGate)) next.voiced = true;
         this.lastVoiceProgressAt = Date.now();
         // Loop: more parts (clauses), completion, or the next
         // sequence — the entry closes via the parts-empty path
@@ -3650,8 +3665,8 @@ export class CallV4Session {
       const remainder = unspokenRemainder(translated, spokenPrefix);
       this.enqueueVoiceOver(seq, remainder, turnId, {
         ttsStarted,
-        onPlayed: () => {
-          if (!this.ended && !this.failed) this.callbacks.onTurnPlayed?.(translated);
+        onPlayed: (voiced) => {
+          if (voiced && !this.ended && !this.failed) this.callbacks.onTurnPlayed?.(translated);
           this.callbacks.onTurnState?.(turnId, "done");
           if (rec) rec.stageWaits.ttsMs = Date.now() - ttsStarted;
           if (rec && rec.outcome === null) this.terminateTurn(rec, "delivered");
@@ -4591,7 +4606,7 @@ export class CallV4Session {
 
   // -- voice-over (device speechSynthesis, exactly as V3) --------
 
-  private async voiceOver(text: string, turnId?: string, skipGate = false): Promise<void> {
+  private async voiceOver(text: string, turnId?: string, skipGate = false): Promise<boolean> {
     // Dec 9 (P1): voice-overs SERIALIZE through the chain — the
     // bounded-wait rescue can deliver a turn while the head
     // turn is still speaking, and two concurrent utterances
@@ -4638,7 +4653,13 @@ export class CallV4Session {
       // mute bracket) would hang until speechSynthesis' up-to-
       // 60 s safety timeout. The finally still runs on either
       // outcome: onVoiceOverPlaying(false) + chain release.
-      await Promise.race([this.voiceOverGated(text, turnId, skipGate), this.endPromise, recoveryPromise]);
+      const gated = this.voiceOverGated(text, turnId, skipGate);
+      const outcome = await Promise.race([
+        gated.then((voiced) => ({ voiced })),
+        this.endPromise.then(() => ({ voiced: false })),
+        recoveryPromise.then(() => ({ voiced: false })),
+      ]);
+      return outcome.voiced;
     } finally {
       try {
         this.callbacks.onAudiblePlayback?.(false);
@@ -4664,7 +4685,7 @@ export class CallV4Session {
    * utterance's own onStart — the audible proof that audio
    * actually began, counted by the page (turnsPlayed must be
    * > 0). It never fires on gate entry. */
-  private async voiceOverGated(text: string, turnId?: string, skipGate = false): Promise<void> {
+  private async voiceOverGated(text: string, turnId?: string, skipGate = false): Promise<boolean> {
     const overrides = v4TestOverrides();
     const maxHoldMs = overrides.ttsMaxHoldMs ?? V4_TTS_MAX_HOLD_MS;
     // Dec 11 clause TTS: continuation parts of the same turn skip
@@ -4679,10 +4700,21 @@ export class CallV4Session {
           await sleep(50);
         }
       }
-      if (this.ended || this.failed) return;
+      if (this.ended || this.failed) return false;
     }
+    // Dec 26 fix round 2: claim the utterance's one voice at
+    // the speak boundary — if the fan-out path already claimed
+    // it, this copy stands down instead of double-voicing.
+    let claimed = true;
+    try {
+      claimed = this.callbacks.onVoiceClaim?.(text, turnId) ?? true;
+    } catch { claimed = true; }
+    if (!claimed) return false;
+    let started = false;
+    const speakStartedAt = Date.now();
     await speakWithSpeechSynthesis(text, this.targetLang, {
       onStart: () => {
+        started = true;
         this.callbacks.onDiagEvent?.("voice-over-started", `v4 voice-over started${turnId ? ` — turn ${turnId}` : ""}`);
         // QA D1/D4: this clause is sounding NOW — register its
         // text for echo and raise the audible-playback signal.
@@ -4692,6 +4724,17 @@ export class CallV4Session {
         } catch { /* signal only */ }
       },
     });
+    // TTS failure (no audio start, fast resolve): release the
+    // claim so the fan-out copy can still speak. A long resolve
+    // without onStart is treated as played (iOS onStart is not
+    // guaranteed) and keeps the claim.
+    if (!started && Date.now() - speakStartedAt < 1000) {
+      try {
+        this.callbacks.onVoiceClaimRelease?.(text, turnId);
+      } catch { /* claim release only */ }
+      return false;
+    }
+    return true;
   }
 
   // -- state ------------------------------------------------------

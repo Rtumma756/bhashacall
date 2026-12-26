@@ -1113,6 +1113,12 @@ export default function Home() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [langMenuOpen, setLangMenuOpen] = useState<"mine" | "peer" | null>(null);
+  // Dec 26 fix round 2: language is picked once — a menu opened
+  // before connect must close the moment the call connects (the
+  // chevrons disable, but an already-open menu stayed usable).
+  useEffect(() => {
+    if (callState === "connected") setLangMenuOpen(null);
+  }, [callState]);
   // P2-3 (Dec 3): the earphone nudge is a one-time modal on the
   // first connect in a translation mode — not a footer paragraph
   // nobody reads. localStorage flag, once per device.
@@ -5320,7 +5326,11 @@ export default function Home() {
           turnId: patch.turnId,
           heard: patch.heard,
           translated: patch.translated,
-          isFinal: patch.heardFinal === true || patch.translatedFinal === true,
+          // Per-side finals (fix round 2 P0): heard-final and
+          // translated-final close independently, in either
+          // order — never one conflated final flag.
+          heardFinal: patch.heardFinal === true,
+          translatedFinal: patch.translatedFinal === true,
           source: patch.turnId && isSyncTurnId(peerId, patch.turnId) ? "sync" : "local",
         });
         canonicalId = resolved.canonicalId;
@@ -5796,6 +5806,13 @@ export default function Home() {
           await new Promise((r) => setTimeout(r, 500));
           continue;
         }
+        // Prune AGAIN after the voice-over/mode waits (fix
+        // round 2): an item that went stale while waiting for
+        // the local voice-over must not speak over fresh turns.
+        const prunedAfterWait = confVoiceQueueRef.current.pruneStale(Date.now(), VOICE_QUEUE_MAX_AGE_MS);
+        if (prunedAfterWait > 0) {
+          diagRef.current?.noteEngineEvent("queue-drop", `voice queue: ${prunedAfterWait} stale item(s) cancelled after voice-over wait (>${VOICE_QUEUE_MAX_AGE_MS / 1000}s old)`, "—");
+        }
         const item = confVoiceQueueRef.current.next();
         if (!item) break;
         // One voice claim per utterance: if the local engine (or
@@ -5804,6 +5821,7 @@ export default function Home() {
         if (!utteranceRegistryRef.current.claimVoice({
           speakerId: item.speakerId,
           canonicalId: item.canonicalId,
+          turnId: item.turnId,
           text: item.text,
           source: "fanout",
         })) {
@@ -5813,11 +5831,14 @@ export default function Home() {
         setVoiceOverSource("conference", true);
         syncRemoteAudioDuck();
         const queuedAt = item.at;
+        let fanoutStarted = false;
+        const fanoutSpeakAt = Date.now();
         try {
           await speakWithSpeechSynthesis(item.text, item.lang, {
             // Distinct preset pitch per speaker on fan-out TTS.
             pitch: pitchForSpeaker(item.speakerId),
             onStart: () => {
+              fanoutStarted = true;
               confLatencyRef.current.record(item.speakerId, item.lang, "voice", Date.now() - queuedAt);
               voiceOverStartedTotalRef.current += 1;
               // Dec 26: fan-out TTS was audible but turnsPlayed
@@ -5828,6 +5849,17 @@ export default function Home() {
             },
           });
         } finally {
+          // TTS failure releases the claim (fix round 2): a
+          // fan-out copy that never sounded must not consume
+          // the utterance's one voice permanently.
+          if (!fanoutStarted && Date.now() - fanoutSpeakAt < 1000) {
+            utteranceRegistryRef.current.releaseVoiceClaim({
+              speakerId: item.speakerId,
+              canonicalId: item.canonicalId,
+              turnId: item.turnId,
+              source: "fanout",
+            });
+          }
           setVoiceOverSource("conference", false);
           syncRemoteAudioDuck();
         }
@@ -6135,7 +6167,14 @@ export default function Home() {
         // Stale-work cancellation: a copy of this utterance
         // already finalised (sync twin / late final) — spending a
         // provider call here only queues delay + a duplicate.
-        if (t.canonicalId && utteranceRegistryRef.current.alreadyFinal(peerId, t.id) && t.final) return false;
+        // Per-side final (fix round 2): skip when this copy's
+        // translated side already closed OR its twin finalised
+        // (non-final copy, twin-finalised) — the old
+        // `alreadyFinal && t.final` was dead code, since a
+        // final turn is never rescuable anyway. A genuine
+        // repeat's progression starts after the twin's speech
+        // ended and is never skipped.
+        if (utteranceRegistryRef.current.alreadyFinalForTurn(peerId, t.id, t.heard)) return false;
         if (!isRescuableHeardFinal(t, peerId, now, staleMs)) return false;
         // Dec 5: a turn whose TRANSLATED side already carries
         // interim text is still rescuable — only a FINAL
@@ -6237,6 +6276,14 @@ export default function Home() {
         // flight across every peer/invocation; the claim above
         // is held while waiting, so duplicates still no-op.
         await rescueLimiterRef.current.acquire();
+        // Twin may have finalised while queued on the limiter:
+        // stale work is cancelled before spending the POST.
+        if (utteranceRegistryRef.current.alreadyFinalForTurn(peerId, turn.id, turn.heard)) {
+          rescueClaimedRef.current.delete(turn.id);
+          rescueAttemptsRef.current.delete(turn.id);
+          rescueLimiterRef.current.release();
+          return;
+        }
         // Dec 24: abort timer stays armed until the body is
         // fully read (finally below) — clearing it on headers
         // left res.json() unbounded while holding the claim +
@@ -7392,13 +7439,25 @@ export default function Home() {
           // while it plays — same feedback-loop guard as Live
           // and Groq (the app's own TTS must never re-enter the
           // pipeline).
+          let wsStarted = false;
+          const wsSpeakAt = Date.now();
           void speakWithSpeechSynthesis(msg.text, myLangRef.current, {
             onStart: () => {
+              wsStarted = true;
               setVoiceOverSource("synth", true);
               setAudibleVoiceOverSource("synth", true);
               registerPlayedEchoText(msg.text, "ws-tts");
             },
-            onEnd: () => setVoiceOverSource("synth", false),
+            onEnd: () => {
+              setVoiceOverSource("synth", false);
+              if (!wsStarted && Date.now() - wsSpeakAt < 1000) {
+                utteranceRegistryRef.current.releaseVoiceClaim({
+                  speakerId: fromId,
+                  text: msg.text,
+                  source: "ws",
+                });
+              }
+            },
           });
         }
       } else {
@@ -7740,6 +7799,15 @@ export default function Home() {
           // Dec 4: Groq's voice-over (Orpheus / speechSynthesis)
           // mutes the local mic while it plays — the app's own
           // TTS must never re-enter the pipeline.
+          // Dec 26 fix round 2: speak-gate claim — first path
+          // to speak owns the utterance's one voice; fan-out
+          // copy stands down (and vice versa). TTS failure
+          // releases the claim.
+          onVoiceClaim: (text, turnId) =>
+            utteranceRegistryRef.current.claimVoice({ speakerId: peerId, turnId, text, source: "local" }),
+          onVoiceClaimRelease: (text, turnId) => {
+            utteranceRegistryRef.current.releaseVoiceClaim({ speakerId: peerId, turnId, text, source: "local" });
+          },
           onVoiceOverPlaying: (playing) => setVoiceOverSource("groq", playing),
           // QA D1/D4: early echo registration + audible signal.
           onVoiceOverText: (text) => registerPlayedEchoText(text, "local-tts"),
@@ -8041,6 +8109,15 @@ export default function Home() {
           // Dec 4: the V4 voice-over (speechSynthesis) mutes the
           // local mic while it plays — the app's own TTS must
           // never re-enter the pipeline.
+          // Dec 26 fix round 2: speak-gate claim — first path
+          // to speak owns the utterance's one voice; fan-out
+          // copy stands down (and vice versa). TTS failure
+          // releases the claim.
+          onVoiceClaim: (text, turnId) =>
+            utteranceRegistryRef.current.claimVoice({ speakerId: peerId, turnId, text, source: "local" }),
+          onVoiceClaimRelease: (text, turnId) => {
+            utteranceRegistryRef.current.releaseVoiceClaim({ speakerId: peerId, turnId, text, source: "local" });
+          },
           onVoiceOverPlaying: (playing) => setVoiceOverSource("v4", playing),
           // QA D1/D4: early echo registration + audible signal.
           onVoiceOverText: (text) => registerPlayedEchoText(text, "local-tts"),
@@ -8955,7 +9032,15 @@ export default function Home() {
         },
         // QA D1/D4: streamed first-audio echo registration +
         // audible-playback signal for the local-speech bar.
-        onVoiceOverText: (text) => registerPlayedEchoText(text, "local-tts"),
+        onVoiceOverText: (text, turnId) => {
+          registerPlayedEchoText(text, "local-tts");
+          // Streamed audio cannot be pre-claimed, but register
+          // the claim at FIRST AUDIO (owner = turn id) so a
+          // fan-out copy queued behind it stands down.
+          utteranceRegistryRef.current.claimVoice({
+            speakerId: peerId, turnId, text, source: "local", registerOnly: true,
+          });
+        },
         onAudiblePlayback: (playing) => setAudibleVoiceOverSource("live", playing),
         // Item 5 — the pill reads the primary session's queued
         // state ("Translation queued — speaks at the next pause").
@@ -16256,10 +16341,10 @@ export default function Home() {
       )}
 
       {screen === "calling" && (
-        <div className="jt-call-shell">
+        <div className="jt-call-shell jt-call-shell-live">
         <div className="jt-call-inner jt-call-inner-wide">
-        <div className="d-lg-flex gap-3 align-items-start">
-          <div onClick={retryAudioOnTap} className="flex-grow-1" style={{ minWidth: 0 }}>
+        <div className="d-lg-flex gap-3 align-items-start jt-call-row">
+          <div onClick={retryAudioOnTap} className="flex-grow-1 jt-call-column" style={{ minWidth: 0 }}>
           {/* Dec 10 (phone-test-3, reference layout): the call
             header — title + LIVE pill + timer + info. The timer
             is NOT in the reference (deviation, kept: the call
@@ -16539,6 +16624,8 @@ export default function Home() {
               data-testid="voice-mode-text"
               className={`ref-mode-pill${voiceMode === "text" ? " ref-mode-pill-active" : ""}`}
               aria-pressed={voiceMode === "text"}
+              disabled={callState === "connected"}
+              title={callState === "connected" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : undefined}
               onClick={() => setVoiceMode("text")}
             >
               <span aria-hidden="true">🎧</span> Live Translation
@@ -16548,6 +16635,8 @@ export default function Home() {
               data-testid="voice-mode-call"
               className={`ref-mode-pill${voiceMode === "call" ? " ref-mode-pill-active" : ""}`}
               aria-pressed={voiceMode === "call"}
+              disabled={callState === "connected"}
+              title={callState === "connected" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : undefined}
               onClick={() => setVoiceMode("call")}
             >
               <span aria-hidden="true">🎤</span> Original Voice
@@ -16557,6 +16646,8 @@ export default function Home() {
               data-testid="voice-mode-moderated"
               className={`ref-mode-pill${voiceMode === "moderated" ? " ref-mode-pill-active" : ""}`}
               aria-pressed={voiceMode === "moderated"}
+              disabled={callState === "connected"}
+              title={callState === "connected" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : undefined}
               onClick={() => setVoiceMode("moderated")}
             >
               <span aria-hidden="true">👥</span> Take Turns
@@ -16574,6 +16665,11 @@ export default function Home() {
           {!modeSynced && (
             <p className="text-muted small text-center mt-1 mb-0" data-testid="mode-syncing-note">
               Syncing the room&apos;s mode…
+            </p>
+          )}
+          {callState === "connected" && (
+            <p className="text-muted small text-center mt-1 mb-0" data-testid="mode-locked-note">
+              Voice &amp; language locked for this call — end &amp; rejoin to change.
             </p>
           )}
           <p className="text-muted small text-center mt-1 mb-2" data-testid="mode-description">
@@ -16630,7 +16726,7 @@ export default function Home() {
               >
                 ⌄
               </button>
-              {langMenuOpen === "peer" && (
+              {langMenuOpen === "peer" && callState !== "connected" && (
                 <div className="ref-lang-menu" role="menu" aria-label="Their language">
                   {LANGS.map((l) => (
                     <button
@@ -16687,7 +16783,7 @@ export default function Home() {
               >
                 ⌄
               </button>
-              {langMenuOpen === "mine" && (
+              {langMenuOpen === "mine" && callState !== "connected" && (
                 <div className="ref-lang-menu" role="menu" aria-label="My language">
                   {LANGS.map((l) => (
                     <button
@@ -17161,6 +17257,8 @@ export default function Home() {
                 <button
                   type="button"
                   className="btn btn-sm btn-info ms-2 fw-bold"
+                  disabled={callState === "connected"}
+                  title={callState === "connected" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : undefined}
                   onClick={() => {
                     setEchoSuggest(false);
                     setVoiceMode("moderated");
@@ -17471,6 +17569,8 @@ export default function Home() {
                   data-testid="voice-mode-translated"
                   className={`btn btn-sm w-100 text-start ${voiceMode === "translated" ? "btn-success" : "btn-outline-secondary"}`}
                   aria-pressed={voiceMode === "translated"}
+                  disabled={callState === "connected"}
+                  title={callState === "connected" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : undefined}
                   onClick={() => {
                     setVoiceMode("translated");
                     setSettingsOpen(false);

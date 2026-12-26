@@ -1800,22 +1800,22 @@ body {
 
 /* Dec 26 one-box call screen: language/voice picked once at join
    (locked in-call), ONE conversation box dominates, duplicate
-   caption/status boxes hidden or compact, controls reachable. */
-.ref-feed-list {
-  height: 60vh;
-  height: 60dvh;
-  max-height: 60dvh;
-  scroll-behavior: smooth;
-  overscroll-behavior: contain;
-}
+   caption/status boxes hidden or compact, controls reachable.
+   Fix round 2: the feed FLEXES to the remaining viewport height
+   (minmax) instead of a fixed 60dvh that pushed controls below
+   the fold at 390px; controls are sticky/reachable; the page
+   itself never scrolls on phone — only the feed (and, when
+   banners pile up, the call column) scrolls. */
 .jt-call-shell { padding-top: calc(8px + env(safe-area-inset-top)); padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
 .ref-call-header { margin-bottom: 4px; }
 .ref-live-status-row { margin: 0 0 4px; }
 .ref-live-status-row .badge { font-size: 11px; padding: 2px 8px; }
 .jt-call-shell [data-testid="engine-label"],
 .jt-call-shell [data-testid="mode-description"] { display: none; }
+.jt-call-shell [data-testid="mode-locked-note"] { font-size: 11px; }
 .ref-mode-pills { margin-bottom: 2px; gap: 6px; }
 .ref-mode-pill { padding: 6px 10px; font-size: 13px; min-height: 44px; }
+.ref-mode-pill:disabled { opacity: .55; cursor: default; }
 .ref-lang-row { margin: 4px 0; }
 .ref-lang-card { padding: 4px 8px; border-radius: 12px; }
 .ref-flag { font-size: 16px; }
@@ -1833,12 +1833,79 @@ body {
 .conf-tile-status { display: none; }
 .ref-feed { margin-bottom: 6px; }
 .ref-turn { padding: 8px; margin-bottom: 8px; }
+.ref-feed-list {
+  scroll-behavior: smooth;
+  overscroll-behavior: contain;
+}
+/* Call column is a flex column at every width: chrome keeps its
+   natural height, the one conversation box takes the rest. */
+.jt-call-column { display: flex; flex-direction: column; min-height: 0; }
+.jt-call-column > * { flex-shrink: 0; }
+.jt-call-column > .ref-feed {
+  flex: 1 1 auto;
+  min-height: 150px;
+  display: flex;
+  flex-direction: column;
+}
+.jt-call-column > .ref-feed .ref-feed-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+  max-height: none;
+}
+.ref-call-controls {
+  position: sticky;
+  bottom: 0;
+  z-index: 30;
+  padding: 6px 0 calc(4px + env(safe-area-inset-bottom));
+  background: linear-gradient(180deg, rgba(10, 30, 60, 0), rgba(10, 30, 60, .55) 35%);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border-radius: 18px;
+}
 @media (max-width: 991.98px) {
   /* Duplicate boxes on phone: participants card repeats the
-     conference tiles; flow bar repeats the status pill. */
+     conference tiles; flow bar repeats the status pill;
+     keep-open note repeats every call. */
   .jt-call-shell [data-testid="participants-list"],
-  .jt-call-shell .ref-flow-bar { display: none; }
+  .jt-call-shell .ref-flow-bar,
+  .jt-call-shell [data-testid="keep-open-note"] { display: none; }
+  /* Fit 390x844 and 390x667: shell is exactly the viewport,
+     column scrolls internally only when banners pile up,
+     feed flexes to what remains, controls stick to the
+     bottom of the column — always reachable, no page scroll
+     competing with the feed. */
+  .jt-call-shell-live {
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+    padding-bottom: 0;
+  }
+  .jt-call-shell-live .jt-call-inner-wide,
+  .jt-call-shell-live .jt-call-row { height: 100%; min-height: 0; }
+  .jt-call-shell-live .jt-call-column {
+    height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+  }
+  .jt-call-shell-live .jt-call-column::-webkit-scrollbar { display: none; }
+  .jt-call-shell-live .ref-feed { min-height: 140px; }
+  .ref-status-banner { padding: 6px 12px; margin: 2px 0 6px; font-size: 13px; }
+  .ref-status-check { width: 22px; height: 22px; font-size: 12px; }
+  .ref-ctrl-circle { width: 52px; height: 52px; font-size: 22px; }
+  .ref-ctrl-end { width: 62px; height: 62px; font-size: 26px; }
+  .ref-ctrl-label { font-size: 12px; }
+  .jt-call-shell [data-testid="in-call-invite"] { margin-bottom: 8px !important; }
+  .jt-call-shell [data-testid="in-call-invite"] .card-body { padding: 6px 10px; }
+  .jt-call-shell [data-testid="safari-move-note"],
+  .jt-call-shell [data-testid="call-full-note"] { display: none; }
 }
 @media (min-width: 992px) {
-  .ref-feed-list { height: 58vh; height: 58dvh; max-height: 58dvh; }
+  /* Desktop: full-height column, feed flexes with a sensible
+     floor; page scrolls only if chrome + floor exceed the
+     viewport. */
+  .jt-call-shell-live .jt-call-column { min-height: calc(100dvh - 40px); }
+  .jt-call-shell-live .ref-feed { min-height: 320px; }
 }

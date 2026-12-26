@@ -365,7 +365,9 @@ check("QA D1/D4/D5 wiring: early registration, audible bar, stale-evidence clear
   assert.match(v4, /onAudiblePlayback\?\.\(true\)/);
   assert.match(groq, /onAudiblePlayback\?\.\(true\)/);
   // Page: all three engines wired; peer-tts on interim sync too.
-  assert.ok((page.match(/onVoiceOverText: \(text\) => registerPlayedEchoText\(text, "local-tts"\)/g) ?? []).length >= 3);
+  // Live variant carries (text, turnId) since fix round 2
+  // (claim registration at first audio); registration unchanged.
+  assert.ok((page.match(/onVoiceOverText: \(text(, turnId)?\) => \{?\s*registerPlayedEchoText\(text, "local-tts"\)/g) ?? []).length >= 3);
   assert.ok((page.match(/onAudiblePlayback: \(playing\) => setAudibleVoiceOverSource/g) ?? []).length >= 3);
   assert.ok(!/msg\.translatedFinal === true &&\s*msg\.translated\?\.trim\(\) &&\s*\(voiceModeRef/.test(page),
     "peer-tts no longer final-only");

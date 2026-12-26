@@ -316,12 +316,29 @@ export function dedupeFeedTurns(turns: TranscriptTurn[]): TranscriptTurn[] {
       );
       if (idx >= 0) {
         const prev = out[idx];
+        // Dec 26 fix round 2: the fuller / corrected FINAL wins
+        // per side — a later copy carrying the complete or
+        // corrected wording must not lose to an earlier shorter
+        // final just because it arrived first, and an interim
+        // copy never rewrites a final side. chooseHeldText owns
+        // the correction/truncation discipline.
+        const heard =
+          prev.heardFinal && !t.heardFinal
+            ? prev.heard
+            : chooseHeldText(prev.heard, t.heard, { final: t.heardFinal === true });
+        const translated =
+          prev.final && !t.final
+            ? prev.translated
+            : chooseHeldText(prev.translated, t.translated, { final: t.final });
         out[idx] = {
           ...prev,
-          heard: prev.heard.trim() ? prev.heard : t.heard,
-          translated: prev.translated.trim() ? prev.translated : t.translated,
+          heard,
+          translated,
           final: prev.final || t.final,
           heardFinal: prev.heardFinal || t.heardFinal,
+          heardFinalAt: prev.heardFinalAt ?? t.heardFinalAt,
+          detectedLang: prev.detectedLang ?? t.detectedLang,
+          sameLanguage: prev.sameLanguage && t.sameLanguage ? true : prev.sameLanguage ?? t.sameLanguage,
           failed: prev.final || t.final ? undefined : prev.failed && t.failed ? true : undefined,
           delayed: prev.final || t.final ? false : prev.delayed || t.delayed,
         };
