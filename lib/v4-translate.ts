@@ -133,15 +133,24 @@ async function runWithTimeout<T>(
  * Plain per-minute 429s do NOT cool (they recover in seconds). */
 export const GROQ_DAILY_COOLDOWN_MS = 30 * 60_000;
 let groqDailyCoolUntilMs = 0;
+let groqMinuteCoolUntilMs = 0;
 export function isDailyRateLimit(detail?: string | null): boolean {
   return !!detail && /per day|\bRPD\b|\bTPD\b|daily/i.test(detail);
 }
 export function resetV4TranslateCooldownsForTest(): void {
   groqDailyCoolUntilMs = 0;
+  groqMinuteCoolUntilMs = 0;
 }
 function noteGroqResult(b: { ok: boolean; rateLimited?: boolean; errorDetail?: string } | null): void {
   if (b && b.ok === false && b.rateLimited && isDailyRateLimit(b.errorDetail)) {
     groqDailyCoolUntilMs = Date.now() + GROQ_DAILY_COOLDOWN_MS;
+  } else if (b && b.ok === false && b.rateLimited) {
+    // Dec 26: per-minute 429 (10 RPM shared across every
+    // phone/direction) — cool Groq for the retry-after window
+    // so following finals go straight to alternate legs
+    // instead of serially re-hitting the throttled leg.
+    const hint = parseRetryAfterMs(b.errorDetail ?? "") ?? 6000;
+    groqMinuteCoolUntilMs = Date.now() + Math.min(Math.max(hint, 2000), 15_000);
   }
 }
 function groqDailyCooled(): boolean {
@@ -153,6 +162,7 @@ function groqDailyCooled(): boolean {
 function effectiveGroqKey(opts: V4TranslateOpts): string | null {
   if (!opts.groqKey) return null;
   if (opts.skipGroq && (opts.openRouterKey || opts.geminiKey)) return null;
+  if (!opts.groqOnly && Date.now() < groqMinuteCoolUntilMs && (opts.openRouterKey || opts.geminiKey)) return null;
   return opts.groqKey;
 }
 
@@ -188,15 +198,24 @@ function legVerdict(
 function exhaustionPick(
   opts: V4TranslateOpts,
   candidates: SoftCandidate[],
-  nonCoverageFailure: boolean,
+  hardFailure: boolean,
 ): SoftCandidate | null {
-  if (opts.groqOnly || nonCoverageFailure || candidates.length === 0) return null;
+  // Dec 26 live call: Groq 429 / alternate-leg skip / leg
+  // timeout blocked the pick, so script-clean soft-coverage
+  // translations from OpenRouter/Gemini were discarded as
+  // 502 and turns sat Delayed through rescue parks. A soft
+  // candidate (never hard/transliteration) delivered now
+  // beats no translation; score cap keeps gross violations out.
+  if (opts.groqOnly || hardFailure || candidates.length === 0) return null;
+  candidates = candidates.filter((c) => c.score <= 8);
+  if (candidates.length === 0) return null;
   return candidates.reduce((best, c) => (c.score < best.score ? c : best));
 }
 
 type GeminiLegOutcome =
   | { kind: "ok"; text: string }
   | { kind: "soft" }
+  | { kind: "hard" }
   | { kind: "fail"; rateLimited: boolean }
   | { kind: "skipped" };
 
@@ -223,7 +242,7 @@ async function geminiLeg(
   if (g !== null && g.ok && g.text.trim()) {
     const verdict = legVerdict(opts, "gemini-lite", g.text, legDetails, candidates);
     if (verdict === "ok") return { kind: "ok", text: g.text };
-    return verdict === "soft" ? { kind: "soft" } : { kind: "fail", rateLimited: false };
+    return verdict === "soft" ? { kind: "soft" } : { kind: "hard" };
   }
   if (g !== null && g.ok === false) {
     legDetails.push(`gemini-lite:${g.status ?? "thrown"}${g.errorDetail ? ` ${g.errorDetail}` : ""}`);
@@ -250,12 +269,13 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
   let sawRateLimit = false;
   let rateLimitedLeg: V4TranslateVia | undefined;
   let nonCoverageFailure = false;
+  let hardFailure = false;
   const legDetails: string[] = [];
   const candidates: SoftCandidate[] = [];
 
   const groqKey = effectiveGroqKey(opts);
   if (opts.skipGroq && opts.groqKey && !groqKey) {
-    legDetails.push("groq-b:skipped-alternate-leg");
+    legDetails.push(Date.now() < groqMinuteCoolUntilMs && !opts.skipGroq ? "groq-b:minute-cooldown" : "groq-b:skipped-alternate-leg");
     nonCoverageFailure = true;
   } else if (groqKey && groqDailyCooled()) {
     legDetails.push("groq-b:daily-cooldown");
@@ -277,7 +297,7 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
     if (b !== null && b.ok && b.text.trim()) {
       const verdict = legVerdict(opts, "groq-b", b.text, legDetails, candidates);
       if (verdict === "ok") return { ok: true, translated: b.text, via: "groq-b" };
-      if (verdict === "hard") nonCoverageFailure = true;
+      if (verdict === "hard") { nonCoverageFailure = true; hardFailure = true; }
     } else if (b !== null && b.ok && !b.text.trim()) {
       // Empty B answer on real input: starvation, not non-speech
       // — fall through to D (do not return it as a translation).
@@ -308,7 +328,7 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
     if (d !== null && d.ok && d.text.trim()) {
       const verdict = legVerdict(opts, "openrouter-d", d.text, legDetails, candidates);
       if (verdict === "ok") return { ok: true, translated: d.text, via: "openrouter-d" };
-      if (verdict === "hard") nonCoverageFailure = true;
+      if (verdict === "hard") { nonCoverageFailure = true; hardFailure = true; }
     } else {
       if (d !== null && d.ok === false) {
         sawRateLimit = sawRateLimit || d.rateLimited;
@@ -322,12 +342,13 @@ export async function translateV4(opts: V4TranslateOpts): Promise<V4TranslateRes
 
   const g = await geminiLeg(opts, fetchFn, timeoutMs, legDetails, candidates);
   if (g.kind === "ok") return { ok: true, translated: g.text, via: "gemini-lite" };
+  if (g.kind === "hard") { nonCoverageFailure = true; hardFailure = true; }
   if (g.kind === "fail") {
     nonCoverageFailure = true;
     if (g.rateLimited) { sawRateLimit = true; rateLimitedLeg = "gemini-lite"; }
   }
 
-  const pick = exhaustionPick(opts, candidates, nonCoverageFailure);
+  const pick = exhaustionPick(opts, candidates, hardFailure);
   if (pick) {
     return {
       ok: true, translated: pick.text, via: pick.via,
@@ -374,13 +395,14 @@ export async function translateV4Stream(
   let sawRateLimit = false;
   let rateLimitedLeg: V4TranslateVia | undefined;
   let nonCoverageFailure = false;
+  let hardFailure = false;
   let deltasOut = 0;
   const legDetails: string[] = [];
   const candidates: SoftCandidate[] = [];
 
   const groqKey = effectiveGroqKey(opts);
   if (opts.skipGroq && opts.groqKey && !groqKey) {
-    legDetails.push("groq-b:skipped-alternate-leg");
+    legDetails.push(Date.now() < groqMinuteCoolUntilMs && !opts.skipGroq ? "groq-b:minute-cooldown" : "groq-b:skipped-alternate-leg");
     nonCoverageFailure = true;
   } else if (groqKey && groqDailyCooled()) {
     legDetails.push("groq-b:daily-cooldown");
@@ -406,7 +428,7 @@ export async function translateV4Stream(
     if (b !== null && b.ok && b.text.trim()) {
       const verdict = legVerdict(opts, "groq-b", b.text, legDetails, candidates);
       if (verdict === "ok") return { ok: true, translated: b.text, via: "groq-b" };
-      if (verdict === "hard") nonCoverageFailure = true;
+      if (verdict === "hard") { nonCoverageFailure = true; hardFailure = true; }
     } else {
       if (b !== null && b.ok === false) {
         noteGroqResult(b);
@@ -439,7 +461,7 @@ export async function translateV4Stream(
         opts.onDelta(d.text);
         return { ok: true, translated: d.text, via: "openrouter-d" };
       }
-      if (verdict === "hard") nonCoverageFailure = true;
+      if (verdict === "hard") { nonCoverageFailure = true; hardFailure = true; }
     } else {
       if (d !== null && d.ok === false) {
         sawRateLimit = sawRateLimit || d.rateLimited;
@@ -456,12 +478,13 @@ export async function translateV4Stream(
     opts.onDelta(g.text);
     return { ok: true, translated: g.text, via: "gemini-lite" };
   }
+  if (g.kind === "hard") { nonCoverageFailure = true; hardFailure = true; }
   if (g.kind === "fail") {
     nonCoverageFailure = true;
     if (g.rateLimited) { sawRateLimit = true; rateLimitedLeg = "gemini-lite"; }
   }
 
-  const pick = exhaustionPick(opts, candidates, nonCoverageFailure);
+  const pick = exhaustionPick(opts, candidates, hardFailure);
   if (pick) {
     if (deltasOut > 0) opts.onReset();
     opts.onDelta(pick.text);

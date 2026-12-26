@@ -526,7 +526,7 @@ const RESCUE_MAX_ATTEMPTS = 3;
  * this long after attempt N-1 fails (5 s, then 10 s). A stuck
  * turn is re-tried at ~6 s, ~11 s and ~21 s after its
  * heard-final, then marked failed. */
-const RESCUE_BACKOFF_BASE_MS = 5000;
+const RESCUE_BACKOFF_BASE_MS = 2000; // Dec26: alternate-leg rescue, short backoff
 /** Dec 10: a 429 parks the turn for a full burst window
  * (Dec 20: 15 s, alternate leg on retry — bounded terminal
  * inside the stale watchdog deadline, never a 3-minute spin)
@@ -536,7 +536,7 @@ const RESCUE_BACKOFF_BASE_MS = 5000;
  * parked attempt still counts toward RESCUE_MAX_ATTEMPTS, so a
  * persistently throttled turn still reaches a terminal failed
  * state (after at most 3 parks) instead of parking forever. */
-const RESCUE_429_PARK_MS = 15000;
+const RESCUE_429_PARK_MS = 4000; // Dec26: was 15s park = Delayed minute
 /** Per-peer jitter, 0–3 s, stable per peer id: three sessions
  * failing together used to retry at the same instant and 429
  * again as one — the jitter spreads the retries so they do not
@@ -6160,7 +6160,7 @@ export default function Home() {
               body: JSON.stringify({
                 text: turn.heard, from: "auto",
                 speakerLang: turn.fromLang ?? undefined, to, context,
-                alternateLeg: attempts === 1,
+                alternateLeg: true, // Dec 26: rescue = Groq already failed/slow; never re-park on its 429
               }),
             });
           } catch (err) {
@@ -7045,11 +7045,7 @@ export default function Home() {
                         data-testid={delayed ? "feed-turn-delayed" : isLiveLine ? "translated-caption" : "feed-turn-text"}
                       >
                         {delayed ? "Delayed — retrying…" : "Translating…"}
-                        <span
-                          className="spinner-grow spinner-grow-sm text-success ms-2"
-                          role="status"
-                          aria-label={delayed ? "Translation delayed, retrying" : "Still translating"}
-                        />
+<span role="status" aria-label={delayed ? "Translation delayed, retrying" : "Still translating"} />
                       </div>
                     ) : null}
                     {failed && (

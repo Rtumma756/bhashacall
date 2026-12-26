@@ -157,7 +157,7 @@ check("banner: one derived status, quiet/failure beats real-time claim", () => {
 check("scroll: new final pins to bottom, interim respects scroll-up", () => {
   assert.equal(T.shouldAutoScrollFeed({ behind: true, prevFinalCount: 1, finalCount: 2, prevTurnCount: 2, turnCount: 2 }), true);
   assert.equal(T.shouldAutoScrollFeed({ behind: true, prevFinalCount: 1, finalCount: 1, prevTurnCount: 2, turnCount: 2 }), false);
-  assert.equal(T.shouldAutoScrollFeed({ behind: false, prevFinalCount: 1, finalCount: 1, prevTurnCount: 2, turnCount: 2 }), true);
+  assert.equal(T.shouldAutoScrollFeed({ behind: false, prevFinalCount: 1, finalCount: 1, prevTurnCount: 2, turnCount: 2 }), false); // Dec26: interim growth never scrolls
   assert.equal(T.shouldAutoScrollFeed({ behind: true, prevFinalCount: 1, finalCount: 1, prevTurnCount: 2, turnCount: 3 }), true);
 });
 

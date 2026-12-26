@@ -4260,7 +4260,10 @@ export class CallV4Session {
         trackingInterim?.("");
         interimEmitted = false;
       }
-      const delayMs = final429DelayMs(attempt, result.retryAfterMs);
+      // Dec 26: first retry goes to a DIFFERENT provider —
+      // waiting out Groq retry-after before asking it only
+      // adds delay. Later retries keep bounded backoff.
+      const delayMs = attempt === 0 ? 0 : final429DelayMs(attempt, result.retryAfterMs);
       this.shedSpeculative("final translate 429 retry");
       // Visible Delayed job state, not stuck "Translating…".
       if (record?.turnId) {
@@ -4368,7 +4371,7 @@ export class CallV4Session {
         if (event.t === "delta") {
           assembled += event.text;
           const now = Date.now();
-          if (onInterim && assembled.trim() && (resetPending || now - lastInterimAt >= 100)) {
+          if (onInterim && assembled.trim() && (resetPending || now - lastInterimAt >= 300)) {
             lastInterimAt = now;
             resetPending = false;
             onInterim(assembled);

@@ -451,7 +451,11 @@ export function shouldAutoScrollFeed(opts: {
   prevTurnCount: number;
   turnCount: number;
 }): boolean {
-  if (!opts.behind) return true;
+  // Dec 26: interim text updates arrive many times/sec;
+  // scrolling on each made the feed jump/blink and windows
+  // appear to expand while reading. Scroll only when a new
+  // turn appears or a turn finalises; interim growth stays put.
+  void opts.behind;
   return opts.finalCount > opts.prevFinalCount || opts.turnCount > opts.prevTurnCount;
 }
 

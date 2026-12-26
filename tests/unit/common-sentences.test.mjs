@@ -514,7 +514,8 @@ await checkAsync("R4-7 hard/mixed/speculative never show the pick", async () => 
   });
   assert.equal(r.ok, false, "transliteration leg poisons the pick");
   assert.deepEqual(events.map((e) => e[0]), ["delta", "reset"], "D5 reset stands");
-  // Upstream failure + soft: not "all legs fail only coverage".
+  // Dec26 live: Groq 429 + soft-coverage alternate DELIVERS
+  // (script-clean) instead of 502/Delayed rescue park.
   const r2 = await VT.translateV4({
     systemPrompt: "s", userText: "Meet tomorrow", groqKey: "g",
     openRouterKey: "o", geminiKey: null,
@@ -523,7 +524,7 @@ await checkAsync("R4-7 hard/mixed/speculative never show the pick", async () => 
       ? Response.json({}, { status: 429 })
       : Response.json({ choices: [{ message: { content: "రేపు ఐదు గంటలకు కలుద్దాం" } }] }),
   });
-  assert.equal(r2.ok, false, "429 + soft coverage stays rejected");
+  assert.equal(r2.ok, true, "429 + soft coverage delivers Dec26"); assert.ok(r2.coverageFallback);
   // Speculative groqOnly soft partial: never shown as the turn.
   const r3 = await VT.translateV4({
     systemPrompt: "s", userText: "Meet tomorrow", groqKey: "g",

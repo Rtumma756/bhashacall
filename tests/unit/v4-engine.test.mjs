@@ -50,7 +50,9 @@ const translate = await import(join(outDir, "v4-translate.js"));
 const normalize = await import(join(outDir, "v4-normalize.js"));
 
 const { routeSttLegs, V4_SILENCE_RMS, audioRms, shouldSendToOpenRouter, resolveTurnText, V4_STT_LEG_LABEL, isBleedSegment, allLegs502, chunkedProbeAllowed, V4_ALL_LEGS_502_COOLDOWN_MS, V4_BLEED_RMS_MIN, V4_BLEED_RMS_MAX } = routing;
-const { translateV4, V4_LEG_TIMEOUT_MS } = translate;
+const { translateV4: translateV4Raw, V4_LEG_TIMEOUT_MS, resetV4TranslateCooldownsForTest } = translate;
+// Dec26 minute-cooldown is module state; isolate each case.
+const translateV4 = (o) => { resetV4TranslateCooldownsForTest(); return translateV4Raw(o); };
 const { normalizeDisplayText, normalizeForWer, normalizeSpelling, sameTurnText, digitTokenToWords } = normalize;
 
 let checks = 0;

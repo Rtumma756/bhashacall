@@ -32,4 +32,15 @@ check("rescue abort armed through body read, 14s",()=>{
   assert.match(page,/rescueTimer = setTimeout\(\(\) => rescueCtrl\.abort\(\), 14_000\)/);
   assert.match(page,/clearTimeout\(rescueTimer\);\s+rescueLimiterRef\.current\.release\(\);/);
 });
+check("Dec26 latency+calm UI",()=>{
+  const vt=readFileSync("lib/v4-translate.ts","utf8");
+  assert.match(vt,/groqMinuteCoolUntilMs/); assert.match(vt,/c\.score <= 8/);
+  const v4=readFileSync("lib/call-v4.ts","utf8");
+  assert.match(v4,/attempt === 0 \? 0 : final429DelayMs/);
+  assert.match(v4,/lastInterimAt >= 300/);
+  const page=readFileSync("app/page.tsx","utf8");
+  assert.match(page,/alternateLeg: true,/); assert.ok(!page.includes("spinner-grow"));
+  const css=readFileSync("app/globals.css","utf8");
+  assert.ok(!css.includes("animation: jt-turn-in")); assert.match(css,/\.ref-bubble-translated \{ min-height/);
+});
 console.log(`${n} checks pass`);
