@@ -5,93 +5,130 @@
   "scrollW": 390,
   "scrollH": 667,
   "bodyScrollH": 667,
+  "scrolledY": 0,
   "boxes": [
    {
-    "participantId": "bc-ps87c6",
+    "participantId": "bc-jpducm",
     "name": "You (Host)",
     "rect": {
-     "top": 277,
-     "bottom": 335,
-     "height": 58,
+     "top": 117,
+     "bottom": 282,
+     "height": 165,
      "width": 366,
      "display": "flex",
      "visibility": "visible"
     },
+    "head": {
+     "top": 119,
+     "bottom": 153,
+     "height": 34,
+     "width": 362,
+     "display": "flex",
+     "visibility": "visible"
+    },
     "body": {
-     "top": 322,
-     "bottom": 338,
-     "height": 16,
+     "top": 153,
+     "bottom": 280,
+     "height": 127,
      "width": 362,
      "display": "block",
      "visibility": "visible"
     },
+    "bodyScrollH": 311,
+    "bodyClientH": 127,
     "turns": [
      {
-      "speakerId": "bc-ps87c6",
-      "text": "You (Host) · 4:51 PMENNenu bagunnanu, dhanyavaadaalu.A अI am doing well, thank you.🔊"
+      "speakerId": "bc-jpducm",
+      "text": "You (Host) · 4:54 PMENNenu bagunnanu, dhanyavaadaalu.A अI am doing well, thank you.🔊"
      },
      {
-      "speakerId": "bc-ps87c6",
-      "text": "You (Host) · 4:51 PMENSare, nenu vastaanu.A अOkay, I will come.🔊"
+      "speakerId": "bc-jpducm",
+      "text": "You (Host) · 4:54 PMENSare, nenu vastaanu.A अOkay, I will come.🔊"
      }
     ]
    },
    {
-    "participantId": "bc-j-ei2db12m",
+    "participantId": "bc-j-iywvzc8w",
     "name": "Guest 1",
     "rect": {
-     "top": 343,
-     "bottom": 401,
-     "height": 58,
+     "top": 290,
+     "bottom": 455,
+     "height": 165,
      "width": 366,
      "display": "flex",
      "visibility": "visible"
     },
+    "head": {
+     "top": 292,
+     "bottom": 326,
+     "height": 34,
+     "width": 362,
+     "display": "flex",
+     "visibility": "visible"
+    },
     "body": {
-     "top": 388,
-     "bottom": 404,
-     "height": 16,
+     "top": 326,
+     "bottom": 453,
+     "height": 127,
      "width": 362,
      "display": "block",
      "visibility": "visible"
     },
+    "bodyScrollH": 337,
+    "bodyClientH": 127,
     "turns": [
      {
-      "speakerId": "bc-j-ei2db12m",
-      "text": "Guest 1 · 4:51 PMENHello, how are you today?A अNamaste, meeru ela unnaru?🔊"
+      "speakerId": "bc-j-iywvzc8w",
+      "text": "Guest 1 · 4:54 PMENHello, how are you today?A अNamaste, meeru ela unnaru?🔊"
      },
      {
-      "speakerId": "bc-j-ei2db12m",
-      "text": "Guest 1 · 4:51 PMENThe meeting is at ten in the morning.A अSamavesam udayam padi gantalaku.🔊"
+      "speakerId": "bc-j-iywvzc8w",
+      "text": "Guest 1 · 4:54 PMENThe meeting is at ten in the morning.A अSamavesam udayam padi gantalaku.🔊"
      }
     ]
    }
   ],
   "boxesContainer": {
-   "top": 277,
-   "bottom": 401,
-   "height": 124,
+   "top": 117,
+   "bottom": 455,
+   "height": 338,
    "width": 366,
    "display": "grid",
    "visibility": "visible"
   },
-  "banner": {
-   "top": 409,
-   "bottom": 439,
+  "feed": {
+   "top": 117,
+   "bottom": 455,
+   "height": 338,
+   "width": 366,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "callColumn": {
+   "top": 4,
+   "bottom": 667,
+   "height": 663,
+   "width": 366,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "header": {
+   "top": 4,
+   "bottom": 34,
    "height": 30,
    "width": 366,
    "display": "flex",
    "visibility": "visible"
   },
-  "invite": {
-   "top": 543,
-   "bottom": 663,
-   "height": 120,
-   "width": 366,
-   "display": "flex",
+  "headerTitle": {
+   "top": 0,
+   "bottom": 0,
+   "height": 0,
+   "width": 0,
+   "display": "none",
    "visibility": "visible"
   },
-  "inviteQr": {
+  "liveStatusRow": {
    "top": 0,
    "bottom": 0,
    "height": 0,
@@ -115,6 +152,99 @@
    "display": "none",
    "visibility": "visible"
   },
+  "toggleRow": {
+   "top": 71,
+   "bottom": 115,
+   "height": 44,
+   "width": 366,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "toggleBtnGroup": {
+   "top": 0,
+   "bottom": 0,
+   "height": 0,
+   "width": 0,
+   "display": "none",
+   "visibility": "visible"
+  },
+  "alerts": [
+   {
+    "testid": "wake-lock-note",
+    "text": "The screen couldn't be kept awake — if the screen locks, the call will pause and",
+    "top": 34,
+    "bottom": 67,
+    "height": 33,
+    "width": 366,
+    "display": "block",
+    "visibility": "visible"
+   }
+  ],
+  "banner": {
+   "top": 463,
+   "bottom": 491,
+   "height": 28,
+   "width": 366,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "controls": {
+   "top": 495,
+   "bottom": 569,
+   "height": 75,
+   "width": 366,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "mute": {
+   "top": 497,
+   "bottom": 559,
+   "height": 63,
+   "width": 76,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "end": {
+   "top": 497,
+   "bottom": 567,
+   "height": 71,
+   "width": 76,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "speaker": {
+   "top": 497,
+   "bottom": 559,
+   "height": 63,
+   "width": 76,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "ctrlHit": {
+   "mute": {
+    "inViewport": true,
+    "hitOk": true,
+    "hitTag": "ref-ctrl-circle"
+   },
+   "end": {
+    "inViewport": true,
+    "hitOk": true,
+    "hitTag": "ref-ctrl-circle ref-ctrl-end"
+   },
+   "speaker": {
+    "inViewport": true,
+    "hitOk": true,
+    "hitTag": "ref-ctrl-circle"
+   }
+  },
+  "earphonesNote": {
+   "top": 0,
+   "bottom": 0,
+   "height": 0,
+   "width": 0,
+   "display": "none",
+   "visibility": "visible"
+  },
   "flowBar": {
    "top": 0,
    "bottom": 0,
@@ -123,28 +253,101 @@
    "display": "none",
    "visibility": "visible"
   },
-  "mute": {
-   "top": 449,
-   "bottom": 525,
-   "height": 76,
-   "width": 76,
+  "invite": {
+   "top": 573,
+   "bottom": 663,
+   "height": 90,
+   "width": 366,
    "display": "flex",
    "visibility": "visible"
   },
-  "end": {
-   "top": 449,
-   "bottom": 535,
-   "height": 86,
-   "width": 76,
-   "display": "flex",
+  "inviteKids": [
+   {
+    "testid": null,
+    "tag": "DIV",
+    "text": "Room code JPDUCM — tell them the code, or share the link",
+    "top": 582,
+    "bottom": 654,
+    "height": 72,
+    "width": 97,
+    "display": "block",
+    "visibility": "visible"
+   },
+   {
+    "testid": "add-someone-btn",
+    "tag": "BUTTON",
+    "text": "➕ Add someone",
+    "top": 602,
+    "bottom": 634,
+    "height": 32,
+    "width": 116,
+    "display": "block",
+    "visibility": "visible"
+   },
+   {
+    "testid": "add-someone-sms-btn",
+    "tag": "BUTTON",
+    "text": "Invite by SMS",
+    "top": 0,
+    "bottom": 0,
+    "height": 0,
+    "width": 0,
+    "display": "none",
+    "visibility": "visible"
+   },
+   {
+    "testid": "safari-move-btn",
+    "tag": "BUTTON",
+    "text": "Move call to Safari",
+    "top": 602,
+    "bottom": 634,
+    "height": 32,
+    "width": 123,
+    "display": "block",
+    "visibility": "visible"
+   },
+   {
+    "testid": "invite-qr",
+    "tag": "DIV",
+    "text": "Scan to join",
+    "top": 0,
+    "bottom": 0,
+    "height": 0,
+    "width": 0,
+    "display": "none",
+    "visibility": "visible"
+   }
+  ],
+  "inviteQr": {
+   "top": 0,
+   "bottom": 0,
+   "height": 0,
+   "width": 0,
+   "display": "none",
    "visibility": "visible"
   },
-  "speaker": {
-   "top": 449,
-   "bottom": 525,
-   "height": 76,
-   "width": 76,
-   "display": "flex",
+  "smsBtn": {
+   "top": 0,
+   "bottom": 0,
+   "height": 0,
+   "width": 0,
+   "display": "none",
+   "visibility": "visible"
+  },
+  "addBtn": {
+   "top": 602,
+   "bottom": 634,
+   "height": 32,
+   "width": 116,
+   "display": "block",
+   "visibility": "visible"
+  },
+  "safariBtn": {
+   "top": 602,
+   "bottom": 634,
+   "height": 32,
+   "width": 123,
+   "display": "block",
    "visibility": "visible"
   },
   "earphoneModal": null,
@@ -156,93 +359,130 @@
   "scrollW": 390,
   "scrollH": 844,
   "bodyScrollH": 844,
+  "scrolledY": 0,
   "boxes": [
    {
-    "participantId": "bc-wxhjcy",
+    "participantId": "bc-9w4rk6",
     "name": "You (Host)",
     "rect": {
-     "top": 277,
-     "bottom": 423,
-     "height": 147,
+     "top": 117,
+     "bottom": 370,
+     "height": 253,
      "width": 366,
      "display": "flex",
      "visibility": "visible"
     },
+    "head": {
+     "top": 119,
+     "bottom": 153,
+     "height": 34,
+     "width": 362,
+     "display": "flex",
+     "visibility": "visible"
+    },
     "body": {
-     "top": 322,
-     "bottom": 421,
-     "height": 100,
+     "top": 153,
+     "bottom": 368,
+     "height": 215,
      "width": 362,
      "display": "block",
      "visibility": "visible"
     },
+    "bodyScrollH": 311,
+    "bodyClientH": 215,
     "turns": [
      {
-      "speakerId": "bc-wxhjcy",
-      "text": "You (Host) · 4:51 PMENNenu bagunnanu, dhanyavaadaalu.A अI am doing well, thank you.🔊"
+      "speakerId": "bc-9w4rk6",
+      "text": "You (Host) · 4:54 PMENNenu bagunnanu, dhanyavaadaalu.A अI am doing well, thank you.🔊"
      },
      {
-      "speakerId": "bc-wxhjcy",
-      "text": "You (Host) · 4:51 PMENSare, nenu vastaanu.A अOkay, I will come.🔊"
+      "speakerId": "bc-9w4rk6",
+      "text": "You (Host) · 4:54 PMENSare, nenu vastaanu.A अOkay, I will come.🔊"
      }
     ]
    },
    {
-    "participantId": "bc-j-43dl3q54",
+    "participantId": "bc-j-amlg5x91",
     "name": "Guest 1",
     "rect": {
-     "top": 431,
-     "bottom": 578,
-     "height": 147,
+     "top": 378,
+     "bottom": 632,
+     "height": 253,
      "width": 366,
      "display": "flex",
      "visibility": "visible"
     },
+    "head": {
+     "top": 380,
+     "bottom": 414,
+     "height": 34,
+     "width": 362,
+     "display": "flex",
+     "visibility": "visible"
+    },
     "body": {
-     "top": 476,
-     "bottom": 576,
-     "height": 100,
+     "top": 414,
+     "bottom": 630,
+     "height": 215,
      "width": 362,
      "display": "block",
      "visibility": "visible"
     },
+    "bodyScrollH": 337,
+    "bodyClientH": 215,
     "turns": [
      {
-      "speakerId": "bc-j-43dl3q54",
-      "text": "Guest 1 · 4:51 PMENHello, how are you today?A अNamaste, meeru ela unnaru?🔊"
+      "speakerId": "bc-j-amlg5x91",
+      "text": "Guest 1 · 4:54 PMENHello, how are you today?A अNamaste, meeru ela unnaru?🔊"
      },
      {
-      "speakerId": "bc-j-43dl3q54",
-      "text": "Guest 1 · 4:51 PMENThe meeting is at ten in the morning.A अSamavesam udayam padi gantalaku.🔊"
+      "speakerId": "bc-j-amlg5x91",
+      "text": "Guest 1 · 4:54 PMENThe meeting is at ten in the morning.A अSamavesam udayam padi gantalaku.🔊"
      }
     ]
    }
   ],
   "boxesContainer": {
-   "top": 277,
-   "bottom": 578,
-   "height": 301,
+   "top": 117,
+   "bottom": 632,
+   "height": 515,
    "width": 366,
    "display": "grid",
    "visibility": "visible"
   },
-  "banner": {
-   "top": 586,
-   "bottom": 616,
+  "feed": {
+   "top": 117,
+   "bottom": 632,
+   "height": 515,
+   "width": 366,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "callColumn": {
+   "top": 4,
+   "bottom": 844,
+   "height": 840,
+   "width": 366,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "header": {
+   "top": 4,
+   "bottom": 34,
    "height": 30,
    "width": 366,
    "display": "flex",
    "visibility": "visible"
   },
-  "invite": {
-   "top": 720,
-   "bottom": 840,
-   "height": 120,
-   "width": 366,
-   "display": "flex",
+  "headerTitle": {
+   "top": 0,
+   "bottom": 0,
+   "height": 0,
+   "width": 0,
+   "display": "none",
    "visibility": "visible"
   },
-  "inviteQr": {
+  "liveStatusRow": {
    "top": 0,
    "bottom": 0,
    "height": 0,
@@ -266,6 +506,99 @@
    "display": "none",
    "visibility": "visible"
   },
+  "toggleRow": {
+   "top": 71,
+   "bottom": 115,
+   "height": 44,
+   "width": 366,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "toggleBtnGroup": {
+   "top": 0,
+   "bottom": 0,
+   "height": 0,
+   "width": 0,
+   "display": "none",
+   "visibility": "visible"
+  },
+  "alerts": [
+   {
+    "testid": "wake-lock-note",
+    "text": "The screen couldn't be kept awake — if the screen locks, the call will pause and",
+    "top": 34,
+    "bottom": 67,
+    "height": 33,
+    "width": 366,
+    "display": "block",
+    "visibility": "visible"
+   }
+  ],
+  "banner": {
+   "top": 640,
+   "bottom": 668,
+   "height": 28,
+   "width": 366,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "controls": {
+   "top": 672,
+   "bottom": 746,
+   "height": 75,
+   "width": 366,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "mute": {
+   "top": 674,
+   "bottom": 736,
+   "height": 63,
+   "width": 76,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "end": {
+   "top": 674,
+   "bottom": 744,
+   "height": 71,
+   "width": 76,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "speaker": {
+   "top": 674,
+   "bottom": 736,
+   "height": 63,
+   "width": 76,
+   "display": "flex",
+   "visibility": "visible"
+  },
+  "ctrlHit": {
+   "mute": {
+    "inViewport": true,
+    "hitOk": true,
+    "hitTag": "ref-ctrl-circle"
+   },
+   "end": {
+    "inViewport": true,
+    "hitOk": true,
+    "hitTag": "ref-ctrl-circle ref-ctrl-end"
+   },
+   "speaker": {
+    "inViewport": true,
+    "hitOk": true,
+    "hitTag": "ref-ctrl-circle"
+   }
+  },
+  "earphonesNote": {
+   "top": 0,
+   "bottom": 0,
+   "height": 0,
+   "width": 0,
+   "display": "none",
+   "visibility": "visible"
+  },
   "flowBar": {
    "top": 0,
    "bottom": 0,
@@ -274,28 +607,101 @@
    "display": "none",
    "visibility": "visible"
   },
-  "mute": {
-   "top": 626,
-   "bottom": 702,
-   "height": 76,
-   "width": 76,
+  "invite": {
+   "top": 750,
+   "bottom": 840,
+   "height": 90,
+   "width": 366,
    "display": "flex",
    "visibility": "visible"
   },
-  "end": {
-   "top": 626,
-   "bottom": 712,
-   "height": 86,
-   "width": 76,
-   "display": "flex",
+  "inviteKids": [
+   {
+    "testid": null,
+    "tag": "DIV",
+    "text": "Room code 9W4RK6 — tell them the code, or share the link",
+    "top": 759,
+    "bottom": 831,
+    "height": 72,
+    "width": 97,
+    "display": "block",
+    "visibility": "visible"
+   },
+   {
+    "testid": "add-someone-btn",
+    "tag": "BUTTON",
+    "text": "➕ Add someone",
+    "top": 779,
+    "bottom": 811,
+    "height": 32,
+    "width": 116,
+    "display": "block",
+    "visibility": "visible"
+   },
+   {
+    "testid": "add-someone-sms-btn",
+    "tag": "BUTTON",
+    "text": "Invite by SMS",
+    "top": 0,
+    "bottom": 0,
+    "height": 0,
+    "width": 0,
+    "display": "none",
+    "visibility": "visible"
+   },
+   {
+    "testid": "safari-move-btn",
+    "tag": "BUTTON",
+    "text": "Move call to Safari",
+    "top": 779,
+    "bottom": 811,
+    "height": 32,
+    "width": 123,
+    "display": "block",
+    "visibility": "visible"
+   },
+   {
+    "testid": "invite-qr",
+    "tag": "DIV",
+    "text": "Scan to join",
+    "top": 0,
+    "bottom": 0,
+    "height": 0,
+    "width": 0,
+    "display": "none",
+    "visibility": "visible"
+   }
+  ],
+  "inviteQr": {
+   "top": 0,
+   "bottom": 0,
+   "height": 0,
+   "width": 0,
+   "display": "none",
    "visibility": "visible"
   },
-  "speaker": {
-   "top": 626,
-   "bottom": 702,
-   "height": 76,
-   "width": 76,
-   "display": "flex",
+  "smsBtn": {
+   "top": 0,
+   "bottom": 0,
+   "height": 0,
+   "width": 0,
+   "display": "none",
+   "visibility": "visible"
+  },
+  "addBtn": {
+   "top": 779,
+   "bottom": 811,
+   "height": 32,
+   "width": 116,
+   "display": "block",
+   "visibility": "visible"
+  },
+  "safariBtn": {
+   "top": 779,
+   "bottom": 811,
+   "height": 32,
+   "width": 123,
+   "display": "block",
    "visibility": "visible"
   },
   "earphoneModal": null,

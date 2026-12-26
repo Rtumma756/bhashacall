@@ -2026,3 +2026,13 @@ body {
   .jt-connected [data-testid="in-call-invite"] .btn { padding: 2px 9px; min-height: 32px; font-size: 12px; white-space: nowrap; }
   .jt-connected [data-testid="add-someone-sms-btn"] { display: none; }
 }
+/* Dec 26 person boxes round 3 (tester conditional: invite 90px,
+   room-code text wrapped 4 lines; header info button clipped):
+   room-code block one line ellipsis, invite truly one slim row. */
+@media (max-width: 991.98px) {
+  .jt-connected [data-testid="in-call-invite"] .card-body > div:first-child {
+    flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .jt-connected .ref-call-header { align-items: center; overflow: visible; }
+  .jt-connected .ref-info-btn { width: 28px; height: 28px; flex: 0 0 auto; }
+}
