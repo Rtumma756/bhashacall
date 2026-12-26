@@ -1991,3 +1991,38 @@ body {
   .jt-person-boxes[data-count="2"] { grid-template-columns: 1fr 1fr; grid-auto-rows: 1fr; }
   .jt-connected .ref-mode-pills, .jt-connected .ref-lang-row { opacity: .85; }
 }
+
+/* Dec 26 person boxes fix round (tester FAIL: boxes 36%/19% of
+   viewport, 16px body at 390x667): connected phone chrome is
+   now truly slim — header one line, wake/alerts one line,
+   filter hidden, controls compact, invite ONE row — and the
+   boxes flex to ALL remaining height (min-height 0, no floor
+   fighting the column). */
+.jt-connected .alert { padding: 6px 10px; font-size: 12.5px; margin-bottom: 4px; border-radius: 12px; }
+.jt-connected [data-testid="wake-lock-note"],
+.jt-connected [data-testid="listening-empty-note"],
+.jt-connected [data-testid="away-note"] {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.jt-connected .jt-person-head { min-height: 34px; padding: 3px 10px; }
+.jt-connected .jt-person-head .conf-avatar { width: 26px !important; height: 26px !important; }
+@media (max-width: 991.98px) {
+  .jt-connected { padding-top: calc(4px + env(safe-area-inset-top)); }
+  .jt-connected .ref-call-header { min-height: 30px; }
+  .jt-connected .ref-call-title, .jt-connected .ref-lang-icon { display: none; }
+  .jt-connected .ref-live-status-row { display: none; }
+  .jt-connected .ref-toggle-row { min-height: 30px; align-items: center; }
+  .jt-connected .ref-toggle-row .btn-group { display: none; }
+  .jt-connected .ref-transcription-toggle { font-size: 12px; }
+  .jt-connected .jt-call-column > .ref-feed { flex: 1 1 0; min-height: 0; }
+  .jt-connected .jt-person-boxes { height: 100%; }
+  .jt-connected .ref-status-banner { padding: 3px 10px; font-size: 12px; }
+  .jt-connected .ref-call-controls { padding: 2px 0 calc(2px + env(safe-area-inset-bottom)); }
+  .jt-connected .ref-ctrl-circle { width: 44px; height: 44px; font-size: 19px; }
+  .jt-connected .ref-ctrl-end { width: 52px; height: 52px; font-size: 22px; }
+  .jt-connected .ref-ctrl-btn { gap: 2px; }
+  .jt-connected .ref-ctrl-label { font-size: 11px; }
+  .jt-connected [data-testid="in-call-invite"] .card-body { flex-wrap: nowrap; overflow: hidden; padding: 4px 8px; }
+  .jt-connected [data-testid="in-call-invite"] .btn { padding: 2px 9px; min-height: 32px; font-size: 12px; white-space: nowrap; }
+  .jt-connected [data-testid="add-someone-sms-btn"] { display: none; }
+}
