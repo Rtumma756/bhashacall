@@ -347,7 +347,8 @@ check("page wiring: routing gate, fan-out, same-lang duck, avatars, QR, host con
   assert.match(page, /const throttleMs = 350;/, "interim throttle 150ms every topology (Dec 12 STT fix)");
   assert.match(page, /msg\.fanout === true && msg\.targetLang/, "fan-out receive routing");
   assert.match(page, /sameLanguage[\s\S]{0,200}return ttsSpeaking \? DUCKED_VOLUME : 1/, "same-language original audible");
-  assert.match(page, /<ConferenceStage tiles=\{confTiles\} \/>/, "avatar stage replaces holograms");
+  assert.match(page, /jt-person-boxes/, "Dec26 person boxes replace tiny avatar tiles");
+  assert.match(page, /turns: feedTurns\.filter\(\(t\) => t\.peerId === p\.id\)/, "each box holds only its person's turns");
   assert.ok(!page.includes("<HoloStage"), "holograms no longer rendered");
   assert.match(page, /data-testid="name-input"/);
   assert.match(page, /data-testid="joiner-name-input"/);

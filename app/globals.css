@@ -1909,3 +1909,85 @@ body {
   .jt-call-shell-live .jt-call-column { min-height: calc(100dvh - 40px); }
   .jt-call-shell-live .ref-feed { min-height: 320px; }
 }
+
+/* Dec 26 person boxes (user screenshot): the window is BIG and
+   each assigned person has their own box holding ONLY their
+   voice/text, rolling inside it. Chrome/invite/banner shrink
+   to slim bars once connected so boxes take the screen. */
+.jt-person-window { position: relative; display: flex; flex-direction: column; min-height: 0; }
+.jt-person-boxes {
+  flex: 1 1 auto; min-height: 0;
+  display: grid; gap: 8px;
+  grid-template-columns: 1fr;
+  grid-auto-rows: 1fr;
+}
+.jt-person-boxes[data-count="3"], .jt-person-boxes[data-count="4"] { grid-template-columns: 1fr 1fr; }
+.jt-person-box {
+  display: flex; flex-direction: column; min-height: 0; min-width: 0;
+  border: 2px solid color-mix(in srgb, var(--person-color, #0f766e) 45%, transparent);
+  border-radius: 18px;
+  background: linear-gradient(165deg, rgba(255,255,255,.97), rgba(238,247,253,.92));
+  box-shadow: var(--jt-shadow-card);
+  overflow: hidden;
+}
+.jt-person-speaking { border-color: var(--person-color, #198754); box-shadow: 0 0 0 2px color-mix(in srgb, var(--person-color,#198754) 40%, transparent), var(--jt-shadow-card); }
+.jt-person-head {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+  padding: 6px 10px; min-height: 42px;
+  border-bottom: 1px solid rgba(15,40,70,.08);
+  color: var(--jt-ink);
+}
+.jt-person-head .conf-avatar { width: 30px !important; height: 30px !important; font-size: 12px !important; }
+.jt-person-name { font-weight: 800; font-size: .95rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jt-person-chip { font-size: .72rem; color: #5b7186; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jt-person-status { margin-left: auto; font-size: .72rem; font-weight: 700; color: #198754; white-space: nowrap; }
+.jt-person-body {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto;
+  overscroll-behavior: contain; scroll-behavior: smooth;
+  padding: 8px; scrollbar-width: thin;
+}
+.jt-person-body .ref-turn { margin-bottom: 8px; }
+.jt-person-body .ref-turn-host { flex-direction: row; }
+.jt-person-body .ref-turn-host .ref-turn-body { align-items: stretch; text-align: left; }
+.jt-person-body .ref-turn-host .ref-turn-head { justify-content: flex-start; }
+.jt-person-empty { color: #5b7186; font-size: .85rem; margin: 4px 2px; }
+.jt-feed-anchor { display: none; }
+
+/* Connected: boxes own the screen. Mode/language are locked,
+   so their pickers, the flow bar, earphone note and the
+   duplicate participants card go away; banner + invite become
+   one slim row each; controls stay reachable. */
+.jt-connected .ref-flow-bar,
+.jt-connected .jt-earphones-note,
+.jt-connected [data-testid="participants-list"],
+.jt-connected [data-testid="mode-locked-note"],
+.jt-connected [data-testid="keep-open-note"] { display: none !important; }
+.jt-connected .ref-status-banner {
+  padding: 4px 12px; margin: 2px 0 4px; font-size: 12.5px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.jt-connected .ref-status-banner > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.jt-connected [data-testid="in-call-invite"] { margin-bottom: 4px !important; border-radius: 14px; }
+.jt-connected [data-testid="in-call-invite"] .card-body {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; text-align: left;
+}
+.jt-connected [data-testid="in-call-invite"] .card-body > div:first-child { margin: 0 !important; font-size: 12px; }
+.jt-connected [data-testid="in-call-invite"] .btn { width: auto !important; margin: 0 !important; padding: 4px 12px; min-height: 36px; font-size: 13px; }
+.jt-connected [data-testid="invite-qr"] { display: none; }
+.jt-connected .ref-toggle-row { margin-bottom: 2px; }
+@media (max-width: 991.98px) {
+  /* Phone connected: locked pickers hide entirely — the slim
+     header + toggle row + boxes + banner/invite rows +
+     controls are the whole screen. */
+  .jt-connected .ref-mode-pills,
+  .jt-connected .ref-lang-row,
+  .jt-connected [data-testid="mode-description"] { display: none !important; }
+  .jt-connected .ref-call-header { margin-bottom: 0; }
+  .jt-connected .ref-live-status-row { margin: 0; }
+  .jt-connected .jt-person-boxes[data-count="2"] { grid-template-rows: 1fr 1fr; }
+  .jt-connected .ref-feed { min-height: 0; }
+}
+@media (min-width: 992px) {
+  .jt-person-boxes[data-count="2"] { grid-template-columns: 1fr 1fr; grid-auto-rows: 1fr; }
+  .jt-connected .ref-mode-pills, .jt-connected .ref-lang-row { opacity: .85; }
+}

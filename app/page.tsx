@@ -82,7 +82,7 @@ import {
   VOICE_QUEUE_MAX_AGE_MS,
   isSyncTurnId,
 } from "@/lib/utterance-registry";
-import { ConferenceStage, InviteQr, ParticipantAvatar, type ConferenceTile } from "@/components/conference/ConferenceStage";
+import { InviteQr, ParticipantAvatar } from "@/components/conference/ConferenceStage";
 import { translationCoverageViolations, transliterationViolation } from "@/lib/translation-quality";
 import { JustTalkHero, JustTalkWaveMark, type JustTalkHeroState } from "@/components/justtalk/JustTalkHero";
 import { LanguageDropdown } from "@/components/justtalk/LanguageDropdown";
@@ -6935,22 +6935,29 @@ export default function Home() {
   // the pill tap — a deliberate scroll-up still holds the feed
   // still, but merely watching never falls behind.
   const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
+  // Dec 26 person boxes: one rolling scroll area per assigned
+  // person — a turn only ever scrolls its speaker's own box.
+  const personScrollRefs = useRef(new Map<string, HTMLDivElement>());
   const transcriptRafRef = useRef<number | null>(null);
   const [transcriptBehind, setTranscriptBehind] = useState(false);
   const isTranscriptNearBottom = useCallback((): boolean => {
-    const el = transcriptScrollRef.current;
-    if (!el) return true;
-    return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    const els = [...personScrollRefs.current.values()];
+    if (els.length === 0) {
+      const el = transcriptScrollRef.current;
+      if (!el) return true;
+      return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    }
+    return els.every((el) => el.scrollHeight - el.scrollTop - el.clientHeight < 120);
   }, []);
   const scrollTranscriptToLive = useCallback((): void => {
-    const el = transcriptScrollRef.current;
-    if (!el) return;
+    const els = [...personScrollRefs.current.values()];
+    const targets = els.length > 0 ? els : transcriptScrollRef.current ? [transcriptScrollRef.current] : [];
     // Smooth rolling only when already near the bottom; a new
     // final pins instantly so the latest turn is never below fold.
-    if (isTranscriptNearBottom()) {
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    } else {
-      el.scrollTop = el.scrollHeight;
+    const near = isTranscriptNearBottom();
+    for (const el of targets) {
+      if (near) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      else el.scrollTop = el.scrollHeight;
     }
     setTranscriptBehind(false);
   }, [isTranscriptNearBottom]);
@@ -7062,205 +7069,261 @@ export default function Home() {
         : audioConnected && mediaFlowing
           ? "Listening…"
           : "Waiting for audio…");
-    // Dec 11 conference: avatar tiles replace the holograms — one
-    // identifiable tile per participant (initials + roster colour,
-    // name+language chip, speaking ring, muted/away badges).
-    // Dec 13: status only, no transcript text on the tiles.
-    const latestBySpeaker = new Map<string, TranscriptTurn>();
-    for (const t of feedTurns) latestBySpeaker.set(t.peerId, t);
-    // Dec 13: top language cards show selection/status ONLY —
-    // never a duplicate of the transcript text below (the
-    // Hindi/Gujarati phone test read the duplicated cards as
-    // a second, conflicting transcript).
-    const confTiles: ConferenceTile[] = participants.map((p) => {
-      const turn = latestBySpeaker.get(p.id);
-      return {
-        id: p.id,
-        displayName: p.displayName,
-        initials: p.initials,
-        color: p.color,
-        langName: participantLanguageName(p.langCode, p.lang),
-        speaking: p.speaking,
-        muted: p.muted,
-        isMe: p.isMe,
-        isHost: p.isHost,
-        awayKind: p.awayKind,
-        translating: turn ? turnFeedState(turn) === "translating" : false,
-      };
-    });
-    if (voiceMode === "call" && feedTurns.length === 0) {
-      return (
-        <section className="transcript-panel ref-feed" data-testid="transcript-panel" aria-label="Live transcript">
-          <ConferenceStage tiles={confTiles} />
-          <div ref={transcriptScrollRef} className="transcript-lanes ref-feed-list" data-testid="feed-list">
-            <p className="text-muted small mb-0" data-testid="feed-empty">
-              No translations in Original voice mode — switch to Read translation, Hear translation or
-              Take turns to see them here.
-            </p>
-          </div>
-        </section>
-      );
+    // Dec 26 (user screenshot): ONE BIG BOX PER ASSIGNED PERSON.
+    // Each box holds ONLY that person's voice/text — their turns
+    // roll inside their own box and never appear in anyone
+    // else's. The old layout (tiny participant tiles + one mixed
+    // feed sliver + banner + invite card) left the conversation
+    // a strip; now the boxes ARE the window. A turn whose
+    // speaker left the roster gets its own honest "Peer" box,
+    // never folded into another person's box.
+    type PersonBox = {
+      id: string;
+      label: string;
+      initials: string;
+      color: string;
+      langName: string | null;
+      speaking: boolean;
+      muted: boolean;
+      isMe: boolean;
+      isHost: boolean;
+      awayKind: "away" | "no-audio" | null;
+      turns: TranscriptTurn[];
+    };
+    const boxes: PersonBox[] = participants.map((p) => ({
+      id: p.id,
+      label: p.name ? p.displayName : p.isMe ? (p.isHost ? "You (Host)" : "You") : peerLabel(p.id),
+      initials: p.initials,
+      color: p.color,
+      langName: participantLanguageName(p.langCode, p.lang),
+      speaking: p.speaking,
+      muted: p.muted,
+      isMe: p.isMe,
+      isHost: p.isHost,
+      awayKind: p.awayKind,
+      turns: feedTurns.filter((t) => t.peerId === p.id),
+    }));
+    const orphanTurns = feedTurns.filter((t) => !participants.some((p) => p.id === t.peerId));
+    if (orphanTurns.length > 0) {
+      boxes.push({
+        id: "__peer__",
+        label: "Peer",
+        initials: "P",
+        color: "#64748b",
+        langName: null,
+        speaking: false,
+        muted: false,
+        isMe: false,
+        isHost: false,
+        awayKind: null,
+        turns: orphanTurns,
+      });
     }
-    return (
-      <section className="transcript-panel ref-feed" data-testid="transcript-panel" aria-label="Live transcript">
-        <ConferenceStage tiles={confTiles} />
-        <div
-          ref={transcriptScrollRef}
-          className="transcript-lanes ref-feed-list"
-          data-testid="feed-list"
-          onScroll={() => setTranscriptBehind(!isTranscriptNearBottom())}
+    // The listening placeholder lives in the first other
+    // person's box (never mine) so `translated-caption` stays
+    // exactly one node and the empty state reads where their
+    // words will land.
+    const listeningBoxId = (boxes.find((b) => !b.isMe) ?? boxes[0])?.id;
+
+    const renderTurn = (t: TranscriptTurn) => {
+      const heardLang = turnBadgeLang(t);
+      const lines = twoLineFeedLines(t, heardLang ? LANG_NAME[heardLang] : "");
+      const translating = turnFeedState(t) === "translating";
+      const delayed = turnFeedState(t) === "delayed";
+      const failed = turnFeedState(t) === "failed";
+      const lane = turnLane(t);
+      const isInterim = !t.final;
+      const isLiveLine = liveInterim !== null && t.id === liveInterim.id;
+      const showHeard = showOriginal && !originalHidden.has(t.id);
+      const role = turnRoleLabel(t);
+      const speakerParticipant = participants.find((q) => q.id === t.peerId) ?? null;
+      const cardLabel = speakerParticipant?.name
+        ? speakerParticipant.displayName
+        : lane === "host"
+          ? host?.isMe
+            ? "You (Host)"
+            : "Host"
+          : role === "PEER"
+            ? "Guest"
+            : role.charAt(0) + role.slice(1).toLowerCase();
+      return (
+        <article
+          key={t.id}
+          className={`ref-turn ref-turn-${lane}${isInterim ? " ref-turn-live" : ""}`}
+          data-testid={isInterim ? "feed-turn-interim" : "feed-turn"}
+          data-turn-id={t.id}
+          data-speaker={lane}
+          data-speaker-id={t.peerId}
         >
-          <div className="transcript-turns ref-turns">
-            {feedTurns.length === 0 && (
-              <>
-                {transcriptTurns.length === 0 && (
-                  <p className="transcript-listening" data-testid="translated-caption">
-                    {listeningLine}
-                  </p>
-                )}
-                <p className="text-muted small mb-0" data-testid="feed-empty">
-                  {feedFilter === "recent" && transcriptTurns.length > 0
-                    ? "Nothing in the last 5 minutes — switch to All to see the whole call."
-                    : "Nothing yet — translations appear here as people speak."}
-                </p>
-              </>
+          <div className="ref-turn-body">
+            <div className="ref-turn-head">
+              <span data-testid="feed-turn-label">
+                {cardLabel} · {formatTurnTime(t.at)}
+                {isInterim && <span className="live-badge"> ● LIVE</span>}
+                {translating ? " …" : ""}
+              </span>
+              <span className="ref-lang-badge">{heardLang ? heardLang.toUpperCase() : "—"}</span>
+            </div>
+            {lines[0] && showHeard && (
+              <div
+                className="ref-bubble ref-bubble-heard"
+                data-testid={isLiveLine ? "heard-caption" : "feed-turn-heard"}
+              >
+                {lines[0]}
+              </div>
             )}
-            {feedTurns.map((t) => {
-              // Dec 9 (V5 seamless fix): exactly TWO lines per
-              // turn — line 1 `{detectedLangName}: {heard}`,
-              // line 2 the translation — computed by
-              // twoLineFeedLines, the single place the contract
-              // lives. A turn still translating shows its heard
-              // line with a spinner, never another turn's text.
-              // Dec 10 (reference layout): the same two lines
-              // render as chat cards — guest left-aligned with a
-              // blue left border, host right-aligned with a blue
-              // right border, each with avatar, "Speaker · time"
-              // + language badge, light-blue original bubble,
-              // light-green translation bubble, and a play button
-              // (repeatTurn — the reference's speaker icon).
-              const heardLang = turnBadgeLang(t);
-              const lines = twoLineFeedLines(t, heardLang ? LANG_NAME[heardLang] : "");
-              const translating = turnFeedState(t) === "translating";
-              const delayed = turnFeedState(t) === "delayed";
-              // Dec 10 (guest-stall fix): a failed turn is final
-              // with no translation — it renders the failure
-              // block with a per-turn retry, never the spinner.
-              const failed = turnFeedState(t) === "failed";
-              const lane = turnLane(t);
-              const isInterim = !t.final;
-              const isLiveLine = liveInterim !== null && t.id === liveInterim.id;
-              const showHeard = showOriginal && !originalHidden.has(t.id);
-              const role = turnRoleLabel(t);
-              const speakerParticipant = participants.find((q) => q.id === t.peerId) ?? null;
-              const cardLabel = speakerParticipant?.name
-                ? speakerParticipant.displayName
-                : lane === "host"
-                  ? host?.isMe
-                    ? "You (Host)"
-                    : "Host"
-                  : role === "PEER"
-                    ? "Guest"
-                    : role.charAt(0) + role.slice(1).toLowerCase();
-              return (
-                <article
-                  key={t.id}
-                  className={`ref-turn ref-turn-${lane}${isInterim ? " ref-turn-live" : ""}`}
-                  data-testid={isInterim ? "feed-turn-interim" : "feed-turn"}
-                  data-turn-id={t.id}
-                  data-speaker={lane}
-                >
-                  <ParticipantAvatar
-                    initials={speakerParticipant?.initials ?? cardLabel.slice(0, 1)}
-                    color={speakerParticipant?.color ?? "#0f766e"}
-                    speaking={speakerParticipant?.speaking ?? false}
-                    size={36}
-                    testId="feed-turn-avatar"
-                  />
-                  <div className="ref-turn-body">
-                    <div className="ref-turn-head">
-                      <span data-testid="feed-turn-label">
-                        {cardLabel} · {formatTurnTime(t.at)}
-                        {isInterim && <span className="live-badge"> ● LIVE</span>}
-                        {translating ? " …" : ""}
-                      </span>
-                      <span className="ref-lang-badge">{heardLang ? heardLang.toUpperCase() : "—"}</span>
-                      {speakerParticipant?.speaking && <span className="lane-speaking">● Speaking</span>}
-                    </div>
-                    {lines[0] && showHeard && (
-                      <div
-                        className="ref-bubble ref-bubble-heard"
-                        data-testid={isLiveLine ? "heard-caption" : "feed-turn-heard"}
-                      >
-                        {lines[0]}
-                      </div>
-                    )}
-                    {lines[1] ? (
-                      <div
-                        className="ref-bubble ref-bubble-translated"
-                        data-testid={isLiveLine ? "translated-caption" : "feed-turn-text"}
-                      >
-                        <span className="ref-bubble-translate-icon" aria-hidden="true">
-                          A अ
-                        </span>
-                        <span>{renderRichText(lines[1])}</span>
-                      </div>
-                    ) : translating || delayed ? (
-                      <div
-                        className="ref-bubble ref-bubble-translated"
-                        data-testid={delayed ? "feed-turn-delayed" : isLiveLine ? "translated-caption" : "feed-turn-text"}
-                      >
-                        {delayed ? "Delayed — retrying…" : "Translating…"}
-<span role="status" aria-label={delayed ? "Translation delayed, retrying" : "Still translating"} />
-                      </div>
-                    ) : null}
-                    {failed && (
-                      <div
-                        className="ref-bubble ref-bubble-translated ref-bubble-failed"
-                        data-testid="feed-turn-failed"
-                        data-turn-id={t.id}
-                      >
-                        {lines[1]
-                          ? "Translation may be incomplete — tap to retry"
-                          : "Translation unavailable — tap to retry"}
-                        {t.peerId !== myPeerIdRef.current && !t.id.startsWith("sync-") && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-outline-secondary ms-2 py-0 px-1"
-                            data-testid="retry-turn-btn"
-                            data-turn-id={t.id}
-                            onClick={() => retryTurn(t.id)}
-                          >
-                            Try again
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
+            {lines[1] ? (
+              <div
+                className="ref-bubble ref-bubble-translated"
+                data-testid={isLiveLine ? "translated-caption" : "feed-turn-text"}
+              >
+                <span className="ref-bubble-translate-icon" aria-hidden="true">
+                  A अ
+                </span>
+                <span>{renderRichText(lines[1])}</span>
+              </div>
+            ) : translating || delayed ? (
+              <div
+                className="ref-bubble ref-bubble-translated"
+                data-testid={delayed ? "feed-turn-delayed" : isLiveLine ? "translated-caption" : "feed-turn-text"}
+              >
+                {delayed ? "Delayed — retrying…" : "Translating…"}
+                <span role="status" aria-label={delayed ? "Translation delayed, retrying" : "Still translating"} />
+              </div>
+            ) : null}
+            {failed && (
+              <div
+                className="ref-bubble ref-bubble-translated ref-bubble-failed"
+                data-testid="feed-turn-failed"
+                data-turn-id={t.id}
+              >
+                {lines[1]
+                  ? "Translation may be incomplete — tap to retry"
+                  : "Translation unavailable — tap to retry"}
+                {t.peerId !== myPeerIdRef.current && !t.id.startsWith("sync-") && (
                   <button
                     type="button"
-                    className="ref-play-btn"
-                    aria-label={`Hear this turn again (${cardLabel})`}
-                    disabled={voiceOverBusy || !t.final || !t.translated}
-                    onClick={() => repeatTurn(t)}
+                    className="btn btn-sm btn-outline-secondary ms-2 py-0 px-1"
+                    data-testid="retry-turn-btn"
+                    data-turn-id={t.id}
+                    onClick={() => retryTurn(t.id)}
                   >
-                    🔊
+                    Try again
                   </button>
-                </article>
-              );
-            })}
+                )}
+              </div>
+            )}
           </div>
-          {transcriptBehind && (
-            <button
-              type="button"
-              className="new-turns-pill"
-              data-testid="new-turns-pill"
-              onClick={scrollTranscriptToLive}
-            >
-              ↓ {liveInterim ? "Live" : "New turns"}
-            </button>
-          )}
+          <button
+            type="button"
+            className="ref-play-btn"
+            aria-label={`Hear this turn again (${cardLabel})`}
+            disabled={voiceOverBusy || !t.final || !t.translated}
+            onClick={() => repeatTurn(t)}
+          >
+            🔊
+          </button>
+        </article>
+      );
+    };
+
+    return (
+      <section className="transcript-panel ref-feed jt-person-window" data-testid="transcript-panel" aria-label="Live transcript">
+        <div
+          className="jt-person-boxes"
+          data-testid="conference-stage"
+          data-count={boxes.length}
+          role="group"
+          aria-label="People in this call — one box each"
+        >
+          {boxes.map((b) => {
+            const translating = b.turns.some((t) => turnFeedState(t) === "translating");
+            return (
+              <div
+                key={b.id}
+                className={`jt-person-box${b.speaking ? " jt-person-speaking" : ""}${b.isMe ? " jt-person-me" : ""}`}
+                data-testid="conference-tile"
+                data-participant-id={b.id}
+                data-speaking={b.speaking ? "true" : "false"}
+                style={{ ["--person-color" as string]: b.color }}
+              >
+                <div className="jt-person-head">
+                  <ParticipantAvatar
+                    initials={b.initials}
+                    color={b.color}
+                    speaking={b.speaking}
+                    size={30}
+                    testId="conference-avatar"
+                  />
+                  <span className="jt-person-name" data-testid="conference-tile-name">
+                    {b.label}
+                  </span>
+                  <span className="jt-person-chip" data-testid="conference-tile-chip">
+                    {b.langName ?? "…"}
+                    {b.isHost && !b.label.includes("Host") ? " · Host" : ""}
+                    {b.muted ? " · Muted" : ""}
+                    {b.awayKind === "away" ? " · Away" : b.awayKind === "no-audio" ? " · Waiting for audio" : ""}
+                  </span>
+                  {(b.speaking || translating) && (
+                    <span className="jt-person-status" data-testid="conference-tile-status">
+                      {translating ? "Translating…" : "Speaking…"}
+                    </span>
+                  )}
+                </div>
+                <div
+                  ref={(el) => {
+                    if (el) personScrollRefs.current.set(b.id, el);
+                    else personScrollRefs.current.delete(b.id);
+                  }}
+                  className="jt-person-body"
+                  data-testid="person-box-body"
+                  data-participant-id={b.id}
+                  onScroll={(e) => {
+                    const el = e.currentTarget;
+                    setTranscriptBehind(el.scrollHeight - el.scrollTop - el.clientHeight >= 120);
+                  }}
+                >
+                  {b.turns.length === 0 && b.id === listeningBoxId && feedTurns.length === 0 && (
+                    <>
+                      {transcriptTurns.length === 0 && (
+                        <p className="transcript-listening" data-testid="translated-caption">
+                          {listeningLine}
+                        </p>
+                      )}
+                      <p className="jt-person-empty" data-testid="feed-empty">
+                        {voiceMode === "call"
+                          ? "No translations in Original voice mode."
+                          : feedFilter === "recent" && transcriptTurns.length > 0
+                            ? "Nothing in the last 5 minutes — switch to All to see the whole call."
+                            : "Their words land here as they speak."}
+                      </p>
+                    </>
+                  )}
+                  {b.turns.length === 0 && b.id !== listeningBoxId && (
+                    <p className="jt-person-empty">
+                      {b.isMe ? "Your words land here as you speak." : "Their words land here as they speak."}
+                    </p>
+                  )}
+                  {b.turns.map(renderTurn)}
+                </div>
+              </div>
+            );
+          })}
         </div>
+        {/* Legacy single-feed anchor kept for scroll helpers/tests
+            that read feed-list presence; the person boxes above
+            are the one visible rolling surface. */}
+        <div ref={transcriptScrollRef} className="jt-feed-anchor" data-testid="feed-list" aria-hidden="true" />
+        {transcriptBehind && (
+          <button
+            type="button"
+            className="new-turns-pill"
+            data-testid="new-turns-pill"
+            onClick={scrollTranscriptToLive}
+          >
+            ↓ {liveInterim ? "Live" : "New turns"}
+          </button>
+        )}
       </section>
     );
   };
@@ -16341,7 +16404,7 @@ export default function Home() {
       )}
 
       {screen === "calling" && (
-        <div className="jt-call-shell jt-call-shell-live">
+        <div className={`jt-call-shell jt-call-shell-live${callState === "connected" ? " jt-connected" : ""}`}>
         <div className="jt-call-inner jt-call-inner-wide">
         <div className="d-lg-flex gap-3 align-items-start jt-call-row">
           <div onClick={retryAudioOnTap} className="flex-grow-1 jt-call-column" style={{ minWidth: 0 }}>
@@ -17413,7 +17476,7 @@ export default function Home() {
               <span className="ref-ctrl-label">Speaker</span>
             </button>
           </div>
-          <p className="text-muted small text-center mt-2 mb-2">
+          <p className="text-muted small text-center mt-2 mb-2 jt-earphones-note">
             Earphones give the clearest translation — speakerphone can echo it back.
           </p>
 
