@@ -2036,3 +2036,7 @@ body {
   .jt-connected .ref-call-header { align-items: center; overflow: visible; }
   .jt-connected .ref-info-btn { width: 28px; height: 28px; flex: 0 0 auto; }
 }
+@media (max-width: 991.98px) {
+  .jt-connected .jt-invite-hint { display: none; }
+  .jt-connected [data-testid="in-call-room-code"] { font-size: 14px; letter-spacing: .04em; }
+}
