@@ -129,7 +129,10 @@ export type DiagEventKind =
   | "conference-takeover"
   | "conference-prune"
   | "join-retry"
-  | "join-failed";
+  | "join-failed"
+  | "room-open"
+  | "peer-disconnected"
+  | "guest-arriving";
 
 export interface DiagEvent {
   /** ms since call start. */
@@ -249,6 +252,9 @@ export interface DiagStartMeta {
 export type DiagEngineEventKind =
   | "join-retry"
   | "join-failed"
+  | "room-open"
+  | "peer-disconnected"
+  | "guest-arriving"
   | "queue-drop"
   | "buffer-drop"
   | "stale-flush"

@@ -314,8 +314,8 @@ const LEAVING_GRACE_MS = 10000;
  * attempts, ~12 s total) instead of giving up at once; the
  * give-up path restores the interrupted-call card (see
  * failRejoin), never the "room code is busy" dead end. */
-const REJOIN_MAX_ATTEMPTS = 3;
-const REJOIN_BACKOFF_MS = [2500, 5000, 5000];
+const REJOIN_MAX_ATTEMPTS = 8;
+const REJOIN_BACKOFF_MS = [2500, 5000, 5000, 5000, 5000, 5000, 5000, 5000];
 const ICE_RECOVERY_ATTEMPT_MS = 2500;
 const ICE_MAX_RECALLS_PER_CALL = 3;
 /** sessionStorage key for the live call — a tab reload (iOS
@@ -2283,6 +2283,11 @@ export default function Home() {
   // ~1–2 s window, long over by then). Cleared on teardown and
   // when a data channel opens.
   const joinBudgetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Dec 26 tester round2: cancel during rejoin backoff must not
+  // resurrect old room / hijack new room. Generation increments
+  // on teardown; retry timers capture and check it.
+  const callGenRef = useRef(0);
+  const rejoinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const setJoinRetryBoth = useCallback((v: number) => {
     joinRetryRef.current = v;
     setJoinRetry(v);
@@ -3135,16 +3140,38 @@ export default function Home() {
   // Finalised in endCall; a tab killed mid-call finalises on
   // pagehide instead (sendBeacon).
   useEffect(() => {
-    if (screen === "calling" && !diagRef.current) {
+    // Dec 26 host-waiting/guest-alone: diag must start on the
+    // WAITING screen too — host beacons said callId "noroom" and
+    // a truncated peer id, hiding that host and guest were in
+    // DIFFERENT rooms (host k4d7h* vs guest pzftcn).
+    if ((screen === "calling" || screen === "waiting") && roomCode && !diagRef.current) {
       const d = new CallDiag();
       d.start({ room: roomCode, mode: voiceModeRef.current, myLang, peerLang });
       diagRef.current = d;
+      d.noteEngineEvent("room-open", `${roleRef.current ?? "peer"} room ${roomCode}`);
     }
-    if (screen === "calling") diagRef.current?.noteMeta({ peerLang });
+    if (screen === "calling" || screen === "waiting") diagRef.current?.noteMeta({ peerLang });
   }, [screen, roomCode, myLang, peerLang]);
   useEffect(() => {
     if (screen === "calling") diagRef.current?.noteMode(voiceMode);
   }, [screen, voiceMode]);
+  // Dec 26: a waiting host whose PeerJS socket dies is
+  // unregistered (bc-<room> gone) while the screen still says
+  // "Waiting" — guests get peer-unavailable forever. Re-register
+  // promptly whenever the socket is down, foreground or not.
+  useEffect(() => {
+    if (screen !== "waiting" && screen !== "calling") return;
+    const tick = () => {
+      const peer = peerRef.current;
+      if (peer && !peer.destroyed && peer.disconnected && !tearingDownRef.current) {
+        diagRef.current?.noteEngineEvent("peer-disconnected", `re-registering room ${roomCodeRef.current}`);
+        try { peer.reconnect(); } catch { /* next tick retries */ }
+      }
+    };
+    tick();
+    const t = setInterval(tick, 5000);
+    return () => clearInterval(t);
+  }, [screen]);
   useEffect(() => {
     const onPageHide = (e: PageTransitionEvent) => {
       // Dec 5 follow-up #3: a visible tab going away is a real
@@ -12379,6 +12406,12 @@ export default function Home() {
 
   const teardown = useCallback(() => {
     tearingDownRef.current = true;
+    // Dec 26 tester: diag now starts on waiting; every teardown
+    // exit must finalize/clear it or next room reuses old callId.
+    if (diagRef.current?.active) diagRef.current.finalize("teardown");
+    diagRef.current = null;
+    callGenRef.current++;
+    if (rejoinTimerRef.current) { clearTimeout(rejoinTimerRef.current); rejoinTimerRef.current = null; }
     // P0-3: a pending join retry must not re-join after the user
     // cancelled / the call ended.
     if (joinRetryTimerRef.current) {
@@ -12786,6 +12819,8 @@ export default function Home() {
    * teardown here: it would clear the session just re-saved,
    * and nothing is live yet (peer registration failed). */
   const failRejoin = useCallback((message: string) => {
+    if (diagRef.current?.active) diagRef.current.finalize("rejoin-failed");
+    diagRef.current = null;
     const pending = pendingRejoinRef.current;
     pendingRejoinRef.current = null;
     setRejoining(false);
@@ -13745,6 +13780,7 @@ export default function Home() {
       }
     };
     peer.on("open", () => {
+      diagRef.current?.noteEngineEvent("room-open", `host registered bc-${code}`);
       // Dec 5 round 4: registration succeeded — a rejoin in
       // flight is past the failure point, so the interrupted-call
       // card is done (the room is live again; a reconnect
@@ -13766,7 +13802,19 @@ export default function Home() {
       setRejoining(false);
       dialSavedPeers(pending);
     }
+    peer.on("disconnected", () => {
+      // PeerJS destroy() emits disconnected BEFORE _destroyed=true;
+      // immediate reconnect resurrects a zombie registration holding
+      // bc-<room> (tester-proved). Delay + identity/teardown guard.
+      setTimeout(() => {
+        if (tearingDownRef.current || peer.destroyed || peerRef.current !== peer) return;
+        if (screenRef.current !== "waiting" && screenRef.current !== "calling") return;
+        diagRef.current?.noteEngineEvent("peer-disconnected", `host socket down room ${code} — re-registering`);
+        try { peer.reconnect(); } catch { /* heartbeat retries */ }
+      }, 1000);
+    });
     peer.on("connection", (conn) => {
+      diagRef.current?.noteEngineEvent("guest-arriving", `data conn from ${shortPeerId(conn.peer)} room ${code}`);
       wireDataConn(conn, conn.peer);
     });
     // P0-2: no mic is held at create time — handleIncomingCall
@@ -13787,7 +13835,9 @@ export default function Home() {
         // card. A FRESH create (no codeOverride) keeps the old
         // "busy" path — a generated code colliding is a real
         // conflict, not a rejoin.
+        diagRef.current?.noteEngineEvent("join-retry", `host unavailable-id attempt ${attempt + 1} room ${code} — old registration held`);
         if (codeOverride && attempt < REJOIN_MAX_ATTEMPTS) {
+          if (peerRef.current === peer) peerRef.current = null;
           try {
             peer.destroy();
           } catch {
@@ -13807,10 +13857,12 @@ export default function Home() {
           const pending = pendingRejoinRef.current;
           if (pending) saveSession(pending);
           setRejoining(true);
-          setTimeout(
-            () => void createCall(codeOverride, attempt + 1),
-            REJOIN_BACKOFF_MS[attempt] ?? 5000,
-          );
+          const gen = callGenRef.current;
+          rejoinTimerRef.current = setTimeout(() => {
+            rejoinTimerRef.current = null;
+            if (gen !== callGenRef.current || tearingDownRef.current) return;
+            void createCall(codeOverride, attempt + 1);
+          }, REJOIN_BACKOFF_MS[attempt] ?? 5000);
           return;
         }
         if (codeOverride) {
@@ -13971,6 +14023,14 @@ export default function Home() {
       rosterVersionRef.current = 0;
       lastRosterVersionRef.current = 0;
       syncParticipants();
+      peer.on("disconnected", () => {
+        setTimeout(() => {
+          if (tearingDownRef.current || peer.destroyed || peerRef.current !== peer) return;
+          if (screenRef.current !== "waiting" && screenRef.current !== "calling") return;
+          diagRef.current?.noteEngineEvent("peer-disconnected", `guest socket down room ${code} — re-registering`);
+          try { peer.reconnect(); } catch { /* heartbeat retries */ }
+        }, 1000);
+      });
       peer.on("connection", (conn) => {
         wireDataConn(conn, conn.peer);
       });
@@ -14121,13 +14181,19 @@ export default function Home() {
           // on the device-id dedupe, which misses when the stale
           // record's id was never learned.
           if (peerIdOverride && attempt === 0) {
+            if (peerRef.current === peer) peerRef.current = null;
             try {
               peer.destroy();
             } catch {
               /* ignore */
             }
             peerRef.current = null;
-            setTimeout(() => void joinCall(codeOverride, undefined, 1, 0, peerIdOverride), 2500);
+            const gen = callGenRef.current;
+            rejoinTimerRef.current = setTimeout(() => {
+              rejoinTimerRef.current = null;
+              if (gen !== callGenRef.current || tearingDownRef.current) return;
+              void joinCall(codeOverride, undefined, 1, 0, peerIdOverride);
+            }, 2500);
             return;
           }
           // Dec 5 round 4: a rejoin that could not register must
@@ -14246,7 +14312,7 @@ export default function Home() {
                   return;
                 }
                 diagRef.current?.noteEngineEvent("join-failed", `join budget exhausted room ${code}`);
-                setError("Nobody is waiting in that room yet — check the code with the other person.");
+                setError(`Nobody is waiting in room ${code.toUpperCase()} yet — ask the host what code their screen shows; if it differs, open their newest link.`);
                 teardown();
                 setScreen("home");
               }, 55000);
@@ -14283,7 +14349,7 @@ export default function Home() {
         ) {
           return;
         }
-        setError("Nobody is waiting in that room yet — check the code with the other person.");
+        setError(`Nobody is waiting in room ${code.toUpperCase()} yet — ask the host what code their screen shows; if it differs, open their newest link.`);
         teardown();
         setScreen("home");
       } else if (type === "network" || type === "socket-error" || type === "server-error") {
@@ -16048,6 +16114,10 @@ export default function Home() {
           )}
           <div className="spinner-border text-success mb-2" role="status" aria-label="Waiting" />
           <p className="fw-semibold">Waiting for the other person…</p>
+          <p className="text-muted small" data-testid="same-code-note">
+            Keep this screen open. The guest phone must show room <strong>{roomCode.toUpperCase()}</strong> too —
+            a different code means they opened an old link; send this link again.
+          </p>
           {/* Dec 5 round 4: a rejoin retrying its peer registration
             (the old registration has not expired on the server
             yet) says so — the wait is the server catching up,
@@ -16878,7 +16948,9 @@ export default function Home() {
             host may still be creating it. */}
           {joinRetry > 0 && (
             <div className="alert alert-info" role="status" data-testid="still-finding-room-note">
-              Still finding the room… (attempt {joinRetry} of 10)
+              Still finding the room… (attempt {joinRetry} of 10) — you are <strong>not in the call yet</strong>.
+              This phone is joining room <strong>{roomCode.toUpperCase()}</strong>; the host screen must show the same code.
+              If theirs differs, this is an old link — open the host&apos;s newest link.
             </div>
           )}
 

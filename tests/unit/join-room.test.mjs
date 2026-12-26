@@ -1,0 +1,10 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const page=readFileSync("app/page.tsx","utf8"); let n=0; const check=(name,fn)=>{fn();n++;console.log(`ok ${n} - ${name}`)};
+check("diag starts on waiting screen with room",()=>{assert.match(page,/screen === "waiting"\) && roomCode && !diagRef\.current/);assert.match(page,/room-open/);});
+check("signaling reconnect heartbeat + disconnected handlers",()=>{assert.match(page,/setInterval\(tick, 5000\)/);assert.equal((page.match(/peer\.on\("disconnected"/g)||[]).length,2);});
+check("guest alone is honest + code compare",()=>{assert.match(page,/not in the call yet/);assert.match(page,/host screen must show the same code/);assert.match(page,/Nobody is waiting in room \$\{code\.toUpperCase\(\)\}/);});
+check("host waiting same-code guidance",()=>assert.match(page,/same-code-note/));
+check("zombie guard + diag teardown + longer rejoin",()=>{assert.match(page,/zombie registration/);assert.match(page,/peerRef\.current !== peer/);assert.match(page,/finalize\("teardown"\)/);assert.match(page,/REJOIN_MAX_ATTEMPTS = 8/);});
+check("cancel generation guard",()=>{assert.match(page,/callGenRef\.current\+\+/);assert.match(page,/gen !== callGenRef\.current/);});
+console.log(`${n} checks pass`);
