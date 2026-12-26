@@ -2051,7 +2051,7 @@ test("1aa. 'Starting translation…' clears after a mode switch when no translat
   await dismissEarphone(joiner);
 });
 
-test("1ab. a join to an empty room fails fast — 'Nobody is waiting' in seconds, not ~17 s (Dec 5 round 5)", async ({ browser }) => {
+test("1ab. a join to an empty room fails bounded — 'Nobody is waiting' within ~55 s join window (Dec 26 join fix)", async ({ browser }) => {
   test.setTimeout(120_000);
   // Dec 5 UAT, commit b557641: rejoining an empty room sat on
   // "Still finding the room… (attempt 3 of 3)" for ~15 s before
@@ -2078,10 +2078,10 @@ test("1ab. a join to an empty room fails fast — 'Nobody is waiting' in seconds
   await joiner.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
   const t0 = Date.now();
   await joiner.getByTestId("joiner-lang-en").click();
-  const done = await waitForHook(joiner, (h) => (h.error ?? "").includes("Nobody is waiting"), 40_000);
+  const done = await waitForHook(joiner, (h) => (h.error ?? "").includes("Nobody is waiting"), 80_000);
   const elapsedMs = Date.now() - t0;
   console.log(`1ab: empty-room join failed fast in ${elapsedMs}ms`);
-  expect(elapsedMs).toBeLessThan(35_000);
+  expect(elapsedMs).toBeLessThan(75_000);
   expect(done.screen).toBe("home");
 });
 

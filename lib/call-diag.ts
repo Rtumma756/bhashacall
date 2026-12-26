@@ -127,7 +127,9 @@ export type DiagEventKind =
   | "lag-rescue"
   // Dec 11 conference fix D3/D2 (see DiagEngineEventKind).
   | "conference-takeover"
-  | "conference-prune";
+  | "conference-prune"
+  | "join-retry"
+  | "join-failed";
 
 export interface DiagEvent {
   /** ms since call start. */
@@ -245,6 +247,8 @@ export interface DiagStartMeta {
 }
 
 export type DiagEngineEventKind =
+  | "join-retry"
+  | "join-failed"
   | "queue-drop"
   | "buffer-drop"
   | "stale-flush"

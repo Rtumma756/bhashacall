@@ -1904,6 +1904,14 @@ export default function Home() {
   const sendReturned = useCallback(() => {
     if (screenRef.current !== "calling" && screenRef.current !== "waiting") return;
     if (callStateRef.current !== "connected" && callStateRef.current !== "connecting") return;
+    // Dec 26 join fix: iOS suspends a backgrounded host tab and
+    // its PeerJS socket dies, unregistering bc-<room> — guests
+    // then get peer-unavailable and cannot join. On return to
+    // foreground, re-register the same peer id at once.
+    try {
+      const peer = peerRef.current;
+      if (peer && !peer.destroyed && peer.disconnected) peer.reconnect();
+    } catch { /* recovery paths still govern */ }
     sendToAllDataConnsRef.current({ type: "returned", at: Date.now() });
     diagRef.current?.noteEngineEvent("backgrounded", "tab visible again — peers told");
   }, []);
@@ -14190,10 +14198,16 @@ export default function Home() {
             }
           }
           const attemptNow = joinRetryRef.current;
-          if (attemptNow < 3) {
+          // Dec 26 join fix: 3 retries / 12 s was too short when
+          // the host tab is backgrounded sharing the link (iOS
+          // suspends it, bc-<room> unregisters). Keep finding
+          // the room ~45 s so the host returning re-registers
+          // and the guest lands instead of "Nobody waiting".
+          if (attemptNow < 10) {
             const next = attemptNow + 1;
             setJoinRetryBoth(next);
-            const backoff = [1000, 2000, 3000][attemptNow] ?? 3000;
+            diagRef.current?.noteEngineEvent("join-retry", `peer-unavailable attempt ${next} room ${code}`);
+            const backoff = [1000, 2000, 3000, 5000, 5000, 5000, 5000, 5000, 5000, 5000][attemptNow] ?? 5000;
             if (joinRetryTimerRef.current) clearTimeout(joinRetryTimerRef.current);
             joinRetryTimerRef.current = setTimeout(() => {
               joinRetryTimerRef.current = null;
@@ -14231,10 +14245,11 @@ export default function Home() {
                   );
                   return;
                 }
+                diagRef.current?.noteEngineEvent("join-failed", `join budget exhausted room ${code}`);
                 setError("Nobody is waiting in that room yet — check the code with the other person.");
                 teardown();
                 setScreen("home");
-              }, 12000);
+              }, 55000);
             }
             return;
           }
@@ -16863,7 +16878,7 @@ export default function Home() {
             host may still be creating it. */}
           {joinRetry > 0 && (
             <div className="alert alert-info" role="status" data-testid="still-finding-room-note">
-              Still finding the room… (attempt {joinRetry} of 3)
+              Still finding the room… (attempt {joinRetry} of 10)
             </div>
           )}
 
