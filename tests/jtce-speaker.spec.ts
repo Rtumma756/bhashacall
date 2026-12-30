@@ -1,14 +1,14 @@
 import { test, expect } from "@playwright/test";
 import { waitForHook } from "./helpers";
 
-/** JTCE Playwright layer: speaker flag, r9 marker, kill
+/** JTCE Playwright layer: speaker flag, r10 marker, kill
  *  switch, phone + desktop geometry, same-room toggle and
  *  held strip in a real 2-page local room. Synthetic/local
  *  only — not phone proof. */
-test("speaker flag shows r9 marker at phone width, no overflow", async ({ page }) => {
+test("speaker flag shows r10 marker at phone width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r9/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r10/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 390);
   expect(overflow).toBe(false);
@@ -22,7 +22,7 @@ test("speaker flag shows r9 marker at phone width, no overflow", async ({ page }
 test("speaker marker at desktop width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r9/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r10/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 1280);
   expect(overflow).toBe(false);
@@ -30,9 +30,9 @@ test("speaker marker at desktop width, no overflow", async ({ page }) => {
 
 test("vnext unchanged, kill switch clears speaker, plain link stays legacy", async ({ page }) => {
   await page.goto("/?jtce=vnext");
-  await expect(page.getByText(/JTCE vNext · build 20261230-r9/)).toBeVisible();
+  await expect(page.getByText(/JTCE vNext · build 20261230-r10/)).toBeVisible();
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r9/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r10/)).toBeVisible();
   // R6 stored-enable close: plain link after storing speaker
   // must NOT enable JTCE.
   await page.goto("/");
@@ -67,7 +67,7 @@ test("2-page speaker room: marker, same-room toggle, held strip bounded, talk su
     (h) => h.screen === "calling" && h.callState === "connected", 60_000);
 
   for (const page of [host, guest]) {
-    await expect(page.getByTestId("jtce-vnext-marker")).toContainText("20261230-r9");
+    await expect(page.getByTestId("jtce-vnext-marker")).toContainText("20261230-r10");
     await expect(page.getByTestId("transcript-panel"))
       .toHaveAttribute("data-jtce-talk-surface", "true");
     const held = page.getByTestId("jtce-held-lines");
@@ -79,6 +79,41 @@ test("2-page speaker room: marker, same-room toggle, held strip bounded, talk su
     expect(overflow).toBe(false);
   }
 
+  // R10 (Rakesh phone bug): speaker defaults to Hear
+  // translation on BOTH phones — no Settings hunt, no lock.
+  for (const page of [host, guest]) {
+    await expect(page.getByTestId("jtce-hear-translation-btn"))
+      .toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("jtce-original-voice-btn"))
+      .toHaveAttribute("aria-pressed", "false");
+    await expect(page.getByTestId("voice-mode-translated-pill")).toBeEnabled();
+    await expect(page.getByTestId("voice-mode-call")).toBeEnabled();
+    await expect(page.getByTestId("mode-switch-note")).toBeVisible();
+    await expect(page.getByTestId("mode-locked-note")).toHaveCount(0);
+    await expect(page.getByText("No translations in Original voice mode.")).toHaveCount(0);
+  }
+  // In-call Original switch on host converges on guest, then
+  // back to Hear — same call, no rejoin.
+  await host.getByTestId("jtce-original-voice-btn").click();
+  await expect(host.getByTestId("jtce-original-voice-btn"))
+    .toHaveAttribute("aria-pressed", "true");
+  await expect(guest.getByTestId("jtce-original-voice-btn"))
+    .toHaveAttribute("aria-pressed", "true", { timeout: 15_000 });
+  // >1.5s after host tap: outside host-wins near-simultaneous window.
+  await guest.waitForTimeout(1_700);
+  await guest.getByTestId("jtce-hear-translation-btn").click();
+  await expect(guest.getByTestId("jtce-hear-translation-btn"))
+    .toHaveAttribute("aria-pressed", "true");
+  await expect(host.getByTestId("jtce-hear-translation-btn"))
+    .toHaveAttribute("aria-pressed", "true", { timeout: 15_000 });
+  // Language change in-call without rejoin (host EN -> HI).
+  await host.getByTestId("jtce-my-lang-select").selectOption("hi");
+  await expect(host.getByTestId("jtce-my-lang-select")).toHaveValue("hi");
+  await expect(host.getByTestId("my-lang-btn")).toBeEnabled();
+  await waitForHook(host,
+    (h) => h.screen === "calling" && h.callState === "connected", 15_000);
+
+  await host.screenshot({ path: "test-results/jtce-r10-host.png" });
   const toggle = host.getByTestId("jtce-same-room");
   await expect(toggle).toBeVisible();
   await expect(toggle).toHaveAttribute("aria-pressed", "false");

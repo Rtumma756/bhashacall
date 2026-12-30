@@ -96,7 +96,7 @@ function makeCapture(over = {}) {
     now: () => 5000, ...over });
   return { capture, all, clauses: () => all.filter((e) => e.kind === "clause") };
 }
-await check("marker r7", () => assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r9/));
+await check("marker r7", () => assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r10/));
 // A4/A5/A6 contract brittleness
 await check("A4 plain-text tos=1 accepted as translation", async () => {
   providerScript = null; providerReply = "గేటు దగ్గర కలవండి";
@@ -164,7 +164,7 @@ await check("B5 cleared-cap envelope gate + peerSpeakerState", () => {
   assert.equal(s.peerSpeakerState("x"), "speaker");
 });
 await check("B7 voiceMode call never announces speaker1 + pill", () => {
-  assert.match(page, /Choose Hear translation to translate/);
+  assert.match(page, /Original Voice is on — tap Hear translation above to translate/);
   const at = page.indexOf('voiceModeRef.current === "call") {\n          // R5 B7');
   assert.ok(at > 0);
   assert.ok(page.indexOf("announceCaps(true)", at) > page.indexOf("workletProvenRef.current = true", at));

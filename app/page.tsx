@@ -1168,7 +1168,9 @@ export default function Home() {
   // before connect must close the moment the call connects (the
   // chevrons disable, but an already-open menu stayed usable).
   useEffect(() => {
-    if (callState === "connected") setLangMenuOpen(null);
+    // R10: speaker mode allows in-call language change, so an
+    // open menu stays usable after connect there.
+    if (callState === "connected" && jtceModeRef.current !== "speaker") setLangMenuOpen(null);
   }, [callState]);
   // P2-3 (Dec 3): the earphone nudge is a one-time modal on the
   // first connect in a translation mode — not a footer paragraph
@@ -1522,6 +1524,9 @@ export default function Home() {
   // the localStorage flag stops it on later calls.
   useEffect(() => {
     if (callState !== "connected" || voiceMode === "call") return;
+    // R10: no full-screen earphone modal over the speaker test
+    // screen — it blocked the Hear/Original switch row.
+    if (jtceModeRef.current === "speaker") return;
     if (earphoneNudgeShownRef.current) return;
     earphoneNudgeShownRef.current = true;
     try {
@@ -1658,6 +1663,8 @@ export default function Home() {
   // stale timer restart a translator after endLive().
   const lastLocalTapAtRef = useRef(0);
   const modeStartTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+  // R10: mode-switch re-send timers (convergence retry).
+  const modeResendTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   // Dec 5 round 3 — which side authored my current mode. A
   // roster is a snapshot: it can lag a mode message that already
   // landed, and the first-30-s host-wins rule would then let an
@@ -2650,6 +2657,16 @@ export default function Home() {
       jtceLinkGenerationRef.current = generationFromSearch(window.location.search);
       jtceModeRef.current = resolved.mode;
       setJtceMode(resolved.mode);
+      // R10 (Rakesh phone bug Dec 30): ?jtce=speaker landed in
+      // Original Voice with Hear translation buried+locked in
+      // Settings — "No option to choose". Speaker test link now
+      // DEFAULTS to Hear translation on every phone, before
+      // create/join; Original is one tap away in-call.
+      if (resolved.mode === "speaker" && voiceModeRef.current === "call") {
+        voiceModeRef.current = "translated";
+        setVoiceModeState("translated");
+        translatedModeEnteredAtRef.current = Date.now();
+      }
     } catch {
       /* storage unavailable: stay legacy */
     }
@@ -3330,7 +3347,12 @@ export default function Home() {
       // mode when the call resumes. A host restore is
       // host-authored by definition, so the roster guard treats
       // its stamp as the host's own.
-      const savedMode = saved.mode ?? "call";
+      // R10: a restored speaker session with no/Original saved
+      // mode defaults back to Hear translation (same bug).
+      const savedMode =
+        jtceModeRef.current === "speaker" && (!saved.mode || saved.mode === "call")
+          ? "translated"
+          : (saved.mode ?? "call");
       voiceModeRef.current = savedMode;
       setVoiceModeState(savedMode);
       // Dec 9 (V5 fix round): the restore path assigned the mode
@@ -7082,7 +7104,7 @@ export default function Home() {
           // speaker1 (peers would suppress engines and nobody
           // translates). Pill names the fix plainly.
           if (jtceCapsStateRef.current.withCap) announceCaps(false);
-          setJtcePill("Choose Hear translation to translate — Original Voice is on");
+          setJtcePill("Original Voice is on — tap Hear translation above to translate");
           return;
         }
         if (!workletProvenRef.current) {
@@ -13333,6 +13355,9 @@ export default function Home() {
             leaving?: unknown;
             wsText?: unknown;
             wsTextMsg?: unknown;
+            modePush?: unknown;
+            mode?: unknown;
+            modeAt?: unknown;
             /** Stable per-browser-profile id (Dec 5): the same
              * for every tab this person opens. */
             deviceId?: unknown;
@@ -13543,6 +13568,20 @@ export default function Home() {
           setRosterLang(fromId, validMetaLang);
         }
         if (meta.roster && isRosterMessage(meta.roster)) applyRoster(meta.roster);
+        // R10 mode-push: a guest's in-call Original/Hear switch
+        // rides the media path when its data channel is down
+        // (host roster already had this fallback; guest mode
+        // had none, so phones diverged).
+        if (
+          meta.modePush === true &&
+          (meta.mode === "call" || meta.mode === "text" ||
+            meta.mode === "translated" || meta.mode === "moderated")
+        ) {
+          applyModeMessageRef.current(
+            { type: "mode", mode: meta.mode, at: typeof meta.modeAt === "number" ? meta.modeAt : Date.now() },
+            { fromHost: fromId === hostIdRef.current },
+          );
+        }
         // Dec 3 Web Speech fallback: a peer's translated turn,
         // carried on the media path because their data channel
         // is down. Apply it, then close at once.
@@ -16575,6 +16614,9 @@ export default function Home() {
       if (opts?.broadcast !== false) lastLocalTapAtRef.current = Date.now();
       voiceModeRef.current = mode;
       setVoiceModeState(mode);
+      // R10: stale "Original Voice is on" pill must not survive
+      // switching back to Hear translation.
+      if (mode !== "call") setJtcePill((v) => (v.includes("Original Voice is on") ? "" : v));
       // Dec 23: Read/text on a core language is speculative-first
       // (H3) — say so at the switch. If this phone is designated
       // for nobody, startPrimaryFor never runs and the label kept
@@ -16813,6 +16855,42 @@ export default function Home() {
       const at = Date.now();
       modeStampRef.current = at;
       sendMode(mode, at);
+      // R10 convergence retry: a guest switch could be dropped
+      // by the host-wins near-simultaneous window or a data
+      // channel that was not open yet, leaving phones diverged
+      // (Playwright 2-page repro). Re-send the SAME stamp at
+      // +2 s/+5 s while this switch is still current; the
+      // receiver's same-mode guard makes repeats harmless.
+      // R10: speaker-mode switch also rides media metadata to
+      // peers whose data channel is down (guest->host had no
+      // convergence path; host roster push was host-only).
+      if (jtceModeRef.current === "speaker") {
+        const peer = peerRef.current;
+        if (peer) {
+          for (const rec of peersRef.current.values()) {
+            if (rec.dataConn?.open) continue;
+            try {
+              const push = peer.call(rec.id, localStreamRef.current ?? new MediaStream(), {
+                metadata: {
+                  lang: myLangRef.current, langCode: myLangCodeRef.current,
+                  returnCall: true, modePush: true, mode, modeAt: at,
+                },
+              });
+              push.on("error", () => {});
+              setTimeout(() => { try { push.close(); } catch { /* gone */ } }, 10000);
+            } catch { /* data channel is the other path */ }
+          }
+        }
+      }
+      for (const t of modeResendTimersRef.current) clearTimeout(t);
+      modeResendTimersRef.current = [2000, 5000].map((ms) =>
+        setTimeout(() => {
+          if (voiceModeRef.current === mode && modeStampRef.current === at) {
+            sendMode(mode, at);
+            if (roleRef.current === "host") broadcastRoster();
+          }
+        }, ms),
+      );
       // Dec 5 follow-up: the roster is the convergence backstop
       // (it carries the mode), and it only went out on the 5 s
       // heartbeat — a switch could leave the other phone on the
@@ -18419,6 +18497,55 @@ export default function Home() {
               </button>
             </div>
           )}
+          {/* R10 clear UI: in speaker mode the Original/Hear
+              switch + my language live right under the marker,
+              always visible in-call — never buried in Settings,
+              never locked. Switch broadcasts to the room and
+              restarts translators; no rejoin. */}
+          {jtceMode === "speaker" && (
+            <div
+              className="d-flex flex-wrap gap-2 align-items-center justify-content-center my-2"
+              role="group"
+              aria-label="Hear translation or original voice"
+              data-testid="jtce-mode-switch"
+            >
+              <button
+                type="button"
+                data-testid="jtce-hear-translation-btn"
+                className={`btn btn-sm fw-bold ${voiceMode === "translated" ? "btn-success" : "btn-outline-success"}`}
+                aria-pressed={voiceMode === "translated"}
+                onClick={() => setVoiceMode("translated")}
+              >
+                🔊 Hear translation
+              </button>
+              <button
+                type="button"
+                data-testid="jtce-original-voice-btn"
+                className={`btn btn-sm fw-bold ${voiceMode === "call" ? "btn-secondary" : "btn-outline-secondary"}`}
+                aria-pressed={voiceMode === "call"}
+                onClick={() => setVoiceMode("call")}
+              >
+                🎤 Original voice
+              </button>
+              <label className="small fw-semibold mb-0" htmlFor="jtce-my-lang">
+                I speak
+              </label>
+              <select
+                id="jtce-my-lang"
+                data-testid="jtce-my-lang-select"
+                className="form-select form-select-sm w-auto"
+                aria-label="Change my language in this call"
+                value={myLang}
+                onChange={(e) => changeMyLang(e.target.value as Lang)}
+              >
+                {LANGS.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           {jtceOn(jtceMode) && jtceHeldLines.length > 0 && (
             <div className="jtce-held-lines" data-testid="jtce-held-lines" aria-live="polite">
               {jtceHeldLines.slice(-4).map((line, i) => (
@@ -18628,11 +18755,22 @@ export default function Home() {
           <div className="ref-mode-pills" role="group" aria-label="Translation mode" data-testid="voice-mode-toggle">
             <button
               type="button"
+              data-testid="voice-mode-translated-pill"
+              className={`ref-mode-pill${voiceMode === "translated" ? " ref-mode-pill-active" : ""}`}
+              aria-pressed={voiceMode === "translated"}
+              disabled={callState === "connected" && jtceMode !== "speaker"}
+              title={callState === "connected" && jtceMode !== "speaker" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : "Hear the translated voice — switch any time in this call"}
+              onClick={() => setVoiceMode("translated")}
+            >
+              <span aria-hidden="true">🔊</span> Hear translation
+            </button>
+            <button
+              type="button"
               data-testid="voice-mode-text"
               className={`ref-mode-pill${voiceMode === "text" ? " ref-mode-pill-active" : ""}`}
               aria-pressed={voiceMode === "text"}
-              disabled={callState === "connected"}
-              title={callState === "connected" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : undefined}
+              disabled={callState === "connected" && jtceMode !== "speaker"}
+              title={callState === "connected" && jtceMode !== "speaker" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : "Switch any time in this call — no rejoin needed"}
               onClick={() => setVoiceMode("text")}
             >
               <span aria-hidden="true">🎧</span> Live Translation
@@ -18642,8 +18780,8 @@ export default function Home() {
               data-testid="voice-mode-call"
               className={`ref-mode-pill${voiceMode === "call" ? " ref-mode-pill-active" : ""}`}
               aria-pressed={voiceMode === "call"}
-              disabled={callState === "connected"}
-              title={callState === "connected" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : undefined}
+              disabled={callState === "connected" && jtceMode !== "speaker"}
+              title={callState === "connected" && jtceMode !== "speaker" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : "Switch any time in this call — no rejoin needed"}
               onClick={() => setVoiceMode("call")}
             >
               <span aria-hidden="true">🎤</span> Original Voice
@@ -18653,8 +18791,8 @@ export default function Home() {
               data-testid="voice-mode-moderated"
               className={`ref-mode-pill${voiceMode === "moderated" ? " ref-mode-pill-active" : ""}`}
               aria-pressed={voiceMode === "moderated"}
-              disabled={callState === "connected"}
-              title={callState === "connected" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : undefined}
+              disabled={callState === "connected" && jtceMode !== "speaker"}
+              title={callState === "connected" && jtceMode !== "speaker" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : "Switch any time in this call — no rejoin needed"}
               onClick={() => setVoiceMode("moderated")}
             >
               <span aria-hidden="true">👥</span> Take Turns
@@ -18674,11 +18812,15 @@ export default function Home() {
               Syncing the room&apos;s mode…
             </p>
           )}
-          {callState === "connected" && (
+          {callState === "connected" && jtceMode === "speaker" ? (
+            <p className="text-muted small text-center mt-1 mb-0" data-testid="mode-switch-note">
+              Tap Hear translation, Original voice, or a language to switch in this call — no rejoin needed.
+            </p>
+          ) : callState === "connected" ? (
             <p className="text-muted small text-center mt-1 mb-0" data-testid="mode-locked-note">
               Voice &amp; language locked for this call — end &amp; rejoin to change.
             </p>
-          )}
+          ) : null}
           <p className="text-muted small text-center mt-1 mb-2" data-testid="mode-description">
             {voiceMode === "call"
               ? "A plain voice call — no text, no translation."
@@ -18725,15 +18867,15 @@ export default function Home() {
                 type="button"
                 className="ref-lang-chevron"
                 data-testid="peer-lang-btn"
-                disabled={callState === "connected"}
-                title={callState === "connected" ? "Language is picked once at join and locked for this call" : undefined}
+                disabled={callState === "connected" && jtceMode !== "speaker"}
+                title={callState === "connected" && jtceMode !== "speaker" ? "Language is picked once at join and locked for this call" : "Change language in this call — no rejoin needed"}
                 aria-label="Change their language"
                 aria-expanded={langMenuOpen === "peer"}
                 onClick={() => setLangMenuOpen((v) => (v === "peer" ? null : "peer"))}
               >
                 ⌄
               </button>
-              {langMenuOpen === "peer" && callState !== "connected" && (
+              {langMenuOpen === "peer" && (callState !== "connected" || jtceMode === "speaker") && (
                 <div className="ref-lang-menu" role="menu" aria-label="Their language">
                   {LANGS.map((l) => (
                     <button
@@ -18758,7 +18900,7 @@ export default function Home() {
               data-testid="swap-lang-btn"
               aria-label="Swap languages"
               title="Swap languages"
-              disabled={callState === "connected" || !cardPeerLang || cardPeerLang === myLang}
+              disabled={(callState === "connected" && jtceMode !== "speaker") || !cardPeerLang || cardPeerLang === myLang}
               onClick={swapLanguages}
             >
               ⇄
@@ -18782,15 +18924,15 @@ export default function Home() {
                 type="button"
                 className="ref-lang-chevron"
                 data-testid="my-lang-btn"
-                disabled={callState === "connected"}
-                title={callState === "connected" ? "Language is picked once at join and locked for this call" : undefined}
+                disabled={callState === "connected" && jtceMode !== "speaker"}
+                title={callState === "connected" && jtceMode !== "speaker" ? "Language is picked once at join and locked for this call" : "Change language in this call — no rejoin needed"}
                 aria-label="Change my language"
                 aria-expanded={langMenuOpen === "mine"}
                 onClick={() => setLangMenuOpen((v) => (v === "mine" ? null : "mine"))}
               >
                 ⌄
               </button>
-              {langMenuOpen === "mine" && callState !== "connected" && (
+              {langMenuOpen === "mine" && (callState !== "connected" || jtceMode === "speaker") && (
                 <div className="ref-lang-menu" role="menu" aria-label="My language">
                   {LANGS.map((l) => (
                     <button
@@ -19264,8 +19406,8 @@ export default function Home() {
                 <button
                   type="button"
                   className="btn btn-sm btn-info ms-2 fw-bold"
-                  disabled={callState === "connected"}
-                  title={callState === "connected" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : undefined}
+                  disabled={callState === "connected" && jtceMode !== "speaker"}
+                  title={callState === "connected" && jtceMode !== "speaker" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : "Switch any time in this call — no rejoin needed"}
                   onClick={() => {
                     setEchoSuggest(false);
                     setVoiceMode("moderated");
@@ -19576,8 +19718,8 @@ export default function Home() {
                   data-testid="voice-mode-translated"
                   className={`btn btn-sm w-100 text-start ${voiceMode === "translated" ? "btn-success" : "btn-outline-secondary"}`}
                   aria-pressed={voiceMode === "translated"}
-                  disabled={callState === "connected"}
-                  title={callState === "connected" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : undefined}
+                  disabled={callState === "connected" && jtceMode !== "speaker"}
+                  title={callState === "connected" && jtceMode !== "speaker" ? "Voice mode is picked once at join and locked for this call — end and rejoin to change" : "Switch any time in this call — no rejoin needed"}
                   onClick={() => {
                     setVoiceMode("translated");
                     setSettingsOpen(false);
