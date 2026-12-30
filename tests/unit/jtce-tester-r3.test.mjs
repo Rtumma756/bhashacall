@@ -379,7 +379,7 @@ await check("pending retry bounded with pill event", async () => {
 });
 await check("marker r4", async () => {
   const FLAG = await import(join(outDir, "lib", "jtce-vnext", "flag.js"));
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r10/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r11/);
 });
 
 console.log(`jtce-tester-r3: ${passed} checks passed`);

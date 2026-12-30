@@ -1,14 +1,14 @@
 import { test, expect } from "@playwright/test";
 import { waitForHook } from "./helpers";
 
-/** JTCE Playwright layer: speaker flag, r10 marker, kill
+/** JTCE Playwright layer: speaker flag, r11 marker, kill
  *  switch, phone + desktop geometry, same-room toggle and
  *  held strip in a real 2-page local room. Synthetic/local
  *  only — not phone proof. */
-test("speaker flag shows r10 marker at phone width, no overflow", async ({ page }) => {
+test("speaker flag shows r11 marker at phone width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r10/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r11/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 390);
   expect(overflow).toBe(false);
@@ -17,12 +17,33 @@ test("speaker flag shows r10 marker at phone width, no overflow", async ({ page 
       __BHASHACALL__?: { conference?: { jtce?: { mode?: string } } };
     }).__BHASHACALL__?.conference?.jtce?.mode);
   expect(mode).toBe("speaker");
+  // R11 UAT home: Hear button present, visible, default ON.
+  await expect(page.getByTestId("mode-switch-home")).toBeVisible();
+  await expect(page.getByTestId("jtce-hear-translation-btn")).toBeVisible();
+  await expect(page.getByTestId("jtce-hear-translation-btn")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("jtce-original-voice-btn")).toBeVisible();
+  await page.screenshot({ path: "test-results/uat-r11-home.png" });
+  // Switch on home works before join.
+  await page.getByTestId("jtce-original-voice-btn").click();
+  await expect(page.getByTestId("jtce-original-voice-btn")).toHaveAttribute("aria-pressed", "true");
+  await page.getByTestId("jtce-hear-translation-btn").click();
+  await expect(page.getByTestId("jtce-hear-translation-btn")).toHaveAttribute("aria-pressed", "true");
+});
+
+test("plain home: Hear button present, Original default (legacy unchanged)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await expect(page.getByTestId("mode-switch-home")).toBeVisible();
+  await expect(page.getByTestId("jtce-hear-translation-btn")).toBeVisible();
+  await expect(page.getByTestId("jtce-original-voice-btn")).toHaveAttribute("aria-pressed", "true");
+  await page.getByTestId("jtce-hear-translation-btn").click();
+  await expect(page.getByTestId("jtce-hear-translation-btn")).toHaveAttribute("aria-pressed", "true");
 });
 
 test("speaker marker at desktop width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r10/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r11/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 1280);
   expect(overflow).toBe(false);
@@ -30,9 +51,9 @@ test("speaker marker at desktop width, no overflow", async ({ page }) => {
 
 test("vnext unchanged, kill switch clears speaker, plain link stays legacy", async ({ page }) => {
   await page.goto("/?jtce=vnext");
-  await expect(page.getByText(/JTCE vNext · build 20261230-r10/)).toBeVisible();
+  await expect(page.getByText(/JTCE vNext · build 20261230-r11/)).toBeVisible();
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r10/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r11/)).toBeVisible();
   // R6 stored-enable close: plain link after storing speaker
   // must NOT enable JTCE.
   await page.goto("/");
@@ -51,6 +72,10 @@ test("2-page speaker room: marker, same-room toggle, held strip bounded, talk su
   await host.getByTestId("lang-en").click();
   await host.getByTestId("create-btn").click();
   await host.getByTestId("room-code").waitFor({ timeout: 15_000 });
+  // R11 UAT waiting: button present + Hear default.
+  await expect(host.getByTestId("mode-switch-waiting")).toBeVisible();
+  await expect(host.getByTestId("jtce-hear-translation-btn")).toHaveAttribute("aria-pressed", "true");
+  await host.screenshot({ path: "test-results/uat-r11-waiting.png" });
   const code = ((await host.getByTestId("room-code").textContent()) ?? "")
     .trim().toLowerCase();
   expect(code.length).toBeGreaterThan(0);
@@ -59,6 +84,11 @@ test("2-page speaker room: marker, same-room toggle, held strip bounded, talk su
   const guest = await guestCtx.newPage();
   await guest.goto(`/?room=${code}&hostLang=en&jtce=speaker`);
   await guest.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  // R11 UAT joiner: button present + Hear default before join.
+  await expect(guest.getByTestId("mode-switch-joiner")).toBeVisible();
+  await expect(guest.getByTestId("jtce-hear-translation-btn")).toBeVisible();
+  await expect(guest.getByTestId("jtce-hear-translation-btn")).toHaveAttribute("aria-pressed", "true");
+  await guest.screenshot({ path: "test-results/uat-r11-joiner.png" });
   await guest.getByTestId("joiner-name-input").fill("Guest");
   await guest.getByTestId("joiner-lang-te").click();
   await waitForHook(guest,
@@ -67,7 +97,7 @@ test("2-page speaker room: marker, same-room toggle, held strip bounded, talk su
     (h) => h.screen === "calling" && h.callState === "connected", 60_000);
 
   for (const page of [host, guest]) {
-    await expect(page.getByTestId("jtce-vnext-marker")).toContainText("20261230-r10");
+    await expect(page.getByTestId("jtce-vnext-marker")).toContainText("20261230-r11");
     await expect(page.getByTestId("transcript-panel"))
       .toHaveAttribute("data-jtce-talk-surface", "true");
     const held = page.getByTestId("jtce-held-lines");
@@ -113,7 +143,7 @@ test("2-page speaker room: marker, same-room toggle, held strip bounded, talk su
   await waitForHook(host,
     (h) => h.screen === "calling" && h.callState === "connected", 15_000);
 
-  await host.screenshot({ path: "test-results/jtce-r10-host.png" });
+  await host.screenshot({ path: "test-results/uat-r11-incall.png" });
   const toggle = host.getByTestId("jtce-same-room");
   await expect(toggle).toBeVisible();
   await expect(toggle).toHaveAttribute("aria-pressed", "false");

@@ -17663,6 +17663,59 @@ export default function Home() {
     !isCoreLanguageCode(myLangCode) ||
     (!!primaryPeerCode && !isCoreLanguageCode(primaryPeerCode));
 
+  /* R11 (Rakesh: "How come the button itself is removed"):
+   * ROOT CAUSE — mode UI existed ONLY on the calling screen;
+   * Hear translation had no pill there (Dec 10 reference
+   * layout buried it in Settings), home/joiner/waiting had no
+   * mode button at all, and the calling pills row scrolls off
+   * above the boxes. One shared switch now renders on home,
+   * joiner, waiting AND in-call (sticky), always visible. */
+  const renderHearSwitch = (where: string, withLang = false) => (
+    <div
+      className="d-flex flex-wrap gap-2 align-items-center justify-content-center my-2"
+      role="group"
+      aria-label="Hear translation or original voice"
+      data-testid={`mode-switch-${where}`}
+      style={where === "incall" ? { position: "sticky", top: 0, zIndex: 20, background: "rgba(10,25,40,0.92)", borderRadius: 12, padding: "6px 4px" } : undefined}
+    >
+      <button
+        type="button"
+        data-testid="jtce-hear-translation-btn"
+        className={`btn btn-sm fw-bold ${voiceMode === "translated" ? "btn-success" : "btn-outline-success"}`}
+        aria-pressed={voiceMode === "translated"}
+        onClick={() => setVoiceMode("translated")}
+      >
+        🔊 Hear translation
+      </button>
+      <button
+        type="button"
+        data-testid="jtce-original-voice-btn"
+        className={`btn btn-sm fw-bold ${voiceMode === "call" ? "btn-secondary" : "btn-outline-secondary"}`}
+        aria-pressed={voiceMode === "call"}
+        onClick={() => setVoiceMode("call")}
+      >
+        🎤 Original voice
+      </button>
+      {withLang && (
+        <>
+          <label className="small fw-semibold mb-0" htmlFor="jtce-my-lang">I speak</label>
+          <select
+            id="jtce-my-lang"
+            data-testid="jtce-my-lang-select"
+            className="form-select form-select-sm w-auto"
+            aria-label="Change my language in this call"
+            value={myLang}
+            onChange={(e) => changeMyLang(e.target.value as Lang)}
+          >
+            {LANGS.map((l) => (
+              <option key={l.code} value={l.code}>{l.label}</option>
+            ))}
+          </select>
+        </>
+      )}
+    </div>
+  );
+
   // Test-only: force a render crash to prove the error boundary
   // renders a message + reload button instead of a white page.
   if (
@@ -17851,6 +17904,7 @@ export default function Home() {
                 />
               </div>
 
+              {renderHearSwitch("home")}
               {nonCoreSelected && (
                 <p className="jt-engine-note" data-testid="lang-engine-note">
                   {!isCoreLanguageCode(myLangCode) && !isCoreLanguageCode(theirLangCode)
@@ -18172,6 +18226,7 @@ export default function Home() {
               {justTalkLanguage(inviteHostLangCode)?.name ?? LANG_NAME[inviteHostLang]}.
             </h2>
             <p className="fs-5 mb-3">What do you speak?</p>
+            {renderHearSwitch("joiner")}
             <input
               type="text"
               data-testid="joiner-name-input"
@@ -18341,6 +18396,7 @@ export default function Home() {
               call to Safari to keep talking while you use other apps.
             </p>
           )}
+          {renderHearSwitch("waiting")}
           <div className="spinner-border text-success mb-2" role="status" aria-label="Waiting" />
           <p className="fw-semibold">Waiting for the other person…</p>
           <p className="text-muted small" data-testid="same-code-note">
@@ -18497,55 +18553,7 @@ export default function Home() {
               </button>
             </div>
           )}
-          {/* R10 clear UI: in speaker mode the Original/Hear
-              switch + my language live right under the marker,
-              always visible in-call — never buried in Settings,
-              never locked. Switch broadcasts to the room and
-              restarts translators; no rejoin. */}
-          {jtceMode === "speaker" && (
-            <div
-              className="d-flex flex-wrap gap-2 align-items-center justify-content-center my-2"
-              role="group"
-              aria-label="Hear translation or original voice"
-              data-testid="jtce-mode-switch"
-            >
-              <button
-                type="button"
-                data-testid="jtce-hear-translation-btn"
-                className={`btn btn-sm fw-bold ${voiceMode === "translated" ? "btn-success" : "btn-outline-success"}`}
-                aria-pressed={voiceMode === "translated"}
-                onClick={() => setVoiceMode("translated")}
-              >
-                🔊 Hear translation
-              </button>
-              <button
-                type="button"
-                data-testid="jtce-original-voice-btn"
-                className={`btn btn-sm fw-bold ${voiceMode === "call" ? "btn-secondary" : "btn-outline-secondary"}`}
-                aria-pressed={voiceMode === "call"}
-                onClick={() => setVoiceMode("call")}
-              >
-                🎤 Original voice
-              </button>
-              <label className="small fw-semibold mb-0" htmlFor="jtce-my-lang">
-                I speak
-              </label>
-              <select
-                id="jtce-my-lang"
-                data-testid="jtce-my-lang-select"
-                className="form-select form-select-sm w-auto"
-                aria-label="Change my language in this call"
-                value={myLang}
-                onChange={(e) => changeMyLang(e.target.value as Lang)}
-              >
-                {LANGS.map((l) => (
-                  <option key={l.code} value={l.code}>
-                    {l.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+          {renderHearSwitch("incall", jtceMode === "speaker")}
           {jtceOn(jtceMode) && jtceHeldLines.length > 0 && (
             <div className="jtce-held-lines" data-testid="jtce-held-lines" aria-live="polite">
               {jtceHeldLines.slice(-4).map((line, i) => (
