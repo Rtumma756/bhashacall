@@ -72,6 +72,9 @@ export interface PlaybackIntentEnvelope {
   lang: JtceLang;
   /** Scheduled playback start (epoch ms, sender clock). */
   startsAtMs: number;
+  /** Receiver-relative start (round 2): sender clock skew and
+   *  transit delay both cancel when this is present. */
+  startsInMs?: number;
   estimatedDurationMs: number;
   atMs: number;
 }

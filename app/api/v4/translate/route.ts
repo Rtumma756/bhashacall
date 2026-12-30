@@ -2,7 +2,9 @@ import { NextResponse } from "next/server";
 import { translateV4, translateV4Stream } from "@/lib/v4-translate";
 import { guardExpensiveRoute } from "@/lib/rate-limit";
 import { buildInterpreterPrompt } from "@/lib/v5-latency";
-import { coverageValidation, guardTranslation, stripStrayTrailingToken } from "@/lib/translation-quality";
+import { coverageValidation, guardTranslation, speakerGender, stripStrayTrailingToken } from "@/lib/translation-quality";
+import { buildMeaningPromptSplit, checkMeaning } from "@/lib/jtce-vnext/context-engine";
+import type { JtceLang } from "@/lib/jtce-vnext/envelope";
 import type { Lang } from "@/lib/peer";
 
 /**
@@ -98,11 +100,16 @@ export async function POST(req: Request): Promise<NextResponse> {
     body && typeof body === "object" && "context" in body
       ? (body as { context?: unknown }).context
       : undefined;
+  const jtceMode =
+    body && typeof body === "object" && "jtce" in body
+      ? (body as { jtce?: unknown }).jtce
+      : undefined;
+  const jtce = jtceMode === "speaker" || jtceMode === "vnext";
   const contextLines = Array.isArray(context)
     ? context
         .filter((c): c is string => typeof c === "string" && !!c.trim())
-        .slice(-7)
-        .map((c) => c.trim().slice(0, 220))
+        .slice(jtce ? -9 : -7)
+        .map((c) => c.trim().slice(0, jtce && c.startsWith("[Names/numbers:") ? 500 : 220))
     : [];
   const contextBlock =
     contextLines.length > 0
@@ -137,7 +144,18 @@ export async function POST(req: Request): Promise<NextResponse> {
   // report) — every prompt token is prefill latency on a live
   // call, and the context is precomputed by the page, so this
   // adds zero roundtrips.
-  const systemPrompt = buildInterpreterPrompt(fromName, toName, contextBlock);
+  // JTCE round 2 opt-in: system/user split, context as data.
+  const jtceSource = (from !== "auto" ? from : speakerName ? speakerLang : undefined) as JtceLang | undefined;
+  const jtcePrompt = jtce && jtceSource
+    ? buildMeaningPromptSplit({
+        heard: cleanText, sourceLang: jtceSource, targetLang: to as JtceLang,
+        contextLines, speakerGender: speakerGender(cleanText),
+      })
+    : null;
+  const systemPrompt = jtcePrompt
+    ? jtcePrompt.system
+    : buildInterpreterPrompt(fromName, toName, contextBlock);
+  const jtceUserText = jtcePrompt ? jtcePrompt.user : cleanText;
 
   // Dec 16: coverage/transliteration guard per leg — invented
   // number/name/negation or romanised pass-through rejects the
@@ -147,9 +165,20 @@ export async function POST(req: Request): Promise<NextResponse> {
   // eligible for the least-violating-leg exhaustion pick;
   // transliteration/foreign script stays a hard rejection.
   // Speculative partials never get the pick (groqOnly in chain).
-  const validate = (translated: string) =>
-    coverageValidation(
-      guardTranslation(translated, cleanText, to as Lang), cleanText, to as Lang, sourceLang);
+  const validate = (translated: string) => {
+    const guarded = guardTranslation(translated, cleanText, to as Lang);
+    if (jtce && jtceSource) {
+      const meaning = checkMeaning({
+        heard: cleanText, sourceLang: jtceSource,
+        targetLang: to as JtceLang, candidate: guarded,
+      });
+      if (!meaning.ok) {
+        return { reason: `meaning:${meaning.violations.join(",")}`,
+          score: Number.POSITIVE_INFINITY, hard: true };
+      }
+    }
+    return coverageValidation(guarded, cleanText, to as Lang, sourceLang);
+  };
   const started = Date.now();
   const wantStream =
     !!body && typeof body === "object" && (body as { stream?: unknown }).stream === true;
@@ -192,7 +221,7 @@ export async function POST(req: Request): Promise<NextResponse> {
         try {
           const result = await translateV4Stream({
             systemPrompt,
-            userText: cleanText,
+            userText: jtceUserText,
             groqKey,
             openRouterKey,
             geminiKey: speculative ? null : geminiKey,
@@ -246,7 +275,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   try {
     result = await translateV4({
       systemPrompt,
-      userText: cleanText,
+      userText: jtceUserText,
       groqKey,
       openRouterKey,
       geminiKey: speculative ? null : geminiKey,

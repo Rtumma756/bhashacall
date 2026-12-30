@@ -27,9 +27,11 @@ export interface BucketConfig {
 }
 
 export const VNEXT_QUOTA: Record<QuotaStage, BucketConfig> = {
-  // Groq Whisper 20 RPM shared: stay under with headroom.
-  asr: { perMinute: 16, burst: 4 },
-  // Groq translate 10 RPM shared: finals/clauses only.
+  // Round 2 (Boost B + ChatGPT A/B): Gemini primary, Groq
+  // fallback only (~100 req/day claimed). Room pool budget
+  // across Gemini+ERNIE+Groq-reserve legs; per-leg caps live
+  // in leg-pool.ts with labelled assumptions.
+  asr: { perMinute: 12, burst: 4 },
   translate: { perMinute: 8, burst: 3 },
   // Dec 20 lesson, permanent: speculation spends NOTHING.
   speculation: { perMinute: 0, burst: 0 },
@@ -47,7 +49,7 @@ export function quotaConfigForParticipants(
   const n = Math.max(1, Math.floor(participants) || 1);
   if (n === 1) return VNEXT_QUOTA;
   return {
-    asr: { perMinute: Math.max(1, Math.floor(16 / n)), burst: 2 },
+    asr: { perMinute: Math.max(1, Math.floor(12 / n)), burst: 2 },
     translate: { perMinute: Math.max(1, Math.floor(8 / n)), burst: 1 },
     speculation: { perMinute: 0, burst: 0 },
   };
@@ -56,10 +58,12 @@ export function quotaConfigForParticipants(
 export class TokenBucket {
   private tokens: number;
   private lastRefillMs: number;
+  private config: BucketConfig;
   constructor(
-    private readonly config: BucketConfig,
+    config: BucketConfig,
     nowMs: number,
   ) {
+    this.config = config;
     this.tokens = config.burst;
     this.lastRefillMs = nowMs;
   }
@@ -86,6 +90,16 @@ export class TokenBucket {
   available(nowMs: number): number {
     this.refill(nowMs);
     return this.tokens;
+  }
+
+  /** Tester R1 Q1: roster churn must NEVER mint tokens.
+   *  Reconfigure keeps the current balance (capped at the new
+   *  burst) — oscillating 2<->3 participants cannot refill. */
+  reconfigure(config: BucketConfig, nowMs: number): void {
+    this.refill(nowMs);
+    this.config = config;
+    this.tokens = Math.min(this.tokens, config.burst);
+    this.lastRefillMs = nowMs;
   }
 
   /** ms until one token is available (Infinity when bucket is 0). */
@@ -116,18 +130,16 @@ export class QuotaBudget {
     };
   }
 
-  /** Roster grew/shrank: re-divide the shared cap. Buckets
-   *  restart at the new burst (conservative, never over cap). */
+  /** Roster grew/shrank: re-divide the shared cap WITHOUT
+   *  minting (tester R1 Q1) — balances carry over, capped. */
   setParticipants(participants: number, nowMs: number): void {
     const n = Math.max(1, Math.floor(participants) || 1);
     if (n === this.participants) return;
     this.participants = n;
     const config = quotaConfigForParticipants(n);
-    this.buckets = {
-      asr: new TokenBucket(config.asr, nowMs),
-      translate: new TokenBucket(config.translate, nowMs),
-      speculation: new TokenBucket(config.speculation, nowMs),
-    };
+    this.buckets.asr.reconfigure(config.asr, nowMs);
+    this.buckets.translate.reconfigure(config.translate, nowMs);
+    this.buckets.speculation.reconfigure(config.speculation, nowMs);
   }
 
   clear(nowMs: number): void {
@@ -194,7 +206,11 @@ export class LegCooldowns {
    *  the next leg, never burn the retry budget in silence). */
   cool(leg: string, nowMs: number, opts: { status?: number; retryAfterMs?: number }): void {
     let coolMs = 5_000;
-    if (opts.status === 429) coolMs = Math.min(opts.retryAfterMs ?? 15_000, 30_000);
+    // Round 2: 429 cooldown at least 60 s (never retry into
+    // the same window); retry-after honoured above that.
+    if (opts.status === 429) {
+      coolMs = Math.min(Math.max(opts.retryAfterMs ?? 60_000, 60_000), 300_000);
+    }
     else if (opts.status === 502) coolMs = 60_000;
     else if (opts.status !== undefined && opts.status >= 400 && opts.status < 500) {
       coolMs = 2_000;
@@ -227,8 +243,10 @@ export class LegCooldowns {
 
 /** Fixed fallback orders (AUDIT-DESIGN §2.8). Every engagement
  *  is named on screen + in the envelope (`servedBy`). */
-export const ASR_LEG_ORDER = ["groq-whisper", "gemini-transcribe", "web-speech"] as const;
-export const TRANSLATE_LEG_ORDER = ["groq", "openrouter-ernie", "gemini-flash-lite"] as const;
+/** Gemini primary, Groq fallback only (Boost B). Live
+ *  Translate is A/B only until TE/GU verified (ChatGPT). */
+export const ASR_LEG_ORDER = ["gemini-transcribe", "groq-whisper", "web-speech"] as const;
+export const TRANSLATE_LEG_ORDER = ["gemini-flash-lite", "openrouter-ernie", "groq"] as const;
 
 /* ------------------------------------------------------------------ */
 /* Latency scorecard                                                  */
@@ -250,10 +268,13 @@ export interface UtteranceLatency {
   stages: Partial<Record<LatencyStageName, number>>;
 }
 
+/** Chosen budgets (stricter compatible: Track C + Boost):
+ *  caption <=600, held/committed p50<=1200 p95<=1500,
+ *  voice <=2000. */
 export const LATENCY_BUDGETS_MS = {
-  firstCaption: { p50: 700, p95: 1_200 },
-  translationHeldFromClauseEnd: { p50: 1_600, p95: 2_500 },
-  voiceStartFromClauseEnd: { p50: 2_200, p95: 3_200 },
+  firstCaption: { p50: 600, p95: 600 },
+  translationHeldFromClauseEnd: { p50: 1_200, p95: 1_500 },
+  voiceStartFromClauseEnd: { p50: 1_600, p95: 2_000 },
 } as const;
 
 export function percentile(values: number[], p: number): number | null {
@@ -377,16 +398,17 @@ export function latencyDiagLine(row: UtteranceLatency): string {
 /* for person to read and understand on screen")                      */
 /* ------------------------------------------------------------------ */
 
-/** Comfortable reading speed for a held translation line. */
-export const READING_CHARS_PER_SECOND = 14;
-export const HOLD_FLOOR_MS = 2_500;
+export const HOLD_FLOOR_MS = 4_000;
 export const HOLD_CAP_MS = 15_000;
 
-/** Minimum time a translation stays readable, scaled by length:
- *  floor 2.5 s even for "Okay", cap 15 s for a paragraph. */
+/** Boost/Track C hold: clamp(2.5 + 0.35/word, 4, 15) s and
+ *  at least 400 ms/word — the stricter of both formulas.
+ *  A 10-word line holds 6 s (tester R1 O3/O4). */
 export function readingHoldMs(text: string): number {
-  const chars = [...text.trim()].length;
-  const scaled = (chars / READING_CHARS_PER_SECOND) * 1_000;
+  const words = Math.max(
+    text.trim().split(/\s+/).filter(Boolean).length,
+    Math.ceil([...text.trim()].length / 6));
+  const scaled = Math.max(2_500 + 350 * words, 400 * words);
   return Math.round(Math.min(HOLD_CAP_MS, Math.max(HOLD_FLOOR_MS, scaled)));
 }
 

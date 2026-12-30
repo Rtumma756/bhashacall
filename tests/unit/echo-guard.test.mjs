@@ -241,8 +241,8 @@ check("page wiring: register all playback, check all engines + sync, diag counts
   assert.ok((page.match(/registerPlayedEchoText\(text, "local-tts"\)/g) ?? []).length >= 3,
     "all three engines register played text");
   assert.match(page, /registerPlayedEchoText\(msg\.translated\.trim\(\), "peer-tts"\)/);
-  assert.match(page, /registerPlayedEchoText\(item\.text, "conference-tts"\)/);
-  assert.match(page, /registerPlayedEchoText\(text, "repeat"\)/);
+  assert.match(page, /registerPlayedEchoText\(item\.text, "conference-tts"/);
+  assert.match(page, /registerPlayedEchoText\(text, "repeat"/);
   assert.ok((page.match(/heardIsEcho\(peerId, text, isFinal === true, meta\)/g) ?? []).length >= 3,
     "all three engines check heard text");
   assert.ok((page.match(/translatedIsEchoTurn\(peerId, meta\)/g) ?? []).length >= 3,

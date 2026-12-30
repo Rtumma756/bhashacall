@@ -59,6 +59,15 @@ export interface LedgerVerdict {
   heardWithheld?: boolean;
   translatedWithheld?: boolean;
   correction?: boolean;
+  /** Tester R1 M5: heard correction invalidated the stale
+   *  translation — caller must clear/retranslate, never show
+   *  the old translation as final. */
+  translatedInvalidated?: boolean;
+  needsRetranslate?: boolean;
+  /** Tester R1 M6 / Boost provisional: revision text shown
+   *  labelled provisional only; committed text unchanged. */
+  provisionalHeard?: string;
+  provisionalTranslated?: string;
 }
 
 /** Serializable anti-entropy replay entry (envelope or legacy
@@ -275,11 +284,17 @@ export class JtceLedger {
     correction: boolean;
     heardWithheld: boolean;
     translatedWithheld: boolean;
+    translatedInvalidated: boolean;
+    provisionalHeard?: string;
+    provisionalTranslated?: string;
   } {
     let changed = false;
     let correction = false;
     let heardWithheld = false;
     let translatedWithheld = false;
+    let translatedInvalidated = false;
+    let provisionalHeard: string | undefined;
+    let provisionalTranslated: string | undefined;
     if (sides.servedBy && clause.servedBy !== sides.servedBy) {
       clause.servedBy = sides.servedBy;
     }
@@ -296,6 +311,19 @@ export class JtceLedger {
           clause.heardFinalAtMs = atMs;
           changed = true;
           correction = true;
+          // M5: stale translation must not survive as final.
+          // A bundled NEW translation in the same patch may
+          // replace it below; a bundled copy of the old one
+          // is invalidated with it.
+          if (clause.translatedFinal && clause.translated &&
+              (!sides.translated?.trim() ||
+               norm(sides.translated) === norm(clause.translated))) {
+            clause.translated = "";
+            clause.shownTranslated = "";
+            clause.translatedFinal = false;
+            clause.translatedFinalAtMs = undefined;
+            translatedInvalidated = true;
+          }
         } else {
           heardWithheld = true; // late interim after final
         }
@@ -313,6 +341,7 @@ export class JtceLedger {
           changed = true;
         } else if (norm(sides.heard) !== norm(clause.shownHeard)) {
           heardWithheld = true; // revision waits for final
+          provisionalHeard = sides.heard.trim();
         }
       }
     }
@@ -363,6 +392,7 @@ export class JtceLedger {
           changed = true;
         } else if (norm(sides.translated) !== norm(clause.shownTranslated)) {
           translatedWithheld = true;
+          provisionalTranslated = sides.translated.trim();
         }
       }
     }
@@ -372,6 +402,9 @@ export class JtceLedger {
       correction,
       heardWithheld,
       translatedWithheld,
+      translatedInvalidated,
+      provisionalHeard,
+      provisionalTranslated,
     };
   }
 
@@ -442,6 +475,10 @@ export class JtceLedger {
             shownHeard: clause.shownHeard, shownTranslated: clause.shownTranslated,
             heardWithheld: applied.heardWithheld,
             translatedWithheld: applied.translatedWithheld,
+            translatedInvalidated: applied.translatedInvalidated,
+            needsRetranslate: applied.translatedInvalidated,
+            provisionalHeard: applied.provisionalHeard,
+            provisionalTranslated: applied.provisionalTranslated,
           };
         }
         const wasCommitted = utt.committed;
@@ -461,6 +498,10 @@ export class JtceLedger {
           heardWithheld: applied.heardWithheld,
           translatedWithheld: applied.translatedWithheld,
           correction: applied.correction,
+          translatedInvalidated: applied.translatedInvalidated,
+          needsRetranslate: applied.translatedInvalidated,
+          provisionalHeard: applied.provisionalHeard,
+          provisionalTranslated: applied.provisionalTranslated,
         };
       }
     }
@@ -495,7 +536,8 @@ export class JtceLedger {
       // Id-less writers (fix round 1): identity is minted by
       // the ledger — interims attach to the speaker's open
       // id-less utterance, a final closes it. An identical
-      // id-less final inside 10 s is a copy, not a repeat
+      // id-less final inside 1.5 s is a copy, not a repeat
+      // (tester R1 M4: genuine repeat at 3 s rows)
       // (the only text-keyed net, and only where the wire
       // carries no identity at all).
       const finalText = patch.heardFinal
@@ -506,7 +548,7 @@ export class JtceLedger {
       if (finalText?.trim()) {
         const key = `${patch.speakerId}|${norm(finalText)}`;
         const seenAt = this.idlessFinals.get(key);
-        if (seenAt !== undefined && patch.atMs - seenAt < 10_000) {
+        if (seenAt !== undefined && patch.atMs - seenAt < 1_500) {
           this.counters.duplicatesDropped += 1;
           return { action: "duplicate", reason: "idless-final-copy" };
         }
@@ -539,7 +581,32 @@ export class JtceLedger {
       utt.aliases.add(alias!);
       created = true;
     }
-    const utt = this.utterances.get(utteranceId)!;
+    let utt = this.utterances.get(utteranceId)!;
+    // Tester R1 M3: same turnId reused for a genuinely new
+    // utterance long after final (low overlap) is a NEW row,
+    // not a correction overwriting the first.
+    {
+      const clause0 = utt.clauses.get(0);
+      if (clause0?.heardFinal && patch.heardFinal && patch.heard?.trim() &&
+          clause0.heardFinalAtMs !== undefined &&
+          patch.atMs - clause0.heardFinalAtMs > 30_000 &&
+          norm(patch.heard) !== norm(clause0.heard)) {
+        const a = new Set(norm(patch.heard).split(" "));
+        const b = new Set(norm(clause0.heard).split(" "));
+        const overlap = [...a].filter((w) => b.has(w)).length /
+          Math.max(1, Math.max(a.size, b.size));
+        if (overlap < 0.5) {
+          const seq = (this.legacySeq.get(patch.speakerId) ?? 0) + 1;
+          this.legacySeq.set(patch.speakerId, seq);
+          utteranceId = `legacy:${alias}#r${patch.atMs}`;
+          const made = this.ensureUtterance(
+            utteranceId, patch.speakerId, seq, patch.atMs, patch.speakerLang);
+          made.utt.aliases.add(alias!);
+          utt = made.utt;
+          created = true;
+        }
+      }
+    }
     if (utt.retractedReason || this.tombstones.has(utteranceId)) {
       this.counters.rejects += 1;
       return { action: "reject", utteranceId, reason: "retracted" };
@@ -553,6 +620,10 @@ export class JtceLedger {
         shownHeard: clause.shownHeard, shownTranslated: clause.shownTranslated,
         heardWithheld: applied.heardWithheld,
         translatedWithheld: applied.translatedWithheld,
+        translatedInvalidated: applied.translatedInvalidated,
+        needsRetranslate: applied.translatedInvalidated,
+        provisionalHeard: applied.provisionalHeard,
+        provisionalTranslated: applied.provisionalTranslated,
       };
     }
     const wasCommitted = utt.committed;
@@ -587,6 +658,10 @@ export class JtceLedger {
       heardWithheld: applied.heardWithheld,
       translatedWithheld: applied.translatedWithheld,
       correction: applied.correction,
+      translatedInvalidated: applied.translatedInvalidated,
+      needsRetranslate: applied.translatedInvalidated,
+      provisionalHeard: applied.provisionalHeard,
+      provisionalTranslated: applied.provisionalTranslated,
     };
   }
 
@@ -731,6 +806,45 @@ export class JtceLedger {
       }
       return !seenSets.get(entry.speakerId)?.has(entry.seq);
     });
+  }
+
+  /** Stable anti-entropy identity (tester R1 A1): speaker +
+   *  turn/utterance id — NEVER per-phone arrival seq, which
+   *  differs across phones and lost/duplicated replay. */
+  seenUtteranceKeys(): string[] {
+    const keys: string[] = [];
+    for (const utt of this.utterances.values()) {
+      if (!utt.committed && !utt.retractedReason) continue;
+      keys.push(utt.utteranceId);
+      for (const alias of utt.aliases) keys.push(`legacy:${alias}`);
+    }
+    return [...new Set(keys)];
+  }
+
+  private entryKey(entry: ReplayEntry): string {
+    if (entry.kind === "envelope") return entry.envelope.utteranceId;
+    if (entry.kind === "tombstone") return entry.utteranceId;
+    return `legacy:${aliasKeyFor(entry.speakerId, entry.turnId) ?? entry.turnId}`;
+  }
+
+  /** Missing replay by stable identity, paginated (A3: no
+   *  oldest-100 starvation — caller pages until hasMore
+   *  false; newest are never starved by the cap). */
+  missingSinceKeys(
+    seenKeys: string[],
+    opts: { limit?: number; offset?: number } = {},
+  ): { entries: ReplayEntry[]; total: number; hasMore: boolean; nextOffset: number } {
+    const seen = new Set(seenKeys);
+    const missing = this.replayLog.filter((e) => !seen.has(this.entryKey(e)));
+    const limit = Math.max(1, Math.min(opts.limit ?? 100, 200));
+    const offset = Math.max(0, opts.offset ?? 0);
+    const entries = missing.slice(offset, offset + limit);
+    return {
+      entries,
+      total: missing.length,
+      hasMore: offset + entries.length < missing.length,
+      nextOffset: offset + entries.length,
+    };
   }
 
   /** Committed finals a rejoiner (max-seq vector) has not

@@ -434,12 +434,12 @@ check("quota: speculation=0 always denied, finals served, bucket refills", () =>
 
 check("leg cooldowns: 429 goes alternate immediately, next-leg answerable", () => {
   const legs = new Q.LegCooldowns();
-  assert.deepEqual(legs.nextLeg([...Q.TRANSLATE_LEG_ORDER], 0), { leg: "groq" });
-  legs.cool("groq", 0, { status: 429, retryAfterMs: 20_000 });
+  assert.deepEqual(legs.nextLeg([...Q.TRANSLATE_LEG_ORDER], 0), { leg: "gemini-flash-lite" });
+  legs.cool("gemini-flash-lite", 0, { status: 429, retryAfterMs: 20_000 });
   assert.deepEqual(legs.nextLeg([...Q.TRANSLATE_LEG_ORDER], 100), { leg: "openrouter-ernie" });
   legs.cool("openrouter-ernie", 100, { status: 502 });
-  assert.deepEqual(legs.nextLeg([...Q.TRANSLATE_LEG_ORDER], 200), { leg: "gemini-flash-lite" });
-  legs.cool("gemini-flash-lite", 200, { status: 429 });
+  assert.deepEqual(legs.nextLeg([...Q.TRANSLATE_LEG_ORDER], 200), { leg: "groq" });
+  legs.cool("groq", 200, { status: 429 });
   const none = legs.nextLeg([...Q.TRANSLATE_LEG_ORDER], 300);
   assert.equal(none.leg, null);
   assert.ok(none.retryAtMs > 300);
@@ -450,7 +450,7 @@ check("latency scorecard: per direction, unknowns counted, budgets judged", () =
     { utteranceId: "u1", direction: "te->en", servedBy: "groq",
       stages: { onset: 0, firstCaption: 500, clauseFinal: 2000, translationHeld: 3200, voiceStart: 3900 } },
     { utteranceId: "u2", direction: "te->en", servedBy: "openrouter-ernie",
-      stages: { onset: 0, firstCaption: 900, clauseFinal: 2000, translationHeld: 4100 } },
+      stages: { onset: 0, firstCaption: 550, clauseFinal: 2000, translationHeld: 4100 } },
     { utteranceId: "u3", direction: "en->te", servedBy: "groq",
       stages: { onset: 0, firstCaption: 400, clauseFinal: 1800, translationHeld: 2900, voiceStart: 3500 } },
   ];
@@ -484,7 +484,7 @@ check("flag: vnext on + stored, ?jtce=0 kill switch, default off", () => {
 /* ---------------- acceptance: hold / context / meaning / overlap ---------------- */
 
 check("reading hold: floor, length-scaled, cap; previous retained, latest stays", () => {
-  assert.equal(Q.readingHoldMs("Okay"), 2500);
+  assert.equal(Q.readingHoldMs("Okay"), 4000);
   assert.ok(Q.readingHoldMs("x".repeat(140)) >= 10000);
   assert.equal(Q.readingHoldMs("x".repeat(1000)), 15000);
   const hold = new Q.DisplayHold();

@@ -22,8 +22,14 @@ import { PlaybackIntentRegistry, PlaybackScheduler, silenceGateDecision, textAgr
 import { JtceLedger, type LedgerVerdict } from "./ledger";
 import { ClauseSegmenter } from "./segmenter";
 import { DisplayHold, QuotaBudget, type UtteranceLatency } from "./quota-latency";
-import { ConversationContext, contextFromLedger } from "./context";
+import { ContextEngine } from "./context-engine";
+import { LegPool } from "./leg-pool";
+import {
+  ReceiverLedger, SpeakerIntentRegistry,
+  type ClauseEnvelope, type ReceiverVerdict, type SpeakerEnvelope,
+} from "./speaker";
 import { mintRoomGeneration } from "./room";
+import { SessionCoordinator } from "./coordinator";
 import type { JtceLang } from "./envelope";
 
 export interface HeldSilencePatch {
@@ -31,6 +37,9 @@ export interface HeldSilencePatch {
   speakerId: string;
   turnId?: string;
   heard: string;
+  /** Tester R1 H5: bundled translation survives the hold. */
+  translated?: string;
+  translatedFinal?: boolean;
   heldAtMs: number;
   expiresAtMs: number;
   reason: string;
@@ -44,6 +53,8 @@ export class JtceCallSession {
   readonly linkGeneration: string | null;
   /** True once a peer/host announcement confirmed generation. */
   generationConfirmed = false;
+  /** Tester R1 S3: mismatch blocks rendering until fresh link. */
+  generationMismatch = false;
   ledger: JtceLedger;
   intents = new PlaybackIntentRegistry();
   timing = new Map<string, UtteranceLatency>();
@@ -53,6 +64,22 @@ export class JtceCallSession {
   segmenterEvents = { onsets: 0, clauseCuts: 0, closes: 0, lastOnsetAtMs: 0 };
   /** Display hold per speaker box. */
   holds = new Map<string, DisplayHold>();
+  /** Round 2: committed-only context ledger (entity pins). */
+  contextEngine: ContextEngine;
+  /** Round 2: speaker-owned receiver ledger (single writer
+   *  for clause envelopes; legacy funnel ledger above stays
+   *  for vnext/legacy speakers in mixed rooms). */
+  receiver: ReceiverLedger;
+  speakerIntents = new SpeakerIntentRegistry();
+  /** Round 2 leg pools (Gemini primary, Groq fallback only). */
+  translatePool: LegPool;
+  asrPool: LegPool;
+  /** Per-peer capabilities from hello/roster ("speaker1"). */
+  peerCaps = new Map<string, string[]>();
+  /** Single-writer session coordinator (ChatGPT adopt). */
+  coordinator: SessionCoordinator;
+  myId = "";
+  myLang: JtceLang = "en";
   private silenceHolds = new Map<string, HeldSilencePatch>();
   counters = {
     silenceHeld: 0,
@@ -66,37 +93,131 @@ export class JtceCallSession {
     this.generation = opts.generation ?? opts.linkGeneration ?? mintRoomGeneration();
     this.ledger = new JtceLedger(this.generation);
     this.quota = new QuotaBudget(opts.nowMs, undefined, opts.participants ?? 1);
+    this.contextEngine = new ContextEngine(this.generation);
+    this.receiver = new ReceiverLedger({
+      generation: this.generation, participantId: "", myLang: "en",
+    });
+    this.coordinator = new SessionCoordinator(this.generation);
+    this.translatePool = LegPool.translate(opts.nowMs);
+    this.asrPool = LegPool.asr(opts.nowMs);
   }
 
   /** Adopt/confirm a generation announced by the host/peer.
    *  Returns "confirmed" | "adopted" | "mismatch". A link
    *  generation that disagrees is a stale link — mismatch is
    *  surfaced plainly by the caller, never silently joined. */
-  negotiateGeneration(announced: string): "confirmed" | "adopted" | "mismatch" {
+  negotiateGeneration(
+    announced: string,
+    opts: { authoritative?: boolean } = {},
+  ): "confirmed" | "adopted" | "mismatch" | "ignored" {
     if (!announced) return "mismatch";
     if (announced === this.generation) {
       this.generationConfirmed = true;
+      this.generationMismatch = false;
       return "confirmed";
     }
+    // Tester R1 S5: only the HOST announcement is
+    // authoritative. A guest placeholder never moves a
+    // joiner (then the host would look like a mismatch).
+    if (!opts.authoritative) return "ignored";
     if (this.linkGeneration && announced !== this.linkGeneration) {
       this.counters.generationMismatches += 1;
+      this.generationMismatch = true;
       return "mismatch";
     }
     if (this.ledger.snapshot().utterances === 0 && !this.generationConfirmed) {
-      // Joiner minted a placeholder before hearing the host:
-      // adopt the room's real generation while ledger is empty.
+      // Adopt host generation; EVERY per-call state resets
+      // (tester R1 S2: holds/timing/intents/holds/scheduler
+      // never carry across generation).
       this.generation = announced;
       this.ledger = new JtceLedger(announced);
+      this.contextEngine = new ContextEngine(announced);
+      this.receiver.reset(announced);
+      this.intents.clear();
+      this.speakerIntents = new SpeakerIntentRegistry();
+      this.timing.clear();
+      this.silenceHolds.clear();
+      this.holds.clear();
+      this.scheduler.clear();
+      this.segmenter = new ClauseSegmenter();
+      this.segmenterEvents = { onsets: 0, clauseCuts: 0, closes: 0, lastOnsetAtMs: 0 };
+      this.coordinator.reset(announced);
       this.generationConfirmed = true;
+      this.generationMismatch = false;
       return "adopted";
     }
     this.counters.generationMismatches += 1;
+    this.generationMismatch = true;
     return "mismatch";
   }
 
-  contextLines(): string[] {
-    const ctx: ConversationContext = contextFromLedger(this.ledger);
-    return ctx.lines();
+  /** Context lines for translate legs: ContextEngine window
+   *  (committed-only, entity glossary last). Rebuilt from the
+   *  ledger after drop/rejoin replay if the engine is empty
+   *  but the ledger has committed utterances. */
+  contextLines(myId?: string): string[] {
+    if (this.contextEngine.snapshot().turns === 0) {
+      for (const utt of this.ledger.committedUtterances()) {
+        const clauses = [...utt.clauses.values()]
+          .sort((a, b) => a.clauseSeq - b.clauseSeq);
+        const heard = clauses.map((c) => c.heard).filter(Boolean).join(" ").trim();
+        const translated = clauses.map((c) => c.translated)
+          .filter(Boolean).join(" ").trim();
+        if (!heard) continue;
+        this.contextEngine.append({
+          utteranceId: utt.utteranceId, speakerId: utt.participantId,
+          speakerLang: utt.speakerLang, heard,
+          translated: translated || undefined,
+          generation: this.generation, status: "committed",
+          atMs: utt.firstSeenAtMs,
+        });
+      }
+    }
+    return this.contextEngine.lines(myId ?? this.myId);
+  }
+
+  /** Feed a committed turn into the context ledger. Provisional
+   *  / held / echo turns are refused by the engine itself. */
+  noteCommitted(input: {
+    utteranceId: string; speakerId: string; speakerLang?: JtceLang;
+    heard: string; translated?: string; atMs: number;
+  }): string {
+    return this.contextEngine.append({
+      ...input, generation: this.generation, status: "committed",
+    });
+  }
+
+  /** Speaker-owned envelope entry: receiver ledger verdict +
+   *  committed context feed. Sender must own the envelope. */
+  applySpeakerEnvelope(
+    env: SpeakerEnvelope, senderId: string, nowMs: number,
+  ): ReceiverVerdict {
+    // Attempt fencing: stale revision attempts never commit.
+    if (env.kind === "clause" &&
+        !this.coordinator.fence(env.id, this.myId || senderId, env.revision)) {
+      return { action: "duplicate", reason: "attempt-fenced" };
+    }
+    const verdict = this.receiver.apply(env, senderId, nowMs);
+    if (env.kind === "clause" &&
+        (verdict.action === "commit" || verdict.action === "correction")) {
+      const clause = env as ClauseEnvelope;
+      this.noteCommitted({
+        utteranceId: `${clause.id}#${clause.clauseSeq}`,
+        speakerId: clause.participantId,
+        speakerLang: clause.speakerLang,
+        heard: clause.heard,
+        translated: clause.translations[this.myLang],
+        atMs: nowMs,
+      });
+    }
+    return verdict;
+  }
+
+  notePeerCaps(peerId: string, caps: string[] | undefined): void {
+    if (caps && caps.length > 0) this.peerCaps.set(peerId, [...caps]);
+  }
+  peerIsSpeakerOwned(peerId: string): boolean {
+    return (this.peerCaps.get(peerId) ?? []).includes("speaker1");
   }
 
   displayHoldFor(speakerId: string): DisplayHold {
@@ -117,6 +238,8 @@ export class JtceCallSession {
     speakerId: string;
     turnId?: string;
     heard: string;
+    translated?: string;
+    translatedFinal?: boolean;
     turnRms?: number;
     confidence?: number;
     secondLegText?: string | null;
@@ -147,6 +270,8 @@ export class JtceCallSession {
         speakerId: input.speakerId,
         turnId: input.turnId,
         heard: input.heard,
+        translated: input.translated,
+        translatedFinal: input.translatedFinal,
         heldAtMs: input.atMs,
         expiresAtMs: input.atMs + SILENCE_HOLD_MS,
         reason: verdict.reason,
@@ -204,9 +329,28 @@ export class JtceCallSession {
     speakerLang?: JtceLang;
     targetLang?: JtceLang;
     servedBy?: string;
+    sameLanguage?: boolean;
     atMs: number;
   }): LedgerVerdict {
-    return this.ledger.applyLegacyPatch(patch);
+    const verdict = this.ledger.applyLegacyPatch(patch);
+    // Tester R1 C1: context is COMMITTED-ONLY — both sides
+    // final (or same-language heard-only). Provisional heard
+    // with an early translatedFinal never enters context.
+    // C2: translation travels with heard in the context line.
+    if ((verdict.action === "commit" || verdict.action === "update") &&
+        verdict.utteranceId) {
+      const utt = this.ledger.getUtterance(verdict.utteranceId);
+      const clause = utt?.clauses.get(0);
+      if (clause?.heardFinal && clause.heard.trim() &&
+          (clause.translatedFinal || patch.sameLanguage)) {
+        this.noteCommitted({
+          utteranceId: verdict.utteranceId, speakerId: patch.speakerId,
+          speakerLang: patch.speakerLang, heard: clause.heard,
+          translated: clause.translated || undefined, atMs: patch.atMs,
+        });
+      }
+    }
+    return verdict;
   }
 
   snapshot(): Record<string, unknown> {
@@ -220,6 +364,10 @@ export class JtceCallSession {
       segmenter: { ...this.segmenterEvents },
       silenceHolds: this.silenceHolds.size,
       counters: { ...this.counters },
+      context: this.contextEngine.snapshot(),
+      receiver: this.receiver.snapshot(),
+      peerCaps: Object.fromEntries(this.peerCaps),
+      coordinator: this.coordinator.snapshot(),
     };
   }
 }

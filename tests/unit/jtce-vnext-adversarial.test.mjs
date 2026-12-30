@@ -61,9 +61,9 @@ check("2 generation: link adopt, confirm, stale mismatch", () => {
   assert.equal(joiner.generation, "linkgen1");
   assert.equal(joiner.negotiateGeneration("linkgen1"), "confirmed");
   const stale = new V.JtceCallSession({ linkGeneration: "oldgen12", nowMs: 0 });
-  assert.equal(stale.negotiateGeneration("newgen34"), "mismatch");
+  assert.equal(stale.negotiateGeneration("newgen34", { authoritative: true }), "mismatch");
   const placeholder = new V.JtceCallSession({ nowMs: 0 });
-  assert.equal(placeholder.negotiateGeneration("hostgen1"), "adopted");
+  assert.equal(placeholder.negotiateGeneration("hostgen1", { authoritative: true }), "adopted");
   assert.equal(placeholder.generation, "hostgen1");
 });
 
@@ -223,7 +223,7 @@ check("27 low-confidence second leg agree delivers, disagree drops", () => {
 check("28 echo skew -60s: window rebased, echo suppressed", () => {
   const reg = new G.PlaybackIntentRegistry();
   const receiverNow = 1_000_000;
-  reg.register(intent({ atMs: receiverNow - 60_000, startsAtMs: receiverNow - 60_000 + 100 }), receiverNow);
+  reg.register(intent({ atMs: receiverNow - 60_000, startsAtMs: receiverNow - 60_000 + 100, startsInMs: 100 }), receiverNow);
   assert.equal(reg.check("I will reach the station at five thirty", receiverNow + 1000, { isFinal: true }).suppress, true);
 });
 check("29 echo skew +60s: genuine speech after tail kept", () => {
@@ -428,7 +428,7 @@ check("59 page wires context/quota/scheduler/hold/segmenter/sync/receipt/generat
   assert.match(page, /jtce-held-lines/);
   assert.match(page, /segmenter\.feed\(/);
   assert.match(page, /kind: "sync-request"/);
-  assert.match(page, /missingSinceSeen\(/);
+  assert.match(page, /missingSinceKeys\(/);
   assert.match(page, /kind: "receipt"/);
   assert.match(page, /kind: "generation"/);
   assert.match(page, /negotiateGeneration\(/);

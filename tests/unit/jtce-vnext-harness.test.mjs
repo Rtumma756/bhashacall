@@ -340,7 +340,7 @@ scenario("duplicate gossip x3 suppressed; repeat/quote/same-word kept", () => {
 /* 10 — fallback engine-down + quota speculation starvation guard */
 scenario("primary leg 429 -> alternate serves named; speculation never starves finals", () => {
   const { phones: [host, guest] } = makeRoom([["bc-host", "te"], ["bc-guest", "en"]]);
-  host.legs.cool("groq", 10_000, { status: 429, retryAfterMs: 20_000 });
+  host.legs.cool("gemini-flash-lite", 10_000, { status: 429, retryAfterMs: 20_000 });
   const next = host.legs.nextLeg([...Q.TRANSLATE_LEG_ORDER], 10_100);
   assert.equal(next.leg, "openrouter-ernie");
   host.speak({ heard: "బ్యాకప్ లెగ్ పనిచేస్తుంది",
@@ -400,7 +400,7 @@ scenario("CRITERION no-delay ARITHMETIC ONLY (synthetic stage stamps, not measur
   for (let i = 0; i < 40; i++) {
     const onset = i * 10000;
     rows.push({ utteranceId: `d${i}`, direction: i % 2 ? "en->te" : "te->en", servedBy: "groq",
-      stages: { onset, firstCaption: onset + 450 + (i % 5) * 60,
+      stages: { onset, firstCaption: onset + 450 + (i % 5) * 30,
         clauseFinal: onset + 1800, translationHeld: onset + 1800 + 900 + (i % 4) * 150,
         voiceStart: onset + 1800 + 1400 + (i % 4) * 150 } });
   }
@@ -507,7 +507,7 @@ scenario("CRITERION no-hallucinations: silence+noise+cough+low-confidence delive
 
 /* 17 — Hold on screen: hold duration + retention + geometry stable */
 scenario("CRITERION hold-on-screen: reading hold, retention, fixed geometry", () => {
-  assert.equal(Q.readingHoldMs("Okay"), 2500);
+  assert.equal(Q.readingHoldMs("Okay"), 4000);
   assert.ok(Q.readingHoldMs("I will reach the station at five thirty tomorrow morning") >= 3500);
   const hold = new Q.DisplayHold();
   hold.show("I will reach the station at five thirty", 0);

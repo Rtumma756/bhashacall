@@ -1,0 +1,1630 @@
+/**
+ * JTCE round 2 — speaker-owned capture (Dec 30, 2026).
+ *
+ * Port of prototypes/speaker-owned (35/35) into the repo.
+ * Pure: no DOM, no env, no provider — legs and transport are
+ * injected by app/page.tsx. The inversion: each phone
+ * transcribes ONLY its own mic, mints utterance identity at
+ * VAD onset, and publishes clause envelopes over the existing
+ * PeerJS datachannel. Listeners render + voice committed text
+ * from the single-writer ReceiverLedger. Nobody transcribes
+ * anybody else (remote audio is refused by construction).
+ * Mixed-version rooms degrade per-speaker: a peer without the
+ * "speaker1" capability keeps the legacy receiver engines.
+ */
+
+import type { JtceLang } from "./envelope";
+
+export const SPEAKER_LANGS: readonly JtceLang[] = ["en", "te", "hi", "gu"];
+export const MAX_ENVELOPE_TEXT = 2000;
+export const MAX_WIRE_BYTES = 16384;
+export const SPEAKER_CAP = "speaker1";
+
+const ID_PART = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const isFiniteNum = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v);
+const isText = (v: unknown): v is string =>
+  typeof v === "string" && v.length > 0 && v.length <= MAX_ENVELOPE_TEXT;
+
+export function mintSpeakerUtteranceId(
+  generation: string,
+  participantId: string,
+  seq: number,
+): string {
+  if (!ID_PART.test(String(generation))) throw new Error("bad generation");
+  if (!ID_PART.test(String(participantId))) throw new Error("bad participantId");
+  if (!Number.isInteger(seq) || seq < 1) throw new Error("bad seq");
+  return `${generation}:${participantId}:${seq}`;
+}
+
+export function parseSpeakerUtteranceId(
+  id: unknown,
+): { generation: string; participantId: string; seq: number } | null {
+  if (typeof id !== "string") return null;
+  const parts = id.split(":");
+  if (parts.length !== 3) return null;
+  const [generation, participantId, seqRaw] = parts;
+  if (!ID_PART.test(generation) || !ID_PART.test(participantId)) return null;
+  const seq = Number(seqRaw);
+  if (!Number.isInteger(seq) || seq < 1 || String(seq) !== seqRaw) return null;
+  return { generation, participantId, seq };
+}
+
+export interface ClauseEvidence {
+  voicedMs?: number;
+  meanRms?: number;
+  peakRms?: number;
+  confidence?: number | null;
+}
+
+export interface ClauseEnvelope {
+  v: 1;
+  kind: "clause";
+  id: string;
+  generation: string;
+  participantId: string;
+  seq: number;
+  clauseSeq: number;
+  revision: number;
+  finalClause: boolean;
+  speakerLang: JtceLang;
+  heard: string;
+  translations: Partial<Record<JtceLang, string>>;
+  translationState: "ready" | "partial" | "delayed";
+  servedBy: Record<string, string>;
+  onsetAtMs: number;
+  clauseStartMs: number;
+  clauseEndMs: number;
+  committedAtMs: number;
+  /** Speaker-local onset→commit duration (never cross-phone clocks). */
+  onsetToCommitMs?: number;
+  evidence: ClauseEvidence;
+}
+
+export interface InterimEnvelope {
+  v: 1; kind: "interim"; id: string; generation: string;
+  participantId: string; seq: number; clauseSeq: number;
+  interimSeq: number; speakerLang: JtceLang; heard: string;
+}
+export interface UtteranceFinalEnvelope {
+  v: 1; kind: "utterance-final"; id: string; generation: string;
+  participantId: string; seq: number; clauseCount: number;
+}
+export interface SpeakerIntentEnvelope {
+  v: 1; kind: "playback-intent"; generation: string; from: string;
+  utteranceId: string; text: string; lang: JtceLang;
+  /** Receiver-relative timing ONLY (sender clock skew-proof). */
+  startsInMs: number; estimatedDurationMs: number;
+}
+export interface SpeakerReceiptEnvelope {
+  v: 1; kind: "receipt"; generation: string; from: string;
+  utteranceId: string; clauseSeq: number; rendered: boolean;
+  voiced?: boolean; voiceSkippedReason?: string;
+}
+export interface SyncRequestEnvelope {
+  v: 1; kind: "sync-request"; generation: string; from: string;
+  seenClauses: Record<string, number[]>;
+}
+export interface SyncResponseEnvelope {
+  v: 1; kind: "sync-response"; generation: string; from: string;
+  envelopes: SpeakerEnvelope[];
+}
+export interface RetractEnvelope {
+  v: 1; kind: "retract"; id: string; generation: string;
+  participantId: string; seq: number;
+}
+export type SpeakerEnvelope =
+  | ClauseEnvelope | InterimEnvelope | UtteranceFinalEnvelope
+  | SpeakerIntentEnvelope | SpeakerReceiptEnvelope
+  | SyncRequestEnvelope | SyncResponseEnvelope | RetractEnvelope;
+
+export function createClauseEnvelope(f: {
+  generation: string; participantId: string; seq: number;
+  clauseSeq: number; revision?: number; finalClause?: boolean;
+  speakerLang: JtceLang; heard: string;
+  translations?: Partial<Record<JtceLang, string>>;
+  translationState?: ClauseEnvelope["translationState"];
+  servedBy?: Record<string, string>;
+  onsetAtMs: number; clauseStartMs: number; clauseEndMs: number;
+  committedAtMs: number; evidence?: ClauseEvidence;
+}): ClauseEnvelope {
+  const env: ClauseEnvelope = {
+    v: 1, kind: "clause",
+    id: mintSpeakerUtteranceId(f.generation, f.participantId, f.seq),
+    generation: f.generation, participantId: f.participantId,
+    seq: f.seq, clauseSeq: f.clauseSeq, revision: f.revision ?? 1,
+    finalClause: f.finalClause === true, speakerLang: f.speakerLang,
+    heard: f.heard, translations: f.translations ?? {},
+    translationState: f.translationState ?? "ready",
+    servedBy: f.servedBy ?? {},
+    onsetAtMs: f.onsetAtMs, clauseStartMs: f.clauseStartMs,
+    clauseEndMs: f.clauseEndMs, committedAtMs: f.committedAtMs,
+    onsetToCommitMs: Math.max(0, f.committedAtMs - f.onsetAtMs),
+    evidence: f.evidence ?? {},
+  };
+  const check = validateSpeakerEnvelope(env);
+  if (!check.ok) throw new Error(`invalid clause envelope: ${check.errors.join(",")}`);
+  return env;
+}
+
+export function validateSpeakerEnvelope(
+  raw: unknown,
+  opts: { generation?: string; senderId?: string } = {},
+): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, errors: ["not-object"] };
+  }
+  const env = raw as Record<string, unknown>;
+  if (env.v !== 1) errors.push("bad-version");
+  const kinds = ["clause", "interim", "utterance-final", "playback-intent",
+    "receipt", "sync-request", "sync-response", "retract"];
+  if (!kinds.includes(env.kind as string)) errors.push("bad-kind");
+  if (opts.generation !== undefined && env.generation !== opts.generation) {
+    errors.push("foreign-generation");
+  }
+  if (["clause", "interim", "utterance-final", "retract"].includes(env.kind as string)) {
+    const parsed = parseSpeakerUtteranceId(env.id);
+    if (!parsed) errors.push("bad-id");
+    else {
+      if (parsed.generation !== env.generation) errors.push("id-generation-mismatch");
+      if (parsed.participantId !== env.participantId) errors.push("id-participant-mismatch");
+      if (env.seq !== undefined && parsed.seq !== env.seq) errors.push("id-seq-mismatch");
+    }
+    // Speaker-owned invariant: nobody publishes another's words.
+    if (opts.senderId !== undefined && env.participantId !== opts.senderId) {
+      errors.push("speaker-mismatch");
+    }
+  }
+  if (env.kind === "clause") {
+    if (!Number.isInteger(env.clauseSeq) || (env.clauseSeq as number) < 0 || (env.clauseSeq as number) > 63) errors.push("bad-clauseSeq");
+    if (!Number.isInteger(env.revision) || (env.revision as number) < 1) errors.push("bad-revision");
+    if (typeof env.finalClause !== "boolean") errors.push("bad-finalClause");
+    if (!SPEAKER_LANGS.includes(env.speakerLang as JtceLang)) errors.push("bad-speakerLang");
+    if (!isText(env.heard)) errors.push("bad-heard");
+    if (!env.translations || typeof env.translations !== "object" || Array.isArray(env.translations)) {
+      errors.push("bad-translations");
+    } else {
+      for (const [lang, text] of Object.entries(env.translations as Record<string, unknown>)) {
+        if (!SPEAKER_LANGS.includes(lang as JtceLang)) errors.push(`bad-targetLang:${lang}`);
+        if (lang === env.speakerLang) errors.push("translation-equals-speakerLang");
+        if (!isText(text)) errors.push(`bad-translation:${lang}`);
+      }
+    }
+    for (const k of ["onsetAtMs", "clauseStartMs", "clauseEndMs", "committedAtMs"]) {
+      if (!isFiniteNum(env[k])) errors.push(`bad-${k}`);
+    }
+    if (isFiniteNum(env.clauseStartMs) && isFiniteNum(env.clauseEndMs) && env.clauseEndMs < env.clauseStartMs) {
+      errors.push("clause-time-reversed");
+    }
+    const ev = (env.evidence ?? {}) as Record<string, unknown>;
+    if (ev.confidence !== undefined && ev.confidence !== null &&
+        !(isFiniteNum(ev.confidence) && ev.confidence >= 0 && ev.confidence <= 1)) {
+      errors.push("bad-confidence");
+    }
+    if (ev.meanRms !== undefined && !isFiniteNum(ev.meanRms)) errors.push("bad-meanRms");
+  }
+  if (env.kind === "interim") {
+    if (!Number.isInteger(env.clauseSeq) || (env.clauseSeq as number) < 0) errors.push("bad-clauseSeq");
+    if (!Number.isInteger(env.interimSeq) || (env.interimSeq as number) < 1) errors.push("bad-interimSeq");
+    if (!isText(env.heard)) errors.push("bad-heard");
+    if (!SPEAKER_LANGS.includes(env.speakerLang as JtceLang)) errors.push("bad-speakerLang");
+  }
+  if (env.kind === "playback-intent") {
+    if (opts.senderId !== undefined && env.from !== opts.senderId) errors.push("speaker-mismatch");
+    if (!parseSpeakerUtteranceId(env.utteranceId)) errors.push("bad-utteranceId");
+    if (!isText(env.text)) errors.push("bad-text");
+    if (!SPEAKER_LANGS.includes(env.lang as JtceLang)) errors.push("bad-lang");
+    if (!isFiniteNum(env.startsInMs) || env.startsInMs < 0 || env.startsInMs > 5000) errors.push("bad-startsInMs");
+    if (!isFiniteNum(env.estimatedDurationMs) || env.estimatedDurationMs <= 0 || env.estimatedDurationMs > 60000) errors.push("bad-estimatedDurationMs");
+  }
+  if (env.kind === "receipt") {
+    if (opts.senderId !== undefined && env.from !== opts.senderId) errors.push("speaker-mismatch");
+    if (!parseSpeakerUtteranceId(env.utteranceId)) errors.push("bad-utteranceId");
+    if (!Number.isInteger(env.clauseSeq) || (env.clauseSeq as number) < 0) errors.push("bad-clauseSeq");
+    if (typeof env.rendered !== "boolean") errors.push("bad-rendered");
+    if (!(env.voiced === true || env.voiced === false || typeof env.voiceSkippedReason === "string")) errors.push("bad-voiced");
+  }
+  if (env.kind === "sync-request") {
+    if (opts.senderId !== undefined && env.from !== opts.senderId) errors.push("speaker-mismatch");
+    if (!env.seenClauses || typeof env.seenClauses !== "object") errors.push("bad-seenClauses");
+  }
+  if (env.kind === "sync-response") {
+    if (!Array.isArray(env.envelopes) || env.envelopes.length > 200) errors.push("bad-envelopes");
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+export function speakerEnvelopeKey(env: SpeakerEnvelope): string {
+  switch (env.kind) {
+    case "clause": return `clause:${env.id}#${env.clauseSeq}r${env.revision}`;
+    case "interim": return `interim:${env.id}#${env.clauseSeq}.${env.interimSeq}`;
+    case "utterance-final": return `final:${env.id}`;
+    case "playback-intent": return `intent:${env.from}:${env.utteranceId}:${env.text}`;
+    case "receipt": return `receipt:${env.from}:${env.utteranceId}#${env.clauseSeq}`;
+    default: return `${env.kind}:${"id" in env ? env.id : env.from}`;
+  }
+}
+
+export function tokenizeSpeakerText(s: string): string[] {
+  return String(s ?? "").toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter(Boolean);
+}
+
+/** Ordered token agreement (LCS / longer): scrambled negation
+ *  and subsets must NOT corroborate a held clause. */
+const SPEAKER_NEGATIONS = new Set([
+  "not", "no", "never", "cannot", "cant", "dont", "wont",
+  "nahi", "mat", "kaadu", "ledu", "vaddu", "nathi",
+]);
+export function orderedTextAgreement(a: string, b: string): number {
+  const ta = tokenizeSpeakerText(a), tb = tokenizeSpeakerText(b);
+  if (!ta.length || !tb.length) return 0;
+  // Negation/number flip never corroborates (tester R1 H3).
+  const sig = (t: string[]) =>
+    t.filter((x) => SPEAKER_NEGATIONS.has(x) || /\d/.test(x)).sort().join(",");
+  const criticalMismatch = sig(ta) !== sig(tb);
+  const dp = Array.from({ length: ta.length + 1 }, () => new Uint16Array(tb.length + 1));
+  for (let i = 1; i <= ta.length; i++) {
+    for (let j = 1; j <= tb.length; j++) {
+      dp[i][j] = ta[i - 1] === tb[j - 1]
+        ? dp[i - 1][j - 1] + 1
+        : Math.max(dp[i - 1][j], dp[i][j - 1]);
+    }
+  }
+  const score = dp[ta.length][tb.length] / Math.max(ta.length, tb.length);
+  return criticalMismatch ? Math.min(score, 0.5) : score;
+}
+
+/* ---------------- own-mic VAD segmenter ---------------- */
+
+export interface SpeakerFrameFeatures {
+  rms: number; zcr: number; harmonicity: number; peak: number;
+  residualRms?: number;
+}
+
+export function speakerFrameFeatures(pcm: ArrayLike<number>): SpeakerFrameFeatures {
+  const n = pcm.length;
+  if (!n) return { rms: 0, zcr: 0, harmonicity: 0, peak: 0 };
+  let sum = 0, peak = 0, crossings = 0;
+  for (let i = 0; i < n; i++) {
+    sum += pcm[i] * pcm[i];
+    peak = Math.max(peak, Math.abs(pcm[i]));
+    if (i > 0 && (pcm[i] >= 0) !== (pcm[i - 1] >= 0)) crossings++;
+  }
+  const rms = Math.sqrt(sum / n);
+  let harmonicity = 0;
+  if (rms > 0.0005 && n > 220) {
+    for (let lag = 50; lag <= 200 && lag < n; lag++) {
+      let corr = 0;
+      for (let i = 0; i + lag < n; i++) corr += pcm[i] * pcm[i + lag];
+      harmonicity = Math.max(harmonicity, corr / sum);
+    }
+  }
+  return {
+    rms, zcr: crossings / n,
+    harmonicity: Math.max(0, Math.min(1, harmonicity)), peak,
+  };
+}
+
+export type SpeakerFrameClass = "speech" | "silence" | "ambient" | "transient" | "noise";
+
+/** Quiet iOS speech lives at RMS 0.002–0.006: key on voiced
+ *  STRUCTURE, not loudness. Breathy quiet speech passes;
+ *  stationary fan does not. Echo-residual wins when present. */
+export function classifySpeakerFrame(
+  f: SpeakerFrameFeatures,
+  opts: { noiseFloor?: number } = {},
+): SpeakerFrameClass {
+  const noiseFloor = opts.noiseFloor ?? 0.001;
+  const rms = f.residualRms ?? f.rms ?? 0;
+  const harm = f.harmonicity ?? 0;
+  const zcr = f.zcr ?? 0;
+  if (!Number.isFinite(rms) || rms < Math.max(0.0012, noiseFloor * 1.4)) return "silence";
+  if (rms >= 0.002 && harm >= 0.42 && zcr <= 0.35) return "speech";
+  if (rms >= 0.0025 && harm >= 0.28 && zcr <= 0.4) return "speech";
+  if (rms >= 0.01 && harm >= 0.3 && zcr <= 0.45) return "speech";
+  if (zcr > 0.45 && harm < 0.3) return rms >= 0.02 ? "transient" : "noise";
+  return "ambient";
+}
+
+export interface VadFrame extends SpeakerFrameFeatures { tMs: number }
+export type VadEvent =
+  | { type: "onset"; id: string; seq: number; onsetMs: number; audioStartMs: number; confirmedMs: number }
+  | { type: "clause"; id: string; seq: number; clauseSeq: number; clauseStartMs: number; clauseEndMs: number; audioStartMs: number; onsetMs: number; reason: string; evidence: Required<Pick<ClauseEvidence, "voicedMs" | "meanRms" | "peakRms">> }
+  | { type: "utterance-final"; id: string; seq: number; clauseCount: number; onsetMs: number; endMs: number; totalVoicedMs: number; backchannel: boolean; reason: string };
+export type ClauseVadEvent = Extract<VadEvent, { type: "clause" }>;
+export type FinalVadEvent = Extract<VadEvent, { type: "utterance-final" }>;
+
+interface VadUtterance {
+  id: string; seq: number; onsetMs: number; audioStartMs: number;
+  clauseSeq: number; clauseStartMs: number; clauseVoicedMs: number;
+  clauseRmsSum: number; clauseFrames: number; clausePeakRms: number;
+  totalVoicedMs: number; lastSpeechEndMs: number; clauseEmittedForPause: boolean;
+}
+
+/** Identity minted at confirmed onset, before ASR. Silence /
+ *  fan / cough mint nothing, so nothing downstream can invent
+ *  a turn. 350 ms clause cut, 4 s cap (extendable under quota
+ *  pressure), 900 ms close, 300 ms onset prefix. */
+export class VadSegmenter {
+  seq = 0;
+  state: "idle" | "candidate" | "active" = "idle";
+  muted = false;
+  stats = { minted: 0, rejectedCandidates: 0, clauses: 0, echoOnlyFrames: 0 };
+  private lastT: number | null = null;
+  private candidate: { startMs: number; speechFrames: number; frames: VadFrame[] } | null = null;
+  private utterance: VadUtterance | null = null;
+  private readonly frameMs: number;
+  private readonly prefixMs: number;
+  private readonly clausePauseMs: number;
+  private readonly utterancePauseMs: number;
+  private maxClauseMs: number;
+  private readonly confirmFrames: number;
+  private readonly minVoicedMs: number;
+  private readonly noiseFloor: number;
+
+  constructor(private readonly opts: {
+    generation: string; participantId: string; frameMs?: number;
+    prefixMs?: number; clausePauseMs?: number; utterancePauseMs?: number;
+    maxClauseMs?: number; confirmFrames?: number; minVoicedMs?: number;
+    noiseFloor?: number;
+  }) {
+    this.frameMs = opts.frameMs ?? 20;
+    this.prefixMs = opts.prefixMs ?? 300;
+    this.clausePauseMs = opts.clausePauseMs ?? 350;
+    this.utterancePauseMs = opts.utterancePauseMs ?? 900;
+    this.maxClauseMs = opts.maxClauseMs ?? 4000;
+    this.confirmFrames = opts.confirmFrames ?? 3;
+    this.minVoicedMs = opts.minVoicedMs ?? 80;
+    this.noiseFloor = opts.noiseFloor ?? 0.001;
+  }
+
+  /** Adaptive clause cap under quota pressure (4 s → 6 s). */
+  setMaxClauseMs(ms: number): void {
+    this.maxClauseMs = Math.max(2000, Math.min(8000, ms));
+  }
+
+  setMuted(muted: boolean, tMs?: number): VadEvent[] {
+    const events: VadEvent[] = [];
+    if (muted && this.state === "active") {
+      events.push(...this.closeUtterance(tMs ?? this.lastT ?? 0, "muted"));
+    }
+    if (muted) { this.state = "idle"; this.candidate = null; }
+    this.muted = muted;
+    return events;
+  }
+
+  pushFrame(frame: VadFrame): VadEvent[] {
+    const events: VadEvent[] = [];
+    const t = frame.tMs;
+    if (this.lastT !== null && t - this.lastT > 1000) {
+      if (this.state === "active") {
+        events.push(...this.closeUtterance(this.lastT + this.frameMs, "frame-gap"));
+      }
+      this.state = "idle"; this.candidate = null;
+    }
+    this.lastT = t;
+    if (this.muted) return events;
+    if ((frame.residualRms ?? Infinity) < 0.0012 && (frame.rms ?? 0) >= 0.01) {
+      this.stats.echoOnlyFrames++;
+    }
+    const isSpeech = classifySpeakerFrame(frame, { noiseFloor: this.noiseFloor }) === "speech";
+    if (this.state === "idle") {
+      if (isSpeech) {
+        this.state = "candidate";
+        this.candidate = { startMs: t, speechFrames: 1, frames: [frame] };
+      }
+      return events;
+    }
+    if (this.state === "candidate" && this.candidate) {
+      if (isSpeech) {
+        this.candidate.speechFrames++;
+        this.candidate.frames.push(frame);
+        if (this.candidate.speechFrames >= this.confirmFrames) {
+          events.push(this.mintOnset(this.candidate.startMs, t));
+          for (const f of this.candidate.frames) this.accumulate(f, true);
+          this.candidate = null;
+        }
+      } else {
+        this.stats.rejectedCandidates++;
+        this.state = "idle"; this.candidate = null;
+      }
+      return events;
+    }
+    const u = this.utterance;
+    if (!u) return events;
+    if (isSpeech) {
+      const wasPause = t - u.lastSpeechEndMs;
+      if (u.clauseEmittedForPause && wasPause >= this.clausePauseMs) u.clauseStartMs = t;
+      u.clauseEmittedForPause = false;
+      this.accumulate(frame, true);
+      if (t - u.clauseStartMs >= this.maxClauseMs) events.push(this.emitClause(t, "max-clause"));
+    } else {
+      this.accumulate(frame, false);
+      const pause = t - u.lastSpeechEndMs;
+      if (!u.clauseEmittedForPause && pause >= this.clausePauseMs && u.clauseVoicedMs >= this.minVoicedMs) {
+        events.push(this.emitClause(u.lastSpeechEndMs, "pause"));
+        u.clauseEmittedForPause = true;
+      }
+      if (pause >= this.utterancePauseMs) {
+        events.push(...this.closeUtterance(u.lastSpeechEndMs, "pause"));
+      }
+    }
+    return events;
+  }
+
+  pushInterimPunctuation(text: string, tMs: number): VadEvent[] {
+    if (this.state !== "active" || !this.utterance || this.utterance.clauseEmittedForPause) return [];
+    if (!/[.?!।]\s*$/.test(text ?? "")) return [];
+    if (tMs - this.utterance.clauseStartMs < 800 || this.utterance.clauseVoicedMs < this.minVoicedMs) return [];
+    const ev = this.emitClause(tMs, "punctuation");
+    this.utterance.clauseEmittedForPause = true;
+    this.utterance.clauseStartMs = tMs;
+    return [ev];
+  }
+
+  flush(tMs?: number): VadEvent[] {
+    if (this.state === "candidate") {
+      this.stats.rejectedCandidates++;
+      this.state = "idle"; this.candidate = null;
+      return [];
+    }
+    if (this.state === "active" && this.utterance) {
+      return this.closeUtterance(tMs ?? this.utterance.lastSpeechEndMs, "flush");
+    }
+    return [];
+  }
+
+  private mintOnset(startMs: number, confirmedMs: number): VadEvent {
+    this.seq++;
+    this.stats.minted++;
+    const id = mintSpeakerUtteranceId(this.opts.generation, this.opts.participantId, this.seq);
+    this.state = "active";
+    this.utterance = {
+      id, seq: this.seq, onsetMs: startMs,
+      audioStartMs: Math.max(0, startMs - this.prefixMs),
+      clauseSeq: 0, clauseStartMs: startMs, clauseVoicedMs: 0,
+      clauseRmsSum: 0, clauseFrames: 0, clausePeakRms: 0,
+      totalVoicedMs: 0, lastSpeechEndMs: confirmedMs + this.frameMs,
+      clauseEmittedForPause: false,
+    };
+    return {
+      type: "onset", id, seq: this.seq, onsetMs: startMs,
+      audioStartMs: this.utterance.audioStartMs, confirmedMs,
+    };
+  }
+
+  private accumulate(frame: VadFrame, isSpeech: boolean): void {
+    const u = this.utterance;
+    if (!u || !isSpeech) return;
+    u.clauseVoicedMs += this.frameMs;
+    u.totalVoicedMs += this.frameMs;
+    u.lastSpeechEndMs = frame.tMs + this.frameMs;
+    const rms = frame.residualRms ?? frame.rms ?? 0;
+    u.clauseRmsSum += rms; u.clauseFrames++;
+    u.clausePeakRms = Math.max(u.clausePeakRms, rms);
+  }
+
+  private emitClause(endMs: number, reason: string): ClauseVadEvent {
+    const u = this.utterance!;
+    this.stats.clauses++;
+    const ev: ClauseVadEvent = {
+      type: "clause", id: u.id, seq: u.seq, clauseSeq: u.clauseSeq,
+      clauseStartMs: u.clauseStartMs, clauseEndMs: endMs,
+      audioStartMs: u.clauseSeq === 0 ? u.audioStartMs : Math.max(u.onsetMs, u.clauseStartMs - 120),
+      onsetMs: u.onsetMs, reason,
+      evidence: {
+        voicedMs: u.clauseVoicedMs,
+        meanRms: u.clauseFrames ? u.clauseRmsSum / u.clauseFrames : 0,
+        peakRms: u.clausePeakRms,
+      },
+    };
+    u.clauseSeq++;
+    u.clauseVoicedMs = 0; u.clauseRmsSum = 0; u.clauseFrames = 0; u.clausePeakRms = 0;
+    u.clauseStartMs = endMs;
+    return ev;
+  }
+
+  private closeUtterance(endMs: number, reason: string): VadEvent[] {
+    const u = this.utterance!;
+    const events: VadEvent[] = [];
+    if (!u.clauseEmittedForPause && u.clauseVoicedMs >= this.minVoicedMs) {
+      events.push(this.emitClause(u.lastSpeechEndMs, reason));
+    }
+    events.push({
+      type: "utterance-final", id: u.id, seq: u.seq,
+      clauseCount: u.clauseSeq, onsetMs: u.onsetMs, endMs,
+      totalVoicedMs: u.totalVoicedMs,
+      backchannel: u.totalVoicedMs < 350 && u.clauseSeq <= 1,
+      reason,
+    });
+    this.state = "idle"; this.utterance = null;
+    return events;
+  }
+}
+
+/* ---------------- display hold + voice scheduler ---------------- */
+
+/** Hold-on-screen (Boost A + Track C harness, stricter of
+ *  both): min(15s, max(4s, 2.5s + 0.35s/word, 0.4s/word)). */
+export function speakerReadingHoldMs(text: string): number {
+  const words = Math.max(
+    String(text ?? "").trim().split(/\s+/).filter(Boolean).length,
+    Math.ceil([...String(text ?? "").trim()].length / 6));
+  return Math.min(15000, Math.max(4000, 2500 + words * 350, words * 400));
+}
+
+export interface HeldBoxLine {
+  key: string; text: string; heard?: string;
+  translationMissing?: boolean; shownAtMs?: number; holdMs?: number;
+}
+
+export class SpeakerDisplayHold {
+  private lines: Array<HeldBoxLine & { shownAtMs: number; holdMs: number }> = [];
+  private readonly maxVisible: number;
+  constructor(maxVisible: number | { maxVisible?: number } = 4) {
+    this.maxVisible = typeof maxVisible === "number"
+      ? maxVisible : (maxVisible.maxVisible ?? 4);
+  }
+  push(line: HeldBoxLine, nowMs: number): HeldBoxLine {
+    const existing = this.lines.findIndex((l) => l.key === line.key);
+    const entry = {
+      ...line,
+      shownAtMs: existing >= 0 ? this.lines[existing].shownAtMs : nowMs,
+      holdMs: speakerReadingHoldMs(line.text),
+    };
+    if (existing >= 0) this.lines[existing] = entry;
+    else this.lines.push(entry);
+    return entry;
+  }
+  visible(nowMs: number): HeldBoxLine[] {
+    const kept = this.lines.filter((l, i) => {
+      const isLatest = i === this.lines.length - 1;
+      const withinWindow = i >= this.lines.length - this.maxVisible;
+      const holdRunning = nowMs - l.shownAtMs < l.holdMs;
+      return isLatest || withinWindow || holdRunning;
+    });
+    this.lines = kept;
+    return kept;
+  }
+}
+
+export type VoiceScheduleVerdict =
+  | { action: "schedule"; key: string; startMs: number; endMs: number; waitMs: number; rate: number }
+  | { action: "duplicate" | "stale"; key: string; voiceSkippedReason?: string };
+
+/** One voice at a time, disjoint intervals, dedupe by claim,
+ *  stale skip (text stays held), adaptive rate by backlog. */
+export class SpeakerPlaybackScheduler {
+  nextFreeMs = 0;
+  private claimed = new Set<string>();
+  intervals: Array<{ key: string; startMs: number; endMs: number }> = [];
+  counters = { scheduled: 0, duplicates: 0, staleSkipped: 0 };
+  constructor(
+    private readonly gapMs = 120,
+    private readonly staleMs = 12_000,
+  ) {}
+  get backlog(): number {
+    return this.intervals.filter((i) => i.endMs > this.nextFreeMs - 1).length;
+  }
+  schedule(input: {
+    utteranceId: string; clauseSeq: number; lang: JtceLang;
+    revision?: number; durationMs: number;
+    enqueuedAtMs: number; nowMs: number; backlog?: number;
+  }): VoiceScheduleVerdict {
+    const key = `${input.utteranceId}#${input.clauseSeq}:${input.lang}r${input.revision ?? 1}`;
+    if (this.claimed.has(key)) {
+      this.counters.duplicates++;
+      return { action: "duplicate", key };
+    }
+    const startMs = Math.max(input.nowMs, this.nextFreeMs);
+    if (startMs - input.enqueuedAtMs > this.staleMs) {
+      this.counters.staleSkipped++;
+      return { action: "stale", key, voiceSkippedReason: "stale" };
+    }
+    this.claimed.add(key);
+    const backlog = input.backlog ??
+      this.intervals.filter((i) => i.endMs > input.nowMs).length;
+    const rate = backlog >= 3 ? 1.4 : backlog >= 1 ? 1.25 : 1.1;
+    const endMs = startMs + Math.max(200, input.durationMs / rate);
+    this.intervals.push({ key, startMs, endMs });
+    this.nextFreeMs = endMs + this.gapMs;
+    this.counters.scheduled++;
+    return { action: "schedule", key, startMs, endMs, waitMs: startMs - input.nowMs, rate };
+  }
+  reset(): void {
+    this.nextFreeMs = 0; this.claimed.clear(); this.intervals = [];
+    this.counters = { scheduled: 0, duplicates: 0, staleSkipped: 0 };
+  }
+}
+
+/* ---------------- echo intent (receiver-relative) + NLMS ---------------- */
+
+export class SpeakerIntentRegistry {
+  private intents: Array<{
+    from: string; utteranceId: string; text: string; lang: JtceLang;
+    startsAtLocalMs: number; endsAtLocalMs: number;
+  }> = [];
+  constructor(private readonly tailMs = 1200) {}
+  register(intent: SpeakerIntentEnvelope, receivedAtLocalMs: number): void {
+    const startsAtLocalMs = receivedAtLocalMs + (intent.startsInMs ?? 0);
+    this.intents.push({
+      from: intent.from, utteranceId: intent.utteranceId,
+      text: intent.text, lang: intent.lang, startsAtLocalMs,
+      endsAtLocalMs: startsAtLocalMs + intent.estimatedDurationMs,
+    });
+    this.intents = this.intents.filter(
+      (i) => i.endsAtLocalMs + this.tailMs > receivedAtLocalMs - 60000,
+    );
+  }
+  check(candidate: {
+    text: string; nowMs: number; residualRms?: number | null;
+    candidateUtteranceId?: string;
+  }): { suppress: boolean; reason: string } {
+    const { text, nowMs } = candidate;
+    for (const intent of this.intents) {
+      const inWindow = nowMs >= intent.startsAtLocalMs - 250 &&
+        nowMs <= intent.endsAtLocalMs + this.tailMs;
+      if (!inWindow) continue;
+      if (candidate.candidateUtteranceId &&
+          candidate.candidateUtteranceId === intent.utteranceId) continue;
+      const agreement = orderedTextAgreement(text, intent.text);
+      const containment = containmentOf(
+        tokenizeSpeakerText(text), tokenizeSpeakerText(intent.text));
+      // Near-identical but different sentence ("First…" vs
+      // "Second overlapping…") is genuine overlap, not echo.
+      if (!(agreement > 0.8 || containment >= 0.95)) continue;
+      const residual = candidate.residualRms ?? null;
+      if (residual !== null && residual >= 0.004) {
+        return { suppress: false, reason: "overlap-residual-speech-kept" };
+      }
+      if (residual !== null && residual < 0.0015) {
+        return { suppress: true, reason: "echo-residual-silence" };
+      }
+      return { suppress: true, reason: "echo-fingerprint-in-window" };
+    }
+    return { suppress: false, reason: "no-matching-intent" };
+  }
+}
+
+function containmentOf(a: string[], b: string[]): number {
+  if (!a.length) return 0;
+  const counts = new Map<string, number>();
+  for (const t of b) counts.set(t, (counts.get(t) ?? 0) + 1);
+  let hit = 0;
+  for (const t of a) if ((counts.get(t) ?? 0) > 0) { hit++; counts.set(t, counts.get(t)! - 1); }
+  return hit / a.length;
+}
+
+/** Bulk delay (speaker→mic path) by cross-correlation, then
+ *  NLMS on the aligned reference. NOTE: device speechSynthesis
+ *  exposes no PCM reference, so NLMS cannot run on that voice
+ *  path — AEC + intent + fingerprint carry it (named limit). */
+export function estimateBulkDelay(
+  ref: ArrayLike<number>, mic: ArrayLike<number>, maxDelay = 1600,
+): number {
+  let best = 0, bestCorr = -Infinity;
+  const n = Math.min(ref.length, mic.length);
+  for (let d = 0; d <= maxDelay; d += 8) {
+    let corr = 0, e = 0;
+    for (let i = 0; i + d < n; i += 4) { corr += ref[i] * mic[i + d]; e += ref[i] * ref[i]; }
+    const norm = e > 0 ? corr / e : 0;
+    if (norm > bestCorr) { bestCorr = norm; best = d; }
+  }
+  return best;
+}
+
+export class SpeakerNlmsCanceller {
+  private w: Float32Array;
+  private refHistory: Float32Array;
+  constructor(private readonly opts: {
+    taps?: number; step?: number; bulkDelay?: number; leak?: number;
+  } = {}) {
+    this.w = new Float32Array(opts.taps ?? 256);
+    this.refHistory = new Float32Array((opts.bulkDelay ?? 0) + (opts.taps ?? 256) + 1);
+  }
+  process(ref: ArrayLike<number>, mic: ArrayLike<number>): Float32Array {
+    const taps = this.opts.taps ?? 256;
+    const step = this.opts.step ?? 0.6;
+    const bulkDelay = this.opts.bulkDelay ?? 0;
+    const leak = this.opts.leak ?? 0.9999;
+    const out = new Float32Array(mic.length);
+    const hist = this.refHistory;
+    for (let n = 0; n < mic.length; n++) {
+      hist.copyWithin(0, 1);
+      hist[hist.length - 1] = ref[n] ?? 0;
+      let y = 0, power = 1e-8;
+      const base = hist.length - 1 - bulkDelay;
+      for (let k = 0; k < taps; k++) {
+        const x = hist[base - k] ?? 0;
+        y += this.w[k] * x;
+        power += x * x;
+      }
+      const err = mic[n] - y;
+      out[n] = err;
+      if (Math.abs(err) < 3 * Math.abs(mic[n]) + 0.05) {
+        const mu = step / power;
+        for (let k = 0; k < taps; k++) {
+          const x = hist[base - k] ?? 0;
+          this.w[k] = this.w[k] * leak + mu * err * x;
+        }
+      }
+    }
+    return out;
+  }
+}
+
+export function speakerRmsOf(pcm: ArrayLike<number>): number {
+  let s = 0;
+  for (let i = 0; i < pcm.length; i++) s += pcm[i] * pcm[i];
+  return Math.sqrt(s / Math.max(1, pcm.length));
+}
+
+/* ---------------- iOS capture plan (pure decisions) ---------------- */
+
+export function capturePlan(input: {
+  userAgent?: string; platform?: string; maxTouchPoints?: number;
+} = {}): {
+  isIOS: boolean; isSafari: boolean; inAppWebView: boolean;
+  recognitionMode: "push-to-talk" | "continuous";
+  recognitionIsAuthoritative: false;
+  capturePath: "pcm-worklet-clause-asr";
+  primeMicBeforeRecognition: true;
+  audioSession: "play-and-record";
+  watchdogMs: 15000;
+  recorderMimePreference: string[];
+  adviseRealSafari: boolean;
+} {
+  const ua = input.userAgent ?? "";
+  const isIOS = /iPhone|iPad|iPod/.test(ua) ||
+    (input.platform === "MacIntel" && (input.maxTouchPoints ?? 0) > 1);
+  const isSafari = /Safari/.test(ua) && !/CriOS|FxiOS|EdgiOS|Chrome|Chromium/.test(ua);
+  const inAppWebView = isIOS && (!isSafari || /FBAN|FBAV|Instagram|Line\/|WhatsApp/.test(ua));
+  return {
+    isIOS, isSafari, inAppWebView,
+    // iOS recognition: gesture-only start, continuous ignored
+    // → push-to-talk interim accelerator at most. PCM clause
+    // ASR is authoritative and needs no per-utterance gesture.
+    recognitionMode: isIOS ? "push-to-talk" : "continuous",
+    recognitionIsAuthoritative: false,
+    capturePath: "pcm-worklet-clause-asr",
+    primeMicBeforeRecognition: true,
+    audioSession: "play-and-record",
+    watchdogMs: 15000,
+    recorderMimePreference: isIOS ? ["audio/mp4"] : ["audio/webm;codecs=opus", "audio/webm"],
+    adviseRealSafari: inAppWebView,
+  };
+}
+
+export function aecConstraintLadder(): Array<{
+  audio: Record<string, unknown>; echoRisk: boolean; quietSpeechRisk?: boolean;
+}> {
+  return [
+    { audio: { echoCancellation: { exact: true }, noiseSuppression: false, autoGainControl: true, channelCount: 1 }, echoRisk: false },
+    { audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true, channelCount: 1 }, echoRisk: false },
+    { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }, echoRisk: false, quietSpeechRisk: true },
+    { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }, echoRisk: true },
+  ];
+}
+
+export class GestureGate {
+  private token: { atMs: number; used: boolean } | null = null;
+  constructor(private readonly isIOS: boolean) {}
+  mintFromGesture(nowMs: number): true {
+    this.token = { atMs: nowMs, used: false };
+    return true;
+  }
+  canStartRecognition(input: { fromGestureHandler: boolean }):
+    { ok: boolean; reason: string; userMessage?: string } {
+    if (!this.isIOS) return { ok: true, reason: "desktop-continuous" };
+    if (input.fromGestureHandler && this.token && !this.token.used) {
+      this.token.used = true;
+      return { ok: true, reason: "ios-gesture-push-to-talk" };
+    }
+    return { ok: false, reason: "needs-tap", userMessage: "Tap the mic button to talk." };
+  }
+}
+
+export function mapRecognitionError(
+  code: string,
+  opts: { startedFromGesture?: boolean } = {},
+): { kind: string; userMessage: string; fallback: string; watchdog?: boolean } {
+  switch (code) {
+    case "not-allowed":
+      return opts.startedFromGesture
+        ? { kind: "mic-blocked", userMessage: "Microphone is blocked for this site. Allow it in Safari site settings, then tap again.", fallback: "clause-asr" }
+        : { kind: "needs-tap", userMessage: "Tap the mic button to talk.", fallback: "clause-asr" };
+    case "service-not-allowed":
+      return { kind: "recognition-unavailable", userMessage: "Live captions are unavailable here; translation continues.", fallback: "clause-asr" };
+    case "no-speech":
+      return { kind: "no-speech", userMessage: "Didn't hear that — tap and try again.", fallback: "none" };
+    case "network":
+      return { kind: "network", userMessage: "Connection problem — check Wi-Fi or mobile data.", fallback: "clause-asr" };
+    case "aborted":
+      return { kind: "aborted", userMessage: "", fallback: "clause-asr", watchdog: true };
+    default:
+      return { kind: "unknown", userMessage: "Voice input hit a problem; translation continues.", fallback: "clause-asr" };
+  }
+}
+
+/* ---------------- speaker capture pipeline ---------------- */
+
+const STOCK = new Set(["thank you", "thanks for watching",
+  "thank you for watching", "please subscribe", "bye", "okay",
+  "thank you very much", "hello", "hello hello",
+  "subtitles by", "subtitles by community"]);
+export function isSpeakerStockPhrase(text: string): boolean {
+  const norm = String(text).toLowerCase().replace(/[.!]+$/, "").trim();
+  return STOCK.has(norm) || [...STOCK].some((s) => norm.startsWith(s + " "));
+}
+
+const SCRIPT_RE: Record<JtceLang, RegExp> = {
+  te: /[ఀ-౿]/, hi: /[ऀ-ॿ]/, gu: /[઀-૿]/, en: /[A-Za-z]/,
+};
+export function scriptOk(lang: JtceLang, text: string): boolean {
+  if (lang === "en") {
+    return SCRIPT_RE.en.test(text) && !SCRIPT_RE.te.test(text) &&
+      !SCRIPT_RE.hi.test(text) && !SCRIPT_RE.gu.test(text);
+  }
+  return SCRIPT_RE[lang].test(text);
+}
+
+export function speakerContextLine(speakerLang: string, text: string): string {
+  const clean = String(text).replace(/[\r\n]+/g, " ").slice(0, 280);
+  return `[${speakerLang}] ${clean}`;
+}
+
+export interface AsrResult {
+  text: string; lang?: string; confidence?: number | null; servedBy?: string;
+}
+export type SpeakerAsrLeg = (input: {
+  audio: unknown; speakerLang: JtceLang; clause: ClauseVadEvent;
+}) => Promise<AsrResult>;
+export type SpeakerTranslateLeg = (input: {
+  text: string; from: JtceLang; to: JtceLang; context: string[];
+}) => Promise<{ text: string; servedBy?: string }>;
+export type SpeakerTranslateMultiLeg = (input: {
+  text: string; from: JtceLang; tos: JtceLang[]; context: string[];
+}) => Promise<{ translations: Partial<Record<JtceLang, string>>; servedBy?: string }>;
+
+export interface SpeakerTransportLike {
+  broadcast: (env: SpeakerEnvelope) => unknown;
+}
+
+export type ClauseRunResult = {
+  action: "commit" | "hold" | "reject";
+  reason?: string; agreement?: number; envelope?: ClauseEnvelope;
+};
+
+/** Own-mic-only pipeline: clause ASR → language lock →
+ *  silence/stock hold + second-leg corroboration → translate
+ *  once per distinct listener language (or ONE multi-target
+ *  call = 1 quota unit) → publish envelope. Context lines are
+ *  supplied by the session's ContextEngine (committed-only);
+ *  the internal fallback context is capped/escaped. */
+export class SpeakerCapture {
+  targetLangs: JtceLang[];
+  /** Mutable leg seam (fallback swap / tests). */
+  translate: SpeakerTranslateLeg;
+  stats = { published: 0, held: 0, rejected: 0, remoteRejected: 0, quotaDelayed: 0 };
+  private context: string[] = [];
+  private held = new Map<string, { clause: ClauseVadEvent; heard: string; reason: string }>();
+  private publishChains = new Map<string, Promise<unknown>>();
+  private translateTimestamps: number[] = [];
+
+  constructor(private readonly opts: {
+    generation: string; participantId: string; speakerLang: JtceLang;
+    targetLangs?: JtceLang[];
+    transport?: SpeakerTransportLike | null;
+    onLocalEnvelope?: (env: SpeakerEnvelope, senderId: string, nowMs: number) => void;
+    asr: SpeakerAsrLeg;
+    secondLegAsr?: SpeakerAsrLeg | null;
+    translate: SpeakerTranslateLeg;
+    translateMulti?: SpeakerTranslateMultiLeg | null;
+    contextLines?: () => string[];
+    /** 3-layer echo: playback-intent fingerprint judged on
+     *  heard text before publish (own-mic TTS pickup). */
+    echoCheck?: (heard: string) => { suppress: boolean; reason: string };
+    now?: () => number;
+    publishOrderTimeoutMs?: number;
+    maxTranslatePerMinute?: number;
+  }) {
+    this.targetLangs = this.filterTargets(opts.targetLangs ?? []);
+    this.translate = opts.translate;
+  }
+
+  private filterTargets(langs: JtceLang[]): JtceLang[] {
+    return [...new Set(langs)].filter(
+      (l) => l !== this.opts.speakerLang && SPEAKER_LANGS.includes(l));
+  }
+  setTargetLangs(langs: JtceLang[]): void {
+    this.targetLangs = this.filterTargets(langs);
+  }
+  get speakerLang(): JtceLang { return this.opts.speakerLang; }
+  get generation(): string { return this.opts.generation; }
+  reset(generation: string): void {
+    (this.opts as { generation: string }).generation = generation;
+    this.context = []; this.held.clear();
+    this.publishChains.clear(); this.translateTimestamps = [];
+  }
+  observeRemote(env: SpeakerEnvelope): void {
+    if (env.kind === "clause") this.pushContext(env.speakerLang, env.heard);
+  }
+  private pushContext(lang: string, text: string): void {
+    this.context.push(speakerContextLine(lang, text));
+    this.context = this.context.slice(-6);
+    while (this.context.join("\n").length > 1200 && this.context.length > 1) {
+      this.context.shift();
+    }
+  }
+  private contextNow(): string[] {
+    const supplied = this.opts.contextLines?.();
+    return supplied && supplied.length > 0 ? supplied : [...this.context];
+  }
+  private now(): number { return this.opts.now?.() ?? Date.now(); }
+
+  /** The inversion, enforced: remote audio never enters. */
+  assertOwnMic(source: { kind: string; participantId: string } | null): true {
+    if (!source || source.kind !== "own-mic" ||
+        source.participantId !== this.opts.participantId) {
+      this.stats.remoteRejected++;
+      throw new Error("speaker-owned: refusing non-own-mic audio");
+    }
+    return true;
+  }
+
+  async handleClause(
+    clauseEvent: ClauseVadEvent,
+    audio: unknown,
+    source: { kind: string; participantId: string },
+  ): Promise<ClauseRunResult> {
+    this.assertOwnMic(source);
+    const job = this.runClause(clauseEvent, audio);
+    const prev = this.publishChains.get(clauseEvent.id) ?? Promise.resolve();
+    const published = (async (): Promise<ClauseRunResult> => {
+      const result = await job;
+      if (result.envelope) {
+        await Promise.race([
+          prev,
+          new Promise((r) => setTimeout(r, this.opts.publishOrderTimeoutMs ?? 2500)),
+        ]);
+        this.publish(result.envelope);
+      }
+      return result;
+    })();
+    this.publishChains.set(clauseEvent.id, published.catch(() => {}));
+    return published;
+  }
+
+  async handleUtteranceFinal(finalEvent: FinalVadEvent): Promise<UtteranceFinalEnvelope> {
+    const env: UtteranceFinalEnvelope = {
+      v: 1, kind: "utterance-final", id: finalEvent.id,
+      generation: this.opts.generation,
+      participantId: this.opts.participantId,
+      seq: finalEvent.seq, clauseCount: finalEvent.clauseCount,
+    };
+    this.opts.onLocalEnvelope?.(env, this.opts.participantId, this.now());
+    this.opts.transport?.broadcast(env);
+    return env;
+  }
+
+  publishInterim(input: {
+    id: string; seq: number; clauseSeq: number;
+    interimSeq: number; heard: string;
+  }): unknown {
+    const env: InterimEnvelope = {
+      v: 1, kind: "interim", id: input.id,
+      generation: this.opts.generation,
+      participantId: this.opts.participantId,
+      seq: input.seq, clauseSeq: input.clauseSeq,
+      interimSeq: input.interimSeq,
+      speakerLang: this.opts.speakerLang, heard: input.heard,
+    };
+    this.opts.onLocalEnvelope?.(env, this.opts.participantId, this.now());
+    return this.opts.transport?.broadcast(env);
+  }
+
+  private async runClause(
+    clause: ClauseVadEvent, audio: unknown,
+  ): Promise<ClauseRunResult> {
+    const ev = clause.evidence ?? { voicedMs: 0, meanRms: 0, peakRms: 0 };
+    if ((ev.voicedMs ?? 0) < 80) {
+      this.stats.rejected++;
+      return { action: "reject", reason: "too-short" };
+    }
+    const heard = await this.opts.asr({
+      audio, speakerLang: this.opts.speakerLang, clause,
+    });
+    const text = String(heard?.text ?? "").trim();
+    if (!text) {
+      this.stats.rejected++;
+      return { action: "reject", reason: "empty-asr" };
+    }
+    const detected = heard.lang ?? this.opts.speakerLang;
+    if (detected !== this.opts.speakerLang && detected !== "en") {
+      this.stats.rejected++;
+      return { action: "reject", reason: `language-lock:${detected}` };
+    }
+    const confidence = heard.confidence ?? null;
+    if (confidence !== null &&
+        !(Number.isFinite(confidence) && confidence >= 0 && confidence <= 1)) {
+      this.stats.rejected++;
+      return { action: "reject", reason: "bad-confidence" };
+    }
+    const echo = this.opts.echoCheck?.(text);
+    if (echo?.suppress) {
+      this.stats.rejected++;
+      return { action: "reject", reason: `echo:${echo.reason}` };
+    }
+    const ambient = (ev.meanRms ?? 1) < 0.0045;
+    const stock = isSpeakerStockPhrase(text);
+    const lowConf = confidence !== null && confidence < 0.45;
+    if ((stock && ambient) || (lowConf && ambient)) {
+      if (this.opts.secondLegAsr) {
+        const second = await this.opts.secondLegAsr({
+          audio, speakerLang: this.opts.speakerLang, clause,
+        });
+        const agree = orderedTextAgreement(text, second?.text ?? "");
+        if (agree < 0.6) {
+          this.stats.held++;
+          this.held.set(`${clause.id}#${clause.clauseSeq}`,
+            { clause, heard: text, reason: "second-leg-disagrees" });
+          return { action: "hold", reason: "second-leg-disagrees", agreement: agree };
+        }
+      } else {
+        this.stats.held++;
+        this.held.set(`${clause.id}#${clause.clauseSeq}`,
+          { clause, heard: text, reason: "awaiting-corroboration" });
+        return { action: "hold", reason: "awaiting-corroboration" };
+      }
+    }
+    return this.translateAndBuild(clause, text, heard);
+  }
+
+  async corroborate(clauseKey: string, secondText: string): Promise<ClauseRunResult> {
+    const held = this.held.get(clauseKey);
+    if (!held) return { action: "reject", reason: "not-held" };
+    if (orderedTextAgreement(held.heard, secondText) < 0.6) {
+      return { action: "hold", reason: "still-disagrees" };
+    }
+    this.held.delete(clauseKey);
+    const result = await this.translateAndBuild(
+      held.clause, held.heard, { text: held.heard, servedBy: "corroborated" });
+    if (result.envelope) this.publish(result.envelope);
+    return result;
+  }
+
+  private async translateAndBuild(
+    clause: ClauseVadEvent & { revision?: number; finalClause?: boolean },
+    text: string,
+    heard: AsrResult,
+  ): Promise<ClauseRunResult> {
+    const translations: Partial<Record<JtceLang, string>> = {};
+    const servedBy: Record<string, string> = { asr: heard.servedBy ?? "asr" };
+    let state: ClauseEnvelope["translationState"] = "ready";
+    const context = this.contextNow();
+    if (this.opts.translateMulti && this.targetLangs.length) {
+      if (!this.quotaAllows()) {
+        state = "delayed"; this.stats.quotaDelayed++;
+      } else {
+        try {
+          const out = await this.opts.translateMulti({
+            text, from: this.opts.speakerLang,
+            tos: [...this.targetLangs], context,
+          });
+          for (const to of this.targetLangs) {
+            const translated = String(out?.translations?.[to] ?? "").trim();
+            if (translated && scriptOk(to, translated)) {
+              translations[to] = translated;
+              servedBy[`translate:${to}`] = out.servedBy ?? "translate-multi";
+            }
+          }
+          if (!Object.keys(translations).length) state = "delayed";
+          else if (Object.keys(translations).length < this.targetLangs.length) state = "partial";
+        } catch { state = "delayed"; }
+      }
+    }
+    for (const to of this.opts.translateMulti ? [] : this.targetLangs) {
+      if (!this.quotaAllows()) {
+        state = Object.keys(translations).length ? "partial" : "delayed";
+        this.stats.quotaDelayed++;
+        continue;
+      }
+      try {
+        const out = await this.translate({
+          text, from: this.opts.speakerLang, to, context,
+        });
+        const translated = String(out?.text ?? "").trim();
+        if (!translated || !scriptOk(to, translated)) {
+          state = Object.keys(translations).length ? "partial" : "delayed";
+          continue;
+        }
+        translations[to] = translated;
+        servedBy[`translate:${to}`] = out.servedBy ?? "translate";
+      } catch {
+        state = Object.keys(translations).length ? "partial" : "delayed";
+      }
+    }
+    const envelope = createClauseEnvelope({
+      generation: this.opts.generation,
+      participantId: this.opts.participantId, seq: clause.seq,
+      clauseSeq: clause.clauseSeq, revision: clause.revision ?? 1,
+      finalClause: clause.finalClause === true,
+      speakerLang: this.opts.speakerLang,
+      heard: text, translations, translationState: state, servedBy,
+      onsetAtMs: clause.onsetMs, clauseStartMs: clause.clauseStartMs,
+      clauseEndMs: clause.clauseEndMs, committedAtMs: this.now(),
+      evidence: { ...(clause.evidence ?? {}), confidence: heard.confidence ?? null },
+    });
+    this.pushContext(this.opts.speakerLang, text);
+    return { action: "commit", envelope };
+  }
+
+  private quotaAllows(): boolean {
+    const nowMs = this.now();
+    this.translateTimestamps = this.translateTimestamps.filter(
+      (t) => nowMs - t < 60000);
+    if (this.translateTimestamps.length >= (this.opts.maxTranslatePerMinute ?? 8)) {
+      return false;
+    }
+    this.translateTimestamps.push(nowMs);
+    return true;
+  }
+
+  private publish(envelope: ClauseEnvelope): unknown {
+    this.stats.published++;
+    // Own box through the SAME receiver ledger path: no
+    // special case, no sync-back copy, no duplicate identity.
+    this.opts.onLocalEnvelope?.(envelope, this.opts.participantId, this.now());
+    return this.opts.transport?.broadcast(envelope);
+  }
+
+  /** Correction under the same identity: revision+1. */
+  async reviseClause(
+    original: ClauseEnvelope, newHeardText: string,
+  ): Promise<ClauseRunResult> {
+    const clause = {
+      type: "clause" as const, id: original.id, seq: original.seq,
+      clauseSeq: original.clauseSeq, revision: original.revision + 1,
+      finalClause: original.finalClause, onsetMs: original.onsetAtMs,
+      clauseStartMs: original.clauseStartMs,
+      clauseEndMs: original.clauseEndMs,
+      audioStartMs: original.clauseStartMs, reason: "correction",
+      evidence: {
+        voicedMs: original.evidence.voicedMs ?? 1000,
+        meanRms: original.evidence.meanRms ?? 0.01,
+        peakRms: original.evidence.peakRms ?? 0.01,
+      },
+    };
+    const result = await this.translateAndBuild(
+      clause, newHeardText, { text: newHeardText, servedBy: "correction" });
+    if (result.envelope) this.publish(result.envelope);
+    return result;
+  }
+}
+
+/* ---------------- receiver ledger (single writer) ---------------- */
+
+const NEGATION_TOKENS = new Set(["no", "not", "never", "don't", "dont",
+  "can't", "cannot", "won't", "isn't", "aren't"]);
+
+export interface ReceiverVerdict {
+  action: "commit" | "correction" | "duplicate" | "reject";
+  reason?: string;
+  voice?: VoiceScheduleVerdict | null;
+  needsRevoice?: boolean;
+  displayText?: string;
+  envelope?: ClauseEnvelope;
+}
+
+interface ReceiverUtterance {
+  id: string; participantId: string; seq: number;
+  speakerLang?: JtceLang;
+  clauses: Map<number, ClauseEnvelope & { voiced: boolean }>;
+  finalClauseCount: number | null; retracted: boolean;
+}
+
+export class ReceiverLedger {
+  generation: string;
+  myLang: JtceLang;
+  scheduler = new SpeakerPlaybackScheduler();
+  stats = { committed: 0, duplicates: 0, rejected: 0, corrections: 0 };
+  private utterances = new Map<string, ReceiverUtterance>();
+  private interims = new Map<string, { displayed: string; interimSeq: number; participantId: string }>();
+  private receipts = new Map<string, Set<string>>();
+  private holds = new Map<string, SpeakerDisplayHold>();
+
+  constructor(opts: { generation: string; participantId: string; myLang: JtceLang }) {
+    this.generation = opts.generation;
+    this.myLang = opts.myLang;
+    void opts.participantId;
+  }
+
+  /** Per-call reset: cross-call identity poisoning impossible. */
+  reset(generation: string): void {
+    this.generation = generation;
+    this.utterances.clear(); this.interims.clear();
+    this.receipts.clear(); this.holds.clear();
+    this.scheduler = new SpeakerPlaybackScheduler();
+    this.stats = { committed: 0, duplicates: 0, rejected: 0, corrections: 0 };
+  }
+  setMyLang(lang: JtceLang): void { this.myLang = lang; }
+
+  apply(env: SpeakerEnvelope, senderId: string, nowMs = 0): ReceiverVerdict {
+    const check = validateSpeakerEnvelope(env, {
+      generation: this.generation, senderId,
+    });
+    if (!check.ok) {
+      this.stats.rejected++;
+      return { action: "reject", reason: check.errors.join(",") };
+    }
+    if (env.kind === "clause") return this.applyClause(env, nowMs);
+    if (env.kind === "interim") return this.applyInterim(env);
+    if (env.kind === "utterance-final") {
+      const u = this.utterance(env);
+      u.finalClauseCount = env.clauseCount;
+      return { action: "commit", reason: "utterance-final" };
+    }
+    if (env.kind === "retract") {
+      const u = this.utterances.get(env.id);
+      if (!u) return { action: "reject", reason: "retract-unknown" };
+      u.retracted = true;
+      return { action: "commit", reason: "retracted" };
+    }
+    if (env.kind === "receipt") return this.recordReceipt(env);
+    return { action: "reject", reason: `unhandled:${env.kind}` };
+  }
+
+  private utterance(env: {
+    id: string; participantId: string; seq: number; speakerLang?: JtceLang;
+  }): ReceiverUtterance {
+    let u = this.utterances.get(env.id);
+    if (!u) {
+      u = {
+        id: env.id, participantId: env.participantId, seq: env.seq,
+        speakerLang: env.speakerLang, clauses: new Map(),
+        finalClauseCount: null, retracted: false,
+      };
+      this.utterances.set(env.id, u);
+    }
+    if (env.speakerLang) u.speakerLang = env.speakerLang;
+    return u;
+  }
+
+  private applyClause(env: ClauseEnvelope, nowMs: number): ReceiverVerdict {
+    const u = this.utterance(env);
+    if (u.retracted) return { action: "reject", reason: "retracted" };
+    const existing = u.clauses.get(env.clauseSeq);
+    if (existing && env.revision <= existing.revision) {
+      this.stats.duplicates++;
+      return { action: "duplicate", reason: "same-id-clause-revision" };
+    }
+    const isCorrection = Boolean(existing);
+    let shownHeard = env.heard;
+    if (existing && env.heard.length < existing.heard.length &&
+        existing.heard.startsWith(env.heard)) {
+      shownHeard = existing.heard;
+    }
+    const stored = { ...env, heard: shownHeard, voiced: existing?.voiced ?? false };
+    u.clauses.set(env.clauseSeq, stored);
+    this.interims.delete(`${env.id}#${env.clauseSeq}`);
+    if (env.finalClause) {
+      u.finalClauseCount = Math.max(u.finalClauseCount ?? 0, env.clauseSeq + 1);
+    }
+    this.stats.committed++;
+    if (isCorrection) this.stats.corrections++;
+    const displayText = env.translations[this.myLang] ?? shownHeard;
+    this.hold(env.participantId).push({
+      key: `${env.id}#${env.clauseSeq}`, text: displayText,
+      heard: shownHeard,
+      translationMissing: !env.translations[this.myLang] &&
+        env.speakerLang !== this.myLang,
+    }, nowMs);
+    let voice: VoiceScheduleVerdict | null = null;
+    if (env.speakerLang !== this.myLang && env.translations[this.myLang]) {
+      voice = this.scheduler.schedule({
+        utteranceId: env.id, clauseSeq: env.clauseSeq, lang: this.myLang,
+        revision: env.revision,
+        durationMs: estimateSpeechMs(env.translations[this.myLang]!),
+        enqueuedAtMs: nowMs, nowMs,
+      });
+      if (voice.action === "schedule") stored.voiced = true;
+    }
+    const criticalChange = isCorrection && existing
+      ? criticalTokensChanged(existing.heard, env.heard) : false;
+    return {
+      action: isCorrection ? "correction" : "commit",
+      reason: isCorrection
+        ? (criticalChange ? "critical-correction" : "correction") : "clause",
+      voice, needsRevoice: Boolean(criticalChange && existing?.voiced),
+      displayText, envelope: stored,
+    };
+  }
+
+  private applyInterim(env: InterimEnvelope): ReceiverVerdict {
+    const u = this.utterances.get(env.id);
+    if (u?.clauses.has(env.clauseSeq)) {
+      return { action: "duplicate", reason: "interim-after-final" };
+    }
+    const key = `${env.id}#${env.clauseSeq}`;
+    const prev = this.interims.get(key);
+    if (prev && env.interimSeq <= prev.interimSeq) {
+      return { action: "duplicate", reason: "stale-interim" };
+    }
+    let displayed = env.heard;
+    if (prev && !env.heard.startsWith(prev.displayed)) {
+      displayed = prev.displayed;
+    }
+    this.interims.set(key, {
+      displayed, interimSeq: env.interimSeq, participantId: env.participantId,
+    });
+    return { action: "commit", reason: "interim", displayText: displayed };
+  }
+
+  private hold(participantId: string): SpeakerDisplayHold {
+    let h = this.holds.get(participantId);
+    if (!h) { h = new SpeakerDisplayHold(); this.holds.set(participantId, h); }
+    return h;
+  }
+  visibleLines(participantId: string, nowMs: number): HeldBoxLine[] {
+    return this.hold(participantId).visible(nowMs);
+  }
+
+  boxLines(participantId: string): Array<{
+    key: string; utteranceId: string; seq: number; clauseSeq: number;
+    heard: string; speakerLang: JtceLang; text: string;
+    translationMissing: boolean; servedBy: Record<string, string>;
+    translationState: ClauseEnvelope["translationState"];
+  }> {
+    const lines = [];
+    const mine = [...this.utterances.values()]
+      .filter((u) => u.participantId === participantId && !u.retracted)
+      .sort((a, b) => a.seq - b.seq);
+    for (const u of mine) {
+      for (const clauseSeq of [...u.clauses.keys()].sort((a, b) => a - b)) {
+        const c = u.clauses.get(clauseSeq)!;
+        lines.push({
+          key: `${u.id}#${clauseSeq}`, utteranceId: u.id, seq: u.seq,
+          clauseSeq, heard: c.heard, speakerLang: c.speakerLang,
+          text: c.translations[this.myLang] ?? c.heard,
+          translationMissing: c.speakerLang !== this.myLang &&
+            !c.translations[this.myLang],
+          servedBy: c.servedBy, translationState: c.translationState,
+        });
+      }
+    }
+    return lines;
+  }
+
+  /** Never join across a missing clause. */
+  assemble(utteranceId: string): { text: string; complete: boolean; missing: number[] } {
+    const u = this.utterances.get(utteranceId);
+    if (!u) return { text: "", complete: false, missing: [] };
+    const maxKnown = Math.max(-1, ...u.clauses.keys(), (u.finalClauseCount ?? 1) - 1);
+    const missing: number[] = [];
+    const parts: string[] = [];
+    for (let i = 0; i <= maxKnown; i++) {
+      const c = u.clauses.get(i);
+      if (!c) { missing.push(i); break; }
+      parts.push(c.heard);
+    }
+    return {
+      text: parts.join(" "),
+      complete: missing.length === 0 && u.finalClauseCount !== null &&
+        u.clauses.size >= u.finalClauseCount,
+      missing,
+    };
+  }
+
+  seenClauses(): Record<string, number[]> {
+    const seen: Record<string, number[]> = {};
+    for (const u of this.utterances.values()) {
+      seen[u.id] = [...u.clauses.keys()].sort((a, b) => a - b);
+    }
+    return seen;
+  }
+
+  missingFor(seenClauses: Record<string, number[]>): SpeakerEnvelope[] {
+    const out: SpeakerEnvelope[] = [];
+    for (const u of this.utterances.values()) {
+      const seen = new Set(seenClauses?.[u.id] ?? []);
+      for (const [clauseSeq, env] of u.clauses) {
+        if (!seen.has(clauseSeq)) out.push(env);
+      }
+      if (u.finalClauseCount !== null && !seenClauses?.[u.id]) {
+        out.push({
+          v: 1, kind: "utterance-final", id: u.id,
+          generation: this.generation, participantId: u.participantId,
+          seq: u.seq, clauseCount: u.finalClauseCount,
+        });
+      }
+    }
+    return out.slice(0, 200);
+  }
+
+  recordReceipt(env: SpeakerReceiptEnvelope): ReceiverVerdict {
+    const u = this.utterances.get(env.utteranceId);
+    if (!u || !u.clauses.has(env.clauseSeq)) {
+      return { action: "reject", reason: "receipt-unknown-utterance" };
+    }
+    let set = this.receipts.get(env.from);
+    if (!set) { set = new Set(); this.receipts.set(env.from, set); }
+    set.add(`${env.utteranceId}#${env.clauseSeq}`);
+    return { action: "commit", reason: "receipt" };
+  }
+
+  hearingMatrix(listenerIds: string[]): Array<{
+    speaker: string; listener: string; utteranceId: string;
+    clauseSeq: number; delivered: boolean;
+  }> {
+    const cells = [];
+    for (const u of this.utterances.values()) {
+      for (const clauseSeq of u.clauses.keys()) {
+        for (const listener of listenerIds) {
+          if (listener === u.participantId) continue;
+          cells.push({
+            speaker: u.participantId, listener, utteranceId: u.id, clauseSeq,
+            delivered: this.receipts.get(listener)?.has(`${u.id}#${clauseSeq}`) ?? false,
+          });
+        }
+      }
+    }
+    return cells;
+  }
+
+  snapshot(): Record<string, unknown> {
+    return {
+      generation: this.generation,
+      utterances: this.utterances.size,
+      stats: { ...this.stats },
+      scheduler: { ...this.scheduler.counters },
+    };
+  }
+}
+
+export function estimateSpeechMs(text: string): number {
+  return Math.max(600, String(text).length * 65);
+}
+function criticalTokensChanged(a: string, b: string): boolean {
+  const crit = (s: string) => tokenizeSpeakerText(s)
+    .filter((t) => /\d/.test(t) || NEGATION_TOKENS.has(t)).join(" ");
+  return crit(a) !== crit(b);
+}
+
+/* ---------------- envelope transport over PeerJS conns ---------------- */
+
+export interface EnvelopeConn {
+  open: boolean;
+  bufferedAmount?: number;
+  send: (obj: unknown) => void;
+}
+
+export class EnvelopeTransport {
+  stats = { sent: 0, queued: 0, droppedInterims: 0, received: 0, rejected: 0, duplicates: 0 };
+  private conns = new Map<string, { conn: EnvelopeConn; queue: SpeakerEnvelope[] }>();
+  private seenKeys = new Set<string>();
+
+  constructor(private readonly opts: {
+    generation: string; participantId: string;
+    onEnvelope?: (env: SpeakerEnvelope, senderId: string, nowMs: number) => ReceiverVerdict;
+    onIntent?: (env: SpeakerIntentEnvelope, nowMs: number) => void;
+    ledger?: ReceiverLedger | null;
+    wrap?: (env: SpeakerEnvelope) => unknown;
+    maxQueue?: number;
+  }) {}
+
+  reset(generation: string): void {
+    (this.opts as { generation: string }).generation = generation;
+    this.seenKeys.clear();
+    for (const rec of this.conns.values()) rec.queue = [];
+  }
+  addConn(peerId: string, conn: EnvelopeConn): void {
+    this.conns.set(peerId, { conn, queue: [] });
+    if (conn.open) this.flush(peerId);
+  }
+  removeConn(peerId: string): void { this.conns.delete(peerId); }
+  connOpened(peerId: string): void { this.flush(peerId); }
+
+  broadcast(env: SpeakerEnvelope): { sent: number; queued: number; error?: string } {
+    const check = validateSpeakerEnvelope(env, { generation: this.opts.generation });
+    if (!check.ok) {
+      this.stats.rejected++;
+      return { sent: 0, queued: 0, error: check.errors.join(",") };
+    }
+    this.seenKeys.add(speakerEnvelopeKey(env));
+    let sent = 0, queued = 0;
+    for (const [peerId, rec] of this.conns) {
+      if (rec.conn.open && (rec.conn.bufferedAmount ?? 0) < 262144) {
+        rec.conn.send(this.wrap(env)); sent++; this.stats.sent++;
+      } else if (env.kind === "interim" && rec.queue.length > 20) {
+        this.stats.droppedInterims++;
+      } else if (rec.queue.length < (this.opts.maxQueue ?? 200)) {
+        rec.queue.push(env); queued++; this.stats.queued++;
+      } else {
+        return { sent, queued, error: `queue-full:${peerId}` };
+      }
+    }
+    return { sent, queued };
+  }
+
+  private wrap(env: SpeakerEnvelope): unknown {
+    return this.opts.wrap ? this.opts.wrap(env) : env;
+  }
+  private flush(peerId: string): void {
+    const rec = this.conns.get(peerId);
+    if (!rec) return;
+    while (rec.queue.length && rec.conn.open) {
+      rec.conn.send(this.wrap(rec.queue.shift()!));
+      this.stats.sent++;
+    }
+  }
+
+  receive(raw: unknown, senderId: string, nowMs = 0):
+    ReceiverVerdict & { replayed?: number; applied?: number } {
+    let env: unknown = raw;
+    if (typeof raw === "string") {
+      if (raw.length > MAX_WIRE_BYTES) {
+        this.stats.rejected++;
+        return { action: "reject", reason: "oversize" };
+      }
+      try { env = JSON.parse(raw); } catch {
+        this.stats.rejected++;
+        return { action: "reject", reason: "bad-json" };
+      }
+    } else if (JSON.stringify(raw ?? "").length > MAX_WIRE_BYTES) {
+      this.stats.rejected++;
+      return { action: "reject", reason: "oversize" };
+    }
+    const check = validateSpeakerEnvelope(env, {
+      generation: this.opts.generation, senderId,
+    });
+    if (!check.ok) {
+      this.stats.rejected++;
+      return { action: "reject", reason: check.errors.join(",") };
+    }
+    const typed = env as SpeakerEnvelope;
+    const key = speakerEnvelopeKey(typed);
+    if (this.seenKeys.has(key) && typed.kind !== "sync-request") {
+      this.stats.duplicates++;
+      return { action: "duplicate", reason: "gossip-duplicate" };
+    }
+    this.seenKeys.add(key);
+    this.stats.received++;
+    if (typed.kind === "playback-intent") {
+      this.opts.onIntent?.(typed, nowMs);
+      return { action: "commit", reason: "intent" };
+    }
+    if (typed.kind === "sync-request") {
+      const envelopes = this.opts.ledger
+        ? this.opts.ledger.missingFor(typed.seenClauses) : [];
+      const rec = this.conns.get(senderId);
+      if (rec?.conn.open) {
+        rec.conn.send(this.wrap({
+          v: 1, kind: "sync-response", generation: this.opts.generation,
+          from: this.opts.participantId, envelopes,
+        }));
+      }
+      return { action: "commit", reason: "sync-request", replayed: envelopes.length };
+    }
+    if (typed.kind === "sync-response") {
+      let applied = 0;
+      for (const inner of typed.envelopes) {
+        const author = "participantId" in inner ? inner.participantId : senderId;
+        const verdict = this.opts.onEnvelope?.(inner, author, nowMs);
+        if (verdict?.action === "commit" || verdict?.action === "correction") applied++;
+      }
+      return { action: "commit", reason: "sync-response", applied };
+    }
+    return this.opts.onEnvelope?.(typed, senderId, nowMs) ??
+      { action: "commit", reason: "no-handler" };
+  }
+
+  requestSync(): { sent: number; queued: number; error?: string } {
+    return this.broadcast({
+      v: 1, kind: "sync-request", generation: this.opts.generation,
+      from: this.opts.participantId,
+      seenClauses: this.opts.ledger ? this.opts.ledger.seenClauses() : {},
+    });
+  }
+}

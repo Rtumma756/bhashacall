@@ -9,7 +9,10 @@ import {
 } from "@/lib/groq-server";
 import { translateWithFallback } from "@/lib/translate-chain";
 import { buildInterpreterPrompt } from "@/lib/v5-latency";
-import { coverageValidation, guardTranslation, stripStrayTrailingToken } from "@/lib/translation-quality";
+import { coverageValidation, guardTranslation, speakerGender, stripStrayTrailingToken } from "@/lib/translation-quality";
+import { buildMeaningPromptSplit, checkMeaning } from "@/lib/jtce-vnext/context-engine";
+import { LegPool } from "@/lib/jtce-vnext/leg-pool";
+import type { JtceLang } from "@/lib/jtce-vnext/envelope";
 import type { Lang } from "@/lib/peer";
 
 /**
@@ -68,6 +71,13 @@ export const dynamic = "force-dynamic";
 const GEMINI_COOLDOWN_MS = 60_000;
 let geminiCoolUntilMs = 0;
 
+/** JTCE round 2 server leg pool (opt-in via body.jtce only;
+ *  legacy callers keep Groq-first order). Gemini primary,
+ *  ERNIE rotation, Groq fallback-only reserve (Boost B daily
+ *  cap reconciliation — see lib/jtce-vnext/leg-pool.ts).
+ *  Authoritative-ish per warm instance; client pool mirrors. */
+const jtcePool = LegPool.translate(Date.now());
+
 export async function POST(req: Request): Promise<NextResponse> {
   const apiKey = groqApiKey();
   // The ERNIE layer is dormant until this is set on the project
@@ -125,11 +135,16 @@ export async function POST(req: Request): Promise<NextResponse> {
     body && typeof body === "object" && "context" in body
       ? (body as { context?: unknown }).context
       : undefined;
+  const jtceMode =
+    body && typeof body === "object" && "jtce" in body
+      ? (body as { jtce?: unknown }).jtce
+      : undefined;
+  const jtce = jtceMode === "speaker" || jtceMode === "vnext";
   const contextLines = Array.isArray(context)
     ? context
         .filter((c): c is string => typeof c === "string" && !!c.trim())
-        .slice(-7)
-        .map((c) => c.trim().slice(0, 220))
+        .slice(jtce ? -9 : -7)
+        .map((c) => c.trim().slice(0, jtce && c.startsWith("[Names/numbers:") ? 500 : 220))
     : [];
   const contextBlock =
     contextLines.length > 0
@@ -159,13 +174,106 @@ export async function POST(req: Request): Promise<NextResponse> {
   const toName = GROQ_LANG_NAME[to];
   // Dec 11: same compact code-mix interpreter prompt as the V4
   // route (one shared builder — the routes cannot drift).
-  const systemPrompt = buildInterpreterPrompt(fromName, toName, contextBlock);
+  // JTCE round 2 (opt-in): system/user split — rules in
+  // system, conversation as delimited DATA in user (context
+  // out of the system role closes the injection surface);
+  // checkMeaning composed into validate; leg-pool rotation.
+  const jtceSource = (from !== "auto" ? from : speakerName ? speakerLang : undefined) as JtceLang | undefined;
+  const jtcePrompt = jtce && jtceSource
+    ? buildMeaningPromptSplit({
+        heard: cleanText, sourceLang: jtceSource, targetLang: to as JtceLang,
+        contextLines, speakerGender: speakerGender(cleanText),
+      })
+    : null;
+  const systemPrompt = jtcePrompt
+    ? jtcePrompt.system
+    : buildInterpreterPrompt(fromName, toName, contextBlock);
+  const userText = jtcePrompt ? jtcePrompt.user : cleanText;
+  const jtceDispatch = jtce
+    ? jtcePool.dispatch({
+        speakerId: typeof (body as { speakerId?: unknown }).speakerId === "string"
+          ? (body as { speakerId: string }).speakerId : "room",
+        nowMs: Date.now(),
+      })
+    : null;
+  const jtceLegOrder = jtceDispatch
+    ? (jtceDispatch.order as Array<"gemini" | "ernie" | "groq">)
+    : undefined;
+  const onLegOutcome = jtce
+    ? (leg: "gemini" | "ernie" | "groq", outcome: { ok: boolean; rateLimited: boolean; status?: number }) => {
+        if (outcome.ok) jtcePool.recordSuccess(leg);
+        else jtcePool.recordFailure(leg, Date.now(), {
+          status: outcome.rateLimited ? 429 : outcome.status,
+        });
+      }
+    : undefined;
+
+  // JTCE multi-target: ONE provider call returns JSON for all
+  // listener languages (1 quota unit per clause, not per lang).
+  const tosRaw = body && typeof body === "object" && "tos" in body
+    ? (body as { tos?: unknown }).tos : undefined;
+  const tos = jtce && Array.isArray(tosRaw)
+    ? [...new Set(tosRaw.filter((t): t is string =>
+        typeof t === "string" && GROQ_LANGS.has(t) && t !== from))]
+        .slice(0, 3)
+    : [];
+  if (jtce && jtceSource && tos.length > 1) {
+    const multi = buildMeaningPromptSplit({
+      heard: cleanText, sourceLang: jtceSource,
+      targetLang: tos[0] as JtceLang, contextLines,
+      speakerGender: speakerGender(cleanText),
+    });
+    const langList = tos.map((t) => `${t} (${GROQ_LANG_NAME[t]})`).join(", ");
+    let multiResult;
+    try {
+      multiResult = await translateWithFallback({
+        systemPrompt: `${multi.system} Translate into EACH of these languages: ${langList}. Output ONLY a JSON object mapping each language code to its translation, e.g. {"en":"...","hi":"..."}. No other text.`,
+        userText: multi.user,
+        groqKey: apiKey, openRouterKey, geminiKey,
+        speakerLang: typeof speakerLang === "string" ? speakerLang : undefined,
+        forceGemini, legOrder: jtceLegOrder, onLegOutcome,
+        validate: (translated: string) => {
+          try {
+            const parsed = JSON.parse(
+              translated.replace(/^```(?:json)?|```$/g, "").trim()) as Record<string, unknown>;
+            for (const t of tos) {
+              const v = parsed[t];
+              if (typeof v !== "string" || !v.trim()) return "multi-missing-lang";
+              const meaning = checkMeaning({
+                heard: cleanText, sourceLang: jtceSource,
+                targetLang: t as JtceLang, candidate: v,
+              });
+              if (!meaning.ok) return `meaning:${meaning.violations.join(",")}`;
+            }
+            return null;
+          } catch { return "multi-bad-json"; }
+        },
+        fetchFn: fetch,
+      });
+    } catch { return groqUnreachable(); }
+    if (!multiResult.ok) {
+      if (multiResult.error === "rate_limited") {
+        if (multiResult.rateLimitedLeg === "gemini") {
+          geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;
+        }
+        return groqUpstreamError(429);
+      }
+      return groqUpstreamError(502);
+    }
+    const parsed = JSON.parse(
+      multiResult.translated.replace(/^```(?:json)?|```$/g, "").trim()) as Record<string, string>;
+    const translations: Record<string, string> = {};
+    for (const t of tos) {
+      translations[t] = guardTranslation(parsed[t], cleanText, t as Lang);
+    }
+    return NextResponse.json({ translations, via: multiResult.via, multiTarget: true });
+  }
 
   let result;
   try {
     result = await translateWithFallback({
       systemPrompt,
-      userText: cleanText,
+      userText,
       groqKey: apiKey,
       openRouterKey,
       geminiKey,
@@ -173,10 +281,24 @@ export async function POST(req: Request): Promise<NextResponse> {
       forceGemini,
       // Ranked verdict (round 4): soft coverage eligible for
       // the least-violating-leg exhaustion pick; transliteration hard.
-      validate: (translated: string) =>
-        coverageValidation(
-          guardTranslation(translated, cleanText, to as Lang), cleanText, to as Lang,
-          (from !== "auto" ? from : speakerName ? speakerLang : undefined) as Lang | undefined),
+      legOrder: jtceLegOrder,
+      onLegOutcome,
+      validate: (translated: string) => {
+        const guarded = guardTranslation(translated, cleanText, to as Lang);
+        if (jtce && jtceSource) {
+          const meaning = checkMeaning({
+            heard: cleanText, sourceLang: jtceSource,
+            targetLang: to as JtceLang, candidate: guarded,
+          });
+          if (!meaning.ok) {
+            return { reason: `meaning:${meaning.violations.join(",")}`,
+              score: Number.POSITIVE_INFINITY, hard: true };
+          }
+        }
+        return coverageValidation(
+          guarded, cleanText, to as Lang,
+          (from !== "auto" ? from : speakerName ? speakerLang : undefined) as Lang | undefined);
+      },
       fetchFn: fetch,
     });
   } catch {

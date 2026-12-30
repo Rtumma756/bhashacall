@@ -160,7 +160,7 @@ function recognitionCtor(): SpeechRecognitionCtor | null {
 export function speakWithSpeechSynthesis(
   text: string,
   lang: Lang,
-  hooks?: { onStart?: () => void; onEnd?: () => void; pitch?: number },
+  hooks?: { onStart?: () => void; onEnd?: () => void; pitch?: number; rate?: number },
 ): Promise<void> {
   return new Promise<void>((resolve) => {
     let done = false;
@@ -186,7 +186,7 @@ export function speakWithSpeechSynthesis(
       try { synth.resume(); } catch { /* no-op */ }
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = LANG_BCP47[lang];
-      utterance.rate = 1;
+      utterance.rate = hooks?.rate ?? 1;
       // Per-speaker preset pitch variant (conference fan-out);
       // default 1 everywhere else.
       utterance.pitch = hooks?.pitch ?? 1;

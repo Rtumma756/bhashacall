@@ -158,6 +158,12 @@ export interface TranscriptTurnPatch {
   servedBy?: string;
   onsetAtMs?: number;
   secondLegText?: string | null;
+  /** JTCE round 2: patch already judged by ReceiverLedger
+   *  (speaker-owned envelope) — funnel must not re-gate it. */
+  jtceSpeaker?: boolean;
+  /** JTCE anti-entropy replay / corroborated release: already
+   *  delivered once — silence gate must not re-hold it. */
+  jtceReplay?: boolean;
 }
 
 /** Dec 9: the engine turn id carried through a callback, plus

@@ -153,6 +153,14 @@ export interface TranslateChainOpts {
   fetchFn?: typeof fetch;
   /** Dec 16 coverage/transliteration guard (see v4-translate). */
   validate?: (translated: string) => string | LegValidation | null;
+  /** JTCE round 2 leg-pool rotation: order legs try in.
+   *  Default legacy Groq→ERNIE→Gemini unchanged; speaker mode
+   *  passes Gemini→ERNIE→Groq (Groq fallback only, Boost B). */
+  legOrder?: TranslateVia[];
+  /** JTCE round 2: per-leg outcome for cooldown registry. */
+  onLegOutcome?: (leg: TranslateVia, outcome: {
+    ok: boolean; rateLimited: boolean; status?: number;
+  }) => void;
 }
 
 type LayerOutcome =
@@ -331,19 +339,30 @@ export async function translateWithFallback(opts: TranslateChainOpts): Promise<T
     }
     return null;
   };
-  if (!opts.forceGemini && opts.groqKey) {
-    const done = accept(await tryGroq(opts.systemPrompt, opts.userText, opts.groqKey, fetchFn, timeoutMs), "groq");
-    if (done) return done;
-  }
-  if (!opts.forceGemini && opts.openRouterKey) {
-    const done = accept(await tryErnie(opts.systemPrompt, opts.userText, opts.openRouterKey, fetchFn, timeoutMs), "ernie");
-    if (done) return done;
-  }
-  if (opts.geminiKey) {
-    const done = accept(
-      await tryGemini(opts.systemPrompt, opts.userText, opts.geminiKey, fetchFn, timeoutMs, opts.speakerLang),
-      "gemini",
-    );
+  const runners: Record<TranslateVia, () => Promise<LayerOutcome> | null> = {
+    groq: () => (!opts.forceGemini && opts.groqKey)
+      ? tryGroq(opts.systemPrompt, opts.userText, opts.groqKey, fetchFn, timeoutMs)
+      : null,
+    ernie: () => (!opts.forceGemini && opts.openRouterKey)
+      ? tryErnie(opts.systemPrompt, opts.userText, opts.openRouterKey, fetchFn, timeoutMs)
+      : null,
+    gemini: () => opts.geminiKey
+      ? tryGemini(opts.systemPrompt, opts.userText, opts.geminiKey, fetchFn, timeoutMs, opts.speakerLang)
+      : null,
+  };
+  const order: TranslateVia[] = opts.legOrder && opts.legOrder.length > 0
+    ? [...new Set(opts.legOrder)]
+    : ["groq", "ernie", "gemini"];
+  for (const leg of order) {
+    const run = runners[leg]();
+    if (!run) continue;
+    const outcome = await run;
+    opts.onLegOutcome?.(leg, {
+      ok: outcome.ok === true,
+      rateLimited: outcome.ok === false && outcome.rateLimited,
+      status: outcome.ok === false && outcome.rateLimited ? 429 : undefined,
+    });
+    const done = accept(outcome, leg);
     if (done) return done;
   }
   if (!nonCoverageFailure && candidates.length > 0) {

@@ -126,10 +126,24 @@ export type SilenceVerdict =
  * scrambled negation does not agree with the original (order
  * counts) — bag-of-words containment failed both.
  */
+const NEGATION_TOKENS = new Set([
+  "not", "no", "never", "cannot", "cant", "dont", "wont", "isnt",
+  "arent", "didnt", "doesnt", "without", "none", "nobody",
+  "nahi", "mat", "kaadu", "ledu", "vaddu", "nathi",
+]);
+function criticalSignature(tokens: string[]): string {
+  const negs = tokens.filter((t) => NEGATION_TOKENS.has(t)).sort().join(",");
+  const nums = tokens.filter((t) => /\d/.test(t)).sort().join(",");
+  return `${negs}|${nums}`;
+}
+
 export function textAgreement(a: string, b: string): number {
   const ta = normalizeEchoTokens(a);
   const tb = normalizeEchoTokens(b);
   if (ta.length === 0 || tb.length === 0) return 0;
+  // Tester R1 H3: a negation flip or number change can NEVER
+  // corroborate, however high the word overlap (0.80 before).
+  const criticalMismatch = criticalSignature(ta) !== criticalSignature(tb);
   // LCS DP, capped token counts keep this trivially cheap.
   const A = ta.slice(0, 120);
   const B = tb.slice(0, 120);
@@ -141,7 +155,8 @@ export function textAgreement(a: string, b: string): number {
     }
     prev = cur;
   }
-  return (2 * prev[B.length]) / (A.length + B.length);
+  const dice = (2 * prev[B.length]) / (A.length + B.length);
+  return criticalMismatch ? Math.min(dice, 0.5) : dice;
 }
 
 export const SECOND_LEG_AGREEMENT_MIN = 0.6;
@@ -240,6 +255,9 @@ export interface EchoCandidate {
   text: string;
   atMs: number;
   isFinal: boolean;
+  /** Speech onset (tester R1 E3): a quote that STARTED before
+   *  playback is genuine overlap, never retro-retracted. */
+  onsetAtMs?: number;
 }
 
 export interface EchoGateVerdict {
@@ -275,18 +293,25 @@ export class PlaybackIntentRegistry {
         ? intent.estimatedDurationMs
         : estimatePlayedDurationMs(intent.text);
     const leadMs = Math.max(0, intent.startsAtMs - intent.atMs);
-    // Transit time separates the cases: plausible transit
-    // (<5 s) means clocks are comparable, so sender start is
-    // used directly and late registration is honestly late.
-    // Implausible transit means clock skew: rebase the lead
-    // onto receipt time so skew cancels either direction.
+    // Receiver-relative startsInMs (round 2) cancels both skew
+    // and transit. Without it: negative transit = sender clock
+    // ahead (skew, rebase lead); positive transit is delay OR
+    // receiver clock ahead — indistinguishable, so the window
+    // stays in the past (tester R1 E1: rebasing a 6 s transit
+    // into the future suppressed genuine quotes). A late intent
+    // still retro-retracts candidates inside its real window.
     const transitMs = registeredAtMs - intent.atMs;
-    const skewed = transitMs < 0 || transitMs >= 5_000;
-    const startsAtMs = skewed ? registeredAtMs + leadMs : intent.startsAtMs;
+    const skewed = transitMs < 0;
+    const startsAtMs =
+      intent.startsInMs !== undefined
+        ? registeredAtMs + Math.max(0, intent.startsInMs)
+        : skewed
+          ? registeredAtMs + leadMs
+          : intent.startsAtMs;
     const entry: RegisteredIntent = {
       intent: { ...intent, estimatedDurationMs: duration },
       registeredAtMs,
-      preRegistered: skewed ? leadMs >= 0 : registeredAtMs <= startsAtMs,
+      preRegistered: registeredAtMs <= startsAtMs,
       startsAtMs,
       endsAtMs: startsAtMs + duration,
     };
@@ -317,6 +342,7 @@ export class PlaybackIntentRegistry {
       const verdict = this.checkAgainst(entry, c.text, c.atMs, {
         isFinal: c.isFinal,
         candidateUtteranceId: c.candidateId,
+        candidateOnsetAtMs: c.onsetAtMs,
       });
       if (verdict.suppress) {
         out.push(c);
@@ -591,8 +617,9 @@ export const PLAYBACK_GAP_MS = 120;
 export class PlaybackScheduler {
   private intervals: PlaybackInterval[] = [];
   private scheduledIds = new Set<string>();
+  private soundedIds = new Set<string>();
   private lastEndMs = 0;
-  counters = { scheduled: 0, droppedStale: 0, deduped: 0 };
+  counters = { scheduled: 0, droppedStale: 0, deduped: 0, released: 0 };
 
   schedule(input: {
     utteranceId: string;
@@ -635,6 +662,23 @@ export class PlaybackScheduler {
     return interval;
   }
 
+  /** TTS actually sounded: claim can never be released. */
+  markSounded(utteranceId: string): void {
+    this.soundedIds.add(utteranceId);
+  }
+
+  /** Tester R1 T4: TTS failed before sounding — release the
+   *  schedule so a retry/copy may voice. Interval removed and
+   *  the queue tail recomputed so no phantom gap remains. */
+  release(utteranceId: string): boolean {
+    if (this.soundedIds.has(utteranceId)) return false;
+    if (!this.scheduledIds.delete(utteranceId)) return false;
+    this.intervals = this.intervals.filter((i) => i.utteranceId !== utteranceId);
+    this.lastEndMs = this.intervals.reduce((m, i) => Math.max(m, i.endMs), 0);
+    this.counters.released += 1;
+    return true;
+  }
+
   /** Proof helper: true iff no two intervals intersect. */
   static intervalsNeverOverlap(intervals: PlaybackInterval[]): boolean {
     const sorted = [...intervals].sort((a, b) => a.startMs - b.startMs);
@@ -651,7 +695,8 @@ export class PlaybackScheduler {
   clear(): void {
     this.intervals = [];
     this.scheduledIds.clear();
+    this.soundedIds.clear();
     this.lastEndMs = 0;
-    this.counters = { scheduled: 0, droppedStale: 0, deduped: 0 };
+    this.counters = { scheduled: 0, droppedStale: 0, deduped: 0, released: 0 };
   }
 }

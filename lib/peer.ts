@@ -802,6 +802,10 @@ export type HelloMessage = {
    * entry instead of counting a second person. Absent from old
    * clients — dedupe then falls back to the recallFrom path. */
   deviceId?: string;
+  /** JTCE round 2: capabilities ("speaker1" = speaker-owned
+   *  capture) + room generation. Absent = legacy peer. */
+  jtceCaps?: string[];
+  jtceGeneration?: string;
 };
 export type ByeMessage = { type: "bye"; endForAll?: boolean };
 /** Fast close (Dec 5 follow-up #3): a tab going away for real
@@ -867,6 +871,8 @@ export type RosterPeer = {
    * (Dec 11 conference fix D9) — a departure never recolours
    * the survivors. Absent from old clients (roster index). */
   colorIndex?: number | null;
+  /** JTCE round 2 capability list, host-relayed. */
+  jtceCaps?: string[] | null;
 };
 // The host's current voice mode rides along (modeAt is its
 // switch timestamp) so a late joiner — or a peer whose data
@@ -1057,6 +1063,8 @@ export type PlaybackIntentMessage = {
   text: string;
   lang: Lang;
   startsAtMs: number;
+  /** Round 2 receiver-relative timing (preferred source). */
+  startsInMs?: number;
   estimatedDurationMs: number;
   at: number;
 };
@@ -1088,11 +1096,16 @@ export function isPlaybackIntentMessage(m: unknown): m is PlaybackIntentMessage 
  *  ?jtce=vnext mode. Entries are size-capped on receipt. */
 export type JtceControlMessage = {
   type: "jtce";
-  kind: "generation" | "sync-request" | "sync" | "receipt";
+  kind: "generation" | "sync-request" | "sync" | "receipt" | "presence";
   from: string;
   generation?: string;
-  /** sync-request: per-speaker seen seq sets (gap-safe). */
+  /** sync-request: per-speaker seen seq sets (legacy compat). */
   seen?: Record<string, number[]>;
+  /** sync-request: stable seen utterance keys (round 2). */
+  seenKeys?: string[];
+  offset?: number;
+  hasMore?: boolean;
+  presenceState?: "joined" | "away" | "left" | "ended";
   /** sync: replay entries (ledger ReplayEntry shapes). */
   entries?: unknown[];
   /** receipt: ledger utterance id rendered/voiced here. */
@@ -1106,10 +1119,36 @@ export function isJtceControlMessage(m: unknown): m is JtceControlMessage {
   return (
     o.type === "jtce" &&
     (o.kind === "generation" || o.kind === "sync-request" ||
-      o.kind === "sync" || o.kind === "receipt") &&
+      o.kind === "sync" || o.kind === "receipt" ||
+      o.kind === "presence") &&
     typeof o.from === "string" &&
     (o.generation === undefined || typeof o.generation === "string") &&
     (o.entries === undefined || (Array.isArray(o.entries) && o.entries.length <= 200)) &&
+    typeof o.at === "number"
+  );
+}
+
+
+/** JTCE round 2 speaker-owned clause envelopes over the
+ *  existing datachannel. Additive: old clients ignore the
+ *  unknown type; mixed rooms degrade per-speaker. Envelope
+ *  shape is validated by lib/jtce-vnext/speaker.ts
+ *  validateSpeakerEnvelope (speaker-mismatch rejected). */
+export type JtceEnvelopeMessage = {
+  type: "jtce-envelope";
+  from: string;
+  envelope: unknown;
+  at: number;
+};
+
+export function isJtceEnvelopeMessage(m: unknown): m is JtceEnvelopeMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as Record<string, unknown>;
+  return (
+    o.type === "jtce-envelope" &&
+    typeof o.from === "string" &&
+    !!o.envelope && typeof o.envelope === "object" &&
+    JSON.stringify(o.envelope).length <= 16384 &&
     typeof o.at === "number"
   );
 }
@@ -1177,6 +1216,7 @@ export type PeerMessage =
   | TurnSyncMessage
   | PlaybackIntentMessage
   | JtceControlMessage
+  | JtceEnvelopeMessage
   | ProfileMessage
   | PresenceMessage
   | HostControlMessage;
@@ -1212,6 +1252,9 @@ export function isHelloMessage(m: unknown): m is HelloMessage {
       typeof (m as { name?: unknown }).name === "string") &&
     ((m as { muted?: unknown }).muted === undefined ||
       typeof (m as { muted?: unknown }).muted === "boolean") &&
+    ((m as { jtceCaps?: unknown }).jtceCaps === undefined ||
+      (Array.isArray((m as { jtceCaps?: unknown }).jtceCaps) &&
+        ((m as { jtceCaps: unknown[] }).jtceCaps.length <= 8))) &&
     ((m as { langCode?: unknown }).langCode === undefined ||
       (typeof (m as { langCode?: unknown }).langCode === "string" &&
         ((m as { langCode: string }).langCode.length <= 12)))

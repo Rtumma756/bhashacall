@@ -130,6 +130,9 @@ import {
   writeTombstone,
 } from "@/lib/session-lifecycle";
 import {
+  buildSttFormData,
+  captureWorkletSource,
+  encodeWav16kMono,
   enforceEchoCancellation,
   MIC_CONSTRAINT_LADDER,
   MIC_CONSTRAINTS_PROCESSING_OFF,
@@ -175,6 +178,7 @@ import {
   isReturnedMessage,
   isRosterMessage,
   isJtceControlMessage,
+  isJtceEnvelopeMessage,
   isPlaybackIntentMessage,
   isSpeakingMessage,
   isTurnSyncMessage,
@@ -212,12 +216,27 @@ import {
 } from "@/lib/peer";
 import {
   JTCE_BUILD_MARKER,
+  JTCE_SPEAKER_MARKER,
   JTCE_STORAGE_KEY,
   generationFromSearch,
+  jtceOn,
   resolveJtceMode,
   withJtceParam,
   type JtceMode,
 } from "@/lib/jtce-vnext/flag";
+import {
+  EnvelopeTransport,
+  SpeakerCapture,
+  VadSegmenter,
+  capturePlan,
+  classifySpeakerFrame,
+  estimateSpeechMs,
+  speakerFrameFeatures,
+  speakerReadingHoldMs,
+  type ClauseVadEvent,
+  type SpeakerEnvelope,
+} from "@/lib/jtce-vnext/speaker";
+import { stallVerdict } from "@/lib/jtce-vnext/leg-pool";
 import { aliasKeyFor, type JtceLang } from "@/lib/jtce-vnext/envelope";
 import { classifyFrame, frameFeatures } from "@/lib/jtce-vnext/gates";
 import { JtceCallSession } from "@/lib/jtce-vnext/live";
@@ -2553,6 +2572,23 @@ export default function Home() {
   // Broadcast hook for playback-intent / jtce control
   // (assigned where sendToAllDataConns is defined, below).
   const jtceBroadcastRef = useRef<(msg: PeerMessage) => boolean>(() => false);
+  // JTCE round 2 speaker-owned capture state (own mic only).
+  const speakerCaptureRef = useRef<SpeakerCapture | null>(null);
+  const speakerVadRef = useRef<VadSegmenter | null>(null);
+  const envelopeTransportRef = useRef<EnvelopeTransport | null>(null);
+  const speakerPcmRef = useRef<{ chunks: Float32Array[]; startMs: number }>({
+    chunks: [], startMs: 0,
+  });
+  const speakerNodesRef = useRef<{
+    source: MediaStreamAudioSourceNode | null;
+    node: AudioWorkletNode | null;
+  }>({ source: null, node: null });
+  const speakerFailuresRef = useRef(0);
+  const [jtcePill, setJtcePill] = useState("");
+  const jtceIntentDedupeRef = useRef(new Map<string, number>());
+  const jtceApplyEnvelopeRef = useRef<
+    (env: SpeakerEnvelope, senderId: string) => void
+  >(() => {});
   useEffect(() => {
     try {
       const resolved = resolveJtceMode({
@@ -2582,12 +2618,20 @@ export default function Home() {
    *  mints the generation; joiner starts from the link
    *  generation and negotiates with the host announcement. */
   const jtceStartCall = useCallback((host: boolean) => {
-    if (jtceModeRef.current !== "vnext") return;
+    if (!jtceOn(jtceModeRef.current)) return;
     jtceSessionRef.current = new JtceCallSession({
       generation: host ? mintRoomGeneration() : undefined,
       linkGeneration: host ? null : jtceLinkGenerationRef.current,
       nowMs: Date.now(),
     });
+    // Consumed: a later call never reuses a stale link gen (S1).
+    jtceLinkGenerationRef.current = null;
+    speakerCaptureRef.current = null;
+    speakerVadRef.current = null;
+    envelopeTransportRef.current = null;
+    speakerPcmRef.current = { chunks: [], startMs: 0 };
+    speakerFailuresRef.current = 0;
+    setJtcePill("");
     setJtceGeneration(jtceSessionRef.current.generation);
     setJtceDiagLine("");
     setJtceHeldLines([]);
@@ -2595,6 +2639,12 @@ export default function Home() {
   /** End/teardown: JTCE state dies with the call. */
   const jtceResetCall = useCallback(() => {
     jtceSessionRef.current = null;
+    jtceLinkGenerationRef.current = null;
+    speakerCaptureRef.current = null;
+    speakerVadRef.current = null;
+    envelopeTransportRef.current = null;
+    speakerPcmRef.current = { chunks: [], startMs: 0 };
+    setJtcePill("");
     setJtceGeneration("");
     setJtceDiagLine("");
     setJtceHeldLines([]);
@@ -2602,15 +2652,15 @@ export default function Home() {
   /** Context for translate legs: ledger context in vNext mode
    *  (identical on every phone), legacy lines otherwise. */
   const jtceContextLines = useCallback((fallback: string[]): string[] => {
-    if (jtceModeRef.current !== "vnext") return fallback;
-    const lines = jtceSession().contextLines();
+    if (!jtceOn(jtceModeRef.current)) return fallback;
+    const lines = jtceSession().contextLines(myPeerIdRef.current ?? undefined);
     return lines.length > 0 ? lines : fallback;
   }, [jtceSession]);
   /** TTS serialization gate (page-controlled voice paths):
    *  returns ms to wait, or null to skip (duplicate/stale). */
   const jtceScheduleVoice = useCallback(
     (utteranceId: string, text: string, requestedAtMs: number): number | null => {
-      if (jtceModeRef.current !== "vnext") return 0;
+      if (!jtceOn(jtceModeRef.current)) return 0;
       const interval = jtceSession().scheduler.schedule({
         utteranceId,
         text,
@@ -2622,14 +2672,27 @@ export default function Home() {
     },
     [jtceSession],
   );
+  const jtceReleaseVoice = useCallback((utteranceId: string) => {
+    if (!jtceOn(jtceModeRef.current)) return;
+    jtceSessionRef.current?.scheduler.release(utteranceId);
+    jtceSessionRef.current?.coordinator.releaseFloor(utteranceId);
+  }, []);
+  const jtceVoiceSounded = useCallback((utteranceId: string) => {
+    if (!jtceOn(jtceModeRef.current)) return;
+    jtceSessionRef.current?.scheduler.markSounded(utteranceId);
+  }, []);
   /** Honest voice-start stamp: set only when audio actually
    *  starts (registerPlayedEchoText call sites at play time). */
   const jtceStampVoiceStart = useCallback(
     (identity?: { speakerId?: string; turnKey?: string }) => {
-      if (jtceModeRef.current !== "vnext") return;
+      if (!jtceOn(jtceModeRef.current)) return;
       const session = jtceSession();
       const key = identity?.turnKey;
-      const timing = key ? session.timing.get(key) : undefined;
+      // D1: engine voice paths without identity stamp the most
+      // recent unstamped timing (voice is never always "?").
+      const timing = (key ? session.timing.get(key) : undefined) ??
+        [...session.timing.values()].reverse()
+          .find((t) => t.stages.voiceStart === undefined);
       if (timing && timing.stages.voiceStart === undefined) {
         timing.stages.voiceStart = Date.now();
         setJtceDiagLine(latencyDiagLine(timing));
@@ -2642,7 +2705,7 @@ export default function Home() {
   // session diag + onset stamps. It does not yet gate ASR
   // uploads (engines own capture — residual, named).
   useEffect(() => {
-    if (jtceMode !== "vnext" || screen !== "calling" || callState !== "connected") return;
+    if (!jtceOn(jtceMode) || screen !== "calling" || callState !== "connected") return;
     const id = setInterval(() => {
       const an = localAnalyserRef.current;
       if (!an || !jtceSessionRef.current) return;
@@ -2667,6 +2730,26 @@ export default function Home() {
     }, 100);
     return () => clearInterval(id);
   }, [jtceMode, screen, callState]);
+  // O1/O2: held strip recomputed for ALL speakers on a timer;
+  // expired lines vanish without waiting for the next final.
+  useEffect(() => {
+    if (!jtceOn(jtceMode) || screen !== "calling") return;
+    const id = setInterval(() => {
+      const session = jtceSessionRef.current;
+      if (!session) return;
+      const nowMs = Date.now();
+      session.expireSilenceHolds(nowMs);
+      const lines: string[] = [];
+      for (const [speakerId, hold] of session.holds) {
+        for (const line of hold.visibleLines(nowMs)) {
+          lines.push(`${shortPeerId(speakerId)}: ${line}`);
+        }
+      }
+      setJtceHeldLines((prev) =>
+        JSON.stringify(prev) === JSON.stringify(lines) ? prev : lines);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [jtceMode, screen]);
   // Turns already claimed by the lag rescue / catch-up (Dec 4):
   // the rescue fires from two places (the 1 s watchdog and the
   // session-end catch-up) and must never translate the same turn
@@ -3684,6 +3767,11 @@ export default function Home() {
       // here. The suite uses it to prove FIFO pairing (a
       // heard-final landing while the previous translation is
       // still open must not overwrite that turn's heard text).
+      // Test-only JTCE round 2: drive a clause envelope
+      // through the same receiver-ledger path the wire uses.
+      injectEnvelope: (env: SpeakerEnvelope, senderId: string) => {
+        jtceApplyEnvelopeRef.current(env, senderId);
+      },
       injectTurn: (peerId: string, patch: TranscriptTurnPatch) => {
         const fromLang = peersRef.current.get(peerId)?.lang ?? null;
         updateTranscriptTurn(peerId, fromLang, patch);
@@ -3725,6 +3813,15 @@ export default function Home() {
           session: jtceSessionRef.current?.snapshot() ?? null,
           diagLine: jtceDiagLine,
           heldLines: jtceHeldLines,
+          pill: jtcePill,
+          boxLines: Object.fromEntries(
+            participants.map((pp) => [
+              pp.id,
+              jtceSessionRef.current?.receiver.boxLines(pp.id) ?? [],
+            ]),
+          ),
+          hearingMatrix: jtceSessionRef.current?.receiver.hearingMatrix(
+            participants.map((pp) => pp.id)) ?? [],
         },
         voiceQueueSize: confVoiceQueueRef.current.size,
         voiceQueueOrder: confVoiceQueueRef.current.peekOrder(),
@@ -5507,9 +5604,10 @@ export default function Home() {
       // missing, confidence incl. NaN fail-closed); low
       // evidence is HELD pending corroboration, never
       // tombstoned. Legacy path untouched when off.
-      if (jtceModeRef.current === "vnext") {
+      if (jtceOn(jtceModeRef.current) && !patch.jtceSpeaker) {
         const nowMs = Date.now();
         const session = jtceSession();
+        if (session.generationMismatch) return true; // S3: no stale rendering
         session.expireSilenceHolds(nowMs);
         if (patch.removeForce === true && patch.guardDropped === true && patch.turnId) {
           const alias = aliasKeyFor(peerId, patch.turnId);
@@ -5520,7 +5618,9 @@ export default function Home() {
           (patch.heard?.trim() || patch.translated?.trim())
         ) {
           // Corroboration: an agreeing heard patch releases a
-          // held low-evidence final for this speaker.
+          // held low-evidence final (H4 same-turn included,
+          // H5 bundled translation retained).
+          let corroboratedThisTurn = false;
           if (patch.heard?.trim()) {
             const released = session.corroborate(peerId, patch.heard, nowMs);
             for (const hold of released) {
@@ -5529,25 +5629,33 @@ export default function Home() {
                 `jtce-vnext silence hold corroborated: ${hold.reason}`,
                 shortPeerId(peerId),
               );
-              if (hold.turnId && hold.turnId !== patch.turnId) {
-                // Deliver the held original on its own turn id
-                // (next tick: avoid re-entering this funnel).
-                const heldTurnId = hold.turnId;
-                const heldHeard = hold.heard;
+              if (hold.turnId && hold.turnId === patch.turnId) {
+                corroboratedThisTurn = true;
+                if (!patch.translated && hold.translated) {
+                  patch.translated = hold.translated;
+                  patch.translatedFinal = hold.translatedFinal;
+                }
+              } else if (hold.turnId) {
+                const held = hold;
                 setTimeout(() => {
                   updateTranscriptTurn(peerId, fromLang, {
-                    heard: heldHeard, heardFinal: true, turnId: heldTurnId,
-                    secondLegText: heldHeard,
+                    heard: held.heard, heardFinal: true,
+                    translated: held.translated,
+                    translatedFinal: held.translatedFinal,
+                    turnId: held.turnId, jtceReplay: true,
                   });
                 }, 0);
               }
             }
           }
-          if (patch.heardFinal === true && patch.heard?.trim()) {
+          if (patch.heardFinal === true && patch.heard?.trim() &&
+              !patch.jtceReplay && !corroboratedThisTurn) {
             const gate = session.silenceDecision({
               speakerId: peerId,
               turnId: patch.turnId,
               heard: patch.heard,
+              translated: patch.translated,
+              translatedFinal: patch.translatedFinal,
               turnRms: patch.turnRms,
               confidence: patch.confidence,
               secondLegText: patch.secondLegText,
@@ -5574,8 +5682,22 @@ export default function Home() {
             speakerLang: (fromLang ?? undefined) as JtceLang | undefined,
             targetLang: myLangRef.current as JtceLang,
             servedBy: patch.servedBy,
+            sameLanguage: patch.sameLanguage,
             atMs: nowMs,
           });
+          if (verdict.translatedInvalidated) {
+            // M5: clear stale translation, mark delayed for rescue.
+            patch.translated = undefined;
+            patch.translatedFinal = undefined;
+            patch.clearTranslated = true;
+            patch.delayed = true;
+          }
+          if (verdict.provisionalHeard || verdict.provisionalTranslated) {
+            setJtceHeldLines((prev) => [
+              ...prev.slice(-3),
+              `… ${verdict.provisionalTranslated ?? verdict.provisionalHeard}`,
+            ]);
+          }
           if (verdict.action === "duplicate" || verdict.action === "reject") {
             diagRef.current?.noteEngineEvent(
               "quiet-note",
@@ -5606,7 +5728,12 @@ export default function Home() {
               utteranceId: verdict.utteranceId ?? timingKey,
               direction: `${fromLang ?? "?"}->${myLangRef.current}`,
               servedBy: patch.servedBy,
-              stages: patch.onsetAtMs !== undefined ? { onset: patch.onsetAtMs } : {},
+              stages: patch.onsetAtMs !== undefined
+                ? { onset: patch.onsetAtMs }
+                : peerId === myPeerIdRef.current &&
+                    session.segmenterEvents.lastOnsetAtMs > 0
+                  ? { onset: session.segmenterEvents.lastOnsetAtMs }
+                  : {},
             };
             session.timing.set(timingKey, timing);
             if (session.timing.size > 200) {
@@ -5630,7 +5757,9 @@ export default function Home() {
             timing.stages.translationHeld = nowMs;
             const hold = session.displayHoldFor(peerId);
             hold.show(patch.translated.trim(), nowMs);
-            setJtceHeldLines(hold.visibleLines(nowMs));
+            setJtceHeldLines(
+              [...session.holds].flatMap(([sid, h]) =>
+                h.visibleLines(nowMs).map((l) => `${shortPeerId(sid)}: ${l}`)));
             setJtceDiagLine(
               `${latencyDiagLine(timing)} · hold ${Math.round(readingHoldMs(patch.translated) / 100) / 10}s · gen ${generationShortHash(session.generation)}`,
             );
@@ -5872,7 +6001,7 @@ export default function Home() {
             }
           : {}),
         // JTCE vNext additive identity (old clients ignore).
-        ...(jtceModeRef.current === "vnext"
+        ...(jtceOn(jtceModeRef.current)
           ? {
               jtce: {
                 generation: jtceSession().generation,
@@ -5972,9 +6101,15 @@ export default function Home() {
       // register locally only — broadcasting them claimed
       // "I play peer text" and poisoned other phones' gates.
       // Mic is never held; subtractive fingerprinting only.
-      if (jtceModeRef.current === "vnext" && text.trim()) {
+      if (jtceOn(jtceModeRef.current) && text.trim()) {
         const nowMs = Date.now();
         const session = jtceSession();
+        // E4: pre-register + onStart must not duplicate the
+        // intent (window extension). Same text+source <2.5s once.
+        const dedupeKey = `${source}|${text.trim()}`;
+        const lastIntentAt = jtceIntentDedupeRef.current.get(dedupeKey) ?? 0;
+        if (nowMs - lastIntentAt < 2500) return;
+        jtceIntentDedupeRef.current.set(dedupeKey, nowMs);
         const ownPlayback =
           source === "local-tts" || source === "conference-tts" ||
           source === "repeat" || source === "ws-tts";
@@ -6001,6 +6136,7 @@ export default function Home() {
             text: intent.text,
             lang: myLangRef.current,
             startsAtMs: intent.startsAtMs,
+            startsInMs: 50,
             estimatedDurationMs: 0,
             at: nowMs,
           });
@@ -6034,6 +6170,464 @@ export default function Home() {
     },
     [registerPlayedEchoText],
   );
+  /* ---- JTCE round 2 speaker-owned adapter (?jtce=speaker) ----
+   * Own mic → VAD onset identity → clause WAV → ASR leg pool
+   * (Gemini primary, Groq fallback only) → translate multi
+   * (one call, leg-pool rotation server-side) → clause
+   * envelope broadcast + local ReceiverLedger render. Peers
+   * with speaker1 cap are never receiver-transcribed here
+   * (maybeStartTranslatorFor suppression); legacy peers keep
+   * today's engines. iOS recognition is push-to-talk interim
+   * only — never the ear; PCM clause ASR is authoritative.
+   * Mic is never muted for playback (overlap capture kept);
+   * TTS serializes + ducks original (half-duplex playback). */
+  const jtceApplySpeakerEnvelope = useCallback(
+    (env: SpeakerEnvelope, senderId: string) => {
+      if (jtceModeRef.current !== "speaker") return;
+      const session = jtceSession();
+      session.myId = myPeerIdRef.current ?? "";
+      session.myLang = myLangRef.current as JtceLang;
+      session.receiver.setMyLang(myLangRef.current as JtceLang);
+      const nowMs = Date.now();
+      if (env.kind === "playback-intent") {
+        session.speakerIntents.register(env, nowMs);
+        echoGuardRef.current.recordPlayed(env.text, "peer-tts", nowMs);
+        return;
+      }
+      const verdict = session.applySpeakerEnvelope(env, senderId, nowMs);
+      if (verdict.action === "duplicate" || verdict.action === "reject") {
+        diagRef.current?.noteEngineEvent(
+          "quiet-note",
+          `jtce-speaker ledger ${verdict.action}: ${verdict.reason ?? ""}`,
+          shortPeerId(senderId),
+        );
+        return;
+      }
+      if (env.kind === "interim") {
+        // Provisional caption only: never translated/voiced,
+        // monotonic prefix from the receiver ledger.
+        updateTranscriptTurn(env.participantId, env.speakerLang, {
+          heard: verdict.displayText ?? env.heard,
+          heardFinal: false,
+          turnId: `${env.id}#${env.clauseSeq}`,
+          jtceSpeaker: true,
+        });
+        return;
+      }
+      if (env.kind !== "clause") return;
+      const mine = env.participantId === myPeerIdRef.current;
+      const translated = env.translations[myLangRef.current as JtceLang];
+      const sameLang = env.speakerLang === myLangRef.current;
+      // Caption-first: text renders (and holds) before voice.
+      updateTranscriptTurn(env.participantId, env.speakerLang, {
+        heard: verdict.envelope?.heard ?? env.heard,
+        heardFinal: true,
+        translated: sameLang ? undefined : translated,
+        translatedFinal: sameLang ? undefined : Boolean(translated),
+        sameLanguage: sameLang || undefined,
+        delayed: env.translationState === "delayed" || undefined,
+        turnId: `${env.id}#${env.clauseSeq}`,
+        servedBy: env.servedBy[`translate:${myLangRef.current}`] ?? env.servedBy.asr,
+        onsetAtMs: env.onsetAtMs,
+        jtceSpeaker: true,
+      });
+      const hold = session.displayHoldFor(env.participantId);
+      const displayText = translated ?? env.heard;
+      hold.show(displayText, nowMs);
+      setJtceHeldLines(
+        [...session.holds].flatMap(([sid, h]) =>
+          h.visibleLines(nowMs).map((l) => `${shortPeerId(sid)}: ${l}`)));
+      setJtceDiagLine(
+        `speaker ${env.speakerLang}->${myLangRef.current} · ` +
+        `onset→commit ${env.onsetToCommitMs ?? "?"}ms · ` +
+        `hold ${Math.round(speakerReadingHoldMs(displayText) / 100) / 10}s · ` +
+        `${env.translationState} · gen ${generationShortHash(session.generation)}`,
+      );
+      if (env.translationState === "delayed") {
+        setJtcePill("translation delayed — original shown, retrying");
+        if (mine && speakerCaptureRef.current) {
+          const capture = speakerCaptureRef.current;
+          window.setTimeout(() => {
+            void capture.reviseClause(env, env.heard).catch(() => {});
+          }, 4000);
+        }
+      }
+      // Voice: committed text exactly as displayed, serialized
+      // by the receiver scheduler (dedupe/stale/adaptive rate).
+      const voice = verdict.voice;
+      const sendReceipt = (voiced: boolean, reason?: string) => {
+        if (mine) return;
+        jtceBroadcastRef.current({
+          type: "jtce-envelope",
+          from: myPeerIdRef.current ?? "",
+          envelope: {
+            v: 1, kind: "receipt", generation: session.generation,
+            from: myPeerIdRef.current ?? "",
+            utteranceId: env.id, clauseSeq: env.clauseSeq,
+            rendered: true, voiced,
+            ...(reason ? { voiceSkippedReason: reason } : {}),
+          },
+          at: Date.now(),
+        });
+      };
+      if (!translated || sameLang || mine) {
+        sendReceipt(false, sameLang ? "same-language" : "no-translation");
+        return;
+      }
+      if (voiceModeRef.current === "text" || voiceModeRef.current === "call") {
+        sendReceipt(false, "text-mode");
+        return;
+      }
+      if (!voice || voice.action !== "schedule") {
+        sendReceipt(false, voice?.action === "stale" ? "stale" : "duplicate");
+        return;
+      }
+      const waitMs = Math.max(0, voice.startMs - Date.now());
+      const rate = voice.rate;
+      window.setTimeout(() => {
+        if (screenRef.current !== "calling") return;
+        // Intent BEFORE first audio (receiver-relative).
+        const intent: SpeakerEnvelope = {
+          v: 1, kind: "playback-intent", generation: session.generation,
+          from: myPeerIdRef.current ?? "", utteranceId: env.id,
+          text: translated, lang: myLangRef.current as JtceLang,
+          startsInMs: 50,
+          estimatedDurationMs: estimateSpeechMs(translated),
+        };
+        session.speakerIntents.register(intent, Date.now());
+        jtceBroadcastRef.current({
+          type: "jtce-envelope",
+          from: myPeerIdRef.current ?? "",
+          envelope: intent,
+          at: Date.now(),
+        });
+        registerPlayedEchoText(translated, "conference-tts", {
+          speakerId: env.participantId,
+          turnKey: `${env.participantId}|${env.id}#${env.clauseSeq}`,
+        });
+        setVoiceOverSource("conference", true);
+        syncRemoteAudioDuck();
+        void speakWithSpeechSynthesis(translated, myLangRef.current, {
+          pitch: pitchForSpeaker(env.participantId),
+          rate,
+          onStart: () => {
+            setAudibleVoiceOverSource("conference", true);
+            sendReceipt(true);
+          },
+          onEnd: () => {
+            setVoiceOverSource("conference", false);
+            setAudibleVoiceOverSource("conference", false);
+            syncRemoteAudioDuck();
+          },
+        });
+      }, waitMs);
+    },
+    [jtceSession, registerPlayedEchoText, setAudibleVoiceOverSource,
+     setVoiceOverSource, syncRemoteAudioDuck, updateTranscriptTurn],
+  );
+  jtceApplyEnvelopeRef.current = jtceApplySpeakerEnvelope;
+
+  // Speaker capture lifecycle: start when connected in speaker
+  // mode, stop on teardown/mode change. Failure budget: after
+  // 3 consecutive clause ASR failures, fall back per-speaker
+  // to legacy receiver engines (pill names it, never silent).
+  useEffect(() => {
+    if (jtceMode !== "speaker" || screen !== "calling" ||
+        callState !== "connected") return;
+    const plan = capturePlan({
+      userAgent: navigator.userAgent,
+      platform: navigator.platform,
+      maxTouchPoints: navigator.maxTouchPoints,
+    });
+    if (plan.adviseRealSafari) {
+      setJtcePill("Open in real Safari for speaker capture");
+    }
+    let cancelled = false;
+    const session = jtceSession();
+    const myId = myPeerIdRef.current ?? "";
+    if (!myId) return;
+    session.myId = myId;
+    session.myLang = myLangRef.current as JtceLang;
+    session.receiver.setMyLang(myLangRef.current as JtceLang);
+
+    const transport = new EnvelopeTransport({
+      generation: session.generation,
+      participantId: myId,
+      ledger: session.receiver,
+      wrap: (env) => ({
+        type: "jtce-envelope", from: myId, envelope: env, at: Date.now(),
+      }),
+      onEnvelope: (env, senderId) => {
+        jtceApplyEnvelopeRef.current(env, senderId);
+        return { action: "commit" as const };
+      },
+      onIntent: (env, nowMs) => {
+        session.speakerIntents.register(env, nowMs);
+        echoGuardRef.current.recordPlayed(env.text, "peer-tts", nowMs);
+      },
+    });
+    envelopeTransportRef.current = transport;
+    const syncConns = () => {
+      for (const rec of peersRef.current.values()) {
+        if (rec.dataConn) {
+          transport.addConn(rec.id, {
+            get open() { return Boolean(rec.dataConn?.open); },
+            send: (obj: unknown) => {
+              try { rec.dataConn?.send(obj as PeerMessage); } catch { /* closing */ }
+            },
+          });
+        }
+      }
+    };
+    syncConns();
+    const connTick = window.setInterval(syncConns, 2000);
+
+    const targetLangs = (): JtceLang[] => {
+      const langs = new Set<JtceLang>();
+      for (const p of confParticipants()) {
+        if (p.id !== myId && p.lang) langs.add(p.lang as JtceLang);
+      }
+      return [...langs];
+    };
+
+    const asrLeg = async (input: {
+      audio: unknown; speakerLang: JtceLang; clause: ClauseVadEvent;
+    }) => {
+      const wav = input.audio as Blob;
+      const started = Date.now();
+      // Gemini primary, Groq fallback only (Boost B). Stall
+      // watchdog: ASR >1.5 s reroutes, pill names the leg.
+      const legs: Array<{ url: string; name: string; form: () => FormData }> = [
+        {
+          url: "/api/gemini-transcribe", name: "gemini-transcribe",
+          form: () => buildSttFormData("gemini-transcribe", wav, undefined, input.speakerLang),
+        },
+        {
+          url: "/api/groq-transcribe", name: "groq-whisper",
+          form: () => buildSttFormData("groq-whisper", wav, undefined, input.speakerLang),
+        },
+      ];
+      let lastError: Error | null = null;
+      for (const leg of legs) {
+        if (session.asrPool.isCooled(leg.name, Date.now())) continue;
+        try {
+          const res = await fetch(leg.url, { method: "POST", body: leg.form() });
+          if (res.status === 429) {
+            session.asrPool.recordFailure(leg.name, Date.now(), { status: 429 });
+            setJtcePill(`ASR ${leg.name} rate-limited — alternate leg`);
+            continue;
+          }
+          if (!res.ok) {
+            session.asrPool.recordFailure(leg.name, Date.now(), { status: res.status });
+            continue;
+          }
+          const data = (await res.json()) as {
+            text?: string; detectedLanguage?: string; confidence?: number;
+          };
+          session.asrPool.recordSuccess(leg.name);
+          speakerFailuresRef.current = 0;
+          const stall = stallVerdict({ stage: "asr", elapsedMs: Date.now() - started });
+          if (stall.stalled && stall.pill) setJtcePill(stall.pill);
+          return {
+            text: data.text ?? "",
+            lang: data.detectedLanguage ?? input.speakerLang,
+            confidence: typeof data.confidence === "number" ? data.confidence : null,
+            servedBy: leg.name,
+          };
+        } catch (err) {
+          lastError = err instanceof Error ? err : new Error("asr failed");
+          session.asrPool.recordFailure(leg.name, Date.now(), { timeout: true });
+        }
+      }
+      speakerFailuresRef.current += 1;
+      if (speakerFailuresRef.current >= 3) {
+        setJtcePill("speaker capture unavailable — legacy engines resumed");
+        diagRef.current?.noteEngineEvent(
+          "quiet-note",
+          "jtce-speaker capture failure budget hit; per-speaker legacy fallback",
+          shortPeerId(myId),
+        );
+        // Seamless fallback: hello WITHOUT speaker1 now, so
+        // peers resume receiver engines for me immediately.
+        session.peerCaps.delete(myId);
+        for (const rec of peersRef.current.values()) {
+          try {
+            rec.dataConn?.send({
+              type: "hello", lang: myLangRef.current,
+              langCode: myLangCodeRef.current,
+              name: myNameRef.current || undefined,
+              muted: mutedRef.current, deviceId: deviceIdRef.current,
+            });
+          } catch { /* closing */ }
+        }
+      }
+      throw lastError ?? new Error("asr unavailable");
+    };
+
+    const capture = new SpeakerCapture({
+      generation: session.generation,
+      participantId: myId,
+      speakerLang: myLangRef.current as JtceLang,
+      targetLangs: targetLangs(),
+      transport,
+      onLocalEnvelope: (env, senderId) =>
+        jtceApplyEnvelopeRef.current(env, senderId),
+      asr: asrLeg,
+      translate: async ({ text, from, to, context }) => {
+        const res = await fetch("/api/groq-translate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text, from, to, context, speakerLang: from,
+            jtce: "speaker", speakerId: myId,
+          }),
+        });
+        if (!res.ok) throw new Error(`translate ${res.status}`);
+        const data = (await res.json()) as { translated?: string; via?: string };
+        return { text: data.translated ?? "", servedBy: data.via ?? "translate" };
+      },
+      translateMulti: async ({ text, from, tos, context }) => {
+        const started = Date.now();
+        const res = await fetch("/api/groq-translate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text, from, to: tos[0], tos, context, speakerLang: from,
+            jtce: "speaker", speakerId: myId,
+          }),
+        });
+        if (!res.ok) throw new Error(`translate-multi ${res.status}`);
+        const data = (await res.json()) as {
+          translations?: Partial<Record<JtceLang, string>>; via?: string;
+        };
+        const stall = stallVerdict({ stage: "held", elapsedMs: Date.now() - started });
+        if (stall.stalled && stall.pill) setJtcePill(stall.pill);
+        return { translations: data.translations ?? {}, servedBy: data.via ?? "translate-multi" };
+      },
+      contextLines: () => session.contextLines(myId),
+      echoCheck: (heard) => session.speakerIntents.check({
+        text: heard, nowMs: Date.now(),
+      }),
+      // D3/H6: dedicated second ASR leg corroborates held
+      // low-evidence clauses (Groq fallback leg).
+      secondLegAsr: async ({ audio, speakerLang }) => {
+        const res = await fetch("/api/groq-transcribe", {
+          method: "POST",
+          body: buildSttFormData("groq-whisper", audio as Blob, undefined, speakerLang),
+        });
+        if (!res.ok) return { text: "", servedBy: "groq-whisper" };
+        const data = (await res.json()) as { text?: string; confidence?: number };
+        return {
+          text: data.text ?? "",
+          confidence: typeof data.confidence === "number" ? data.confidence : null,
+          servedBy: "groq-whisper",
+        };
+      },
+    });
+    speakerCaptureRef.current = capture;
+    const vad = new VadSegmenter({
+      generation: session.generation, participantId: myId,
+    });
+    speakerVadRef.current = vad;
+    const langTick = window.setInterval(
+      () => capture.setTargetLangs(targetLangs()), 2000);
+
+    const sliceWav = (fromMs: number, toMs: number): Blob => {
+      const ring = speakerPcmRef.current;
+      const rate = 16000;
+      const startSample = Math.max(0, Math.floor(((fromMs - ring.startMs) / 1000) * rate));
+      const endSample = Math.max(startSample, Math.ceil(((toMs - ring.startMs) / 1000) * rate));
+      const all: number[] = [];
+      let offset = 0;
+      for (const chunk of ring.chunks) {
+        for (let i = 0; i < chunk.length; i++) {
+          const idx = offset + i;
+          if (idx >= startSample && idx < endSample) all.push(chunk[i]);
+        }
+        offset += chunk.length;
+        if (offset >= endSample) break;
+      }
+      return encodeWav16kMono(new Float32Array(all));
+    };
+
+    const startWorklet = async () => {
+      const stream = localStreamRef.current;
+      const ctx = sharedAudioCtxRef.current;
+      if (!stream || !ctx || cancelled) return;
+      try {
+        await ctx.audioWorklet.addModule(
+          URL.createObjectURL(new Blob(
+            [captureWorkletSource("jtce-speaker-capture")],
+            { type: "application/javascript" },
+          )),
+        );
+      } catch { /* already registered */ }
+      if (cancelled) return;
+      const source = ctx.createMediaStreamSource(stream);
+      const node = new AudioWorkletNode(ctx, "jtce-speaker-capture");
+      speakerNodesRef.current = { source, node };
+      speakerPcmRef.current = { chunks: [], startMs: Date.now() };
+      node.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+        if (cancelled || voiceModeRef.current === "call") return;
+        const int16 = new Int16Array(event.data);
+        const pcm = new Float32Array(int16.length);
+        for (let i = 0; i < int16.length; i++) pcm[i] = int16[i] / 32768;
+        const ring = speakerPcmRef.current;
+        ring.chunks.push(pcm);
+        // Keep ~30 s of PCM (clause slices + prefix).
+        let total = ring.chunks.reduce((n, c) => n + c.length, 0);
+        while (total > 16000 * 30 && ring.chunks.length > 1) {
+          const dropped = ring.chunks.shift()!;
+          total -= dropped.length;
+          ring.startMs += (dropped.length / 16000) * 1000;
+        }
+        const nowMs = Date.now();
+        const features = speakerFrameFeatures(pcm);
+        // Echo residual proxy: while TTS plays, frames that
+        // classify as ambient/transient never mint (VAD gate);
+        // genuine overlap speech still classifies speech.
+        const events = vad.pushFrame({
+          ...features, tMs: nowMs - 20,
+        });
+        void classifySpeakerFrame;
+        for (const ev of events) {
+          if (ev.type === "clause") {
+            const wav = sliceWav(ev.audioStartMs, ev.clauseEndMs + 120);
+            void capture.handleClause(ev, wav, {
+              kind: "own-mic", participantId: myId,
+            }).catch(() => {
+              setJtcePill("clause held — will retry on next speech");
+            });
+          } else if (ev.type === "utterance-final") {
+            void capture.handleUtteranceFinal(ev);
+          }
+        }
+      };
+      source.connect(node);
+      // Worklet needs a destination pull on some browsers;
+      // zero-gain so nothing is audible.
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      node.connect(mute).connect(ctx.destination);
+      vad.setMuted(mutedRef.current);
+    };
+    void startWorklet();
+    const muteTick = window.setInterval(
+      () => vad.setMuted(mutedRef.current), 1000);
+    transport.requestSync();
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(connTick);
+      window.clearInterval(langTick);
+      window.clearInterval(muteTick);
+      try { speakerNodesRef.current.source?.disconnect(); } catch { /* gone */ }
+      try { speakerNodesRef.current.node?.disconnect(); } catch { /* gone */ }
+      speakerNodesRef.current = { source: null, node: null };
+      if (speakerCaptureRef.current === capture) speakerCaptureRef.current = null;
+      if (envelopeTransportRef.current === transport) envelopeTransportRef.current = null;
+    };
+  }, [jtceMode, screen, callState, jtceSession, confParticipants]);
   const heardIsEcho = useCallback(
     (
       peerId: string,
@@ -6055,7 +6649,7 @@ export default function Home() {
       // existed BEFORE the audio. Genuine repeat/quote after
       // the tail is kept by the registry's window rules.
       const jtceVerdict =
-        jtceModeRef.current === "vnext"
+        jtceOn(jtceModeRef.current)
           ? jtceSession().intents.check(text, Date.now(), {
               isFinal,
               candidateUtteranceId: turnKey ?? undefined,
@@ -6066,13 +6660,14 @@ export default function Home() {
         // Arrival-race net: remember delivered finals so a
         // playback intent arriving AFTER this candidate can
         // retroactively retract it if it proves echo.
-        if (jtceModeRef.current === "vnext" && isFinal && turnKey) {
+        if (jtceOn(jtceModeRef.current) && isFinal && turnKey) {
           jtceSession().intents.noteCandidate({
             candidateId: turnKey,
             speakerId: peerId,
             text,
             atMs: Date.now(),
             isFinal,
+            onsetAtMs: meta?.onsetAtMs,
           });
         }
         return false;
@@ -6239,7 +6834,11 @@ export default function Home() {
               // Dec 26: fan-out TTS was audible but turnsPlayed
               // stayed 0 — count it like every other voice path.
               diagRef.current?.noteTurnPlayed(item.text, Date.now() - queuedAt);
-              registerPlayedEchoText(item.text, "conference-tts");
+              registerPlayedEchoText(item.text, "conference-tts", {
+                speakerId: item.speakerId,
+                turnKey: `${item.speakerId}|${item.turnId}`,
+              });
+              jtceVoiceSounded(item.canonicalId ?? item.turnId);
               setAudibleVoiceOverSource("conference", true);
             },
           });
@@ -6248,6 +6847,7 @@ export default function Home() {
           // fan-out copy that never sounded must not consume
           // the utterance's one voice permanently.
           if (!fanoutStarted && Date.now() - fanoutSpeakAt < 1000) {
+            jtceReleaseVoice(item.canonicalId ?? item.turnId);
             utteranceRegistryRef.current.releaseVoiceClaim({
               speakerId: item.speakerId,
               canonicalId: item.canonicalId,
@@ -6269,11 +6869,11 @@ export default function Home() {
       // JTCE fix round 1: a turn from a stale room generation
       // (previous call, same code) never renders in this call.
       if (
-        jtceModeRef.current === "vnext" &&
+        jtceOn(jtceModeRef.current) &&
         msg.jtce?.generation &&
         jtceSessionRef.current &&
-        msg.jtce.generation !== jtceSessionRef.current.generation &&
-        jtceSessionRef.current.generationConfirmed
+        (msg.jtce.generation !== jtceSessionRef.current.generation ||
+          jtceSessionRef.current.generationMismatch)
       ) {
         diagRef.current?.noteEngineEvent(
           "quiet-note",
@@ -6709,19 +7309,25 @@ export default function Home() {
             // JTCE fix round 1: shared-cap quota bucket gates
             // page-originated translate spend (participants-
             // divided; speculation is permanently 0 in v4).
-            if (jtceModeRef.current === "vnext") {
+            if (jtceOn(jtceModeRef.current)) {
               const session = jtceSession();
               session.quota.setParticipants(Math.max(1, peersRef.current.size + 1), Date.now());
               const auth = session.quota.authorize("translate", Date.now());
-              if (!auth.allowed) {
+              if (!auth.allowed && auth.waitMs <= 2000) {
                 rescueAttemptsRef.current.set(turn.id, {
                   attempts: Math.max(0, attempts - 1),
-                  nextAt: Date.now() + Math.min(auth.waitMs, 30_000),
+                  nextAt: Date.now() + auth.waitMs,
                 });
                 rescueClaimedRef.current.delete(turn.id);
                 updateTranscriptTurn(peerId, labelLang, { delayed: true, turnId: turn.id });
-                diagRef.current?.noteEngineEvent("quiet-note", "jtce-vnext quota deferred rescue (shared cap)", shortPeerId(peerId));
+                diagRef.current?.noteEngineEvent("quiet-note", "jtce-vnext quota deferred rescue (bounded)", shortPeerId(peerId));
                 return;
+              }
+              if (!auth.allowed) {
+                // Q2: never park a finished turn 30 s — fall to
+                // the alternate leg now (explicit degrade).
+                setJtcePill("quota pressure — alternate translation leg");
+                diagRef.current?.noteEngineEvent("quiet-note", "jtce-vnext quota pressure: alternate-leg rescue, no long park", shortPeerId(peerId));
               }
             }
             // Astra Dec 20 scheduler: rescue first attempt draws
@@ -6739,6 +7345,9 @@ export default function Home() {
               body: JSON.stringify({
                 text: turn.heard, from: "auto",
                 speakerLang: turn.fromLang ?? undefined, to, context,
+                ...(jtceOn(jtceModeRef.current)
+                  ? { jtce: jtceModeRef.current, speakerId: peerId }
+                  : {}),
                 alternateLeg: true, // Dec 26: rescue = Groq already failed/slow; never re-park on its 429
               }),
             });
@@ -7229,32 +7838,40 @@ export default function Home() {
       if (!text) return;
       try {
         const synth = window.speechSynthesis;
-        synth.cancel(); // a second tap restarts, never stacks
+        // T2: JTCE mode never cancels another voice; legacy
+        // second-tap restart unchanged when JTCE off.
+        if (!jtceOn(jtceModeRef.current)) synth.cancel();
         const u = new SpeechSynthesisUtterance(text);
         u.lang = LANG_BCP47[myLang];
         u.volume = TRANSLATION_TTS_VOLUME;
         u.rate = 1;
         u.pitch = 1;
-        // Dec 4: the repeat is a voice-over on this phone too —
-        // mute the mic while it plays, so it is never picked up
-        // and translated again.
-        registerPlayedEchoText(text, "repeat");
-        // Explicit repeat = new voice claim, still serialized.
-        if (jtceScheduleVoice(`repeat-${turn.id}-${Date.now()}`, text, Date.now()) === null) return;
+        const repeatId = `repeat-${turn.id}-${Date.now()}`;
+        registerPlayedEchoText(text, "repeat", {
+          speakerId: turn.peerId, turnKey: `${turn.peerId}|${turn.id}`,
+        });
+        const waitMs = jtceScheduleVoice(repeatId, text, Date.now());
+        if (waitMs === null) return;
+        let repeatStarted = false;
         u.onstart = () => {
+          repeatStarted = true;
+          jtceVoiceSounded(repeatId);
           setVoiceOverSource("synth", true);
           setAudibleVoiceOverSource("synth", true);
-          registerPlayedEchoText(text, "repeat");
         };
         u.onend = () => setVoiceOverSource("synth", false);
-        u.onerror = () => setVoiceOverSource("synth", false);
-        synth.speak(u);
+        u.onerror = () => {
+          if (!repeatStarted) jtceReleaseVoice(repeatId);
+          setVoiceOverSource("synth", false);
+        };
+        // T1/T2: actually await the scheduler wait.
+        window.setTimeout(() => synth.speak(u), waitMs);
       } catch {
         /* repeat is a nicety, never a blocker */
       }
       diagRef.current?.noteRepair("repeat", shortPeerId(turn.peerId));
     },
-    [liveState, myLang, registerPlayedEchoText, setAudibleVoiceOverSource, setVoiceOverSource, translationQueued],
+    [liveState, myLang, registerPlayedEchoText, setAudibleVoiceOverSource, setVoiceOverSource, translationQueued, jtceScheduleVoice, jtceReleaseVoice, jtceVoiceSounded],
   );
 
   const toggleOriginal = useCallback(
@@ -7929,25 +8546,32 @@ export default function Home() {
         if (!wsDropped && (voiceModeRef.current === "translated" || voiceModeRef.current === "moderated") &&
             utteranceRegistryRef.current.claimVoice({ speakerId: fromId, text: msg.text, source: "ws" })) {
           // Echo registration BEFORE speaking, not only onStart.
-          registerPlayedEchoText(msg.text, "ws-tts");
-          const jtceWsWait = jtceScheduleVoice(`ws-${fromId}-${msg.text.slice(0, 40)}`, msg.text, Date.now());
+          // T3: utterance-scoped id (genuine repeat voices again).
+          const wsVoiceId = `ws-${fromId}-${msg.at}-${Date.now()}`;
+          registerPlayedEchoText(msg.text, "ws-tts", {
+            speakerId: fromId, turnKey: wsVoiceId,
+          });
+          const jtceWsWait = jtceScheduleVoice(wsVoiceId, msg.text, Date.now());
           if (jtceWsWait === null) return;
           // Dec 4: the peer-side voice-over mutes the local mic
           // while it plays — same feedback-loop guard as Live
           // and Groq (the app's own TTS must never re-enter the
           // pipeline).
           let wsStarted = false;
-          const wsSpeakAt = Date.now();
+          const wsSpeakAt = Date.now() + jtceWsWait;
+          // T1: await scheduler wait before speaking.
+          window.setTimeout(() => {
           void speakWithSpeechSynthesis(msg.text, myLangRef.current, {
             onStart: () => {
               wsStarted = true;
+              jtceVoiceSounded(wsVoiceId);
               setVoiceOverSource("synth", true);
               setAudibleVoiceOverSource("synth", true);
-              registerPlayedEchoText(msg.text, "ws-tts");
             },
             onEnd: () => {
               setVoiceOverSource("synth", false);
               if (!wsStarted && Date.now() - wsSpeakAt < 1000) {
+                jtceReleaseVoice(wsVoiceId);
                 utteranceRegistryRef.current.releaseVoiceClaim({
                   speakerId: fromId,
                   text: msg.text,
@@ -7956,6 +8580,7 @@ export default function Home() {
               }
             },
           });
+          }, jtceWsWait);
         }
       } else {
         // Dec 6 UAT: a heard text of "." / "00" is no speech, not
@@ -7971,7 +8596,7 @@ export default function Home() {
       }
       if (rec) rec.lastTurnActivityAt = Date.now();
     },
-    [heardIsEcho, registerPlayedEchoText, setAudibleVoiceOverSource, setVoiceOverSource, updateTranscriptTurn],
+    [heardIsEcho, registerPlayedEchoText, setAudibleVoiceOverSource, setVoiceOverSource, updateTranscriptTurn, jtceScheduleVoice, jtceReleaseVoice, jtceVoiceSounded],
   );
 
   const endWebSpeech = useCallback(() => {
@@ -8123,6 +8748,16 @@ export default function Home() {
   const startGroqFor = useCallback(
     (peerId: string) => {
       if (voiceModeRef.current === "call") return;
+      // JTCE round 2 inversion seam: a speaker1 peer transcribes
+      // its OWN mic and publishes clause envelopes — start NO
+      // receiver engine for them. Legacy peers (no cap) keep
+      // today's engines: mixed-version rooms degrade per-speaker.
+      if (jtceModeRef.current === "speaker" &&
+          jtceSessionRef.current?.peerIsSpeakerOwned(peerId)) {
+        const rec = peersRef.current.get(peerId);
+        if (rec?.v4 || rec?.groq || rec?.live) endLiveFor(peerId);
+        return;
+      }
       const rec = peersRef.current.get(peerId);
       // V4 (Dec 8): never run Groq in parallel with a live V4
       // session — Groq is the fallback, and V4 pre-empts it on
@@ -10186,7 +10821,7 @@ export default function Home() {
       rosterRef.current.length > 0
         ? rosterRef.current.map((entry) =>
             entry.id === myPeerIdRef.current
-              ? { ...entry, lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || null, muted: mutedRef.current }
+              ? { ...entry, lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || null, muted: mutedRef.current, jtceCaps: jtceModeRef.current === "speaker" ? ["speaker1"] : entry.jtceCaps }
               : entry,
           )
         : [
@@ -10546,7 +11181,7 @@ export default function Home() {
   // broadcasts so joiners' copies update as well. No-op when
   // the entry is missing or already carries the language.
   const setRosterProfile = useCallback(
-    (id: string, profile: { lang?: Lang; langCode?: string | null; name?: string | null; muted?: boolean }) => {
+    (id: string, profile: { lang?: Lang; langCode?: string | null; name?: string | null; muted?: boolean; jtceCaps?: string[] | null }) => {
       if (roleRef.current !== "host") return;
       const entry = rosterRef.current.find((p) => p.id === id);
       if (!entry) return;
@@ -10556,8 +11191,9 @@ export default function Home() {
         ...(profile.langCode !== undefined ? { langCode: profile.langCode } : {}),
         ...(profile.name !== undefined ? { name: profile.name } : {}),
         ...(profile.muted !== undefined ? { muted: profile.muted } : {}),
+        ...(profile.jtceCaps !== undefined ? { jtceCaps: profile.jtceCaps } : {}),
       };
-      if (next.lang === entry.lang && (next.langCode ?? null) === (entry.langCode ?? null) && next.name === entry.name && next.muted === entry.muted) return;
+      if (next.lang === entry.lang && (next.langCode ?? null) === (entry.langCode ?? null) && next.name === entry.name && next.muted === entry.muted && JSON.stringify(next.jtceCaps ?? null) === JSON.stringify(entry.jtceCaps ?? null)) return;
       rosterVersionRef.current += 1;
       rosterRef.current = rosterRef.current.map((p) => (p.id === id ? next : p));
       broadcastRoster();
@@ -10945,6 +11581,12 @@ export default function Home() {
     // a roster at least as new as the last one heard may move
     // the mode.
     if (msg.v < lastRosterVersionRef.current) return; // stale
+    // JTCE round 2: host-relayed speaker1 caps.
+    if (jtceModeRef.current === "speaker") {
+      for (const peer of msg.peers) {
+        if (peer.jtceCaps) jtceSession().notePeerCaps(peer.id, peer.jtceCaps);
+      }
+    }
     // Dec 5 round 5: the host's mode rides in EVERY roster —
     // including the pre-admission v=0 one, which does not list
     // this joiner yet — so the mode is applied BEFORE the
@@ -12709,7 +13351,7 @@ export default function Home() {
         // profile and replaces the stale roster entry instead of
         // counting a second person.
         try {
-          conn.send({ type: "hello", lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current });
+          conn.send({ type: "hello", lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current, ...(jtceModeRef.current === "speaker" ? { jtceCaps: ["speaker1"], jtceGeneration: jtceSessionRef.current?.generation } : {}) });
         } catch {
           /* conn closing */
         }
@@ -12720,17 +13362,27 @@ export default function Home() {
         // JTCE fix round 1: announce room generation and
         // request anti-entropy replay of anything missed
         // (drop/rejoin/late join). VNext mode only.
-        if (jtceModeRef.current === "vnext") {
+        if (jtceOn(jtceModeRef.current)) {
           const session = jtceSession();
           session.quota.setParticipants(
             Math.max(1, peersRef.current.size + 1),
             Date.now(),
           );
           try {
+            // S5: only host announces generation authoritatively.
+            if (roleRef.current === "host") {
+              conn.send({
+                type: "jtce", kind: "generation",
+                from: myPeerIdRef.current ?? "",
+                generation: session.generation,
+                at: Date.now(),
+              });
+            }
             conn.send({
-              type: "jtce", kind: "generation",
+              type: "jtce", kind: "presence",
               from: myPeerIdRef.current ?? "",
               generation: session.generation,
+              presenceState: "joined",
               at: Date.now(),
             });
             conn.send({
@@ -12738,6 +13390,8 @@ export default function Home() {
               from: myPeerIdRef.current ?? "",
               generation: session.generation,
               seen: session.ledger.seenSeqs(),
+              seenKeys: session.ledger.seenUtteranceKeys(),
+              offset: 0,
               at: Date.now(),
             });
           } catch { /* conn closing */ }
@@ -12801,6 +13455,22 @@ export default function Home() {
           cancelLeavingGraceRef.current(id);
           const langChanged = rec.lang !== null && rec.lang !== data.lang;
           rec.lang = data.lang;
+          // JTCE round 2: record speaker-owned capability +
+          // generation; suppression happens in
+          // maybeStartTranslatorFor below.
+          if (data.jtceCaps) {
+            jtceSession().notePeerCaps(id, data.jtceCaps);
+            setRosterProfile(id, { jtceCaps: data.jtceCaps });
+          }
+          if (data.jtceGeneration && jtceOn(jtceModeRef.current)) {
+            const verdict = jtceSession().negotiateGeneration(
+              data.jtceGeneration,
+              { authoritative: id === hostIdRef.current });
+            setJtceGeneration(jtceSession().generation);
+            if (verdict === "mismatch") {
+              setError("That link is from an earlier call — ask for a fresh link and join again.");
+            }
+          }
           // Dec 12 hero: full catalogue code (non-core picks).
           // A code change rebuilds my engine for them, same as a
           // core language change — the Gemini 4 source hint and
@@ -12931,23 +13601,23 @@ export default function Home() {
           // generations, and retroactively retract any
           // candidate already delivered before this intent
           // arrived (arrival race).
-          if (jtceModeRef.current === "vnext") {
+          if (jtceOn(jtceModeRef.current)) {
             const session = jtceSession();
             if (
-              !data.generation ||
-              data.generation === session.generation ||
-              !session.generationConfirmed
+              data.generation === session.generation &&
+              !session.generationMismatch
             ) {
               const entry = session.intents.register(
                 {
                   kind: "playback-intent",
-                  roomGeneration: data.generation ?? session.generation,
-                  participantId: data.from,
+                  roomGeneration: data.generation,
+                  participantId: id,
                   utteranceId: data.utteranceId,
                   clauseSeq: 0,
                   text: data.text,
                   lang: data.lang as JtceLang,
                   startsAtMs: data.startsAtMs,
+                  startsInMs: data.startsInMs,
                   estimatedDurationMs: data.estimatedDurationMs,
                   atMs: data.at,
                 },
@@ -12967,61 +13637,122 @@ export default function Home() {
               }
             }
           }
+        } else if (isJtceEnvelopeMessage(data)) {
+          // JTCE round 2 clause envelopes: transport validates
+          // speaker-ownership/generation/size, receiver ledger
+          // is single writer, render+voice via adapter.
+          if (jtceModeRef.current === "speaker") {
+            const transport = envelopeTransportRef.current;
+            if (transport) {
+              transport.receive(data.envelope, id, Date.now());
+            } else {
+              jtceApplyEnvelopeRef.current(
+                data.envelope as SpeakerEnvelope, id);
+            }
+          }
         } else if (isJtceControlMessage(data)) {
           // JTCE fix round 1 control plane: generation
           // negotiation, anti-entropy replay, receipts.
-          if (jtceModeRef.current === "vnext") {
+          if (jtceOn(jtceModeRef.current)) {
             const session = jtceSession();
+            const fromHost = id === hostIdRef.current;
             if (data.kind === "generation" && data.generation) {
-              const verdict = session.negotiateGeneration(data.generation);
+              const verdict = session.negotiateGeneration(
+                data.generation, { authoritative: fromHost });
               setJtceGeneration(session.generation);
               if (verdict === "mismatch") {
                 setError(
                   "That link is from an earlier call — ask for a fresh link and join again.",
                 );
+                setJtcePill("stale link — ask for a fresh invite");
                 diagRef.current?.noteEngineEvent(
                   "quiet-note",
                   "jtce-vnext generation mismatch (stale link)",
                   shortPeerId(id),
                 );
               }
-            } else if (data.kind === "sync-request") {
-              const entries = session.ledger
-                .missingSinceSeen(data.seen ?? {})
-                .slice(0, 100);
-              try {
-                conn.send({
-                  type: "jtce", kind: "sync",
-                  from: myPeerIdRef.current ?? "",
-                  generation: session.generation,
-                  entries: entries as unknown[],
-                  at: Date.now(),
+            } else if (data.kind === "presence") {
+              // A2: presence wired — hearing matrix scoping.
+              if (data.generation === session.generation) {
+                session.ledger.applyEnvelope({
+                  kind: "presence",
+                  roomGeneration: session.generation,
+                  participantId: id,
+                  state: data.presenceState ?? "joined",
+                  atMs: Date.now(),
                 });
-              } catch { /* conn closing */ }
-            } else if (data.kind === "sync" && Array.isArray(data.entries)) {
-              for (const raw of data.entries.slice(0, 100)) {
-                const entry = raw as ReplayEntry;
-                if (entry.kind === "legacy") {
-                  // Through the funnel: ledger dedupes, UI rows.
-                  updateTranscriptTurn(entry.speakerId, entry.speakerLang ?? null, {
-                    heard: entry.heard,
-                    heardFinal: entry.heardFinal,
-                    translated: entry.translated,
-                    translatedFinal: entry.translatedFinal,
-                    turnId: entry.turnId,
-                    servedBy: entry.servedBy,
+              }
+            } else if (data.kind === "sync-request") {
+              // S4: generation-checked. Host answers with its
+              // authoritative generation so a placeholder joiner
+              // can adopt; non-host mismatch is ignored.
+              if (data.generation !== session.generation &&
+                  roleRef.current !== "host") {
+                // ignore stale sync plane
+              } else {
+                const page = session.ledger.missingSinceKeys(
+                  data.seenKeys ?? [], { limit: 100, offset: data.offset ?? 0 });
+                try {
+                  conn.send({
+                    type: "jtce", kind: "sync",
+                    from: myPeerIdRef.current ?? "",
+                    generation: session.generation,
+                    entries: page.entries as unknown[],
+                    offset: page.nextOffset,
+                    hasMore: page.hasMore,
+                    at: Date.now(),
                   });
-                } else {
-                  session.ledger.applyReplayEntry(entry);
+                } catch { /* conn closing */ }
+              }
+            } else if (data.kind === "sync" && Array.isArray(data.entries)) {
+              // Adopt host generation first if unconfirmed.
+              if (data.generation && data.generation !== session.generation) {
+                session.negotiateGeneration(data.generation, { authoritative: fromHost });
+                setJtceGeneration(session.generation);
+              }
+              if (data.generation === session.generation &&
+                  !session.generationMismatch) {
+                for (const raw of data.entries.slice(0, 100)) {
+                  const entry = raw as ReplayEntry;
+                  if (entry.kind === "legacy") {
+                    // H1: replay bypasses silence gate (jtceReplay).
+                    updateTranscriptTurn(entry.speakerId, entry.speakerLang ?? null, {
+                      heard: entry.heard,
+                      heardFinal: entry.heardFinal,
+                      translated: entry.translated,
+                      translatedFinal: entry.translatedFinal,
+                      turnId: entry.turnId,
+                      servedBy: entry.servedBy,
+                      jtceReplay: true,
+                    });
+                  } else {
+                    session.ledger.applyReplayEntry(entry);
+                  }
+                }
+                if (data.hasMore) {
+                  try {
+                    conn.send({
+                      type: "jtce", kind: "sync-request",
+                      from: myPeerIdRef.current ?? "",
+                      generation: session.generation,
+                      seenKeys: session.ledger.seenUtteranceKeys(),
+                      offset: data.offset ?? 0,
+                      at: Date.now(),
+                    });
+                  } catch { /* conn closing */ }
                 }
               }
             } else if (data.kind === "receipt" && data.utteranceId) {
-              session.ledger.recordReceipt({
-                utteranceId: data.utteranceId,
-                participantId: data.from,
-                renderedAtMs: data.at,
-                atMs: Date.now(),
-              });
+              // S4: generation-checked, receipt identity is the
+              // connection id, never self-asserted from.
+              if (data.generation === session.generation) {
+                session.ledger.recordReceipt({
+                  utteranceId: data.utteranceId,
+                  participantId: id,
+                  renderedAtMs: data.at,
+                  atMs: Date.now(),
+                });
+              }
             }
           }
         } else if (isFullMessage(data)) {
@@ -13187,7 +13918,7 @@ export default function Home() {
         setTimeout(() => {
           try {
             if (!conn.open)
-              conn.send({ type: "hello", lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current });
+              conn.send({ type: "hello", lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, deviceId: deviceIdRef.current, ...(jtceModeRef.current === "speaker" ? { jtceCaps: ["speaker1"], jtceGeneration: jtceSessionRef.current?.generation } : {}) });
           } catch {
             /* send on a closing connection */
           }
@@ -16263,13 +16994,13 @@ export default function Home() {
 
   return (
     <main className="jt-main">
-      {jtceMode === "vnext" && screen !== "calling" && (
+      {jtceOn(jtceMode) && screen !== "calling" && (
         <div
           className="text-muted small text-center"
           data-testid="jtce-vnext-marker"
           style={{ padding: "4px 8px" }}
         >
-          {JTCE_BUILD_MARKER} · ledger on · ?jtce=0 to exit
+          {jtceMode === "speaker" ? JTCE_SPEAKER_MARKER : JTCE_BUILD_MARKER} · ledger on · ?jtce=0 to exit
         </div>
       )}
       {/* Raw-audio fallback (hidden): the remote stream is attached
@@ -17059,14 +17790,15 @@ export default function Home() {
                     : FALLBACK_ENGINE_LABEL}
             </div>
           )}
-          {jtceMode === "vnext" && (
+          {jtceOn(jtceMode) && (
             <div className="text-muted small" data-testid="jtce-vnext-marker">
-              {JTCE_BUILD_MARKER}
+              {jtceMode === "speaker" ? JTCE_SPEAKER_MARKER : JTCE_BUILD_MARKER}
+              {jtcePill ? ` · ${jtcePill}` : ""}
               {jtceGeneration ? ` · gen ${generationShortHash(jtceGeneration)}` : ""}
               {jtceDiagLine ? ` · ${jtceDiagLine.replace(/^JTCE vNext · /, "")}` : ""}
             </div>
           )}
-          {jtceMode === "vnext" && jtceHeldLines.length > 0 && (
+          {jtceOn(jtceMode) && jtceHeldLines.length > 0 && (
             <div className="text-muted small" data-testid="jtce-held-lines" aria-live="polite">
               {jtceHeldLines.map((line, i) => (
                 <div key={`${i}-${line.slice(0, 24)}`}>{line}</div>
