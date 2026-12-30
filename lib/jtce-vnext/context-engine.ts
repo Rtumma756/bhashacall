@@ -292,7 +292,7 @@ const SCRIPT_RANGES: Record<JtceLang, RegExp> = {
 const NEGATION: Record<JtceLang, RegExp> = {
   en: /\b(not|no|never|don't|doesn't|didn't|won't|can't|cannot|isn't|aren't|wasn't|without)\b/i,
   te: /(కాదు|లేదు|రాదు|రాను|వద్దు|చేయను|చేయలేదు|కాలేదు|అవదు|రాలేదు|లేరు|కాదా|తెలియదు|కలవకూడదు|చేయొద్దు|రావద్దు|ఇవ్వను|ఇవ్వలేదు|పంపను|పంపలేదు|తెరవద్దు|మూయద్దు|వెళ్లను|వెళ్ళను|రాలేను|చేయలేను|కూడదు|అవ్వదు|ఉండదు|లేవు|లేను)/,
-  hi: /(नहीं|न|मत|ना\b)/,
+  hi: /(?<![\p{L}\p{M}])(नहीं|मत|ना|न)(?![\p{L}\p{M}])/u,
   gu: /(નથી|નહીં|નહિ|ના\b|મત)/,
 };
 
@@ -314,7 +314,20 @@ const NEGATION: Record<JtceLang, RegExp> = {
  *  connector is the explicit join). Year-style "twenty
  *  twenty six" deliberately NOT merged: indistinguishable
  *  from the list [20, 26], and wrong-accept is the
- *  dangerous direction; it delays, never shows wrong. */
+ *  dangerous direction; it delays, never shows wrong.
+ *  R8 (TESTER-R7 remainder): fraction-prefix amounts
+ *  (అర లక్ష = 50000 was read [100000] — correct rejected,
+ *  wrong "one lakh" accepted; పావు/ముప్పావు, पौन/पाव,
+ *  પોણો/પા, quarter of a lakh/dozen likewise), scale
+ *  stacking (one thousand crore / వేయి కోట్లు / हज़ार
+ *  करोड़ / હજાર કરોડ = coefficient x larger scale, lists
+ *  with connector/comma still never merge), and EN
+ *  "N and a half/quarter + scale" (one and a half lakh).
+ *  Audit closes: couple as scale coefficient, twice/thrice,
+ *  numerator thirds, fraction + time unit (అర గంట).
+ *  Ordinals and bare double/couple stay dispositioned
+ *  (first/second/other/double-bed polysemy — counting
+ *  them would create new wrong-accept channels). */
 const NUM_SMALL = new Map<string, number>();
 const NUM_ONES = new Map<string, number>();
 const NUM_TENS_COMPOSE = new Set<string>();
@@ -329,8 +342,37 @@ const NUM_POINT = new Set(["point", "పాయింట్", "पॉइंट", 
   "પોઈન્ટ", "દશાંશ"]);
 const NUM_MINUS = new Set(["minus", "negative", "మైనస్", "माइनस",
   "માઇનસ"]);
-const NUM_HALF = new Set(["half", "సగం", "आधा", "અડધું", "અડધો",
-  "અડધી"]);
+const NUM_HALF = new Set(["half", "సగం", "అర", "అర్ధ", "आधा",
+  "आधी", "आधे", "અડધું", "અડધો", "અડધી", "અડધા"]);
+/** R8 fraction-prefix coefficients before a scale/hundred/
+ *  dozen/time unit only (అర లక్ష, पौन लाख, પા લાખ, quarter
+ *  dozen): a bare fraction word elsewhere counts nothing
+ *  (पाव = foot, quarter past four), so no new blind spot
+ *  is traded for the wrong-accept fix. */
+const NUM_FRACTION = new Map<string, number>([
+  ["quarter", 0.25], ["పావు", 0.25], ["పాతిక", 0.25],
+  ["ముప్పావు", 0.75], ["ముప్పాతిక", 0.75],
+  ["पाव", 0.25], ["पौन", 0.75], ["पौना", 0.75], ["पौनी", 0.75],
+  ["પા", 0.25], ["પોણો", 0.75], ["પોણી", 0.75], ["પોણું", 0.75],
+]);
+const NUM_DOZEN = new Set(["dozen", "డజను", "డజన్లు", "డజన్",
+  "दर्जन", "ડઝન"]);
+/** Fraction + unit (అర గంట / आधा घंटा / અડધો કલાક / half
+ *  an hour = 0.5, అర కిలో, half percent): the unit is
+ *  consumed so the value is in that unit on both sides.
+ *  EN second/seconds deliberately absent (ordinal "a
+ *  second gate" must not count 1); Indic second words are
+ *  unambiguous and stay. */
+const NUM_UNIT = new Set(["hour", "hours", "minute",
+  "minutes", "percent", "kilo", "kilos", "kg", "liter",
+  "liters", "litre", "litres", "meter", "meters", "metre",
+  "metres", "rupee", "rupees",
+  "గంట", "గంటలు", "నిమిషం", "నిమిషాలు", "సెకను", "సెకన్లు",
+  "శాతం", "కిలో", "లీటరు", "మీటరు", "రూపాయి", "రూపాయలు",
+  "घंटा", "घंटे", "घंटों", "मिनट", "सेकंड", "प्रतिशत",
+  "किलो", "लीटर", "मीटर", "रुपया", "रुपये",
+  "કલાક", "કલાકો", "મિનિટ", "સેકન્ડ", "ટકા", "કિલો",
+  "લિટર", "મીટર", "રૂપિયો", "રૂપિયા"]);
 /** Prefix modifiers: साढ़े तीन = 3.5, सवा दो = 2.25,
  *  पौने दो = 1.75 (and Gujarati સાડા/સવા/પોણા). */
 const NUM_MODIFIER = new Map<string, number>([
@@ -356,6 +398,7 @@ numWords([["ten", 10], ["eleven", 11], ["twelve", 12],
   ["thirteen", 13], ["fourteen", 14], ["fifteen", 15],
   ["sixteen", 16], ["seventeen", 17], ["eighteen", 18],
   ["nineteen", 19]]);
+numWords([["twice", 2], ["thrice", 3]]);
 numWords([["twenty", 20], ["thirty", 30], ["forty", 40],
   ["fifty", 50], ["sixty", 60], ["seventy", 70],
   ["eighty", 80], ["ninety", 90]], { tensCompose: true });
@@ -464,6 +507,7 @@ const NUM_VOCAB = new Set<string>([
   ...NUM_SMALL.keys(), ...NUM_HUNDRED, ...NUM_FUSED_HUNDRED.keys(),
   ...NUM_SCALE.keys(), ...NUM_CONNECTOR, ...NUM_POINT,
   ...NUM_MINUS, ...NUM_HALF, ...NUM_MODIFIER.keys(), ...NUM_COEFF_ONE,
+  ...NUM_FRACTION.keys(), ...NUM_DOZEN, ...NUM_UNIT,
 ]);
 /** Postpositions glued to a number word (યాభై వేలకు = for
  *  50,000; હજારમાં). Only stripped when the stem is vocab. */
@@ -515,6 +559,21 @@ function tokenizeNumbers(norm: string): NumTok[] {
       i += m[0].length; continue;
     }
     if (/\d/.test(ch)) {
+      // Digit fraction only before a scale/hundred/dozen/
+      // unit target ("1/2 lakh" = 50000, was [1, 200000]);
+      // a bare "1/2" stays a date/list, never merged.
+      const frac = /^(\d+)\/(\d+)\s+(?=[A-Za-z\u0900-\u097f\u0a80-\u0aff\u0c00-\u0c7f])/.exec(rest);
+      if (frac && Number(frac[2]) > 0) {
+        const after = rest.slice(frac[0].length);
+        const w = /^[\p{L}\p{M}]+/u.exec(after)?.[0].toLowerCase();
+        if (w && (NUM_HUNDRED.has(w) || NUM_SCALE.has(w) ||
+            NUM_SCALE_PLURAL.has(w) || NUM_DOZEN.has(w) ||
+            NUM_UNIT.has(w))) {
+          push({ text: frac[0].trim(), barrier: false,
+            digit: Number(frac[1]) / Number(frac[2]) });
+          i += frac[0].length; continue;
+        }
+      }
       const time = /^\d+:\d{2}(?::\d{2})?/.exec(rest);
       if (time) { push({ text: time[0], barrier: false,
         literal: time[0] }); i += time[0].length; continue; }
@@ -584,7 +643,7 @@ function hundredRemainder(toks: NumTok[], value: number,
     next: number): { value: number; next: number } {
   const blocked = (rem: NumParse) => !rem ||
     NUM_HUNDRED.has(toks[rem.next]?.text ?? "") ||
-    toks[rem.next]?.text === "dozen";
+    NUM_DOZEN.has(toks[rem.next]?.text ?? "");
   if (NUM_CONNECTOR.has(toks[next]?.text ?? "")) {
     const rem = parseRemainderAt(toks, next + 1);
     if (!blocked(rem))
@@ -623,6 +682,72 @@ function decimalFinish(toks: NumTok[], value: number,
   }
   return { value, next };
 }
+/** Scale/hundred/dozen/time target a coefficient can bind
+ *  to (fraction-prefix, couple, a/an, numerator fraction). */
+function isNumTarget(tok: NumTok | undefined): boolean {
+  return !!tok && !tok.barrier && (NUM_HUNDRED.has(tok.text) ||
+    NUM_FUSED_HUNDRED.has(tok.text) || NUM_SCALE.has(tok.text) ||
+    NUM_SCALE_PLURAL.has(tok.text) || NUM_DOZEN.has(tok.text) ||
+    NUM_UNIT.has(tok.text));
+}
+/** Skip "[of] [a]" between a coefficient and its target:
+ *  quarter of a lakh, half a lakh, couple of thousand.
+ *  Only when a real target follows, so "half of the boxes"
+ *  still counts nothing. */
+function skipOfA(toks: NumTok[], j: number): number {
+  if (toks[j]?.text === "of" && !toks[j].barrier) {
+    if (NUM_COEFF_ONE.has(toks[j + 1]?.text ?? "") &&
+        isNumTarget(toks[j + 2])) return j + 2;
+    if (isNumTarget(toks[j + 1])) return j + 1;
+  }
+  if (NUM_COEFF_ONE.has(toks[j]?.text ?? "") &&
+      isNumTarget(toks[j + 1])) return j + 1;
+  return j;
+}
+/** EN "and a half/quarter/third" (also "and three
+ *  quarters") at toks[i] === "and": one and a half lakh. */
+function andFractionAt(toks: NumTok[], i: number):
+    { frac: number; next: number } | null {
+  if (toks[i]?.text !== "and" || toks[i].barrier) return null;
+  let j = i + 1;
+  if (NUM_COEFF_ONE.has(toks[j]?.text ?? "") && !toks[j].barrier) j++;
+  const t = toks[j];
+  if (!t || t.barrier) return null;
+  if (t.text === "half") return { frac: 0.5, next: j + 1 };
+  if (t.text === "quarter") return { frac: 0.25, next: j + 1 };
+  if (t.text === "third") return { frac: 1 / 3, next: j + 1 };
+  const num = parseSmallAt(toks, j);
+  const den = toks[num?.next ?? -1]?.text;
+  if (num && Number.isInteger(num.value) && num.value >= 1 &&
+      (den === "quarters" || den === "thirds") &&
+      !toks[num.next].barrier) {
+    const d = den === "quarters" ? 4 : 3;
+    if (num.value < d) return { frac: num.value / d, next: num.next + 1 };
+  }
+  return null;
+}
+/** Completed hundred/dozen group + elliptical "and a half"
+ *  of that unit (two hundred and a half = 250, dozen and a
+ *  half = 18). If a scale follows the fraction it belongs
+ *  to the phrase segment instead (two hundred and a half
+ *  thousand = 200500 via the segment elliptical), so it is
+ *  not consumed here. */
+function finishUnitGroup(toks: NumTok[], value: number,
+    next: number, unit: number): { value: number; next: number } {
+  const af = andFractionAt(toks, next);
+  if (af && !isNumTarget(toks[af.next]))
+    return { value: value + af.frac * unit, next: af.next };
+  return decimalFinish(toks, value, next);
+}
+/** Unit group + elliptical "and a half" of that unit:
+ *  one hour and a half = 1.5 (was [1], wrong-accept). */
+function finishUnitValue(toks: NumTok[], value: number,
+    next: number): { value: number; next: number } {
+  const af = andFractionAt(toks, next);
+  if (af && !isNumTarget(toks[af.next]))
+    return { value: value + af.frac, next: af.next };
+  return { value, next };
+}
 /** One group under the next scale: small/digit/coefficient,
  *  optional dozen or hundred (+remainder), optional decimal
  *  point. The scale itself is the segment loop's job. */
@@ -633,114 +758,235 @@ function parseNumGroup(toks: NumTok[], i: number): NumParse {
     const frac = parseFractionAt(toks, i + 1);
     return frac ? { value: frac.value, next: frac.next } : null;
   }
-  if (t.text === "dozen") {
+  if (NUM_DOZEN.has(t.text)) {
     let value = 12, next = i + 1;
     const rem = toks[next] && !toks[next].barrier
       ? parseRemainderAt(toks, next) : null;
     if (rem && rem.value < 12) { value += rem.value; next = rem.next; }
-    return { value, next };
+    return rem && rem.value < 12
+      ? { value, next } : finishUnitGroup(toks, value, next, 12);
   }
-  let base: number, next: number;
+  let base: number, next: number, andHalf = true;
   const delta = NUM_MODIFIER.get(t.text);
-  if (delta !== undefined || NUM_HALF.has(t.text)) {
+  const fraction = NUM_HALF.has(t.text) ? 0.5
+    : NUM_FRACTION.get(t.text);
+  if (delta !== undefined || fraction !== undefined ||
+      t.text === "couple" || t.text === "double") {
     const small = toks[i + 1] && !toks[i + 1].barrier
       ? parseSmallAt(toks, i + 1) : null;
     if (delta !== undefined && small && small.value >= 2) {
       base = small.value + delta; next = small.next;
     } else {
-      // Coefficient before [a] hundred/scale/dozen only:
-      // "half a lakh", "सवा लाख", "సగం లక్ష"; a bare "half"
-      // ("half the boxes") is not counted as a number.
-      let j = i + 1;
-      if (NUM_COEFF_ONE.has(toks[j]?.text ?? "")) j++;
-      const n = toks[j];
-      if (!n || n.barrier || !(NUM_HUNDRED.has(n.text) ||
-          NUM_SCALE.has(n.text) || NUM_SCALE_PLURAL.has(n.text) ||
-          n.text === "dozen")) return null;
-      base = NUM_HALF.has(t.text) ? 0.5 : 1 + delta!;
-      next = j;
+      // Coefficient before [of] [a] hundred/scale/dozen/unit
+      // only: "అర లక్ష", "quarter of a lakh", "couple
+      // thousand", "double dozen", "అర గంట"; a bare
+      // fraction/couple/double ("half the boxes", "a couple
+      // of boxes", "double bed", पाव = foot)
+      // is not counted as a number.
+      const j = skipOfA(toks, i + 1);
+      if (!isNumTarget(toks[j])) return null;
+      base = fraction ?? (t.text === "couple" || t.text === "double"
+        ? 2 : 1 + delta!);
+      if (NUM_UNIT.has(toks[j].text))
+        return { value: base, next: j + 1 };
+      next = j; andHalf = false;
     }
   } else if (NUM_COEFF_ONE.has(t.text)) {
-    const n = toks[i + 1];
-    if (!n || n.barrier || !(NUM_HUNDRED.has(n.text) ||
-        NUM_SCALE.has(n.text) || NUM_SCALE_PLURAL.has(n.text) ||
-        n.text === "dozen")) return null;
-    base = 1; next = i + 1;
+    // "a third of a lakh" = 1/3 lakh; a/an/ఒక otherwise
+    // counts only before a target ("a lakh", "ఒక గంట").
+    const thirdAt = toks[i + 1]?.text === "third" ||
+      toks[i + 1]?.text === "thirds";
+    const j = thirdAt ? skipOfA(toks, i + 2) : i + 1;
+    if (!isNumTarget(toks[j])) return null;
+    if (NUM_UNIT.has(toks[j].text))
+      return finishUnitValue(toks, thirdAt ? 1 / 3 : 1, j + 1);
+    base = thirdAt ? 1 / 3 : 1; next = j; andHalf = false;
   } else if (t.digit !== undefined) {
     base = t.digit; next = i + 1;
   } else if (NUM_FUSED_HUNDRED.has(t.text)) {
     const r = hundredRemainder(toks, NUM_FUSED_HUNDRED.get(t.text)!, i + 1);
-    return decimalFinish(toks, r.value, r.next);
+    return r.next > i + 1 ? decimalFinish(toks, r.value, r.next)
+      : finishUnitGroup(toks, r.value, r.next, 100);
   } else if (NUM_HUNDRED.has(t.text)) {
     const r = hundredRemainder(toks, 100, i + 1);
-    return decimalFinish(toks, r.value, r.next);
+    return r.next > i + 1 ? decimalFinish(toks, r.value, r.next)
+      : finishUnitGroup(toks, r.value, r.next, 100);
   } else {
     const s = parseSmallAt(toks, i);
     if (!s) return null;
-    base = s.value; next = s.next;
+    // Numerator fraction: three quarters of a lakh, two
+    // thirds, one half lakh. "one third" was read [1] and
+    // "a third of a lakh" [100000] before r8.
+    const denTok = toks[s.next]?.text;
+    const den = denTok === "half" ? 2
+      : denTok === "quarter" || denTok === "quarters" ? 4
+      : denTok === "third" || denTok === "thirds" ? 3 : 0;
+    if (den && Number.isInteger(s.value) && s.value >= 1 &&
+        s.value < den && !toks[s.next].barrier) {
+      base = s.value / den;
+      next = skipOfA(toks, s.next + 1);
+      if (NUM_UNIT.has(toks[next]?.text ?? "") &&
+          !toks[next].barrier)
+        return { value: base, next: next + 1 };
+      andHalf = false;
+    } else {
+      base = s.value; next = s.next;
+    }
   }
-  if (toks[next]?.text === "dozen" && !toks[next].barrier && base > 0) {
+  // EN "N and a half/quarter + scale/hundred/dozen" (and
+  // bare): one and a half lakh = 1.5 lakh, was [1, 50000].
+  if (andHalf && Number.isInteger(base) && base >= 1) {
+    const af = andFractionAt(toks, next);
+    if (af) { base += af.frac; next = af.next; }
+  }
+  if (NUM_DOZEN.has(toks[next]?.text ?? "") &&
+      !toks[next].barrier && base > 0) {
     let value = base * 12; next++;
     const rem = toks[next] && !toks[next].barrier
       ? parseRemainderAt(toks, next) : null;
     if (rem && rem.value < 12 &&
         !NUM_HUNDRED.has(toks[rem.next]?.text ?? "")) {
       value += rem.value; next = rem.next;
+      return { value, next };
     }
-    return { value, next };
+    return finishUnitGroup(toks, value, next, 12);
+  }
+  if (NUM_FUSED_HUNDRED.has(toks[next]?.text ?? "") &&
+      !toks[next].barrier && base > 0 && base < 100) {
+    const r = hundredRemainder(toks,
+      base * NUM_FUSED_HUNDRED.get(toks[next].text)!, next + 1);
+    return r.next > next + 1 || !(Number.isInteger(base) && base >= 1)
+      ? decimalFinish(toks, r.value, r.next)
+      : finishUnitGroup(toks, r.value, r.next, 100);
   }
   if (NUM_HUNDRED.has(toks[next]?.text ?? "") && !toks[next].barrier &&
       base > 0 && base < 100) {
     const r = hundredRemainder(toks, base * 100, next + 1);
-    return decimalFinish(toks, r.value, r.next);
+    return r.next > next + 1 || !(Number.isInteger(base) && base >= 1)
+      ? decimalFinish(toks, r.value, r.next)
+      : finishUnitGroup(toks, r.value, r.next, 100);
   }
+  if (NUM_UNIT.has(toks[next]?.text ?? "") &&
+      !toks[next].barrier && base > 0)
+    return finishUnitValue(toks, base, next + 1);
   return decimalFinish(toks, base, next);
 }
 /** One maximal number phrase: descending scale segments
  *  ("one lakh fifty thousand", "ఒక లక్ష యాభై వేలు",
- *  "one point five billion"). Equal/rising scales and
+ *  "one point five billion"), plus r8 scale STACKING: a
+ *  coefficient phrase times a larger scale ("one thousand
+ *  crore", "వేయి కోట్లు", "two thousand five hundred
+ *  crore", "one lakh fifty thousand crore"). Equal scales,
+ *  a connector before a non-descending segment, and
  *  punctuation barriers end it — lists stay separate with
- *  multiplicity. */
+ *  multiplicity ("fifty thousand and fifty thousand",
+ *  "fifty thousand, crore" never stack). */
 function parseNumberPhrase(toks: NumTok[], i: number): NumParse {
   let sign = 1, start = i;
   if (NUM_MINUS.has(toks[i]?.text ?? "")) {
     sign = -1; start = i + 1;
     if (!toks[start] || toks[start].barrier) return null;
   }
-  let total = 0, next = start, lastScale = Infinity, consumed = false;
+  // nominal = the segment's scale word value (connector
+  // joins are judged against it); a stacked segment's
+  // nominal is its whole value so it is never re-multiplied
+  // as another stack's coefficient.
+  const segs: Array<{ value: number; nominal: number }> = [];
+  let total = 0, next = start, consumed = false;
+  let lastNominal = Infinity, lastEff = Infinity, lastStacked = false;
+  let hasStacked = false;
+  // After a scale segment: connector joins only a strictly
+  // smaller remainder, else the phrase ends (list). EN
+  // elliptical "one lakh and a half" adds half the scale
+  // unit (stacked: half the stacked amount).
+  const afterSegment = (nominal: number, unit: number): boolean => {
+    if (!NUM_CONNECTOR.has(toks[next]?.text ?? "")) return true;
+    const af = andFractionAt(toks, next);
+    if (af && !isNumTarget(toks[af.next])) {
+      total += af.frac * unit; next = af.next;
+      return false;
+    }
+    const peek = parseNumGroup(toks, next + 1);
+    const peekScale = peek
+      ? (NUM_SCALE.get(toks[peek.next]?.text ?? "") ??
+         NUM_SCALE_PLURAL.get(toks[peek.next]?.text ?? ""))
+      : undefined;
+    if (peek && peek.value < nominal &&
+        (peekScale === undefined || peekScale < nominal)) {
+      next++; return true;
+    }
+    return false;
+  };
+  const stack = (scale: number, extra: number, advance: number):
+      boolean => {
+    let coeff = extra, cut = segs.length;
+    while (cut > 0 && segs[cut - 1].nominal < scale) {
+      coeff += segs[cut - 1].value; cut--;
+    }
+    if (coeff <= 0) return false;
+    for (let k = cut; k < segs.length; k++) total -= segs[k].value;
+    segs.length = cut;
+    const value = coeff * scale;
+    segs.push({ value, nominal: value });
+    total += value; next = advance; consumed = true;
+    lastNominal = scale; lastEff = value; lastStacked = true;
+    hasStacked = true;
+    return afterSegment(scale, value);
+  };
   for (;;) {
-    const group = consumed && toks[next]?.barrier
-      ? null : parseNumGroup(toks, next);
+    if (consumed && toks[next]?.barrier) break;
+    const group = parseNumGroup(toks, next);
     const scaleTok = toks[group ? group.next : next];
-    const scale = scaleTok && (group ? !scaleTok.barrier : !consumed)
+    // A barrier on the scale word blocks binding to a
+    // preceding group ("fifty, thousand" is a list) but a
+    // bare scale starting a phrase after a comma still
+    // counts ("thousand crore, thousand crore").
+    const scale = scaleTok &&
+        (!scaleTok.barrier || (!group && !consumed))
       ? (NUM_SCALE.get(scaleTok.text) ??
-         (group ? NUM_SCALE_PLURAL.get(scaleTok.text) : undefined))
+         (group || consumed
+           ? NUM_SCALE_PLURAL.get(scaleTok.text) : undefined))
       : undefined;
     if (scale !== undefined && (group !== null || !consumed)) {
-      if (scale >= lastScale) break;
-      total += (group?.value ?? 1) * scale;
-      lastScale = scale;
-      next = (group ? group.next : next) + 1;
-      consumed = true;
-      if (NUM_CONNECTOR.has(toks[next]?.text ?? "")) {
-        const peek = parseNumGroup(toks, next + 1);
-        const peekScale = peek
-          ? (NUM_SCALE.get(toks[peek.next]?.text ?? "") ??
-             NUM_SCALE_PLURAL.get(toks[peek.next]?.text ?? ""))
-          : undefined;
-        // Connector joins only a strictly smaller remainder;
-        // otherwise it joins a list ("fifty thousand and
-        // fifty thousand" stays two numbers).
-        if (peek && peek.value < scale &&
-            (peekScale === undefined || peekScale < scale)) {
-          next++; continue;
-        }
-        break;
+      if (scale < lastNominal || (lastStacked && scale < lastEff)) {
+        // A second stacked item is a list, not a remainder:
+        // "one thousand crore and two thousand crore" must
+        // not merge into their sum. (Coefficient segments
+        // before the FIRST stack still stack: "one lakh
+        // fifty thousand crore".)
+        const afterTok = toks[(group ? group.next : next) + 1];
+        const afterScale = afterTok && !afterTok.barrier
+          ? (NUM_SCALE.get(afterTok.text) ??
+             NUM_SCALE_PLURAL.get(afterTok.text)) : undefined;
+        if (hasStacked && afterScale !== undefined &&
+            afterScale > scale) break;
+        const value = (group?.value ?? 1) * scale;
+        segs.push({ value, nominal: scale });
+        total += value; lastNominal = scale; lastEff = scale;
+        lastStacked = false; consumed = true;
+        next = (group ? group.next : next) + 1;
+        if (!afterSegment(scale, scale)) break;
+        continue;
       }
+      // Coefficient remainder + larger scale: two thousand
+      // five hundred crore. A rising scale with no
+      // connector/comma is the stacking form, not a list.
+      if (consumed && group && scale > lastNominal &&
+          group.value < scale) {
+        if (!stack(scale, group.value, group.next + 1)) break;
+        continue;
+      }
+      break;
+    }
+    // Bare larger scale stacks the coefficient phrase:
+    // thousand crore, వేయి కోట్లు, fifty thousand crores.
+    if (consumed && scale !== undefined && !group &&
+        scale > lastNominal) {
+      if (!stack(scale, 0, next + 1)) break;
       continue;
     }
     if (group) {
-      if (consumed && group.value >= lastScale) break;
+      if (consumed && group.value >= lastEff) break;
       total += group.value;
       next = group.next;
       consumed = true;

@@ -76,8 +76,8 @@ async function pageLeg({ text, from = "en", tos, speakerId }) {
 }
 
 await check("marker r7", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r7/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r7/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r8/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r8/);
 });
 
 // ---- 6 contract E2E first (pool freshness) + 1 meaning ----
