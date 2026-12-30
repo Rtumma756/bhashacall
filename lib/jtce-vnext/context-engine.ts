@@ -327,7 +327,17 @@ const NEGATION: Record<JtceLang, RegExp> = {
  *  numerator thirds, fraction + time unit (అర గంట).
  *  Ordinals and bare double/couple stay dispositioned
  *  (first/second/other/double-bed polysemy — counting
- *  them would create new wrong-accept channels). */
+ *  them would create new wrong-accept channels).
+ *  R9 (TESTER-R8 §5, FINAL bounded meaning round, freeze
+ *  after): denominator/part-word fractions beyond
+ *  half/quarter/third — EN fourth..tenth with numerator
+ *  or bare denominator-of-target, HI चौथाई/तिहाई +
+ *  हिस्सा constructions, TE వంతు, GU ભાગ part-words
+ *  (fraction-first and scale-first: लाख का चौथाई हिस्सा,
+ *  లక్షలో మూడో వంతు), EN "and three-quarter" /
+ *  "and three quarters of a" variants. Eleventh+
+ *  denominators, unit conversions, >2^53 float and bare
+ *  ordinals are the pre-committed standing limit. */
 const NUM_SMALL = new Map<string, number>();
 const NUM_ONES = new Map<string, number>();
 const NUM_TENS_COMPOSE = new Set<string>();
@@ -353,10 +363,61 @@ const NUM_FRACTION = new Map<string, number>([
   ["quarter", 0.25], ["పావు", 0.25], ["పాతిక", 0.25],
   ["ముప్పావు", 0.75], ["ముప్పాతిక", 0.75],
   ["पाव", 0.25], ["पौन", 0.75], ["पौना", 0.75], ["पौनी", 0.75],
+  ["चौथाई", 0.25], ["तिहाई", 1 / 3],
   ["પા", 0.25], ["પોણો", 0.75], ["પોણી", 0.75], ["પોણું", 0.75],
 ]);
 const NUM_DOZEN = new Set(["dozen", "డజను", "డజన్లు", "డజన్",
   "दर्जन", "ડઝન"]);
+/** R9 EN denominator fractions, third..tenth (eleventh+
+ *  is the frozen standing limit): numerator form (two
+ *  fifths lakh, one fifth percent), a/an form (a fifth
+ *  of a lakh), bare denominator-of-target (third of a
+ *  lakh). A bare denominator before a noun stays an
+ *  ordinal (fourth gate counts nothing). */
+const NUM_DENOM_EN = new Map<string, number>([
+  ["half", 2], ["halves", 2], ["third", 3], ["thirds", 3],
+  ["quarter", 4], ["quarters", 4], ["fourth", 4], ["fourths", 4],
+  ["fifth", 5], ["fifths", 5], ["sixth", 6], ["sixths", 6],
+  ["seventh", 7], ["sevenths", 7], ["eighth", 8], ["eighths", 8],
+  ["ninth", 9], ["ninths", 9], ["tenth", 10], ["tenths", 10],
+]);
+/** R9 Indic part-words: ordinal + part noun is a share
+ *  fraction (మూడో వంతు / चौथा हिस्सा / ત્રીજો ભાગ = 1/3).
+ *  Third..tenth only: the second-part words (रెండో/दूसरा/
+ *  બીજો) also mean "other" and stay dispositioned, as do
+ *  bare ordinals without the part noun (నాలుగో గేటు). */
+const NUM_PART_ORDINAL = new Map<string, number>([
+  ["మూడో", 3], ["మూడవ", 3], ["నాలుగో", 4], ["నాలుగవ", 4],
+  ["ఐదో", 5], ["ఐదవ", 5], ["ఆరో", 6], ["ఆరవ", 6],
+  ["ఏడో", 7], ["ఏడవ", 7], ["ఎనిమిదో", 8], ["ఎనిమిదవ", 8],
+  ["తొమ్మిదో", 9], ["తొమ్మిదవ", 9], ["పదో", 10], ["పదవ", 10],
+  ["तीसरा", 3], ["तीसरी", 3], ["चौथा", 4], ["चौथी", 4],
+  ["पाँचवाँ", 5], ["पांचवां", 5], ["पाँचवीं", 5], ["पांचवीं", 5],
+  ["छठा", 6], ["छठी", 6], ["सातवाँ", 7], ["सातवां", 7],
+  ["सातवीं", 7], ["आठवाँ", 8], ["आठवां", 8], ["आठवीं", 8],
+  ["नौवाँ", 9], ["नौवां", 9], ["नौवीं", 9],
+  ["दसवाँ", 10], ["दसवां", 10], ["दसवीं", 10],
+  ["ત્રીજો", 3], ["ત્રીજી", 3], ["ત્રીજું", 3],
+  ["ચોથો", 4], ["ચોથી", 4], ["ચોથું", 4],
+  ["પાંચમો", 5], ["પાંચમી", 5], ["પાંચમું", 5],
+  ["છઠ્ઠો", 6], ["છઠ્ઠી", 6], ["છઠ્ઠું", 6],
+  ["સાતમો", 7], ["સાતમી", 7], ["સાતમું", 7],
+  ["આઠમો", 8], ["આઠમી", 8], ["આઠમું", 8],
+  ["નવમો", 9], ["નવમી", 9], ["નવમું", 9],
+  ["દસમો", 10], ["દસમી", 10], ["દસમું", 10],
+]);
+const NUM_PART_WORD = new Set(["వంతు", "వంతులు", "భాగం",
+  "हिस्सा", "हिस्से", "भाग", "ભાગ"]);
+/** Possessive/locative between an amount and its part
+ *  fraction: लाख का चौथाई हिस्सा, లక్షలో మూడో వంతు,
+ *  લાખનો ત્રીજો ભાગ (glued forms segment into these). */
+const NUM_PART_CONNECTOR = new Set(["का", "के", "की", "में",
+  "లో", "లోని", "નો", "ની", "નું", "માં"]);
+/** Hindi fraction nouns taking a numerator: दो तिहाई,
+ *  तीन चौथाई (also before हिस्सा / a scale). */
+const NUM_FRACTION_NOUN = new Map<string, number>([
+  ["चौथाई", 0.25], ["तिहाई", 1 / 3],
+]);
 /** Fraction + unit (అర గంట / आधा घंटा / અડધો કલાક / half
  *  an hour = 0.5, అర కిలో, half percent): the unit is
  *  consumed so the value is in that unit on both sides.
@@ -508,6 +569,8 @@ const NUM_VOCAB = new Set<string>([
   ...NUM_SCALE.keys(), ...NUM_CONNECTOR, ...NUM_POINT,
   ...NUM_MINUS, ...NUM_HALF, ...NUM_MODIFIER.keys(), ...NUM_COEFF_ONE,
   ...NUM_FRACTION.keys(), ...NUM_DOZEN, ...NUM_UNIT,
+  ...NUM_DENOM_EN.keys(), ...NUM_PART_ORDINAL.keys(),
+  ...NUM_PART_WORD, ...NUM_PART_CONNECTOR,
 ]);
 /** Postpositions glued to a number word (યాభై వేలకు = for
  *  50,000; હજારમાં). Only stripped when the stem is vocab. */
@@ -643,7 +706,10 @@ function hundredRemainder(toks: NumTok[], value: number,
     next: number): { value: number; next: number } {
   const blocked = (rem: NumParse) => !rem ||
     NUM_HUNDRED.has(toks[rem.next]?.text ?? "") ||
-    NUM_DOZEN.has(toks[rem.next]?.text ?? "");
+    NUM_DOZEN.has(toks[rem.next]?.text ?? "") ||
+    // Remainder is a fraction numerator, not a remainder:
+    // "two hundred and three quarters of a lakh" ≠ 203.
+    NUM_DENOM_EN.has(toks[rem.next]?.text ?? "");
   if (NUM_CONNECTOR.has(toks[next]?.text ?? "")) {
     const rem = parseRemainderAt(toks, next + 1);
     if (!blocked(rem))
@@ -696,7 +762,8 @@ function isNumTarget(tok: NumTok | undefined): boolean {
  *  still counts nothing. */
 function skipOfA(toks: NumTok[], j: number): number {
   if (toks[j]?.text === "of" && !toks[j].barrier) {
-    if (NUM_COEFF_ONE.has(toks[j + 1]?.text ?? "") &&
+    if ((NUM_COEFF_ONE.has(toks[j + 1]?.text ?? "") ||
+        toks[j + 1]?.text === "the") &&
         isNumTarget(toks[j + 2])) return j + 2;
     if (isNumTarget(toks[j + 1])) return j + 1;
   }
@@ -704,8 +771,10 @@ function skipOfA(toks: NumTok[], j: number): number {
       isNumTarget(toks[j + 1])) return j + 1;
   return j;
 }
-/** EN "and a half/quarter/third" (also "and three
- *  quarters") at toks[i] === "and": one and a half lakh. */
+/** EN "and a half/quarter/third/fifth…" (also "and three
+ *  quarters", hyphenated "and three-quarter") at
+ *  toks[i] === "and": one and a half lakh, one and
+ *  three-quarter lakh, one and two fifths lakh. */
 function andFractionAt(toks: NumTok[], i: number):
     { frac: number; next: number } | null {
   if (toks[i]?.text !== "and" || toks[i].barrier) return null;
@@ -713,16 +782,84 @@ function andFractionAt(toks: NumTok[], i: number):
   if (NUM_COEFF_ONE.has(toks[j]?.text ?? "") && !toks[j].barrier) j++;
   const t = toks[j];
   if (!t || t.barrier) return null;
-  if (t.text === "half") return { frac: 0.5, next: j + 1 };
-  if (t.text === "quarter") return { frac: 0.25, next: j + 1 };
-  if (t.text === "third") return { frac: 1 / 3, next: j + 1 };
+  const den = NUM_DENOM_EN.get(t.text);
+  if (den !== undefined && !t.text.endsWith("s"))
+    return { frac: 1 / den, next: j + 1 };
   const num = parseSmallAt(toks, j);
-  const den = toks[num?.next ?? -1]?.text;
-  if (num && Number.isInteger(num.value) && num.value >= 1 &&
-      (den === "quarters" || den === "thirds") &&
-      !toks[num.next].barrier) {
-    const d = den === "quarters" ? 4 : 3;
-    if (num.value < d) return { frac: num.value / d, next: num.next + 1 };
+  const denTok = toks[num?.next ?? -1];
+  const d = denTok && !denTok.barrier
+    ? NUM_DENOM_EN.get(denTok.text) : undefined;
+  if (num && num.next === j + 1 && Number.isInteger(num.value) &&
+      num.value >= 1 && num.value < 20 && d !== undefined)
+    return { frac: num.value / d, next: num.next + 1 };
+  return null;
+}
+/** An and-fraction followed by [of] [a] target belongs to
+ *  that target phrase, not to an elliptical unit/scale
+ *  ("two hundred and three quarters of a lakh" must not
+ *  read 275 + lakh; "one and three quarters of a lakh"
+ *  binds the fraction to lakh in the group). */
+function andFracTargetAhead(toks: NumTok[], next: number): boolean {
+  return isNumTarget(toks[next]) ||
+    (toks[next]?.text === "of" && !toks[next].barrier &&
+     isNumTarget(toks[skipOfA(toks, next)]));
+}
+/** R9 Indic part fraction at toks[i]: ordinal + part noun
+ *  (మూడో వంతు, चौथा हिस्सा, ત્રીજો ભાગ), fraction word +
+ *  part noun (चौथाई हिस्सा, అర వంతు, અડધો ભાગ), or
+ *  numerator + Hindi fraction noun (दो तिहाई, तीन चौथाई
+ *  [हिस्सा]). Explicit share grammar only — a bare
+ *  ordinal never reaches here. */
+function partFractionAt(toks: NumTok[], i: number):
+    { frac: number; next: number } | null {
+  const t = toks[i];
+  if (!t) return null; // barrier ok: phrase start after a comma
+  const partNext = toks[i + 1] && !toks[i + 1].barrier &&
+    NUM_PART_WORD.has(toks[i + 1].text);
+  const ord = NUM_PART_ORDINAL.get(t.text);
+  if (ord !== undefined && partNext)
+    return { frac: 1 / ord, next: i + 2 };
+  const fr = NUM_HALF.has(t.text) ? 0.5 : NUM_FRACTION.get(t.text);
+  if (fr !== undefined && partNext)
+    return { frac: fr, next: i + 2 };
+  const s = parseSmallAt(toks, i);
+  if (s && s.next === i + 1 && Number.isInteger(s.value) &&
+      s.value >= 1 && s.value < 20) {
+    const fnTok = toks[s.next];
+    const fn = fnTok && !fnTok.barrier
+      ? NUM_FRACTION_NOUN.get(fnTok.text) : undefined;
+    if (fn !== undefined) {
+      let next = s.next + 1;
+      if (toks[next] && !toks[next].barrier &&
+          NUM_PART_WORD.has(toks[next].text)) next++;
+      return { frac: s.value * fn, next };
+    }
+  }
+  return null;
+}
+/** R9 scale-first part suffix after an amount: [का/में/
+ *  లో/નો…] + part fraction (लाख का चौथाई हिस्सा, లక్షలో
+ *  మూడో వంతు, લાખનો ત્રીજો ભાગ), or with the connector a
+ *  bare fraction word (लाख का चौथाई, लाख का आधा). Without
+ *  the connector the part noun must be explicit, so a
+ *  following list item is never swallowed. */
+function partSuffixAt(toks: NumTok[], i: number):
+    { frac: number; next: number } | null {
+  let j = i, connector = false;
+  if (toks[j] && !toks[j].barrier &&
+      NUM_PART_CONNECTOR.has(toks[j].text)) {
+    connector = true; j++;
+  }
+  if (toks[j]?.barrier) return null; // list item, not a suffix
+  const part = partFractionAt(toks, j);
+  if (part) return part;
+  if (connector) {
+    const t = toks[j];
+    if (t && !t.barrier) {
+      const fr = NUM_HALF.has(t.text) ? 0.5
+        : NUM_FRACTION.get(t.text);
+      if (fr !== undefined) return { frac: fr, next: j + 1 };
+    }
   }
   return null;
 }
@@ -735,7 +872,7 @@ function andFractionAt(toks: NumTok[], i: number):
 function finishUnitGroup(toks: NumTok[], value: number,
     next: number, unit: number): { value: number; next: number } {
   const af = andFractionAt(toks, next);
-  if (af && !isNumTarget(toks[af.next]))
+  if (af && !andFracTargetAhead(toks, af.next))
     return { value: value + af.frac * unit, next: af.next };
   return decimalFinish(toks, value, next);
 }
@@ -744,7 +881,7 @@ function finishUnitGroup(toks: NumTok[], value: number,
 function finishUnitValue(toks: NumTok[], value: number,
     next: number): { value: number; next: number } {
   const af = andFractionAt(toks, next);
-  if (af && !isNumTarget(toks[af.next]))
+  if (af && !andFracTargetAhead(toks, af.next))
     return { value: value + af.frac, next: af.next };
   return { value, next };
 }
@@ -762,15 +899,39 @@ function parseNumGroup(toks: NumTok[], i: number): NumParse {
     let value = 12, next = i + 1;
     const rem = toks[next] && !toks[next].barrier
       ? parseRemainderAt(toks, next) : null;
-    if (rem && rem.value < 12) { value += rem.value; next = rem.next; }
-    return rem && rem.value < 12
+    if (rem && rem.value < 12 &&
+        !NUM_DENOM_EN.has(toks[rem.next]?.text ?? "")) {
+      value += rem.value; next = rem.next;
+    }
+    return rem && next === rem.next
       ? { value, next } : finishUnitGroup(toks, value, next, 12);
   }
   let base: number, next: number, andHalf = true;
   const delta = NUM_MODIFIER.get(t.text);
   const fraction = NUM_HALF.has(t.text) ? 0.5
     : NUM_FRACTION.get(t.text);
-  if (delta !== undefined || fraction !== undefined ||
+  const part = partFractionAt(toks, i);
+  const bareDen = !part && NUM_DENOM_EN.has(t.text) &&
+    !t.text.endsWith("s") && toks[i + 1]?.text === "of" &&
+    !toks[i + 1].barrier
+    ? NUM_DENOM_EN.get(t.text) : undefined;
+  if (part || bareDen !== undefined) {
+    // R9 part-first / bare denominator-of-target:
+    // चौथाई हिस्सा लाख, మూడో వంతు లక్ష, ત્રીજો ભાગ લાખ,
+    // third/fifth of a lakh. A part fraction with no
+    // target is the bare share (चौथा हिस्सा = 1/4, cross-
+    // form "one quarter"); a bare denominator without
+    // of+target stays an ordinal and counts nothing.
+    const frac = part ? part.frac : 1 / bareDen!;
+    const j = skipOfA(toks, part ? part.next : i + 1);
+    if (isNumTarget(toks[j])) {
+      if (NUM_UNIT.has(toks[j].text))
+        return { value: frac, next: j + 1 };
+      base = frac; next = j; andHalf = false;
+    } else if (part) {
+      return { value: frac, next: part.next };
+    } else return null;
+  } else if (delta !== undefined || fraction !== undefined ||
       t.text === "couple" || t.text === "double") {
     const small = toks[i + 1] && !toks[i + 1].barrier
       ? parseSmallAt(toks, i + 1) : null;
@@ -792,17 +953,36 @@ function parseNumGroup(toks: NumTok[], i: number): NumParse {
       next = j; andHalf = false;
     }
   } else if (NUM_COEFF_ONE.has(t.text)) {
-    // "a third of a lakh" = 1/3 lakh; a/an/ఒక otherwise
-    // counts only before a target ("a lakh", "ఒక గంట").
-    const thirdAt = toks[i + 1]?.text === "third" ||
-      toks[i + 1]?.text === "thirds";
-    const j = thirdAt ? skipOfA(toks, i + 2) : i + 1;
+    // "a third/fifth of a lakh" = 1/3, 1/5 lakh (R9: every
+    // denominator third..tenth, before scale/hundred/
+    // dozen/unit); a/an/ఒక otherwise counts only before
+    // a target ("a lakh", "ఒక గంట"). "a fifth gate" is an
+    // ordinal and counts nothing.
+    const denTok = toks[i + 1];
+    const den = denTok && !denTok.barrier
+      ? NUM_DENOM_EN.get(denTok.text) : undefined;
+    const j = den !== undefined ? skipOfA(toks, i + 2) : i + 1;
     if (!isNumTarget(toks[j])) return null;
+    const value = den !== undefined ? 1 / den : 1;
     if (NUM_UNIT.has(toks[j].text))
-      return finishUnitValue(toks, thirdAt ? 1 / 3 : 1, j + 1);
-    base = thirdAt ? 1 / 3 : 1; next = j; andHalf = false;
+      return finishUnitValue(toks, value, j + 1);
+    base = value; next = j; andHalf = false;
   } else if (t.digit !== undefined) {
-    base = t.digit; next = i + 1;
+    // Digit numerator denominator: "2 fifths lakh".
+    const denTok = toks[i + 1];
+    const den = denTok && !denTok.barrier &&
+      Number.isInteger(t.digit) && t.digit >= 1
+      ? NUM_DENOM_EN.get(denTok.text) : undefined;
+    if (den !== undefined) {
+      base = t.digit / den;
+      next = skipOfA(toks, i + 2);
+      if (NUM_UNIT.has(toks[next]?.text ?? "") &&
+          !toks[next].barrier)
+        return { value: base, next: next + 1 };
+      andHalf = false;
+    } else {
+      base = t.digit; next = i + 1;
+    }
   } else if (NUM_FUSED_HUNDRED.has(t.text)) {
     const r = hundredRemainder(toks, NUM_FUSED_HUNDRED.get(t.text)!, i + 1);
     return r.next > i + 1 ? decimalFinish(toks, r.value, r.next)
@@ -815,14 +995,16 @@ function parseNumGroup(toks: NumTok[], i: number): NumParse {
     const s = parseSmallAt(toks, i);
     if (!s) return null;
     // Numerator fraction: three quarters of a lakh, two
-    // thirds, one half lakh. "one third" was read [1] and
-    // "a third of a lakh" [100000] before r8.
-    const denTok = toks[s.next]?.text;
-    const den = denTok === "half" ? 2
-      : denTok === "quarter" || denTok === "quarters" ? 4
-      : denTok === "third" || denTok === "thirds" ? 3 : 0;
-    if (den && Number.isInteger(s.value) && s.value >= 1 &&
-        s.value < den && !toks[s.next].barrier) {
+    // thirds, one half lakh, two fifths / three eighths
+    // of a lakh, one fifth percent (R9 denominators
+    // third..tenth). Single-token numerator under 20, so
+    // "twenty fifth" stays an ordinal, never 20/5.
+    const denTok = toks[s.next];
+    const den = denTok && !denTok.barrier
+      ? NUM_DENOM_EN.get(denTok.text) : undefined;
+    if (den !== undefined && s.next === i + 1 &&
+        Number.isInteger(s.value) && s.value >= 1 &&
+        s.value < 20) {
       base = s.value / den;
       next = skipOfA(toks, s.next + 1);
       if (NUM_UNIT.has(toks[next]?.text ?? "") &&
@@ -833,11 +1015,17 @@ function parseNumGroup(toks: NumTok[], i: number): NumParse {
       base = s.value; next = s.next;
     }
   }
-  // EN "N and a half/quarter + scale/hundred/dozen" (and
-  // bare): one and a half lakh = 1.5 lakh, was [1, 50000].
+  // EN "N and a half/quarter/three-quarter/fifth +
+  // scale/hundred/dozen/unit" (and bare, and the
+  // "of a" form): one and a half lakh = 1.5 lakh,
+  // one and three quarters of a lakh = 175000 (R9).
   if (andHalf && Number.isInteger(base) && base >= 1) {
     const af = andFractionAt(toks, next);
-    if (af) { base += af.frac; next = af.next; }
+    if (af) {
+      base += af.frac; next = af.next;
+      const j = skipOfA(toks, next);
+      if (isNumTarget(toks[j])) next = j;
+    }
   }
   if (NUM_DOZEN.has(toks[next]?.text ?? "") &&
       !toks[next].barrier && base > 0) {
@@ -845,7 +1033,8 @@ function parseNumGroup(toks: NumTok[], i: number): NumParse {
     const rem = toks[next] && !toks[next].barrier
       ? parseRemainderAt(toks, next) : null;
     if (rem && rem.value < 12 &&
-        !NUM_HUNDRED.has(toks[rem.next]?.text ?? "")) {
+        !NUM_HUNDRED.has(toks[rem.next]?.text ?? "") &&
+        !NUM_DENOM_EN.has(toks[rem.next]?.text ?? "")) {
       value += rem.value; next = rem.next;
       return { value, next };
     }
@@ -902,7 +1091,7 @@ function parseNumberPhrase(toks: NumTok[], i: number): NumParse {
   const afterSegment = (nominal: number, unit: number): boolean => {
     if (!NUM_CONNECTOR.has(toks[next]?.text ?? "")) return true;
     const af = andFractionAt(toks, next);
-    if (af && !isNumTarget(toks[af.next])) {
+    if (af && !andFracTargetAhead(toks, af.next)) {
       total += af.frac * unit; next = af.next;
       return false;
     }
@@ -916,6 +1105,18 @@ function parseNumberPhrase(toks: NumTok[], i: number): NumParse {
       next++; return true;
     }
     return false;
+  };
+  // R9 scale-first part: लाख का चौथाई हिस्सा / లక్షలో
+  // మూడో వంతు / લાખનો ત્રીજો ભાગ multiplies the amount
+  // parsed so far by the share fraction.
+  const applyPartSuffix = (): boolean => {
+    const ps = partSuffixAt(toks, next);
+    if (!ps) return false;
+    total *= ps.frac; next = ps.next;
+    segs.length = 0;
+    segs.push({ value: total, nominal: total });
+    lastEff = total;
+    return true;
   };
   const stack = (scale: number, extra: number, advance: number):
       boolean => {
@@ -931,7 +1132,8 @@ function parseNumberPhrase(toks: NumTok[], i: number): NumParse {
     total += value; next = advance; consumed = true;
     lastNominal = scale; lastEff = value; lastStacked = true;
     hasStacked = true;
-    return afterSegment(scale, value);
+    applyPartSuffix();
+    return afterSegment(scale, lastEff);
   };
   for (;;) {
     if (consumed && toks[next]?.barrier) break;
@@ -965,7 +1167,8 @@ function parseNumberPhrase(toks: NumTok[], i: number): NumParse {
         total += value; lastNominal = scale; lastEff = scale;
         lastStacked = false; consumed = true;
         next = (group ? group.next : next) + 1;
-        if (!afterSegment(scale, scale)) break;
+        const parted = applyPartSuffix();
+        if (!afterSegment(scale, parted ? total : scale)) break;
         continue;
       }
       // Coefficient remainder + larger scale: two thousand
@@ -990,6 +1193,10 @@ function parseNumberPhrase(toks: NumTok[], i: number): NumParse {
       total += group.value;
       next = group.next;
       consumed = true;
+      // सौ का चौथाई हिस्सा / వందలో మూడో వంతు / સોનો
+      // ત્રીજો ભાગ: part suffix on a hundred/dozen/unit/
+      // plain group amount.
+      applyPartSuffix();
     }
     break;
   }
