@@ -486,7 +486,7 @@ check("flag: vnext on + stored, ?jtce=0 kill switch, default off", () => {
 check("reading hold: floor, length-scaled, cap; previous retained, latest stays", () => {
   assert.equal(Q.readingHoldMs("Okay"), 4000);
   assert.ok(Q.readingHoldMs("x".repeat(140)) >= 10000);
-  assert.equal(Q.readingHoldMs("x".repeat(1000)), 15000);
+  assert.ok(Q.readingHoldMs("word ".repeat(100)) >= 40000); // R3 HOLD2
   const hold = new Q.DisplayHold();
   hold.show("First translation line here", 0);
   hold.show("Second line", 1000);

@@ -157,10 +157,22 @@ function recognitionCtor(): SpeechRecognitionCtor | null {
  * utterance's own start/end for callers that cannot await. The
  * promise never rejects.
  */
+/** R3 SRC12: while JTCE serialized TTS is speaking/queued,
+ *  no caller may synth.cancel() it mid-clause. Legacy voice
+ *  queues behind instead of cutting the clause. */
+let jtceTtsProtected = false;
+export function setJtceTtsProtected(on: boolean): void {
+  jtceTtsProtected = on;
+}
 export function speakWithSpeechSynthesis(
   text: string,
   lang: Lang,
-  hooks?: { onStart?: () => void; onEnd?: () => void; pitch?: number; rate?: number },
+  hooks?: {
+    onStart?: () => void; onEnd?: () => void; onError?: () => void;
+    pitch?: number; rate?: number;
+    /** JTCE serialized clause: queue, never cancel prior. */
+    queue?: boolean;
+  },
 ): Promise<void> {
   return new Promise<void>((resolve) => {
     let done = false;
@@ -176,7 +188,9 @@ export function speakWithSpeechSynthesis(
         return;
       }
       const synth = window.speechSynthesis;
-      synth.cancel();
+      // R3: serialized JTCE clauses never cancel each other;
+      // legacy callers queue behind protected JTCE voice.
+      if (!hooks?.queue && !jtceTtsProtected) synth.cancel();
       // Dec 11 hold round: an iOS audio interruption (call, Siri,
       // backgrounding) leaves speechSynthesis PAUSED — every later
       // utterance queues silently and the translation voice "stops
@@ -197,7 +211,7 @@ export function speakWithSpeechSynthesis(
       if (voice) utterance.voice = voice;
       utterance.onstart = () => hooks?.onStart?.();
       utterance.onend = finish;
-      utterance.onerror = finish;
+      utterance.onerror = () => { hooks?.onError?.(); finish(); };
       // A missing onend (detached synthesis) must not hold the
       // mic mute forever: resolve on a generous duration estimate.
       // Dec 11: the safety path also CANCELS + resumes the synth —

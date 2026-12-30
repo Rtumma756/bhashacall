@@ -156,6 +156,20 @@ export class JtceCallSession {
    *  ledger after drop/rejoin replay if the engine is empty
    *  but the ledger has committed utterances. */
   contextLines(myId?: string): string[] {
+    // R3: rebuild from ReceiverLedger replay too (speaker
+    // envelopes), not only the legacy ledger.
+    if (this.contextEngine.snapshot().turns === 0) {
+      for (const clause of this.receiver.committedClauses()) {
+        this.contextEngine.append({
+          utteranceId: `${clause.id}#${clause.clauseSeq}`,
+          speakerId: clause.participantId,
+          speakerLang: clause.speakerLang, heard: clause.heard,
+          translated: clause.translations[this.myLang],
+          generation: this.generation, status: "committed",
+          atMs: clause.committedAtMs,
+        });
+      }
+    }
     if (this.contextEngine.snapshot().turns === 0) {
       for (const utt of this.ledger.committedUtterances()) {
         const clauses = [...utt.clauses.values()]
@@ -192,13 +206,35 @@ export class JtceCallSession {
   applySpeakerEnvelope(
     env: SpeakerEnvelope, senderId: string, nowMs: number,
   ): ReceiverVerdict {
-    // Attempt fencing: stale revision attempts never commit.
+    // Attempt fencing PER CLAUSE (R3 FENCE1): stale revision
+    // attempts never commit; clause1 rev1 after clause0 rev2
+    // is a different fence and lands.
     if (env.kind === "clause" &&
-        !this.coordinator.fence(env.id, this.myId || senderId, env.revision)) {
+        !this.coordinator.fence(env.id, this.myId || senderId, env.revision, env.clauseSeq)) {
       return { action: "duplicate", reason: "attempt-fenced" };
     }
+    // Semantic commit LIVE (R3 wire-or-remove): provisional
+    // interim displays only; committed meaning enters context.
+    const semantic = this.coordinator.semanticCommit({
+      heardFinal: env.kind === "clause",
+      translatedFinal: env.kind === "clause" &&
+        (env as ClauseEnvelope).translationState !== "delayed",
+      sameLanguage: env.kind === "clause" &&
+        (env as ClauseEnvelope).speakerLang === this.myLang,
+      provisional: env.kind === "interim",
+    });
     const verdict = this.receiver.apply(env, senderId, nowMs);
-    if (env.kind === "clause" &&
+    // Per-recipient queue LIVE: committed clause queued for
+    // me until voiced/receipted (page dequeues).
+    if (env.kind === "clause" && semantic === "committed" &&
+        (verdict.action === "commit" || verdict.action === "correction")) {
+      this.coordinator.enqueue({
+        utteranceId: env.id, clauseSeq: env.clauseSeq,
+        revision: env.revision, recipientId: this.myId || senderId,
+        enqueuedAtMs: nowMs,
+      });
+    }
+    if (env.kind === "clause" && semantic === "committed" &&
         (verdict.action === "commit" || verdict.action === "correction")) {
       const clause = env as ClauseEnvelope;
       this.noteCommitted({
@@ -213,8 +249,12 @@ export class JtceCallSession {
     return verdict;
   }
 
+  /** R3 SRC2/CAP1: empty/undefined caps CLEAR the peer —
+   *  capture-failure hello without speaker1 resumes legacy
+   *  receiver engines instead of deafness. */
   notePeerCaps(peerId: string, caps: string[] | undefined): void {
     if (caps && caps.length > 0) this.peerCaps.set(peerId, [...caps]);
+    else this.peerCaps.delete(peerId);
   }
   peerIsSpeakerOwned(peerId: string): boolean {
     return (this.peerCaps.get(peerId) ?? []).includes("speaker1");

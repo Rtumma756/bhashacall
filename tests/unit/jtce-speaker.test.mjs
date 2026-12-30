@@ -154,16 +154,17 @@ const clause = (over = {}) => ({
 });
 const ownMic = { kind: "own-mic", participantId: "p-te" };
 function makeSpeaker(over = {}) {
-  const sent = [];
+  const sent = []; const all = [];
   const speaker = new SpeakerCapture({
     generation: "genA", participantId: "p-te", speakerLang: "te", targetLangs: ["en"],
-    transport: { broadcast: (e) => sent.push(e) },
+    // R3: provisional interim rides the wire too; `sent` is clauses.
+    transport: { broadcast: (e) => { all.push(e); if (e.kind === "clause") sent.push(e); } },
     asr: async () => ({ text: "గేటు పదిహేను దగ్గర కలవండి", lang: "te", confidence: 0.92, servedBy: "whisper" }),
     translate: async ({ to }) => ({ text: to === "en" ? "Meet at gate fifteen" : "?", servedBy: "groq" }),
     now: () => 5000,
     ...over,
   });
-  return { speaker, sent };
+  return { speaker, sent, all };
 }
 
 test("speaker publishes clause envelope; listener renders + voices once, no listener ASR", async () => {
@@ -220,11 +221,12 @@ test("second leg disagreement = no publish (hallucination gate)", async () => {
 });
 
 test("language lock + transliteration + NaN confidence fail closed", async () => {
-  const gu = makeSpeaker({ asr: async () => ({ text: "આભાર", lang: "gu", confidence: 0.9 }) });
+  // R3 LANG1: core-language code-switch kept; non-core locks.
+  const gu = makeSpeaker({ asr: async () => ({ text: "merci beaucoup", lang: "fr", confidence: 0.9 }) });
   assert.match((await gu.speaker.handleClause(clause(), null, ownMic)).reason, /language-lock/);
   const nan = makeSpeaker({ asr: async () => ({ text: "సరే", lang: "te", confidence: NaN }) });
   assert.equal((await nan.speaker.handleClause(clause(), null, ownMic)).reason, "bad-confidence");
-  const translit = makeSpeaker({ speakerLang: "en", targetLangs: ["te"], asr: async () => ({ text: "hello", lang: "en", confidence: 0.9 }), translate: async () => ({ text: "namaskaram" }) });
+  const translit = makeSpeaker({ speakerLang: "en", targetLangs: ["te"], asr: async () => ({ text: "good morning friend", lang: "en", confidence: 0.9 }), translate: async () => ({ text: "namaskaram" }) });
   const r = await translit.speaker.handleClause(clause(), null, { kind: "own-mic", participantId: "p-te" });
   assert.equal(r.envelope.translationState, "delayed");
   assert.deepEqual(r.envelope.translations, {}); // never shown as translation
@@ -285,10 +287,10 @@ test("receiver: out-of-order clauses, missing clause never fuses, interim monoto
   listener.apply(sent[1], "p-te", 2);
   assembled = listener.assemble("genA:p-te:1");
   assert.equal(assembled.missing.length, 0);
-  // interim revision of shown words withheld
+  // R3 PROV1: newer provisional revision replaces shown interim
   const interim = (seq, heard) => ({ v: 1, kind: "interim", id: "genA:p-te:9", generation: "genA", participantId: "p-te", seq: 9, clauseSeq: 0, interimSeq: seq, speakerLang: "te", heard });
   assert.equal(listener.apply(interim(1, "meet at gate"), "p-te").displayText, "meet at gate");
-  assert.equal(listener.apply(interim(2, "meet at platform fifteen"), "p-te").displayText, "meet at gate");
+  assert.equal(listener.apply(interim(2, "meet at platform fifteen"), "p-te").displayText, "meet at platform fifteen");
   assert.equal(listener.apply(interim(3, "meet at gate fifteen"), "p-te").displayText, "meet at gate fifteen");
 });
 
@@ -442,7 +444,7 @@ test("display hold: rapid A,B,C none lost before hold; latest never expires", ()
   hold.push({ key: "c", text: "Third line here" }, 800);
   assert.deepEqual(hold.visible(1000).map((l) => l.key), ["a", "b", "c"]);
   assert.ok(readingHoldMs("Okay") >= 2500);
-  assert.ok(readingHoldMs("x".repeat(1000)) <= 15000);
+  assert.ok(readingHoldMs("word ".repeat(100)) >= 40000); // R3 HOLD2 no 15s cap
   assert.deepEqual(hold.visible(100000).map((l) => l.key), ["b", "c"]); // window after holds
 });
 
@@ -524,9 +526,11 @@ test("late joiner anti-entropy fills ledger; drop/rejoin same generation", async
   await speak(te, "మొదటి వాక్యం", 1);
   await speak(te, "రెండో వాక్యం", 2);
   const late = makePhone("p-hi", "hi", ["te", "en", "hi"]);
-  // late joiner connects only to en; sync-request replays what en holds.
-  late.transport.addConn("p-en", { open: true, send: (env) => en.transport.receive(env, "p-hi", 11000) });
-  en.transport.addConn("p-hi", { open: true, send: (env) => late.transport.receive(env, "p-en", 11000) });
+  // R3 TRAN4: sync replay is author-authenticated — late
+  // joiner syncs from the AUTHOR (te), never a relay (en
+  // relaying te clauses is indistinguishable from forgery).
+  late.transport.addConn("p-te", { open: true, send: (env) => te.transport.receive(env, "p-hi", 11000) });
+  te.transport.addConn("p-hi", { open: true, send: (env) => late.transport.receive(env, "p-te", 11000) });
   late.transport.requestSync();
   assert.equal(late.ledger.boxLines("p-te").length, 2);
 });

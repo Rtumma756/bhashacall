@@ -40,11 +40,12 @@ check("Gemini primary, Groq fallback-only reserve budget", () => {
   }
 });
 
-check("pool rotation spreads load, never drops clause", () => {
+check("pool rotation spreads load within real cap (R3)", () => {
   const pool = P.LegPool.translate(0);
+  assert.equal(pool.order(0)[0], "gemini"); // R3 POOL1 Gemini primary
   const legs = new Set();
   for (let i = 0; i < 12; i++) {
-    const d = pool.dispatch({ speakerId: i % 3 === 0 ? "A" : "B", nowMs: i * 1000 });
+    const d = pool.dispatch({ speakerId: i % 3 === 0 ? "A" : "B", nowMs: i * 5000 });
     assert.ok(d, `dispatch ${i}`);
     legs.add(d.leg);
   }

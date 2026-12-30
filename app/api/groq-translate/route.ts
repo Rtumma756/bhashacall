@@ -196,8 +196,23 @@ export async function POST(req: Request): Promise<NextResponse> {
         nowMs: Date.now(),
       })
     : null;
+  // R3 QUOTA: buckets are a real cap. Empty/cooled = explicit
+  // 429 degrade (client publishes heard+delayed and retries);
+  // never dispatch-anyway. NOTE named limit: this pool is
+  // per-warm-serverless-instance and speakerId is client-
+  // asserted — aggregate is bounded per instance, not global.
+  if (jtce && !jtceDispatch) {
+    return NextResponse.json(
+      { error: "quota-delayed", retryAfterMs: jtcePool.earliestWaitMs(Date.now()) },
+      { status: 429 },
+    );
+  }
+  // Only the DISPATCHED leg serves this call, so the bucket
+  // spent is the leg that actually serves (Groq reserve spent
+  // correctly). Failure -> client retry -> next dispatch
+  // rotates to the next leg. Gemini primary by pool order.
   const jtceLegOrder = jtceDispatch
-    ? (jtceDispatch.order as Array<"gemini" | "ernie" | "groq">)
+    ? [jtceDispatch.leg as "gemini" | "ernie" | "groq"]
     : undefined;
   const onLegOutcome = jtce
     ? (leg: "gemini" | "ernie" | "groq", outcome: { ok: boolean; rateLimited: boolean; status?: number }) => {

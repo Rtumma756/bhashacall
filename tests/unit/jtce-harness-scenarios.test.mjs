@@ -165,7 +165,7 @@ for (const testCase of scenario.cases) {
     const words = text.trim().split(/\s+/).length;
     const hold = S.speakerReadingHoldMs(text);
     if (hold < Math.max(4000, words * 400)) { ok = false; notes.push(`hold ${hold}`); }
-    if (hold > 15000) { ok = false; notes.push("hold cap"); }
+    // R3 HOLD2: long lines hold 400ms/word, no 15s cap.
   }
   if (expect.matrixPairs) {
     let pairs = 0;

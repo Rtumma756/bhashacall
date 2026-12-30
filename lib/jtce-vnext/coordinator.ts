@@ -37,7 +37,7 @@ export class SessionCoordinator {
   private playback = new Map<string, { holder: string; endsAtMs: number }>();
   private floor: { holder: string; untilMs: number } | null = null;
   counters = {
-    fencedStale: 0, enqueued: 0, deduped: 0,
+    fencedStale: 0, enqueued: 0, deduped: 0, queueDropped: 0,
     floorGranted: 0, floorWaited: 0, provisional: 0, committed: 0,
   };
 
@@ -55,9 +55,10 @@ export class SessionCoordinator {
   }
 
   /** Attempt fencing: only the newest attempt for an
-   *  utterance+recipient may commit/deliver. */
-  fence(utteranceId: string, recipientId: string, attempt: number): boolean {
-    const key = `${utteranceId}|${recipientId}`;
+   *  utterance+recipient+CLAUSE may commit/deliver (R3
+   *  FENCE1: clause0 rev2 must not fence clause1 rev1). */
+  fence(utteranceId: string, recipientId: string, attempt: number, clauseSeq = 0): boolean {
+    const key = `${utteranceId}|${recipientId}|${clauseSeq}`;
     const current = this.attempts.get(key) ?? 0;
     if (attempt < current) {
       this.counters.fencedStale += 1;
@@ -91,8 +92,11 @@ export class SessionCoordinator {
       this.counters.deduped += 1;
       return false;
     }
-    this.queuedKeys.add(key);
     const q = this.queues.get(item.recipientId) ?? [];
+    // R3 QUEUE1: bounded per-recipient queue (64); overflow
+    // is explicit (counter + false), never unbounded growth.
+    if (q.length >= 64) { this.counters.queueDropped += 1; return false; }
+    this.queuedKeys.add(key);
     q.push(item);
     this.queues.set(item.recipientId, q);
     this.counters.enqueued += 1;
@@ -143,12 +147,17 @@ export class SessionCoordinator {
   registerPlayback(utteranceId: string, holder: string, endsAtMs: number): void {
     this.playback.set(utteranceId, { holder, endsAtMs });
   }
-
+  /** R3 PLAY1: playback registry releases on end/failure. */
+  releasePlayback(utteranceId: string): boolean {
+    return this.playback.delete(utteranceId);
+  }
   playbackActive(nowMs: number): boolean {
-    for (const p of this.playback.values()) {
-      if (nowMs < p.endsAtMs) return true;
+    let active = false;
+    for (const [id, p] of [...this.playback]) {
+      if (nowMs < p.endsAtMs) active = true;
+      else this.playback.delete(id); // prune expired
     }
-    return false;
+    return active;
   }
 
   snapshot(): Record<string, unknown> {

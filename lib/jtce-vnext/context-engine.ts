@@ -31,7 +31,7 @@ export function sanitizeContextData(text: string, max = TURN_MAX_CHARS): string 
   let flat = String(text ?? "")
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
     .replace(/<<<|>>>/g, " ")
-    .replace(/\[(Me|Peer|Names\/numbers|System|Instruction)[^\]]*\]/gi, " ")
+    .replace(/\[(Me|Peer[^\]]*|Names\/numbers|System|Instruction)[^\]]*\]/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (flat.length > max) {
@@ -43,6 +43,15 @@ export function sanitizeContextData(text: string, max = TURN_MAX_CHARS): string 
 
 const NUMBER_RE = /\d+(?:[.,:]\d+)?%?/g;
 const NAME_RE = /(?:^|\s)([A-Z][a-z]{2,})(?=[\s.,!?]|$)/g;
+/** R3 CTX3: sentence-initial common words are not names. */
+const SENTENCE_STARTERS = new Set([
+  "Tomorrow","Today","Yesterday","Please","Thank","Thanks","The","This",
+  "That","When","Where","What","Why","How","And","But","Yes","Okay",
+  "Hello","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday",
+  "Sunday","January","February","March","April","May","June","July",
+  "August","September","October","November","December","Meet","Call",
+  "Send","Bring","Take","Come","Wait","Look","Listen","Sorry","Maybe",
+]);
 
 export function extractEntities(
   heard: string, translated = "",
@@ -51,7 +60,10 @@ export function extractEntities(
   for (const tok of `${heard} ${translated}`.match(NUMBER_RE) ?? []) {
     out.push({ kind: "number", value: tok });
   }
-  for (const m of heard.matchAll(NAME_RE)) out.push({ kind: "name", value: m[1] });
+  for (const m of heard.matchAll(NAME_RE)) {
+    if (SENTENCE_STARTERS.has(m[1])) continue;
+    out.push({ kind: "name", value: m[1] });
+  }
   return out;
 }
 
@@ -108,6 +120,17 @@ export class ContextEngine {
       atMs: turn.atMs ?? 0,
     };
     if (existing >= 0) {
+      // R3 CTX1: correction SUPERSEDES entities — values only
+      // in the old version (gate 15) are unpinned, new (50)
+      // pinned. Both never ride together.
+      const old = this.turns[existing];
+      const newVals = new Set(
+        extractEntities(rec.heard, rec.translated)
+          .map((e) => `${e.kind}:${e.value.toLowerCase()}`));
+      for (const e of extractEntities(old.heard, old.translated)) {
+        const key = `${e.kind}:${e.value.toLowerCase()}`;
+        if (!newVals.has(key)) this.entities.delete(key);
+      }
       this.turns[existing] = rec;
       this.counters.corrected++;
       this.pin(rec, true);
@@ -161,8 +184,17 @@ export class ContextEngine {
   }
 
   lines(mySpeakerId: string): string[] {
+    // R3 CTX2: three speakers stay distinguishable —
+    // [Me] / [Peer-1] / [Peer-2] by stable first appearance.
+    const peerLabels = new Map<string, string>();
     const out = this.window().map((t) => {
-      const who = t.speakerId === mySpeakerId ? "Me" : "Peer";
+      let who = "Me";
+      if (t.speakerId !== mySpeakerId) {
+        if (!peerLabels.has(t.speakerId)) {
+          peerLabels.set(t.speakerId, `Peer-${peerLabels.size + 1}`);
+        }
+        who = peerLabels.get(t.speakerId)!;
+      }
       return t.translated
         ? `[${who}] ${t.heard} => ${t.translated}`
         : `[${who}] ${t.heard}`;
@@ -236,13 +268,40 @@ const NEGATION: Record<JtceLang, RegExp> = {
   gu: /(નથી|નહીં|નહિ|ના\b|મત)/,
 };
 
+const NUMBER_WORDS: Record<string, number> = {
+  eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
+  sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
+  twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60,
+  seventy: 70, eighty: 80, ninety: 90, hundred: 100, thousand: 1000,
+};
+const NUMBER_WORD_ONES: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
+  eight: 8, nine: 9,
+};
 export function numbersIn(text: string): string[] {
   const norm = String(text).replace(/[०-९૦-૯౦-౯]/g, (c) => {
     const cp = c.codePointAt(0)!;
     const base = cp >= 0xc66 ? 0xc66 : cp >= 0xae6 ? 0xae6 : 0x966;
     return String(cp - base);
   });
-  return (norm.match(NUMBER_RE) ?? []).map((n) => n.replace(/%$/, ""));
+  const digits = (norm.match(NUMBER_RE) ?? []).map((n) => n.replace(/%$/, ""));
+  // R3 MEAN1/2: fifteen <-> 15 is the SAME number, never
+  // invented/lost. Tens compounds ("twenty five" = 25) too.
+  const words = norm.toLowerCase().replace(/-/g, " ")
+    .split(/[^a-z]+/).filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w in NUMBER_WORDS) {
+      let value = NUMBER_WORDS[w];
+      const next = words[i + 1];
+      if (value >= 20 && value < 100 && next in NUMBER_WORD_ONES) {
+        value += NUMBER_WORD_ONES[next];
+        i++;
+      }
+      digits.push(String(value));
+    }
+  }
+  return digits;
 }
 
 /** Deterministic post-leg guard: numbers preserved/none
@@ -261,7 +320,9 @@ export function checkMeaning(input: {
   const srcNeg = NEGATION[input.sourceLang]?.test(input.heard);
   const candNeg = NEGATION[input.targetLang]?.test(cand);
   if (srcNeg && !candNeg) violations.push("negation-dropped");
-  if (!srcNeg && candNeg && input.targetLang === "en") violations.push("negation-invented");
+  // R3 MEAN3: invented negation is a violation in EVERY
+  // target language, not only English.
+  if (!srcNeg && candNeg) violations.push("negation-invented");
   const letters = cand.match(/\p{L}/gu) ?? [];
   const inScript = cand.match(SCRIPT_RANGES[input.targetLang]) ?? [];
   if (letters.length >= 4 && inScript.length / letters.length < 0.6) {
@@ -269,6 +330,7 @@ export function checkMeaning(input: {
   }
   if (input.targetLang === "en") {
     for (const name of input.heard.matchAll(NAME_RE)) {
+      if (SENTENCE_STARTERS.has(name[1])) continue;
       if (!cand.toLowerCase().includes(name[1].toLowerCase())) {
         violations.push(`name-lost:${name[1]}`);
       }

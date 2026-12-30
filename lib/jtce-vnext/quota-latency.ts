@@ -399,17 +399,18 @@ export function latencyDiagLine(row: UtteranceLatency): string {
 /* ------------------------------------------------------------------ */
 
 export const HOLD_FLOOR_MS = 4_000;
-export const HOLD_CAP_MS = 15_000;
+/** R3 HOLD2: no fixed cap — cap scales at 400 ms/word so a
+ *  100-word line holds 40 s, never 150 ms/word. */
+export const HOLD_CAP_MS = Number.POSITIVE_INFINITY;
 
-/** Boost/Track C hold: clamp(2.5 + 0.35/word, 4, 15) s and
- *  at least 400 ms/word — the stricter of both formulas.
- *  A 10-word line holds 6 s (tester R1 O3/O4). */
+/** Hold: max(4s, 2.5s + 0.35s/word, 0.4s/word), uncapped
+ *  for long lines. A 10-word line holds 6 s. */
 export function readingHoldMs(text: string): number {
   const words = Math.max(
     text.trim().split(/\s+/).filter(Boolean).length,
     Math.ceil([...text.trim()].length / 6));
   const scaled = Math.max(2_500 + 350 * words, 400 * words);
-  return Math.round(Math.min(HOLD_CAP_MS, Math.max(HOLD_FLOOR_MS, scaled)));
+  return Math.round(Math.max(HOLD_FLOOR_MS, scaled));
 }
 
 export interface HeldLine {

@@ -128,7 +128,7 @@ export class LegPool {
   private failStreak = new Map<string, number>();
   private halfOpenInFlight = new Set<string>();
   private budgets: LegBudget[];
-  counters = { dispatched: 0, reroutes: 0, cooldowns: 0, probes: 0 };
+  counters = { dispatched: 0, reroutes: 0, cooldowns: 0, probes: 0, capped: 0 };
   /** Room-shared dispatch log for dynamic lending fairness. */
   private roomDispatch: Array<{ speakerId: string; atMs: number }> = [];
 
@@ -165,8 +165,10 @@ export class LegPool {
     // reserve penalty so rotation spends them last, not first
     // on raw latency.
     const fallbackPenalty = b.assumption.startsWith("FALLBACK") ? 500 : 0;
+    // R3 POOL1: Gemini is PRIMARY — no Google-group penalty
+    // pushing ERNIE first (gemini 800 < ernie 900 < groq+500).
     return bucket.waitMs(nowMs) + b.medianLatencyMs +
-      (b.group === "google" ? 150 : 0) + fallbackPenalty + coolWait;
+      fallbackPenalty + coolWait;
   }
 
   /** Ordered legs for the next clause (best first). Cooled
@@ -201,18 +203,35 @@ export class LegPool {
         return { leg, order, probe };
       }
     }
-    // All buckets empty but a leg is uncooled: earliest-wait
-    // leg still serves (queue/coalesce is caller's pressure
-    // valve); never silently drop the clause.
-    const uncooled = order.filter((l) => !this.isCooled(l, input.nowMs));
-    if (uncooled.length > 0) {
-      this.counters.dispatched++;
-      this.counters.reroutes++;
-      return { leg: uncooled[0], order, probe: false };
-    }
+    // R3 POOL2/QUOTA1: buckets are a REAL cap. Empty/cooled
+    // everywhere = null; caller queues/coalesces/degrades
+    // explicitly (heard+delayed, retry), NEVER dispatch-anyway.
+    this.counters.capped++;
     return null;
   }
 
+  /** Spend a specific leg's bucket (actual serving leg /
+   *  Groq reserve). False when empty or cooled — reserve is
+   *  spent correctly, never bypassed (R3 SRC10). */
+  spendLeg(leg: string, nowMs: number): boolean {
+    if (this.isCooled(leg, nowMs)) return false;
+    const bucket = this.buckets.get(leg);
+    if (!bucket || !bucket.spend(nowMs)) return false;
+    this.counters.dispatched++;
+    return true;
+  }
+  /** Earliest ms until any uncooled leg has a token. */
+  earliestWaitMs(nowMs: number): number {
+    let best = Number.POSITIVE_INFINITY;
+    for (const b of this.budgets) {
+      if (this.isCooled(b.leg, nowMs)) {
+        best = Math.min(best, this.coolUntilMs(b.leg) - nowMs);
+      } else {
+        best = Math.min(best, this.buckets.get(b.leg)!.waitMs(nowMs));
+      }
+    }
+    return Number.isFinite(best) ? Math.max(0, Math.ceil(best)) : 60000;
+  }
   /** Speaker's dispatches in the last minute (fairness floor check). */
   roomRateFor(speakerId: string, nowMs: number): number {
     return this.roomDispatch.filter(
