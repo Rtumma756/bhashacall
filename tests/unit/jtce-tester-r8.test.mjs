@@ -70,8 +70,8 @@ const n = (t) => CTX.numbersIn(t);
 
 
 await check("marker r8", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r11/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r11/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r12/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r12/);
 });
 
 // ---- route: correct accepted (tos=1 and tos=2) ----

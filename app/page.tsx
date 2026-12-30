@@ -17681,7 +17681,7 @@ export default function Home() {
       <button
         type="button"
         data-testid="jtce-hear-translation-btn"
-        className={`btn btn-sm fw-bold ${voiceMode === "translated" ? "btn-success" : "btn-outline-success"}`}
+        className={`btn btn-sm fw-bold ${voiceMode === "translated" ? "btn-success" : "btn-light"}`}
         aria-pressed={voiceMode === "translated"}
         onClick={() => setVoiceMode("translated")}
       >
@@ -17690,7 +17690,7 @@ export default function Home() {
       <button
         type="button"
         data-testid="jtce-original-voice-btn"
-        className={`btn btn-sm fw-bold ${voiceMode === "call" ? "btn-secondary" : "btn-outline-secondary"}`}
+        className={`btn btn-sm fw-bold ${voiceMode === "call" ? "btn-dark" : "btn-light"}`}
         aria-pressed={voiceMode === "call"}
         onClick={() => setVoiceMode("call")}
       >
@@ -18820,15 +18820,11 @@ export default function Home() {
               Syncing the room&apos;s mode…
             </p>
           )}
-          {callState === "connected" && jtceMode === "speaker" ? (
+          {callState === "connected" && (
             <p className="text-muted small text-center mt-1 mb-0" data-testid="mode-switch-note">
-              Tap Hear translation, Original voice, or a language to switch in this call — no rejoin needed.
+              Tap Hear translation or Original voice above to switch in this call — no rejoin needed.
             </p>
-          ) : callState === "connected" ? (
-            <p className="text-muted small text-center mt-1 mb-0" data-testid="mode-locked-note">
-              Voice &amp; language locked for this call — end &amp; rejoin to change.
-            </p>
-          ) : null}
+          )}
           <p className="text-muted small text-center mt-1 mb-2" data-testid="mode-description">
             {voiceMode === "call"
               ? "A plain voice call — no text, no translation."
