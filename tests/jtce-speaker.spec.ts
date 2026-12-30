@@ -5,10 +5,10 @@ import { waitForHook } from "./helpers";
  *  switch, phone + desktop geometry, same-room toggle and
  *  held strip in a real 2-page local room. Synthetic/local
  *  only — not phone proof. */
-test("speaker flag shows r6 marker at phone width, no overflow", async ({ page }) => {
+test("speaker flag shows r7 marker at phone width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r6/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r7/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 390);
   expect(overflow).toBe(false);
@@ -22,7 +22,7 @@ test("speaker flag shows r6 marker at phone width, no overflow", async ({ page }
 test("speaker marker at desktop width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r6/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r7/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 1280);
   expect(overflow).toBe(false);
@@ -30,9 +30,9 @@ test("speaker marker at desktop width, no overflow", async ({ page }) => {
 
 test("vnext unchanged, kill switch clears speaker, plain link stays legacy", async ({ page }) => {
   await page.goto("/?jtce=vnext");
-  await expect(page.getByText(/JTCE vNext · build 20261230-r6/)).toBeVisible();
+  await expect(page.getByText(/JTCE vNext · build 20261230-r7/)).toBeVisible();
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r6/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r7/)).toBeVisible();
   // R6 stored-enable close: plain link after storing speaker
   // must NOT enable JTCE.
   await page.goto("/");
@@ -67,7 +67,7 @@ test("2-page speaker room: marker, same-room toggle, held strip bounded, talk su
     (h) => h.screen === "calling" && h.callState === "connected", 60_000);
 
   for (const page of [host, guest]) {
-    await expect(page.getByTestId("jtce-vnext-marker")).toContainText("20261230-r6");
+    await expect(page.getByTestId("jtce-vnext-marker")).toContainText("20261230-r7");
     await expect(page.getByTestId("transcript-panel"))
       .toHaveAttribute("data-jtce-talk-surface", "true");
     const held = page.getByTestId("jtce-held-lines");

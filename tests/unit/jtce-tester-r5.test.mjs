@@ -96,7 +96,7 @@ function makeCapture(over = {}) {
     now: () => 5000, ...over });
   return { capture, all, clauses: () => all.filter((e) => e.kind === "clause") };
 }
-await check("marker r5", () => assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r6/));
+await check("marker r7", () => assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r7/));
 // A4/A5/A6 contract brittleness
 await check("A4 plain-text tos=1 accepted as translation", async () => {
   providerScript = null; providerReply = "గేటు దగ్గర కలవండి";

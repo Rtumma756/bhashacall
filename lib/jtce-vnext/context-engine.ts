@@ -296,96 +296,446 @@ const NEGATION: Record<JtceLang, RegExp> = {
   gu: /(નથી|નહીં|નહિ|ના\b|મત)/,
 };
 
-const NUMBER_ONES: Record<string, number> = {
-  zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
-  seven: 7, eight: 8, nine: 9,
-};
-const NUMBER_TEENS: Record<string, number> = {
-  ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14,
-  fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
-};
-const NUMBER_TENS: Record<string, number> = {
-  twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60,
-  seventy: 70, eighty: 80, ninety: 90,
-};
-/** R6 MEAN: big scales incl. Indian lakh/crore (natural in
- *  Rakesh's rooms: "two lakh" = 200000). "and" is consumed
- *  ONLY inside a compound ("two hundred and fifty" = 250),
- *  never joining a list ("fifteen and fifteen" stays two
- *  numbers, multiplicity preserved). */
-const NUMBER_SCALES: Record<string, number> = {
-  thousand: 1_000, lakh: 100_000, million: 1_000_000,
-  crore: 10_000_000,
-};
-/** Remainder under 100: tens[+ones] | teen | ones. */
-function parseUnder100(words: string[], i: number):
-  { value: number; next: number } | null {
-  const w = words[i];
-  if (w in NUMBER_TENS) {
-    let value = NUMBER_TENS[w], next = i + 1;
-    if (words[next] in NUMBER_ONES && NUMBER_ONES[words[next]] > 0) {
-      value += NUMBER_ONES[words[next]]; next++;
+/** R7 MEAN: ONE number grammar for EN + TE/HI/GU (TESTER-R6
+ *  remainder). R6 parsed English compounds but counted Indic
+ *  words separately, so యాభై వేలు (50,000) read as [50] — the
+ *  correct "fifty thousand" was rejected and wrong "50" was
+ *  accepted/shown. Now tens/teens/ones compose with
+ *  hundred/thousand/lakh/crore/billion/trillion scales in
+ *  every language, decimal-scale ("one point five lakh" =
+ *  150000, ఒకటి పాయింట్ ఐదు లక్షలు, एक दशमलव पाँच लाख),
+ *  digit+scale ("1.5 lakh", "50 వేలు"), half-forms
+ *  (రెండున్నర లక్షలు / ढाई लाख / અઢી લાખ / साढ़े तीन लाख),
+ *  and dozen. Lists never merge: equal/rising scales, a
+ *  connector before a non-descending segment, and
+ *  punctuation barriers all end the compound
+ *  ("fifty thousand, twenty thousand" stays two numbers;
+ *  "one lakh, and fifty thousand" still compounds — the
+ *  connector is the explicit join). Year-style "twenty
+ *  twenty six" deliberately NOT merged: indistinguishable
+ *  from the list [20, 26], and wrong-accept is the
+ *  dangerous direction; it delays, never shows wrong. */
+const NUM_SMALL = new Map<string, number>();
+const NUM_ONES = new Map<string, number>();
+const NUM_TENS_COMPOSE = new Set<string>();
+const NUM_HUNDRED = new Set<string>();
+const NUM_FUSED_HUNDRED = new Map<string, number>();
+const NUM_SCALE = new Map<string, number>();
+/** Plural scales count only with a coefficient ("fifty
+ *  lakhs"), never bare ("lakhs of rupees" is vague). */
+const NUM_SCALE_PLURAL = new Map<string, number>();
+const NUM_CONNECTOR = new Set(["and", "&", "మరియు", "और", "અને"]);
+const NUM_POINT = new Set(["point", "పాయింట్", "पॉइंट", "दशमलव",
+  "પોઈન્ટ", "દશાંશ"]);
+const NUM_MINUS = new Set(["minus", "negative", "మైనస్", "माइनस",
+  "માઇનસ"]);
+const NUM_HALF = new Set(["half", "సగం", "आधा", "અડધું", "અડધો",
+  "અડધી"]);
+/** Prefix modifiers: साढ़े तीन = 3.5, सवा दो = 2.25,
+ *  पौने दो = 1.75 (and Gujarati સાડા/સવા/પોણા). */
+const NUM_MODIFIER = new Map<string, number>([
+  ["साढ़े", 0.5], ["सवा", 0.25], ["पौने", -0.25],
+  ["સાડા", 0.5], ["સવા", 0.25], ["પોણા", -0.25],
+]);
+/** Coefficient-only "one": a/an/ఒక count before a scale or
+ *  hundred ("a lakh", "ఒక లక్ష"), never as a bare article. */
+const NUM_COEFF_ONE = new Set(["a", "an", "ఒక"]);
+function numWords(entries: Array<[string, number]>,
+    opts: { ones?: boolean; tensCompose?: boolean } = {}): void {
+  for (const [w, v] of entries) {
+    NUM_SMALL.set(w, v);
+    if (opts.ones) NUM_ONES.set(w, v);
+    if (opts.tensCompose) NUM_TENS_COMPOSE.add(w);
+  }
+}
+// English
+numWords([["zero", 0], ["one", 1], ["two", 2], ["three", 3],
+  ["four", 4], ["five", 5], ["six", 6], ["seven", 7],
+  ["eight", 8], ["nine", 9]], { ones: true });
+numWords([["ten", 10], ["eleven", 11], ["twelve", 12],
+  ["thirteen", 13], ["fourteen", 14], ["fifteen", 15],
+  ["sixteen", 16], ["seventeen", 17], ["eighteen", 18],
+  ["nineteen", 19]]);
+numWords([["twenty", 20], ["thirty", 30], ["forty", 40],
+  ["fifty", 50], ["sixty", 60], ["seventy", 70],
+  ["eighty", 80], ["ninety", 90]], { tensCompose: true });
+NUM_HUNDRED.add("hundred");
+for (const [w, v] of [["thousand", 1e3], ["lakh", 1e5],
+  ["million", 1e6], ["crore", 1e7], ["billion", 1e9],
+  ["trillion", 1e12], ["quadrillion", 1e15]] as Array<[string, number]>)
+  NUM_SCALE.set(w, v);
+for (const [w, v] of [["lakhs", 1e5], ["crores", 1e7],
+  ["millions", 1e6], ["billions", 1e9],
+  ["trillions", 1e12]] as Array<[string, number]>)
+  NUM_SCALE_PLURAL.set(w, v);
+// Telugu (tens compose with ones: ఇరవై ఐదు = 25)
+numWords([["సున్నా", 0], ["సున్న", 0], ["ఒకటి", 1], ["ఒక్కటి", 1],
+  ["ఒక్క", 1], ["రెండు", 2], ["మూడు", 3], ["నాలుగు", 4],
+  ["ఐదు", 5], ["అయిదు", 5], ["ఆరు", 6], ["ఏడు", 7],
+  ["ఎనిమిది", 8], ["తొమ్మిది", 9]], { ones: true });
+numWords([["పది", 10], ["పదకొండు", 11], ["పన్నెండు", 12],
+  ["పదమూడు", 13], ["పద్నాలుగు", 14], ["పదునాలుగు", 14],
+  ["పదిహేను", 15], ["పదహారు", 16], ["పదిహేడు", 17],
+  ["పద్దెనిమిది", 18], ["పద్నిమిది", 18], ["పంతొమ్మిది", 19]]);
+numWords([["ఇరవై", 20], ["ముప్పై", 30], ["నలభై", 40],
+  ["యాభై", 50], ["అరవై", 60], ["డెబ్బై", 70], ["ఎనభై", 80],
+  ["తొంభై", 90]], { tensCompose: true });
+numWords([["ఒకటిన్నర", 1.5], ["రెండున్నర", 2.5], ["మూడున్నర", 3.5],
+  ["నాలుగున్నర", 4.5], ["ఐదున్నర", 5.5], ["ఆరున్నర", 6.5],
+  ["ఏడున్నర", 7.5], ["ఎనిమిదిన్నర", 8.5], ["తొమ్మిదిన్నర", 9.5],
+  ["పదిన్నర", 10.5]]);
+for (const w of ["వంద", "వందలు", "వందల", "నూరు", "నూట"])
+  NUM_HUNDRED.add(w);
+for (const [w, v] of [["వెయ్యి", 1e3], ["వేయి", 1e3], ["వేలు", 1e3],
+  ["వేల", 1e3], ["లక్ష", 1e5], ["లక్షలు", 1e5], ["లక్షల", 1e5],
+  ["కోటి", 1e7], ["కోట్లు", 1e7], ["కోట్ల", 1e7],
+  ["బిలియన్", 1e9], ["బిలియన్లు", 1e9], ["బిలియన్ల", 1e9],
+  ["ట్రిలియన్", 1e12], ["ట్రిలియన్లు", 1e12]] as Array<[string, number]>)
+  NUM_SCALE.set(w, v);
+// Hindi (21-99 are distinct words: पचपन हज़ार = 55000)
+numWords([["शून्य", 0], ["एक", 1], ["दो", 2], ["तीन", 3],
+  ["चार", 4], ["पाँच", 5], ["पांच", 5], ["छह", 6], ["छः", 6],
+  ["सात", 7], ["आठ", 8], ["नौ", 9]], { ones: true });
+numWords([["दस", 10], ["ग्यारह", 11], ["बारह", 12], ["तेरह", 13],
+  ["चौदह", 14], ["पंद्रह", 15], ["सोलह", 16], ["सत्रह", 17],
+  ["अठारह", 18], ["उन्नीस", 19], ["बीस", 20], ["तीस", 30],
+  ["चालीस", 40], ["पचास", 50], ["साठ", 60], ["सत्तर", 70],
+  ["अस्सी", 80], ["नब्बे", 90], ["डेढ़", 1.5], ["ढाई", 2.5]]);
+const HI_21_99 = ("इक्कीस बाईस तेईस चौबीस पच्चीस छब्बीस सत्ताईस अट्ठाईस उनतीस " +
+  "इकतीस बत्तीस तैंतीस चौंतीस पैंतीस छत्तीस सैंतीस अड़तीस उनतालीस उनचालीस " +
+  "इकतालीस बयालीस तैंतालीस चौवालीस पैंतालीस छियालीस सैंतालीस अड़तालीस उनचास " +
+  "इक्यावन बावन तिरपन चौवन पचपन छप्पन सत्तावन अट्ठावन उनसठ " +
+  "इकसठ बासठ तिरसठ चौसठ पैंसठ छियासठ सड़सठ अड़सठ उनहत्तर " +
+  "इकहत्तर बहत्तर तिहत्तर चौहत्तर पचहत्तर छिहत्तर सतहत्तर अठहत्तर उनासी " +
+  "इक्यासी बयासी तिरासी चौरासी पचासी छियासी सत्तासी अट्ठासी नवासी " +
+  "इक्यानवे बानवे तिरानवे चौरानवे पचानवे छियानवे सत्तानवे अट्ठानवे निन्यानवे")
+  .split(" ");
+// 39 has two spellings above, so values are assigned by decade
+// blocks, not by flat index.
+{
+  let v = 21;
+  for (const w of HI_21_99) {
+    NUM_SMALL.set(w, v);
+    v += (v % 10 === 9) ? 2 : 1; // skip the round tens
+    if (w === "उनतालीस") v = 39; // variant spelling, same value
+  }
+}
+NUM_HUNDRED.add("सौ");
+for (const [w, v] of [["हज़ार", 1e3], ["हजार", 1e3], ["लाख", 1e5],
+  ["करोड़", 1e7], ["अरब", 1e9], ["खरब", 1e11], ["बिलियन", 1e9],
+  ["ट्रिलियन", 1e12]] as Array<[string, number]>)
+  NUM_SCALE.set(w, v);
+// Gujarati (21-99 distinct; fused hundreds બસો = 200)
+numWords([["શૂન્ય", 0], ["એક", 1], ["બે", 2], ["ત્રણ", 3],
+  ["ચાર", 4], ["પાંચ", 5], ["છ", 6], ["સાત", 7], ["આઠ", 8],
+  ["નવ", 9]], { ones: true });
+numWords([["દસ", 10], ["અગિયાર", 11], ["બાર", 12], ["તેર", 13],
+  ["ચૌદ", 14], ["પંદર", 15], ["સોળ", 16], ["સત્તર", 17],
+  ["અઢાર", 18], ["ઓગણીસ", 19], ["વીસ", 20], ["ત્રીસ", 30],
+  ["ચાલીસ", 40], ["પચાસ", 50], ["સાઠ", 60], ["સિત્તેર", 70],
+  ["એંસી", 80], ["નેવું", 90], ["દોઢ", 1.5], ["અઢી", 2.5]]);
+const GU_21_99 = ("એકવીસ બાવીસ તેવીસ ચોવીસ પચ્ચીસ છવ્વીસ સત્તાવીસ અઠ્ઠાવીસ ઓગણત્રીસ " +
+  "એકત્રીસ બત્રીસ તેત્રીસ ચોત્રીસ પાંત્રીસ છત્રીસ સાડત્રીસ આડત્રીસ ઓગણચાલીસ " +
+  "એકતાલીસ બેતાલીસ તેંતાલીસ ચુંમાલીસ પિસ્તાલીસ છેતાલીસ સુડતાલીસ અડતાલીસ ઓગણપચાસ " +
+  "એકાવન બાવન તેપન ચોપન પંચાવન છપ્પન સત્તાવન અઠ્ઠાવન ઓગણસાઠ " +
+  "એકસઠ બાસઠ ત્રેસઠ ચોસઠ પાંસઠ છાસઠ સડસઠ અડસઠ ઓગણસિત્તેર " +
+  "એકોતેર બોતેર તોતેર ચુંમોતેર પંચોતેર છોંતેર સિત્તોતેર ઇઠ્ઠોતેર ઓગણએંસી " +
+  "એક્યાસી બ્યાસી ત્યાસી ચોર્યાસી પંચાસી છ્યાસી સિત્યાસી ઇઠ્યાસી નેવ્યાસી " +
+  "એકાણું બાણું ત્રાણું ચોરાણું પંચાણું છન્નું સત્તાણું અઠ્ઠાણું નવાણું")
+  .split(" ");
+{
+  let v = 21;
+  for (const w of GU_21_99) {
+    NUM_SMALL.set(w, v);
+    v += (v % 10 === 9) ? 2 : 1;
+  }
+}
+NUM_HUNDRED.add("સો");
+for (const [w, v] of [["બસો", 200], ["ત્રણસો", 300], ["ચારસો", 400],
+  ["પાંચસો", 500], ["છસો", 600], ["સાતસો", 700], ["આઠસો", 800],
+  ["નવસો", 900]] as Array<[string, number]>)
+  NUM_FUSED_HUNDRED.set(w, v);
+for (const [w, v] of [["હજાર", 1e3], ["લાખ", 1e5], ["કરોડ", 1e7],
+  ["અબજ", 1e9], ["ખર્વ", 1e11], ["બિલિયન", 1e9],
+  ["ટ્રિલિયન", 1e12]] as Array<[string, number]>)
+  NUM_SCALE.set(w, v);
+
+const NUM_VOCAB = new Set<string>([
+  ...NUM_SMALL.keys(), ...NUM_HUNDRED, ...NUM_FUSED_HUNDRED.keys(),
+  ...NUM_SCALE.keys(), ...NUM_CONNECTOR, ...NUM_POINT,
+  ...NUM_MINUS, ...NUM_HALF, ...NUM_MODIFIER.keys(), ...NUM_COEFF_ONE,
+]);
+/** Postpositions glued to a number word (યాభై వేలకు = for
+ *  50,000; હજારમાં). Only stripped when the stem is vocab. */
+const NUM_SUFFIXES = ["నుండి", "కోసం", "తో", "కు", "కి", "లో",
+  "માં", "ને", "થી", "में", "को", "से"];
+/** Fused Indic token (యాభైవేలు) → vocab parts, only on a
+ *  FULL cover so ordinary words never split. */
+function segmentIndicToken(word: string): string[] | null {
+  if (NUM_VOCAB.has(word)) return [word];
+  for (const suf of NUM_SUFFIXES) {
+    if (word.length > suf.length && word.endsWith(suf) &&
+        NUM_VOCAB.has(word.slice(0, -suf.length)))
+      return [word.slice(0, -suf.length)];
+  }
+  const parts: string[] = [];
+  const walk = (rest: string): boolean => {
+    if (!rest) return parts.length >= 2;
+    const cands = [...NUM_VOCAB]
+      .filter((w) => rest.startsWith(w) && /[^\x00-\x7f]/.test(w))
+      .sort((a, b) => b.length - a.length);
+    for (const w of cands) {
+      parts.push(w);
+      if (walk(rest.slice(w.length))) return true;
+      parts.pop();
     }
+    return false;
+  };
+  return walk(word) ? parts : null;
+}
+
+interface NumTok { text: string; barrier: boolean;
+  digit?: number; literal?: string }
+function tokenizeNumbers(norm: string): NumTok[] {
+  const toks: NumTok[] = [];
+  let barrier = false;
+  const push = (t: NumTok) => { t.barrier = barrier; barrier = false;
+    toks.push(t); };
+  let i = 0;
+  while (i < norm.length) {
+    const rest = norm.slice(i);
+    const ch = norm[i];
+    if (/\s/.test(ch)) { if (ch === "\n") barrier = true; i++; continue; }
+    // Spaced minus before digits ("-5", "- 5"), never a range
+    // ("4-5" / "4 - 5" keep both numbers positive).
+    if (ch === "-" && /^-\s*\d/.test(rest) &&
+        !/[A-Za-z0-9]/.test(norm.slice(0, i).trimEnd().slice(-1))) {
+      const m = /^-\s*(\d+(?:\.\d+)?)/.exec(rest)!;
+      push({ text: m[0], barrier: false, digit: -parseFloat(m[1]) });
+      i += m[0].length; continue;
+    }
+    if (/\d/.test(ch)) {
+      const time = /^\d+:\d{2}(?::\d{2})?/.exec(rest);
+      if (time) { push({ text: time[0], barrier: false,
+        literal: time[0] }); i += time[0].length; continue; }
+      const grouped = /^\d{1,3}(?:,\d{2})*,\d{3}(?:\.\d+)?/.exec(rest);
+      const plain = /^\d+(?:\.\d+)?/.exec(rest)!;
+      const raw = (grouped ?? plain)[0];
+      let end = i + raw.length;
+      if (norm[end] === "%") end++; // 50% is the number 50
+      push({ text: raw, barrier: false,
+        digit: parseFloat(raw.replace(/,/g, "")) });
+      i = end; continue;
+    }
+    const word = /^[\p{L}\p{M}‌‍]+/u.exec(rest);
+    if (word) {
+      const w = word[0].toLowerCase();
+      if (/[^\x00-\x7f]/.test(w) && !NUM_VOCAB.has(w)) {
+        const parts = segmentIndicToken(w);
+        if (parts) { for (const p of parts)
+          push({ text: p, barrier: false }); i += word[0].length;
+          continue; }
+      }
+      push({ text: w, barrier: false });
+      i += word[0].length; continue;
+    }
+    if (ch === "&") { push({ text: "&", barrier: false }); i++; continue; }
+    // Punctuation ends a compound (list safety); hyphen does
+    // not (twenty-five). Apostrophes just split (don't).
+    if (",;:!?।()[]{}\"'“”‘’/\\|•·—–…".includes(ch) || ch === ".")
+      barrier = true;
+    i++;
+  }
+  return toks;
+}
+
+type NumParse = { value: number; next: number } | null;
+/** Small word with tens+ones composition (fifty five,
+ *  యాభై ఐదు). Distinct-word languages (HI/GU 21-99) are
+ *  single tokens and never compose further. */
+function parseSmallAt(toks: NumTok[], i: number): NumParse {
+  const t = toks[i];
+  if (!t || !NUM_SMALL.has(t.text)) return null;
+  let value = NUM_SMALL.get(t.text)!, next = i + 1;
+  const one = toks[next];
+  if (NUM_TENS_COMPOSE.has(t.text) && one && !one.barrier &&
+      (NUM_ONES.get(one.text) ?? 0) > 0) {
+    value += NUM_ONES.get(one.text)!; next++;
+  }
+  return { value, next };
+}
+/** Remainder under 100 after a hundred (small word or a
+ *  two-digit digit token: "two hundred 50"). */
+function parseRemainderAt(toks: NumTok[], i: number): NumParse {
+  const t = toks[i];
+  if (!t) return null;
+  if (t.digit !== undefined)
+    return Number.isInteger(t.digit) && t.digit > 0 && t.digit < 100
+      ? { value: t.digit, next: i + 1 } : null;
+  const s = parseSmallAt(toks, i);
+  return s && s.value > 0 && s.value < 100 ? s : null;
+}
+/** Hundred remainder: consumed only when it cannot belong to
+ *  the next number — a remainder followed by "hundred" is
+ *  the next list item ("two hundred and two hundred"),
+ *  and a punctuation barrier blocks it ("two hundred,
+ *  fifty" is a list; the connector form still compounds). */
+function hundredRemainder(toks: NumTok[], value: number,
+    next: number): { value: number; next: number } {
+  const blocked = (rem: NumParse) => !rem ||
+    NUM_HUNDRED.has(toks[rem.next]?.text ?? "") ||
+    toks[rem.next]?.text === "dozen";
+  if (NUM_CONNECTOR.has(toks[next]?.text ?? "")) {
+    const rem = parseRemainderAt(toks, next + 1);
+    if (!blocked(rem))
+      return { value: value + rem!.value, next: rem!.next };
     return { value, next };
   }
-  if (w in NUMBER_TEENS) return { value: NUMBER_TEENS[w], next: i + 1 };
-  if (w in NUMBER_ONES) return { value: NUMBER_ONES[w], next: i + 1 };
-  return null;
+  if (toks[next] && !toks[next].barrier) {
+    const rem = parseRemainderAt(toks, next);
+    if (!blocked(rem))
+      return { value: value + rem!.value, next: rem!.next };
+  }
+  return { value, next };
 }
-/** Group under 1000: [small] hundred [[and] remainder] |
- *  hundred [[and] remainder] | remainder. A remainder that is
- *  itself followed by "hundred" belongs to the NEXT number
- *  ("two hundred five hundred" = 200 + 500, never 205 + 100). */
-function parseGroup(words: string[], i: number):
-  { value: number; next: number } | null {
-  const head = parseUnder100(words, i) ??
-    ((words[i] === "a" || words[i] === "an") && words[i + 1] === "hundred"
-      ? { value: 1, next: i + 1 } : null);
-  const hundredAt = head ? head.next : i;
-  if (words[hundredAt] === "hundred" &&
-      (head === null || (head.value > 0 && head.value < 100))) {
-    let value = (head?.value ?? 1) * 100;
-    let next = hundredAt + 1;
-    const andAt = words[next] === "and" ? next + 1 : next;
-    const rem = parseUnder100(words, andAt);
-    if (rem && rem.value > 0 && words[rem.next] !== "hundred") {
+/** Fractional part after point: digit-words one by one
+ *  ("point five five" = .55) or one digit token. */
+function parseFractionAt(toks: NumTok[], i: number): NumParse {
+  const t = toks[i];
+  if (!t || t.barrier) return null;
+  if (t.digit !== undefined && Number.isInteger(t.digit) && t.digit >= 0)
+    return { value: t.digit / 10 ** String(t.digit).length, next: i + 1 };
+  let digits = "", next = i;
+  while (toks[next] && !toks[next].barrier &&
+      NUM_ONES.has(toks[next].text)) {
+    digits += String(NUM_ONES.get(toks[next].text));
+    next++;
+  }
+  return digits ? { value: parseInt(digits, 10) / 10 ** digits.length,
+    next } : null;
+}
+function decimalFinish(toks: NumTok[], value: number,
+    next: number): { value: number; next: number } {
+  if (NUM_POINT.has(toks[next]?.text ?? "") && !toks[next].barrier &&
+      Number.isInteger(value)) {
+    const frac = parseFractionAt(toks, next + 1);
+    if (frac) return { value: value + frac.value, next: frac.next };
+  }
+  return { value, next };
+}
+/** One group under the next scale: small/digit/coefficient,
+ *  optional dozen or hundred (+remainder), optional decimal
+ *  point. The scale itself is the segment loop's job. */
+function parseNumGroup(toks: NumTok[], i: number): NumParse {
+  const t = toks[i];
+  if (!t || t.literal !== undefined) return null;
+  if (NUM_POINT.has(t.text)) { // "point five lakh"
+    const frac = parseFractionAt(toks, i + 1);
+    return frac ? { value: frac.value, next: frac.next } : null;
+  }
+  if (t.text === "dozen") {
+    let value = 12, next = i + 1;
+    const rem = toks[next] && !toks[next].barrier
+      ? parseRemainderAt(toks, next) : null;
+    if (rem && rem.value < 12) { value += rem.value; next = rem.next; }
+    return { value, next };
+  }
+  let base: number, next: number;
+  const delta = NUM_MODIFIER.get(t.text);
+  if (delta !== undefined || NUM_HALF.has(t.text)) {
+    const small = toks[i + 1] && !toks[i + 1].barrier
+      ? parseSmallAt(toks, i + 1) : null;
+    if (delta !== undefined && small && small.value >= 2) {
+      base = small.value + delta; next = small.next;
+    } else {
+      // Coefficient before [a] hundred/scale/dozen only:
+      // "half a lakh", "सवा लाख", "సగం లక్ష"; a bare "half"
+      // ("half the boxes") is not counted as a number.
+      let j = i + 1;
+      if (NUM_COEFF_ONE.has(toks[j]?.text ?? "")) j++;
+      const n = toks[j];
+      if (!n || n.barrier || !(NUM_HUNDRED.has(n.text) ||
+          NUM_SCALE.has(n.text) || NUM_SCALE_PLURAL.has(n.text) ||
+          n.text === "dozen")) return null;
+      base = NUM_HALF.has(t.text) ? 0.5 : 1 + delta!;
+      next = j;
+    }
+  } else if (NUM_COEFF_ONE.has(t.text)) {
+    const n = toks[i + 1];
+    if (!n || n.barrier || !(NUM_HUNDRED.has(n.text) ||
+        NUM_SCALE.has(n.text) || NUM_SCALE_PLURAL.has(n.text) ||
+        n.text === "dozen")) return null;
+    base = 1; next = i + 1;
+  } else if (t.digit !== undefined) {
+    base = t.digit; next = i + 1;
+  } else if (NUM_FUSED_HUNDRED.has(t.text)) {
+    const r = hundredRemainder(toks, NUM_FUSED_HUNDRED.get(t.text)!, i + 1);
+    return decimalFinish(toks, r.value, r.next);
+  } else if (NUM_HUNDRED.has(t.text)) {
+    const r = hundredRemainder(toks, 100, i + 1);
+    return decimalFinish(toks, r.value, r.next);
+  } else {
+    const s = parseSmallAt(toks, i);
+    if (!s) return null;
+    base = s.value; next = s.next;
+  }
+  if (toks[next]?.text === "dozen" && !toks[next].barrier && base > 0) {
+    let value = base * 12; next++;
+    const rem = toks[next] && !toks[next].barrier
+      ? parseRemainderAt(toks, next) : null;
+    if (rem && rem.value < 12 &&
+        !NUM_HUNDRED.has(toks[rem.next]?.text ?? "")) {
       value += rem.value; next = rem.next;
     }
     return { value, next };
   }
-  if (head) return head;
-  // "a hundred / a thousand / a lakh" = 1 x scale.
-  if ((words[i] === "a" || words[i] === "an") &&
-      (words[i + 1] === "hundred" || words[i + 1] in NUMBER_SCALES)) {
-    return { value: 1, next: i + 1 };
+  if (NUM_HUNDRED.has(toks[next]?.text ?? "") && !toks[next].barrier &&
+      base > 0 && base < 100) {
+    const r = hundredRemainder(toks, base * 100, next + 1);
+    return decimalFinish(toks, r.value, r.next);
   }
-  return null;
+  return decimalFinish(toks, base, next);
 }
-/** One maximal English number phrase at i, or null. Scales
- *  strictly descend ("one lakh fifty thousand" = 150000;
- *  "fifty thousand and fifty thousand" stays two numbers);
- *  "one thousand five hundred" = 1500 (remainder group after
- *  the scale), "one thousand and five hundred" likewise. */
-function parseEnglishNumber(words: string[], i: number):
-  { value: number; next: number } | null {
-  let total = 0, next = i, lastScale = Infinity, consumed = false;
+/** One maximal number phrase: descending scale segments
+ *  ("one lakh fifty thousand", "ఒక లక్ష యాభై వేలు",
+ *  "one point five billion"). Equal/rising scales and
+ *  punctuation barriers end it — lists stay separate with
+ *  multiplicity. */
+function parseNumberPhrase(toks: NumTok[], i: number): NumParse {
+  let sign = 1, start = i;
+  if (NUM_MINUS.has(toks[i]?.text ?? "")) {
+    sign = -1; start = i + 1;
+    if (!toks[start] || toks[start].barrier) return null;
+  }
+  let total = 0, next = start, lastScale = Infinity, consumed = false;
   for (;;) {
-    const group = parseGroup(words, next);
-    const scaleWord = words[group ? group.next : next];
-    const scale = NUMBER_SCALES[scaleWord];
+    const group = consumed && toks[next]?.barrier
+      ? null : parseNumGroup(toks, next);
+    const scaleTok = toks[group ? group.next : next];
+    const scale = scaleTok && (group ? !scaleTok.barrier : !consumed)
+      ? (NUM_SCALE.get(scaleTok.text) ??
+         (group ? NUM_SCALE_PLURAL.get(scaleTok.text) : undefined))
+      : undefined;
     if (scale !== undefined && (group !== null || !consumed)) {
       if (scale >= lastScale) break;
       total += (group?.value ?? 1) * scale;
       lastScale = scale;
       next = (group ? group.next : next) + 1;
       consumed = true;
-      // Optional "and" before a smaller remainder only.
-      if (words[next] === "and") {
-        const peek = parseGroup(words, next + 1);
-        const peekScale = peek ? NUMBER_SCALES[words[peek.next]] : undefined;
+      if (NUM_CONNECTOR.has(toks[next]?.text ?? "")) {
+        const peek = parseNumGroup(toks, next + 1);
+        const peekScale = peek
+          ? (NUM_SCALE.get(toks[peek.next]?.text ?? "") ??
+             NUM_SCALE_PLURAL.get(toks[peek.next]?.text ?? ""))
+          : undefined;
+        // Connector joins only a strictly smaller remainder;
+        // otherwise it joins a list ("fifty thousand and
+        // fifty thousand" stays two numbers).
         if (peek && peek.value < scale &&
-            (peekScale === undefined || peekScale < scale)) next++;
-        else break;
+            (peekScale === undefined || peekScale < scale)) {
+          next++; continue;
+        }
+        break;
       }
       continue;
     }
@@ -397,61 +747,31 @@ function parseEnglishNumber(words: string[], i: number):
     }
     break;
   }
-  return consumed ? { value: total, next } : null;
+  return consumed ? { value: sign * total, next } : null;
 }
-/** R5 MEAN: common TE/HI/GU number words, so "పదిహేను" and
- *  "fifteen" are the same number to the guard (not invented /
- *  lost). Longest-first matching in numbersIn. */
-const INDIC_NUMBER_WORDS: Array<[string, number]> = [
-  ["పదిహేను",15],["పదహారు",16],["పదిహేడు",17],["పద్దెనిమిది",18],["పంతొమ్మిది",19],
-  ["ఇరవై",20],["ముప్పై",30],["నలభై",40],["యాభై",50],["అరవై",60],["డెబ్బై",70],
-  ["ఎనభై",80],["తొంభై",90],["వంద",100],["వెయ్యి",1000],
-  ["పది",10],["పదకొండు",11],["పన్నెండు",12],["పదమూడు",13],["పద్నాలుగు",14],
-  ["ఒకటి",1],["రెండు",2],["మూడు",3],["నాలుగు",4],["ఐదు",5],["ఆరు",6],["ఏడు",7],["ఎనిమిది",8],["తొమ్మిది",9],
-  ["पंद्रह",15],["सोलह",16],["सत्रह",17],["अठारह",18],["उन्नीस",19],["बीस",20],
-  ["तीस",30],["चालीस",40],["पचास",50],["साठ",60],["सत्तर",70],["अस्सी",80],["नब्बे",90],["सौ",100],["हज़ार",1000],["हजार",1000],
-  ["दस",10],["ग्यारह",11],["बारह",12],["तेरह",13],["चौदह",14],
-  ["एक",1],["दो",2],["तीन",3],["चार",4],["पाँच",5],["पांच",5],["छह",6],["सात",7],["आठ",8],["नौ",9],
-  ["પંદર",15],["સોળ",16],["સત્તર",17],["અઢાર",18],["ઓગણીસ",19],["વીસ",20],
-  ["ત્રીસ",30],["ચાલીસ",40],["પચાસ",50],["સાઠ",60],["સિત્તેર",70],["એંસી",80],["નેવું",90],["સો",100],["હજાર",1000],
-  ["દસ",10],["અગિયાર",11],["બાર",12],["તેર",13],["ચૌદ",14],
-  ["એક",1],["બે",2],["ત્રણ",3],["ચાર",4],["પાંચ",5],["છ",6],["સાત",7],["આઠ",8],["નવ",9],
-];
+function fmtNumber(v: number): string {
+  const r = Math.round(v * 1e6) / 1e6;
+  return String(Object.is(r, -0) ? 0 : r);
+}
 export function numbersIn(text: string): string[] {
   const norm = String(text).replace(/[०-९૦-૯౦-౯]/g, (c) => {
     const cp = c.codePointAt(0)!;
     const base = cp >= 0xc66 ? 0xc66 : cp >= 0xae6 ? 0xae6 : 0x966;
     return String(cp - base);
   });
-  const digits = (norm.match(NUMBER_RE) ?? []).map((n) => n.replace(/%$/, ""));
-  // R3/R5/R6 MEAN: fifteen <-> 15 is the SAME number, never
-  // invented/lost; compounds parse as ONE number ("two
-  // hundred and fifty" = 250, "one thousand five hundred" =
-  // 1500, "two lakh" = 200000), lists stay separate.
-  const words = norm.toLowerCase().replace(/-/g, " ")
-    .split(/[^a-z]+/).filter(Boolean);
-  for (let i = 0; i < words.length;) {
-    const parsed = parseEnglishNumber(words, i);
-    if (parsed) {
-      digits.push(String(parsed.value));
+  const toks = tokenizeNumbers(norm);
+  const out: string[] = [];
+  for (let i = 0; i < toks.length;) {
+    if (toks[i].literal !== undefined) {
+      out.push(toks[i].literal!); i++; continue;
+    }
+    const parsed = parseNumberPhrase(toks, i);
+    if (parsed && parsed.next > i) {
+      out.push(fmtNumber(parsed.value));
       i = parsed.next;
     } else i++;
   }
-  // Indic number words (count every occurrence: multiplicity).
-  // Longest-first with masking so పది inside పదిహేను is not
-  // double-counted as 10 + 15.
-  let masked = norm;
-  for (const [word, value] of [...INDIC_NUMBER_WORDS]
-      .sort((a, b) => b[0].length - a[0].length)) {
-    let at = masked.indexOf(word);
-    while (at >= 0) {
-      digits.push(String(value));
-      masked = masked.slice(0, at) + " ".repeat(word.length) +
-        masked.slice(at + word.length);
-      at = masked.indexOf(word);
-    }
-  }
-  return digits;
+  return out;
 }
 
 /** Deterministic post-leg guard: numbers preserved/none

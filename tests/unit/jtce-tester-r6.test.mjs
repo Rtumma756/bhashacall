@@ -75,9 +75,9 @@ async function pageLeg({ text, from = "en", tos, speakerId }) {
   return { status: res.status, data, parsed: TC.parseTranslateMultiResponse(data, tos) };
 }
 
-await check("marker r6", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r6/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r6/);
+await check("marker r7", () => {
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r7/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r7/);
 });
 
 // ---- 6 contract E2E first (pool freshness) + 1 meaning ----
