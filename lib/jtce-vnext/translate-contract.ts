@@ -52,6 +52,9 @@ export function buildTranslateMultiBody(input: {
 export interface TranslateMultiParsed {
   translations: Partial<Record<JtceLang, string>>;
   servedBy: string;
+  /** R5 QUOTA: server retry-after hint (ms), honoured by the
+   *  page retry timer instead of ignored. */
+  retryAfterMs?: number;
   /** Requested langs with no usable translation in the reply. */
   missing: JtceLang[];
 }
@@ -64,11 +67,18 @@ export function parseTranslateMultiResponse(
     translations?: unknown;
     translated?: unknown;
     via?: unknown;
+    retryAfterMs?: unknown;
   };
   const translations: Partial<Record<JtceLang, string>> = {};
   if (obj.translations && typeof obj.translations === "object") {
+    // R5 A6: provider lang keys may arrive uppercase ("TE").
+    const byLower = new Map<string, unknown>();
+    for (const [k, v] of Object.entries(
+      obj.translations as Record<string, unknown>)) {
+      byLower.set(k.toLowerCase(), v);
+    }
     for (const to of tos) {
-      const v = (obj.translations as Record<string, unknown>)[to];
+      const v = byLower.get(to);
       if (typeof v === "string" && v.trim()) translations[to] = v.trim();
     }
   }
@@ -83,5 +93,8 @@ export function parseTranslateMultiResponse(
     translations,
     servedBy: typeof obj.via === "string" && obj.via ? obj.via : "translate-multi",
     missing: tos.filter((to) => !translations[to]),
+    ...(typeof obj.retryAfterMs === "number" &&
+        Number.isFinite(obj.retryAfterMs) && obj.retryAfterMs > 0
+      ? { retryAfterMs: Math.min(obj.retryAfterMs, 300_000) } : {}),
   };
 }

@@ -2043,3 +2043,28 @@ body {
 @media (max-width: 991.98px) {
   .jt-connected .jt-invite-label { display: none; }
 }
+
+/* JTCE r5: marker/pill contrast — explicit dark glass chip
+   with light text on BOTH themes (was text-muted dark-on-dark
+   inside the call shell). Held strip bounded + readable. */
+.jtce-marker-pill {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  background: rgba(8, 24, 40, 0.88); color: #f2f8ff;
+  border: 1px solid rgba(255,255,255,0.22); border-radius: 999px;
+  padding: 6px 12px; font-size: 12.5px; line-height: 1.35;
+  text-shadow: none; max-width: 100%;
+}
+.jtce-marker-pill span { overflow-wrap: anywhere; }
+.jtce-same-room-btn {
+  background: rgba(255,255,255,0.14); color: #ffffff;
+  border: 1px solid rgba(255,255,255,0.35); border-radius: 999px;
+  padding: 4px 10px; font-size: 12px; min-height: 32px; cursor: pointer;
+}
+.jtce-same-room-btn[aria-pressed="true"] {
+  background: #f2f8ff; color: #08182a; font-weight: 700;
+}
+.jtce-held-lines {
+  background: rgba(8, 24, 40, 0.72); color: rgba(242,248,255,0.92);
+  border-radius: 12px; padding: 6px 12px; font-size: 12.5px;
+  max-height: 96px; overflow: hidden;
+}

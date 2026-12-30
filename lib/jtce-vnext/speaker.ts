@@ -687,6 +687,18 @@ export class SpeakerIntentRegistry {
       (i) => i.endsAtLocalMs + this.tailMs > receivedAtLocalMs - 60000,
     );
   }
+  /** R5 same-room strict: latest peer playback end (+tail)
+   *  still in the future — my TTS waits past it so two phones
+   *  in one room never sound together. */
+  activeUntilMs(nowMs: number): number {
+    let until = 0;
+    for (const i of this.intents) {
+      if (nowMs <= i.endsAtLocalMs + this.tailMs) {
+        until = Math.max(until, i.endsAtLocalMs + this.tailMs);
+      }
+    }
+    return until;
+  }
   check(candidate: {
     text: string; nowMs: number; residualRms?: number | null;
     candidateUtteranceId?: string;
@@ -1038,6 +1050,11 @@ export class SpeakerCapture {
   private interimSeqs = new Map<string, number>();
   private participants = 3;
   private publishChains = new Map<string, Promise<unknown>>();
+  /** R5 C1/C2: retry loops are single-flight — the 4 s page
+   *  tick overlapping an ~8 s retry must not run it 3x
+   *  concurrently (duplicate quota spend, attempts burn). */
+  private retryHeldInFlight = false;
+  private retryPendingInFlight = false;
   private translateTimestamps: number[] = [];
 
   constructor(private readonly opts: {
@@ -1095,6 +1112,12 @@ export class SpeakerCapture {
   }
   get pendingRetryCount(): number { return this.pendingRetry.size; }
   async retryPending(): Promise<number> {
+    if (this.retryPendingInFlight) return 0;
+    this.retryPendingInFlight = true;
+    try { return await this.retryPendingInner(); }
+    finally { this.retryPendingInFlight = false; }
+  }
+  private async retryPendingInner(): Promise<number> {
     let retried = 0;
     for (const env of [...this.pendingRetry.values()]) {
       const key = `${env.id}#${env.clauseSeq}`;
@@ -1232,7 +1255,8 @@ export class SpeakerCapture {
       participantId: this.opts.participantId,
       seq: clause.seq, clauseSeq: clause.clauseSeq, reason,
     };
-    this.interimSeqs.delete(`${clause.id}#${clause.clauseSeq}`);
+    // R5 C6: seq entry KEPT — deleting it let a re-published
+    // interim for the same clause reuse seq 1 and shake.
     try {
       this.opts.onLocalEnvelope?.(env, this.opts.participantId, this.now());
       this.opts.transport?.broadcast(env);
@@ -1370,6 +1394,12 @@ export class SpeakerCapture {
    * Returns clauses actually retried this call.
    */
   async retryHeld(nowMs?: number): Promise<number> {
+    if (this.retryHeldInFlight) return 0;
+    this.retryHeldInFlight = true;
+    try { return await this.retryHeldInner(nowMs); }
+    finally { this.retryHeldInFlight = false; }
+  }
+  private async retryHeldInner(nowMs?: number): Promise<number> {
     const now = nowMs ?? this.now();
     const maxAttempts = this.opts.heldMaxAttempts ?? HELD_MAX_ATTEMPTS;
     let retried = 0;
@@ -1389,7 +1419,14 @@ export class SpeakerCapture {
       retried++;
       const result = await this.runClause(held.clause, held.audio)
         .catch(() => null);
-      if (result?.envelope) {
+      if (!result) {
+        // R5 C9: a throwing retry pushes nextRetryAtMs out by
+        // the backoff ladder — never an immediate re-burn on
+        // the next 4 s tick (attempts still bound the total).
+        const cur = this.held.get(key);
+        if (cur) cur.nextRetryAtMs = now +
+          Math.min(32_000, 4_000 * 2 ** cur.attempts);
+      } else if (result.envelope) {
         this.held.delete(key);
         this.publish(result.envelope);
       } else if (result?.action === "reject") {
@@ -1426,9 +1463,14 @@ export class SpeakerCapture {
     // can never publish an empty/shorter map that erases what
     // the listener already read. Only a fresh valid translation
     // for a lang overwrites that lang.
-    const translations: Partial<Record<JtceLang, string>> = {
-      ...(prior?.translations ?? {}),
-    };
+    // R5 C3: seed ONLY on same-heard retry. A correction
+    // (heard changed) whose re-translate fails must publish
+    // delayed/partial with the NEW heard and NO translation —
+    // never the OLD translation under the NEW heard text
+    // (meaning violation: listener reads stale words as new).
+    const correction = Boolean(prior && prior.heard !== text);
+    const translations: Partial<Record<JtceLang, string>> = correction
+      ? {} : { ...(prior?.translations ?? {}) };
     const servedBy: Record<string, string> = {
       ...(prior?.servedBy ?? {}), asr: heard.servedBy ?? "asr",
     };
@@ -1536,7 +1578,12 @@ export class SpeakerCapture {
 
   private publish(envelope: ClauseEnvelope): unknown {
     this.stats.published++;
-    this.interimSeqs.delete(`${envelope.id}#${envelope.clauseSeq}`);
+    // R5 C6: interim seq kept (bounded prune, oldest first).
+    if (this.interimSeqs.size > 500) {
+      for (const k of [...this.interimSeqs.keys()].slice(0, 250)) {
+        this.interimSeqs.delete(k);
+      }
+    }
     // Own box through the SAME receiver ledger path: no
     // special case, no sync-back copy, no duplicate identity.
     this.opts.onLocalEnvelope?.(envelope, this.opts.participantId, this.now());
@@ -1576,6 +1623,9 @@ const NEGATION_TOKENS = new Set(["no", "not", "never", "don't", "dont",
 export interface ReceiverVerdict {
   action: "commit" | "correction" | "duplicate" | "reject";
   reason?: string;
+  /** R5 C5: interim-clear arrived AFTER the clause committed
+   *  (reorder/replay) — page must NOT remove the row. */
+  interimClearedCommitted?: boolean;
   voice?: VoiceScheduleVerdict | null;
   needsRevoice?: boolean;
   displayText?: string;
@@ -1600,6 +1650,12 @@ export class ReceiverLedger {
   private voicedReceipts = new Map<string, Set<string>>();
   participantId: string;
   private holds = new Map<string, SpeakerDisplayHold>();
+  /** R5 End fencing: after End-for-all, clause/interim
+   *  envelopes are rejected (a delayed retry must not
+   *  resurrect a row in an ended room). Retract/receipt
+   *  still land so tombstones converge. */
+  ended = false;
+  markEnded(): void { this.ended = true; }
 
   constructor(opts: { generation: string; participantId: string; myLang: JtceLang }) {
     this.generation = opts.generation;
@@ -1614,6 +1670,7 @@ export class ReceiverLedger {
     this.receipts.clear(); this.voicedReceipts.clear(); this.holds.clear();
     this.scheduler = new SpeakerPlaybackScheduler();
     this.stats = { committed: 0, duplicates: 0, rejected: 0, corrections: 0 };
+    this.ended = false;
   }
   setMyLang(lang: JtceLang): void { this.myLang = lang; }
 
@@ -1625,13 +1682,24 @@ export class ReceiverLedger {
       this.stats.rejected++;
       return { action: "reject", reason: check.errors.join(",") };
     }
+    if (this.ended && (env.kind === "clause" || env.kind === "interim")) {
+      this.stats.rejected++;
+      return { action: "reject", reason: "room-ended" };
+    }
     if (env.kind === "clause") return this.applyClause(env, nowMs);
     if (env.kind === "interim") return this.applyInterim(env);
     if (env.kind === "interim-clear") {
-      // PROV-c: provisional row dies with its clause's fate;
-      // a committed clause for the same key is untouched.
+      // PROV-c + R5 C5: provisional row dies with its clause's
+      // fate; if the clause already committed (clear reordered
+      // after it), the committed row is untouched AND the page
+      // is told not to remove it (same turnId shape).
+      const committed = Boolean(
+        this.utterances.get(env.id)?.clauses.has(env.clauseSeq));
       this.interims.delete(`${env.id}#${env.clauseSeq}`);
-      return { action: "commit", reason: `interim-cleared:${env.reason}` };
+      return {
+        action: "commit", reason: `interim-cleared:${env.reason}`,
+        interimClearedCommitted: committed,
+      };
     }
     if (env.kind === "utterance-final") {
       const u = this.utterance(env);
@@ -1960,6 +2028,16 @@ export class EnvelopeTransport {
   stats = { sent: 0, queued: 0, droppedInterims: 0, received: 0, rejected: 0, duplicates: 0 };
   private conns = new Map<string, { conn: EnvelopeConn; queue: SpeakerEnvelope[] }>();
   private seenKeys = new Set<string>();
+  /** R5 drop/rejoin: a dropped conn's queued envelopes are
+   *  kept (bounded) and restored when the same peer rejoins —
+   *  drop is not End. Anti-entropy sync covers the rest. */
+  private orphanQueues = new Map<string, SpeakerEnvelope[]>();
+  ended = false;
+  markEnded(): void {
+    this.ended = true;
+    this.orphanQueues.clear();
+    for (const rec of this.conns.values()) rec.queue = [];
+  }
 
   constructor(private readonly opts: {
     generation: string; participantId: string;
@@ -1973,13 +2051,19 @@ export class EnvelopeTransport {
   reset(generation: string): void {
     (this.opts as { generation: string }).generation = generation;
     this.seenKeys.clear();
+    this.orphanQueues.clear();
+    this.ended = false;
     for (const rec of this.conns.values()) rec.queue = [];
   }
   addConn(peerId: string, conn: EnvelopeConn): void {
     // R3 TRAN1: re-adding a conn PRESERVES its queue.
     const existing = this.conns.get(peerId);
     const isNewConn = !existing || existing.conn !== conn;
-    this.conns.set(peerId, { conn, queue: existing?.queue ?? [] });
+    this.conns.set(peerId, {
+      conn,
+      queue: existing?.queue ?? this.orphanQueues.get(peerId) ?? [],
+    });
+    this.orphanQueues.delete(peerId);
     if (conn.open) {
       this.flush(peerId);
       // R3 SRC9: every new/rejoined conn re-requests sync.
@@ -1998,10 +2082,20 @@ export class EnvelopeTransport {
       }));
     } catch { /* closing */ }
   }
-  removeConn(peerId: string): void { this.conns.delete(peerId); }
+  removeConn(peerId: string): void {
+    const rec = this.conns.get(peerId);
+    if (rec && rec.queue.length && !this.ended) {
+      this.orphanQueues.set(peerId, rec.queue.slice(-200));
+    }
+    this.conns.delete(peerId);
+  }
   connOpened(peerId: string): void { this.flush(peerId); }
 
   broadcast(env: SpeakerEnvelope): { sent: number; queued: number; error?: string } {
+    if (this.ended && (env.kind === "clause" || env.kind === "interim")) {
+      this.stats.rejected++;
+      return { sent: 0, queued: 0, error: "room-ended" };
+    }
     const check = validateSpeakerEnvelope(env, { generation: this.opts.generation });
     if (!check.ok) {
       this.stats.rejected++;
@@ -2113,4 +2207,83 @@ export class EnvelopeTransport {
       seenRevisions: this.opts.ledger ? this.opts.ledger.seenRevisions() : {},
     });
   }
+}
+
+/* ---------------- R5 iOS first-words accelerator ----------------
+ * PROV-e: iOS recognition interim was unwired, so first words
+ * waited clause-cut + ASR + translate serially (ellipsis only).
+ * This pure state machine drives the page wiring: recognition
+ * is a PROVISIONAL accelerator only — interim text publishes
+ * as a labelled interim row, the PCM clause ASR remains
+ * authoritative and replaces it in place. iOS rules (AGENTS):
+ * start ONLY from a user gesture (push-to-talk, one tap = one
+ * utterance; continuous ignored), prime mic first, 15 s
+ * watchdog for the silent hang, not-allowed from a timer is
+ * "needs tap", never "mic blocked". Desktop: continuous +
+ * auto-restart. Recognition final is NEVER committed here. */
+export class InterimAccelerator {
+  state: "idle" | "listening" | "watchdog" = "idle";
+  private startedAtMs = 0;
+  private lastInterim = "";
+  counters = { starts: 0, interims: 0, finalsIgnored: 0, errors: 0, watchdogStops: 0 };
+  constructor(private readonly opts: { isIOS: boolean; watchdogMs?: number }) {}
+  get mode(): "push-to-talk" | "continuous" {
+    return this.opts.isIOS ? "push-to-talk" : "continuous";
+  }
+  /** Returns start decision; page calls recognition.start()
+   *  only on ok, inside the gesture handler on iOS. */
+  requestStart(input: { fromGesture: boolean; nowMs: number }):
+    { ok: boolean; reason: string; userMessage?: string } {
+    if (this.state === "listening") return { ok: false, reason: "already-listening" };
+    if (this.opts.isIOS && !input.fromGesture) {
+      return { ok: false, reason: "needs-tap", userMessage: "Tap the screen, then speak — live first words." };
+    }
+    this.state = "listening";
+    this.startedAtMs = input.nowMs;
+    this.lastInterim = "";
+    this.counters.starts++;
+    return { ok: true, reason: this.opts.isIOS ? "ios-gesture-push-to-talk" : "desktop-continuous" };
+  }
+  /** Interim result: publish only growing/changed text. */
+  onInterim(text: string): { publish: boolean; heard: string } {
+    const heard = String(text ?? "").trim().slice(0, 280);
+    if (!heard || heard === this.lastInterim) return { publish: false, heard };
+    this.lastInterim = heard;
+    this.counters.interims++;
+    return { publish: true, heard };
+  }
+  /** Final is ignored by design (PCM clause ASR commits). */
+  onFinal(): { publish: false; reason: string } {
+    this.counters.finalsIgnored++;
+    if (this.opts.isIOS) this.state = "idle";
+    return { publish: false, reason: "pcm-authoritative" };
+  }
+  onError(code: string, startedFromGesture: boolean):
+    { kind: string; userMessage: string; fallback: string } {
+    this.counters.errors++;
+    this.state = "idle";
+    return mapRecognitionError(code, { startedFromGesture });
+  }
+  onEnd(nowMs: number): { restart: boolean; reason: string } {
+    void nowMs;
+    if (this.opts.isIOS) {
+      this.state = "idle";
+      return { restart: false, reason: "ios-one-utterance-per-tap" };
+    }
+    // Desktop continuous: auto-restart (not from a gesture —
+    // allowed there; iOS timer restart is refused, see above).
+    this.state = "idle";
+    return { restart: true, reason: "desktop-continuous-restart" };
+  }
+  /** 15 s silent-hang watchdog (WebKit bug shape). */
+  tick(nowMs: number): { stop: boolean; reason: string } {
+    if (this.state === "listening" &&
+        nowMs - this.startedAtMs > (this.opts.watchdogMs ?? 15_000)) {
+      this.state = "idle";
+      this.counters.watchdogStops++;
+      return { stop: true, reason: "recognition-watchdog" };
+    }
+    return { stop: false, reason: "ok" };
+  }
+  stop(): void { this.state = "idle"; }
 }

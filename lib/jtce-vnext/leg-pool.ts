@@ -72,6 +72,24 @@ export const ASR_LEG_BUDGETS: LegBudget[] = [
   },
 ];
 
+/** R5 QUOTA-f (named in code): ASR buckets are PER PHONE —
+ *  each speaker transcribes only their own mic, so aggregate
+ *  room ASR demand = speakers x per-phone rate. The server
+ *  translate pool is the room-shared cap (per warm instance,
+ *  named limit); client ASR pool division: a 3-phone room at
+ *  ~6 clauses/min/speaker needs 18 ASR/min aggregate across
+ *  3 phones (6 each, inside the 8/min Gemini budget), never
+ *  18 on one phone. Second-leg corroboration spends the Groq
+ *  reserve only for stock/low-confidence clauses. */
+export const ASR_AGGREGATE_MODEL = {
+  perPhone: true,
+  aggregatePerMinute: (speakers: number, clausesPerSpeakerPerMin: number) =>
+    speakers * clausesPerSpeakerPerMin,
+  perPhonePerMinute: (clausesPerSpeakerPerMin: number) =>
+    clausesPerSpeakerPerMin,
+  note: "own-mic capture: ASR scales per phone; translate is the room-shared server cap",
+} as const;
+
 export const JTCE_BUDGETS = {
   captionMs: 600,
   heldP50Ms: 1200,

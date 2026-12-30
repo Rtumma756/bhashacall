@@ -85,6 +85,10 @@ interface StoredTurn {
 
 export class ContextEngine {
   private turns: StoredTurn[] = [];
+  /** R5 CTX: peer labels are stable for the WHOLE call (first
+   *  appearance ever), never renumbered when the window slides
+   *  — Peer-1 must stay the same person in every prompt. */
+  private peerOrder: string[] = [];
   private entities = new Map<string, {
     kind: string; value: string; atMs: number; corrected: boolean;
   }>();
@@ -129,12 +133,25 @@ export class ContextEngine {
           .map((e) => `${e.kind}:${e.value.toLowerCase()}`));
       for (const e of extractEntities(old.heard, old.translated)) {
         const key = `${e.kind}:${e.value.toLowerCase()}`;
-        if (!newVals.has(key)) this.entities.delete(key);
+        if (newVals.has(key)) continue;
+        // R5 CTX: a shared entity pinned by ANOTHER turn stays
+        // pinned — correcting one turn never unpins a name or
+        // number the rest of the conversation still uses.
+        const shared = this.turns.some((t, i) => i !== existing &&
+          extractEntities(t.heard, t.translated).some(
+            (x) => `${x.kind}:${x.value.toLowerCase()}` === key));
+        if (!shared) this.entities.delete(key);
       }
       this.turns[existing] = rec;
       this.counters.corrected++;
       this.pin(rec, true);
       return "corrected";
+    }
+    // R5 CTX: label assigned at APPEND (first appearance in
+    // the call), so a peer whose early turns slide out of the
+    // window before lines() runs keeps their original number.
+    if (!this.peerOrder.includes(rec.speakerId)) {
+      this.peerOrder.push(rec.speakerId);
     }
     this.turns.push(rec);
     if (this.turns.length > 60) this.turns = this.turns.slice(-60);
@@ -184,16 +201,19 @@ export class ContextEngine {
   }
 
   lines(mySpeakerId: string): string[] {
-    // R3 CTX2: three speakers stay distinguishable —
-    // [Me] / [Peer-1] / [Peer-2] by stable first appearance.
-    const peerLabels = new Map<string, string>();
+    // R3 CTX2 + R5: [Me] / [Peer-1] / [Peer-2] by stable
+    // first appearance for the whole call (peerOrder persists
+    // across window slides; a departed Peer-1's number is
+    // never reused by a different person).
     const out = this.window().map((t) => {
       let who = "Me";
       if (t.speakerId !== mySpeakerId) {
-        if (!peerLabels.has(t.speakerId)) {
-          peerLabels.set(t.speakerId, `Peer-${peerLabels.size + 1}`);
-        }
-        who = peerLabels.get(t.speakerId)!;
+        // Rank among non-me speakers in append order: stable
+        // for the whole call, me never consumes Peer-1.
+        const rank = this.peerOrder
+          .filter((id) => id !== mySpeakerId)
+          .indexOf(t.speakerId);
+        who = `Peer-${rank + 1}`;
       }
       return t.translated
         ? `[${who}] ${t.heard} => ${t.translated}`
@@ -213,7 +233,7 @@ export class ContextEngine {
     };
   }
 
-  reset(): void { this.turns = []; this.entities.clear(); }
+  reset(): void { this.turns = []; this.entities.clear(); this.peerOrder = []; }
 }
 
 /** Meaning-not-transliteration prompt. System = rules (stable,
@@ -247,6 +267,14 @@ export function buildMeaningPromptSplit(input: {
       const inner = l.slice("[Names/numbers:".length).replace(/\]$/, "");
       return `[Names/numbers: ${sanitizeContextData(inner, ENTITY_LINE_MAX_CHARS)}]`;
     }
+    // R5 CTX: keep the speaker label — sanitizeContextData
+    // strips [Me]/[Peer-N] as injection-shaped, which erased
+    // WHO said what from the prompt. The label is ours (exact
+    // shape only); the spoken remainder is still sanitized.
+    const label = l.match(/^\[(Me|Peer-\d+)\]\s*/);
+    if (label) {
+      return `[${label[1]}] ${sanitizeContextData(l.slice(label[0].length), 500)}`;
+    }
     return sanitizeContextData(l, 500);
   }).filter(Boolean);
   const user = [
@@ -263,7 +291,7 @@ const SCRIPT_RANGES: Record<JtceLang, RegExp> = {
 };
 const NEGATION: Record<JtceLang, RegExp> = {
   en: /\b(not|no|never|don't|doesn't|didn't|won't|can't|cannot|isn't|aren't|wasn't|without)\b/i,
-  te: /(కాదు|లేదు|రాదు|రాను|వద్దు|చేయను|చేయలేదు|కాలేదు|అవదు|రాలేదు|లేరు|కాదా|తెలియదు|కలవకూడదు)/,
+  te: /(కాదు|లేదు|రాదు|రాను|వద్దు|చేయను|చేయలేదు|కాలేదు|అవదు|రాలేదు|లేరు|కాదా|తెలియదు|కలవకూడదు|చేయొద్దు|రావద్దు|ఇవ్వను|ఇవ్వలేదు|పంపను|పంపలేదు|తెరవద్దు|మూయద్దు|వెళ్లను|వెళ్ళను|రాలేను|చేయలేను|కూడదు|అవ్వదు|ఉండదు|లేవు|లేను)/,
   hi: /(नहीं|न|मत|ना\b)/,
   gu: /(નથી|નહીં|નહિ|ના\b|મત)/,
 };
@@ -278,6 +306,24 @@ const NUMBER_WORD_ONES: Record<string, number> = {
   one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
   eight: 8, nine: 9,
 };
+/** R5 MEAN: common TE/HI/GU number words, so "పదిహేను" and
+ *  "fifteen" are the same number to the guard (not invented /
+ *  lost). Longest-first matching in numbersIn. */
+const INDIC_NUMBER_WORDS: Array<[string, number]> = [
+  ["పదిహేను",15],["పదహారు",16],["పదిహేడు",17],["పద్దెనిమిది",18],["పంతొమ్మిది",19],
+  ["ఇరవై",20],["ముప్పై",30],["నలభై",40],["యాభై",50],["అరవై",60],["డెబ్బై",70],
+  ["ఎనభై",80],["తొంభై",90],["వంద",100],["వెయ్యి",1000],
+  ["పది",10],["పదకొండు",11],["పన్నెండు",12],["పదమూడు",13],["పద్నాలుగు",14],
+  ["ఒకటి",1],["రెండు",2],["మూడు",3],["నాలుగు",4],["ఐదు",5],["ఆరు",6],["ఏడు",7],["ఎనిమిది",8],["తొమ్మిది",9],
+  ["पंद्रह",15],["सोलह",16],["सत्रह",17],["अठारह",18],["उन्नीस",19],["बीस",20],
+  ["तीस",30],["चालीस",40],["पचास",50],["साठ",60],["सत्तर",70],["अस्सी",80],["नब्बे",90],["सौ",100],["हज़ार",1000],["हजार",1000],
+  ["दस",10],["ग्यारह",11],["बारह",12],["तेरह",13],["चौदह",14],
+  ["एक",1],["दो",2],["तीन",3],["चार",4],["पाँच",5],["पांच",5],["छह",6],["सात",7],["आठ",8],["नौ",9],
+  ["પંદર",15],["સોળ",16],["સત્તર",17],["અઢાર",18],["ઓગણીસ",19],["વીસ",20],
+  ["ત્રીસ",30],["ચાલીસ",40],["પચાસ",50],["સાઠ",60],["સિત્તેર",70],["એંસી",80],["નેવું",90],["સો",100],["હજાર",1000],
+  ["દસ",10],["અગિયાર",11],["બાર",12],["તેર",13],["ચૌદ",14],
+  ["એક",1],["બે",2],["ત્રણ",3],["ચાર",4],["પાંચ",5],["છ",6],["સાત",7],["આઠ",8],["નવ",9],
+];
 export function numbersIn(text: string): string[] {
   const norm = String(text).replace(/[०-९૦-૯౦-౯]/g, (c) => {
     const cp = c.codePointAt(0)!;
@@ -291,6 +337,31 @@ export function numbersIn(text: string): string[] {
     .split(/[^a-z]+/).filter(Boolean);
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
+    // R5 MEAN hundred/thousand compounds: "two hundred
+    // fifty" = 250, "fifteen hundred" = 1500, "two thousand
+    // five hundred" = 2500 — one number, not 2 + 100 + 50.
+    const ones = NUMBER_WORD_ONES[w] ??
+      (w in NUMBER_WORDS && NUMBER_WORDS[w] < 20 ? NUMBER_WORDS[w] : undefined);
+    if (ones !== undefined &&
+        (words[i + 1] === "hundred" || words[i + 1] === "thousand")) {
+      let value = ones * (words[i + 1] === "hundred" ? 100 : 1000);
+      i++;
+      // Optional remainder: "fifty", "twenty five", "five".
+      const rem = words[i + 1];
+      if (rem !== undefined && rem in NUMBER_WORDS && NUMBER_WORDS[rem] >= 20) {
+        value += NUMBER_WORDS[rem]; i++;
+        const tail = words[i + 1];
+        if (tail !== undefined && tail in NUMBER_WORD_ONES) {
+          value += NUMBER_WORD_ONES[tail]; i++;
+        }
+      } else if (rem !== undefined && rem in NUMBER_WORD_ONES) {
+        value += NUMBER_WORD_ONES[rem]; i++;
+      } else if (rem !== undefined && rem in NUMBER_WORDS) {
+        value += NUMBER_WORDS[rem]; i++;
+      }
+      digits.push(String(value));
+      continue;
+    }
     if (w in NUMBER_WORDS) {
       let value = NUMBER_WORDS[w];
       const next = words[i + 1];
@@ -299,6 +370,24 @@ export function numbersIn(text: string): string[] {
         i++;
       }
       digits.push(String(value));
+    } else if (w in NUMBER_WORD_ONES) {
+      // R5: standalone ones ("gate four" = 4). Without this a
+      // correct "గేటు 4" read as an invented number.
+      digits.push(String(NUMBER_WORD_ONES[w]));
+    }
+  }
+  // Indic number words (count every occurrence: multiplicity).
+  // Longest-first with masking so పది inside పదిహేను is not
+  // double-counted as 10 + 15.
+  let masked = norm;
+  for (const [word, value] of [...INDIC_NUMBER_WORDS]
+      .sort((a, b) => b[0].length - a[0].length)) {
+    let at = masked.indexOf(word);
+    while (at >= 0) {
+      digits.push(String(value));
+      masked = masked.slice(0, at) + " ".repeat(word.length) +
+        masked.slice(at + word.length);
+      at = masked.indexOf(word);
     }
   }
   return digits;
@@ -315,8 +404,21 @@ export function checkMeaning(input: {
   const cand = String(input.candidate ?? "").trim();
   if (!cand) return { ok: false, violations: ["empty"] };
   const srcNums = numbersIn(input.heard), candNums = numbersIn(cand);
-  for (const n of srcNums) if (!candNums.includes(n)) violations.push(`number-lost:${n}`);
-  for (const n of candNums) if (!srcNums.includes(n)) violations.push(`number-invented:${n}`);
+  // R5 MEAN multiplicity: counts must match — "15 boxes and
+  // 15 bags" rendered with one 15 lost a number; a second
+  // invented 15 is likewise a violation.
+  const countOf = (arr: string[]) => {
+    const m = new Map<string, number>();
+    for (const n of arr) m.set(n, (m.get(n) ?? 0) + 1);
+    return m;
+  };
+  const srcCount = countOf(srcNums), candCount = countOf(candNums);
+  for (const [n, c] of srcCount) {
+    if ((candCount.get(n) ?? 0) < c) violations.push(`number-lost:${n}`);
+  }
+  for (const [n, c] of candCount) {
+    if ((srcCount.get(n) ?? 0) < c) violations.push(`number-invented:${n}`);
+  }
   const srcNeg = NEGATION[input.sourceLang]?.test(input.heard);
   const candNeg = NEGATION[input.targetLang]?.test(cand);
   if (srcNeg && !candNeg) violations.push("negation-dropped");

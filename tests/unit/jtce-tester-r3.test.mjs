@@ -178,7 +178,7 @@ await check("legacy single shape {translated} still parses to tos[0]", () => {
 });
 await check("page leg uses shared contract helper (no drift copy)", () => {
   assert.match(page, /buildTranslateMultiBody\(\{/);
-  assert.match(page, /parseTranslateMultiResponse\(await res\.json\(\), tos\)/);
+  assert.match(page, /parseTranslateMultiResponse\(data, tos\)/);
 });
 
 // ---- §5.2 mixed-mode gating ----
@@ -379,7 +379,7 @@ await check("pending retry bounded with pill event", async () => {
 });
 await check("marker r4", async () => {
   const FLAG = await import(join(outDir, "lib", "jtce-vnext", "flag.js"));
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r4/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r5/);
 });
 
 console.log(`jtce-tester-r3: ${passed} checks passed`);

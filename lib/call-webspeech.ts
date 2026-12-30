@@ -160,9 +160,15 @@ function recognitionCtor(): SpeechRecognitionCtor | null {
 /** R3 SRC12: while JTCE serialized TTS is speaking/queued,
  *  no caller may synth.cancel() it mid-clause. Legacy voice
  *  queues behind instead of cutting the clause. */
-let jtceTtsProtected = false;
+let jtceTtsProtectedCount = 0;
 export function setJtceTtsProtected(on: boolean): void {
-  jtceTtsProtected = on;
+  // R5 TTS: refcounted — clause A ending must not unprotect
+  // clause B still queued/speaking (boolean did exactly that).
+  jtceTtsProtectedCount = Math.max(
+    0, jtceTtsProtectedCount + (on ? 1 : -1));
+}
+export function jtceTtsProtectedActive(): boolean {
+  return jtceTtsProtectedCount > 0;
 }
 export function speakWithSpeechSynthesis(
   text: string,
@@ -190,7 +196,7 @@ export function speakWithSpeechSynthesis(
       const synth = window.speechSynthesis;
       // R3: serialized JTCE clauses never cancel each other;
       // legacy callers queue behind protected JTCE voice.
-      if (!hooks?.queue && !jtceTtsProtected) synth.cancel();
+      if (!hooks?.queue && !jtceTtsProtectedActive()) synth.cancel();
       // Dec 11 hold round: an iOS audio interruption (call, Siri,
       // backgrounding) leaves speechSynthesis PAUSED — every later
       // utterance queues silently and the translation voice "stops
@@ -224,8 +230,14 @@ export function speakWithSpeechSynthesis(
       }, 1000);
       setTimeout(() => {
         clearInterval(resumeTick);
-        if (!done) {
+        if (!done && !hooks?.queue && !jtceTtsProtectedActive()) {
+          // Legacy wedged-queue recovery only. R5 TTS: a JTCE
+          // queued clause's safety timeout must NOT cancel the
+          // whole queued chain behind it — finish this
+          // utterance, resume, let the chain proceed.
           try { synth.cancel(); synth.resume(); } catch { /* no-op */ }
+        } else if (!done) {
+          try { synth.resume(); } catch { /* no-op */ }
         }
         finish();
       }, safetyMs);

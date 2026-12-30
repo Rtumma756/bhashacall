@@ -83,11 +83,17 @@ export class JtceCallSession {
    *  re-suppress engines (deafness race), and a delayed clear
    *  cannot resurrect duplicate writers. Retired epochs (peer
    *  rejoined under a new incarnation) stay rejected. */
+  private peerCapKnown = new Set<string>();
   private peerCapStamps = new Map<string, {
     epoch: string | null; seq: number; retiredEpochs: string[];
   }>();
   /** Single-writer session coordinator (ChatGPT adopt). */
   coordinator: SessionCoordinator;
+  /** R5 same-room strict: explicit user toggle (no reliable
+   *  auto signal). Strict = floor tail 400 ms + peer playback
+   *  intent blocks my TTS until it ends, so two phones in one
+   *  room never sound together. Capture never gated. */
+  roomMode: "remote" | "same-room" = "remote";
   myId = "";
   myLang: JtceLang = "en";
   private silenceHolds = new Map<string, HeldSilencePatch>();
@@ -280,19 +286,26 @@ export class JtceCallSession {
     stamp?: { seq?: number; epoch?: string },
   ): boolean {
     if (caps === undefined) return false;
-    const seq = typeof stamp?.seq === "number" && Number.isFinite(stamp.seq)
+    const seqRaw = typeof stamp?.seq === "number" && Number.isFinite(stamp.seq)
       ? stamp.seq : null;
-    const epoch = typeof stamp?.epoch === "string" && stamp.epoch
+    const epochRaw = typeof stamp?.epoch === "string" && stamp.epoch
       ? stamp.epoch : null;
+    // R5 B1/B2: a PARTIAL stamp (only seq or only epoch) is
+    // not a stamp — the r4+ wire always sends both. Partial
+    // shapes fall through to the unstamped rule and can never
+    // rewind stamped state or mint a half-stamp.
+    const stamped = seqRaw !== null && epochRaw !== null;
+    const seq = stamped ? seqRaw : null;
+    const epoch = stamped ? epochRaw : null;
     const prev = this.peerCapStamps.get(peerId);
-    if (seq !== null || epoch !== null) {
+    if (stamped) {
       if (prev) {
         if (epoch !== null && prev.retiredEpochs.includes(epoch)) return false;
         if (epoch !== null && prev.epoch !== null && epoch !== prev.epoch) {
           // New incarnation: retire the old epoch, accept.
           this.peerCapStamps.set(peerId, {
             epoch, seq: seq ?? 0,
-            retiredEpochs: [...prev.retiredEpochs, prev.epoch].slice(-4),
+            retiredEpochs: [...prev.retiredEpochs, prev.epoch].slice(-32), // R5 B3: was 4 — replay after 5 incarnations slipped through
           });
         } else if (seq !== null && seq <= prev.seq && prev.epoch === epoch) {
           return false; // stale / duplicate announcement
@@ -310,12 +323,20 @@ export class JtceCallSession {
     } else if (prev && (prev.epoch !== null || prev.seq > 0)) {
       return false; // unstamped cannot override stamped state
     }
+    this.peerCapKnown.add(peerId);
     if (caps.length > 0) this.peerCaps.set(peerId, [...caps]);
     else this.peerCaps.delete(peerId);
     return true;
   }
   peerIsSpeakerOwned(peerId: string): boolean {
     return (this.peerCaps.get(peerId) ?? []).includes("speaker1");
+  }
+  /** R5 B5: distinguish "cap known cleared" (legacy engines
+   *  resumed — envelope must not also write) from "unknown"
+   *  (no announcement yet — accept, mixed-room shape). */
+  peerSpeakerState(peerId: string): "speaker" | "cleared" | "unknown" {
+    if (this.peerIsSpeakerOwned(peerId)) return "speaker";
+    return this.peerCapKnown.has(peerId) ? "cleared" : "unknown";
   }
 
   displayHoldFor(speakerId: string): DisplayHold {

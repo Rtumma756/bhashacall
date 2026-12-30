@@ -207,21 +207,51 @@ export async function POST(req: Request): Promise<NextResponse> {
       { status: 429 },
     );
   }
-  // Only the DISPATCHED leg serves this call, so the bucket
-  // spent is the leg that actually serves (Groq reserve spent
-  // correctly). Failure -> client retry -> next dispatch
-  // rotates to the next leg. Gemini primary by pool order.
-  const jtceLegOrder = jtceDispatch
-    ? [jtceDispatch.leg as "gemini" | "ernie" | "groq"]
-    : undefined;
-  const onLegOutcome = jtce
-    ? (leg: "gemini" | "ernie" | "groq", outcome: { ok: boolean; rateLimited: boolean; status?: number }) => {
-        if (outcome.ok) jtcePool.recordSuccess(leg);
-        else jtcePool.recordFailure(leg, Date.now(), {
-          status: outcome.rateLimited ? 429 : outcome.status,
-        });
+  // R5 QUOTA-d in-call reroute: the dispatched leg serves
+  // first (bucket spent = leg that serves, Groq reserve
+  // correct); on failure/shape-reject/429 the SAME request
+  // reroutes to the next pool leg (spending its bucket, max
+  // 3 legs) instead of returning delayed and waiting for the
+  // client retry tick. Gemini primary by pool order. Failure
+  // cools the leg so the next dispatch differs. Exhaustion
+  // returns retryAfterMs = earliest pool wait (client honours
+  // it, R5 QUOTA-e).
+  const jtceSpeakerId = typeof (body as { speakerId?: unknown }).speakerId === "string"
+    ? (body as { speakerId: string }).speakerId : "room";
+  type LegName = "gemini" | "ernie" | "groq";
+  const jtceTranslateWithReroute = async (
+    args: Omit<Parameters<typeof translateWithFallback>[0],
+      "legOrder" | "onLegOutcome">,
+  ) => {
+    let leg = jtceDispatch!.leg as LegName;
+    let last: Awaited<ReturnType<typeof translateWithFallback>> | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const result = await translateWithFallback({
+        ...args, legOrder: [leg],
+      });
+      last = result;
+      if (result.ok) {
+        jtcePool.recordSuccess(leg);
+        return { result, retryAfterMs: undefined as number | undefined };
       }
-    : undefined;
+      jtcePool.recordFailure(leg, Date.now(), {
+        status: result.error === "rate_limited" ? 429 : 502,
+      });
+      if (result.error === "rate_limited" &&
+          result.rateLimitedLeg === "gemini") {
+        geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;
+      }
+      const next = jtcePool.dispatch({
+        speakerId: jtceSpeakerId, nowMs: Date.now(),
+      });
+      if (!next) break;
+      leg = next.leg as LegName;
+    }
+    return {
+      result: last!,
+      retryAfterMs: jtcePool.earliestWaitMs(Date.now()),
+    };
+  };
 
   // JTCE multi-target: ONE provider call returns JSON for all
   // listener languages (1 quota unit per clause, not per lang).
@@ -249,19 +279,64 @@ export async function POST(req: Request): Promise<NextResponse> {
     });
     const langList = tos.map((t) => `${t} (${GROQ_LANG_NAME[t]})`).join(", ");
     const parseMulti = (raw: string): Record<string, unknown> | null => {
-      try {
-        const parsed = JSON.parse(
-          raw.replace(/^```(?:json)?|```$/g, "").trim()) as unknown;
-        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-          ? (parsed as Record<string, unknown>) : null;
-      } catch { return null; }
+      // R5 A5/A6: providers wrap JSON in fences/prose and use
+      // uppercase lang keys despite the prompt. Extract the
+      // first balanced {...} object anywhere in the reply and
+      // lowercase its keys — a usable translation must not die
+      // on wrapping. (A4 plain text handled in usableLangs.)
+      const text = String(raw ?? "");
+      const start = text.indexOf("{");
+      if (start < 0) return null;
+      let depth = 0, inStr = false, esc = false;
+      for (let i = start; i < text.length; i++) {
+        const c = text[i];
+        if (esc) { esc = false; continue; }
+        if (c === "\\" && inStr) { esc = true; continue; }
+        if (c === '"') inStr = !inStr;
+        else if (!inStr && c === "{") depth++;
+        else if (!inStr && c === "}") {
+          depth--;
+          if (depth === 0) {
+            try {
+              const parsed = JSON.parse(text.slice(start, i + 1)) as unknown;
+              if (!parsed || typeof parsed !== "object" ||
+                  Array.isArray(parsed)) return null;
+              const out: Record<string, unknown> = {};
+              for (const [k, v] of Object.entries(
+                parsed as Record<string, unknown>)) {
+                out[k.toLowerCase()] = v;
+              }
+              return out;
+            } catch { return null; }
+          }
+        }
+      }
+      return null;
     };
     // Langs usable from one provider reply: present, non-empty,
     // meaning check passes, guard does not empty it.
     const usableLangs = (raw: string): Record<string, string> => {
       const parsed = parseMulti(raw);
       const out: Record<string, string> = {};
-      if (!parsed) return out;
+      if (!parsed) {
+        // R5 A4: plain-text reply on a SINGLE-target call is
+        // the translation (2-person shape) if it passes the
+        // same meaning + guard checks — never a 502 for shape
+        // alone. Multi-target plain text cannot be split and
+        // still rejects (reroute tries the next leg).
+        if (tos.length === 1) {
+          const v = String(raw ?? "").replace(/^```[a-z]*|```$/g, "").trim();
+          const t = tos[0];
+          if (v && checkMeaning({
+            heard: cleanText, sourceLang: jtceSource,
+            targetLang: t as JtceLang, candidate: v,
+          }).ok) {
+            const guarded = guardTranslation(v, cleanText, t as Lang);
+            if (guarded.trim()) out[t] = guarded;
+          }
+        }
+        return out;
+      }
       for (const t of tos) {
         const v = parsed[t];
         if (typeof v !== "string" || !v.trim()) continue;
@@ -276,31 +351,32 @@ export async function POST(req: Request): Promise<NextResponse> {
       return out;
     };
     let multiResult;
+    let multiRetryAfterMs: number | undefined;
     try {
-      multiResult = await translateWithFallback({
+      const routed = await jtceTranslateWithReroute({
         systemPrompt: `${multi.system} Translate into EACH of these languages: ${langList}. Output ONLY a JSON object mapping each language code to its translation, e.g. {"en":"...","hi":"..."}. No other text.`,
         userText: multi.user,
         groqKey: apiKey, openRouterKey, geminiKey,
         speakerLang: typeof speakerLang === "string" ? speakerLang : undefined,
-        forceGemini, legOrder: jtceLegOrder, onLegOutcome,
+        forceGemini,
         validate: (translated: string) => {
-          if (!parseMulti(translated)) return "multi-bad-json";
-          // At least one usable lang = accept (partial ok);
-          // zero usable = hard reject, never an empty success.
+          // At least one usable lang = accept (partial ok,
+          // plain-text tos=1 included); zero usable = hard
+          // reject -> in-call reroute, never an empty success.
           return Object.keys(usableLangs(translated)).length > 0
             ? null : "multi-no-valid-lang";
         },
         fetchFn: fetch,
       });
+      multiResult = routed.result;
+      multiRetryAfterMs = routed.retryAfterMs;
     } catch { return groqUnreachable(); }
     if (!multiResult.ok) {
-      if (multiResult.error === "rate_limited") {
-        if (multiResult.rateLimitedLeg === "gemini") {
-          geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;
-        }
-        return groqUpstreamError(429);
-      }
-      return groqUpstreamError(502);
+      const status = multiResult.error === "rate_limited" ? 429 : 502;
+      return NextResponse.json(
+        { error: status === 429 ? "rate_limited" : "upstream",
+          retryAfterMs: multiRetryAfterMs ?? 4000 },
+        { status });
     }
     const translations = usableLangs(multiResult.translated);
     const missing = tos.filter((t) => !translations[t]);
@@ -311,8 +387,9 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
 
   let result;
+  let singleRetryAfterMs: number | undefined;
   try {
-    result = await translateWithFallback({
+    const singleArgs = {
       systemPrompt,
       userText,
       groqKey: apiKey,
@@ -320,10 +397,6 @@ export async function POST(req: Request): Promise<NextResponse> {
       geminiKey,
       speakerLang: typeof speakerLang === "string" ? speakerLang : undefined,
       forceGemini,
-      // Ranked verdict (round 4): soft coverage eligible for
-      // the least-violating-leg exhaustion pick; transliteration hard.
-      legOrder: jtceLegOrder,
-      onLegOutcome,
       validate: (translated: string) => {
         const guarded = guardTranslation(translated, cleanText, to as Lang);
         if (jtce && jtceSource) {
@@ -341,11 +414,25 @@ export async function POST(req: Request): Promise<NextResponse> {
           (from !== "auto" ? from : speakerName ? speakerLang : undefined) as Lang | undefined);
       },
       fetchFn: fetch,
-    });
+    };
+    if (jtce && jtceDispatch) {
+      const routed = await jtceTranslateWithReroute(singleArgs);
+      result = routed.result;
+      singleRetryAfterMs = routed.retryAfterMs;
+    } else {
+      result = await translateWithFallback(singleArgs);
+    }
   } catch {
     return groqUnreachable();
   }
   if (!result.ok) {
+    if (jtce) {
+      const status = result.error === "rate_limited" ? 429 : 502;
+      return NextResponse.json(
+        { error: status === 429 ? "rate_limited" : "upstream",
+          retryAfterMs: singleRetryAfterMs ?? 4000 },
+        { status });
+    }
     if (result.error === "rate_limited") {
       if (result.rateLimitedLeg === "gemini") {
         geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;

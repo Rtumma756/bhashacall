@@ -343,7 +343,7 @@ await check("PLAY1 playback registry release + prune", () => {
 });
 await check("SRC12 TTS queue:true, no synth.cancel between clauses", () => {
   assert.match(page, /queue: true/);
-  assert.match(webspeech, /if \(!hooks\?\.queue && !jtceTtsProtected\) synth\.cancel\(\)/);
+  assert.match(webspeech, /if \(!hooks\?\.queue && !jtceTtsProtectedActive\(\)\) synth\.cancel\(\)/);
 });
 await check("PLAY3 scheduler release on TTS failure", () => {
   const sch = new S.SpeakerPlaybackScheduler();
@@ -445,12 +445,12 @@ await check("RECV1 truncated correction does not shrink shown translation", () =
 });
 // 59-66 marker / server quota / live wiring / sync revisions
 await check("marker r4", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r4/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r4/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r5/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r5/);
 });
 await check("server quota cap explicit 429 + single dispatched leg", () => {
   assert.match(route, /quota-delayed/);
-  assert.match(route, /\[jtceDispatch\.leg/);
+  assert.match(route, /jtceTranslateWithReroute/);
 });
 await check("semantic commit live: interim provisional, clause committed", () => {
   const s = new LIVE.JtceCallSession({ generation: "genA", nowMs: 0 });

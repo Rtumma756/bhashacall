@@ -46,6 +46,7 @@ import {
   CallWebSpeechSession,
   webSpeechSupported,
   setJtceTtsProtected,
+  jtceTtsProtectedActive,
   speakWithSpeechSynthesis,
   type WebSpeechFailureKind,
 } from "@/lib/call-webspeech";
@@ -236,6 +237,8 @@ import {
   estimateSpeechMs,
   speakerFrameFeatures,
   speakerReadingHoldMs,
+  InterimAccelerator,
+  PENDING_RETRY_MAX_ATTEMPTS,
   type ClauseVadEvent,
   type SpeakerEnvelope,
 } from "@/lib/jtce-vnext/speaker";
@@ -409,7 +412,8 @@ function speakHello(lang: Lang): void {
   try {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     const synth = window.speechSynthesis;
-    synth.cancel();
+    // R5 TTS: tap-to-hear never cancels a protected JTCE chain.
+    if (!jtceTtsProtectedActive()) synth.cancel();
     const u = new SpeechSynthesisUtterance(LANG_META[lang].hello);
     u.lang = LANG_META[lang].speech;
     u.volume = TRANSLATION_TTS_VOLUME;
@@ -2621,6 +2625,11 @@ export default function Home() {
     jtceCaptureFailedRef.current = !withCap;
   }, []);
   const [jtcePill, setJtcePill] = useState("");
+  /** R5 QUOTA-e: server retry-after hint for the next retry. */
+  const jtceRetryAfterRef = useRef(0);
+  /** R5 same-room strict toggle (explicit; no auto signal). */
+  const [jtceSameRoom, setJtceSameRoom] = useState(false);
+  const jtceSameRoomRef = useRef(false);
   const jtceIntentDedupeRef = useRef(new Map<string, number>());
   const jtceApplyEnvelopeRef = useRef<
     (env: SpeakerEnvelope, senderId: string) => void
@@ -2680,6 +2689,13 @@ export default function Home() {
   }, []);
   /** End/teardown: JTCE state dies with the call. */
   const jtceResetCall = useCallback(() => {
+    // R5 End fencing: delayed clause/interim envelopes and
+    // queued broadcasts die with the call (drop != End, but
+    // teardown is terminal for this session).
+    try {
+      jtceSessionRef.current?.receiver.markEnded();
+      envelopeTransportRef.current?.markEnded();
+    } catch { /* session already gone */ }
     jtceCapsStateRef.current = {
       withCap: false, seq: 1,
       epoch: `e${Math.random().toString(36).slice(2, 10)}`,
@@ -6249,6 +6265,20 @@ export default function Home() {
       // legacy: envelopes dropped, engines run.
       if (!jtceOn(jtceModeRef.current)) return;
       const session = jtceSession();
+      // R5 B5: cap known-CLEARED peer (capture-failure fallback,
+      // legacy receiver engines resumed) must not also write
+      // via held-retry envelopes — duplicate writer window.
+      // Unknown cap (mixed room, no announcement yet) accepts.
+      if (env.kind === "clause" &&
+          env.participantId !== myPeerIdRef.current &&
+          session.peerSpeakerState(env.participantId) === "cleared") {
+        diagRef.current?.noteEngineEvent(
+          "quiet-note",
+          "jtce-speaker envelope dropped: peer cap cleared, legacy engines own this speaker",
+          shortPeerId(senderId),
+        );
+        return;
+      }
       session.myId = myPeerIdRef.current ?? "";
       session.myLang = myLangRef.current as JtceLang;
       session.receiver.setMyLang(myLangRef.current as JtceLang);
@@ -6280,11 +6310,15 @@ export default function Home() {
         return;
       }
       if (env.kind === "interim-clear") {
-        // PROV-c: ellipsis row leaves the box.
-        updateTranscriptTurn(env.participantId, null, {
-          remove: true, removeForce: true,
-          turnId: `${env.id}#${env.clauseSeq}`, jtceSpeaker: true,
-        });
+        // PROV-c + R5 C5: ellipsis row leaves the box UNLESS
+        // the clause already committed (clear reordered after
+        // it) — then the committed translation stays.
+        if (!verdict.interimClearedCommitted) {
+          updateTranscriptTurn(env.participantId, null, {
+            remove: true, removeForce: true,
+            turnId: `${env.id}#${env.clauseSeq}`, jtceSpeaker: true,
+          });
+        }
         return;
       }
       if (env.kind === "retract") {
@@ -6297,7 +6331,11 @@ export default function Home() {
       }
       if (env.kind !== "clause") return;
       const mine = env.participantId === myPeerIdRef.current;
-      const translated = env.translations[myLangRef.current as JtceLang];
+      // R5 C4: render the LEDGER-GUARDED envelope (monotonic
+      // shown text), never the raw wire envelope — an older
+      // sender's erasing revision cannot shrink the box.
+      const shownEnv = verdict.envelope ?? env;
+      const translated = shownEnv.translations[myLangRef.current as JtceLang];
       const sameLang = env.speakerLang === myLangRef.current;
       // Caption-first: text renders (and holds) before voice.
       updateTranscriptTurn(env.participantId, env.speakerLang, {
@@ -6306,18 +6344,20 @@ export default function Home() {
         translated: sameLang ? undefined : translated,
         translatedFinal: sameLang ? undefined : Boolean(translated),
         sameLanguage: sameLang || undefined,
-        delayed: env.translationState === "delayed" || undefined,
+        delayed: shownEnv.translationState === "delayed" || undefined,
         turnId: `${env.id}#${env.clauseSeq}`,
         servedBy: env.servedBy[`translate:${myLangRef.current}`] ?? env.servedBy.asr,
         onsetAtMs: env.onsetAtMs,
         jtceSpeaker: true,
       });
       const hold = session.displayHoldFor(env.participantId);
-      const displayText = translated ?? env.heard;
+      const displayText = translated ?? shownEnv.heard;
       hold.show(displayText, nowMs);
+      // R5 HOLD-b: held-lines strip bounded (latest 4 shown).
       setJtceHeldLines(
         [...session.holds].flatMap(([sid, h]) =>
-          h.visibleLines(nowMs).map((l) => `${shortPeerId(sid)}: ${l}`)));
+          h.visibleLines(nowMs).map((l) => `${shortPeerId(sid)}: ${l}`))
+          .slice(-4));
       setJtceDiagLine(
         `speaker ${env.speakerLang}->${myLangRef.current} · ` +
         `onset→commit ${env.onsetToCommitMs ?? "?"}ms · ` +
@@ -6331,10 +6371,17 @@ export default function Home() {
         if (mine && speakerCaptureRef.current) {
           const capture = speakerCaptureRef.current;
           const attempt = env.revision;
-          if (attempt <= 4) {
+          // R5 C7: timer bound = module bound (6), so the
+          // pending-expired pill actually fires instead of
+          // retry stopping silently under a "retrying" pill.
+          // R5 QUOTA-e: server retryAfterMs floors the delay.
+          if (attempt <= PENDING_RETRY_MAX_ATTEMPTS) {
+            const backoff = Math.min(16000, 4000 * attempt);
+            const delay = Math.max(backoff, jtceRetryAfterRef.current);
+            jtceRetryAfterRef.current = 0;
             window.setTimeout(() => {
               void capture.retryPending().catch(() => {});
-            }, Math.min(16000, 4000 * attempt));
+            }, delay);
           }
         }
       }
@@ -6372,14 +6419,25 @@ export default function Home() {
         return;
       }
       const scheduled = voice && voice.action === "schedule" ? voice : null;
-      // Floor lease LIVE (remote serialized TTS; same-room
-      // strict lease is NOT claimed — no room-mode signal).
+      // R5 COORD: floor holder is THIS clause, not always "me"
+      // (same-holder always granted = decorative lease). A
+      // second clause now genuinely waits. Same-room strict
+      // (explicit toggle) adds the 400 ms tail and waits past
+      // any peer playback intent so two phones in one room
+      // never sound together. Capture never gated.
+      const floorHolder = `${env.id}#${env.clauseSeq}`;
+      const roomMode = jtceSameRoomRef.current ? "same-room" : "remote";
+      session.roomMode = roomMode;
       const floor = session.coordinator.acquireFloor({
-        holder: session.myId || "me", nowMs: Date.now(),
-        durationMs: estimateSpeechMs(translated), roomMode: "remote",
+        holder: floorHolder, nowMs: Date.now(),
+        durationMs: estimateSpeechMs(translated), roomMode,
       });
+      const peerVoiceWait = roomMode === "same-room"
+        ? Math.max(0, session.speakerIntents.activeUntilMs(Date.now()) - Date.now())
+        : 0;
       const waitMs = Math.max(
-        scheduled ? scheduled.startMs - Date.now() : 0, floor.waitMs);
+        scheduled ? scheduled.startMs - Date.now() : 0,
+        floor.waitMs, peerVoiceWait);
       const rate = scheduled?.rate ?? 1.1;
       window.setTimeout(() => {
         if (screenRef.current !== "calling") return;
@@ -6404,10 +6462,24 @@ export default function Home() {
         });
         setVoiceOverSource("conference", true);
         syncRemoteAudioDuck();
+        // R5 COORD: playback registry keyed per clause+lang,
+        // not per utterance (clause 2 overwrote clause 1).
+        const playbackKey = `${env.id}#${env.clauseSeq}:${myLangRef.current}`;
         session.coordinator.registerPlayback(
-          env.id, session.myId || "me",
+          playbackKey, floorHolder,
           Date.now() + estimateSpeechMs(translated) / rate);
         setJtceTtsProtected(true);
+        // R5 TTS: onError+onEnd both fire on some browsers —
+        // release floor/playback/protection/dequeue ONCE.
+        let released = false;
+        const releaseOnce = () => {
+          if (released) return;
+          released = true;
+          session.coordinator.releasePlayback(playbackKey);
+          session.coordinator.releaseFloor(floorHolder);
+          session.coordinator.dequeue(session.myId || senderId);
+          setJtceTtsProtected(false);
+        };
         void speakWithSpeechSynthesis(translated, myLangRef.current, {
           pitch: pitchForSpeaker(env.participantId),
           rate,
@@ -6418,20 +6490,16 @@ export default function Home() {
             sendReceipt(true);
           },
           onError: () => {
-            // Scheduler + floor + playback release on failure.
+            // Scheduler claim released so the clause can
+            // re-voice; floor/playback/protection once.
             if (scheduled) session.receiver.scheduler.release(scheduled.key);
-            session.coordinator.releasePlayback(env.id);
-            session.coordinator.releaseFloor(session.myId || "me");
-            setJtceTtsProtected(false);
+            releaseOnce();
           },
           onEnd: () => {
             setVoiceOverSource("conference", false);
             setAudibleVoiceOverSource("conference", false);
             syncRemoteAudioDuck();
-            session.coordinator.releasePlayback(env.id);
-            session.coordinator.releaseFloor(session.myId || "me");
-            session.coordinator.dequeue(session.myId || senderId);
-            setJtceTtsProtected(false);
+            releaseOnce();
           },
         });
       }, waitMs);
@@ -6664,8 +6732,19 @@ export default function Home() {
               text, from, tos, context, speakerId: myId,
             })),
           });
-          if (!res.ok) throw new Error(`translate-multi ${res.status}`);
-          const parsed = parseTranslateMultiResponse(await res.json(), tos);
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            // R5 QUOTA-e: honour server retryAfterMs.
+            const hint = (data as { retryAfterMs?: unknown }).retryAfterMs;
+            if (typeof hint === "number" && hint > 0) {
+              jtceRetryAfterRef.current = Math.min(hint, 300_000);
+            }
+            throw new Error(`translate-multi ${res.status}`);
+          }
+          const parsed = parseTranslateMultiResponse(data, tos);
+          if (parsed.retryAfterMs) {
+            jtceRetryAfterRef.current = parsed.retryAfterMs;
+          }
           const stall = stallVerdict({ stage: "held", elapsedMs: Date.now() - started });
           if (stall.stalled && stall.pill) setJtcePill(stall.pill);
           if (parsed.missing.length && Object.keys(parsed.translations).length) {
@@ -6694,6 +6773,8 @@ export default function Home() {
       // D3/H6: dedicated second ASR leg corroborates held
       // low-evidence clauses (Groq fallback leg).
       secondLegAsr: async ({ audio, speakerLang, signal }) => {
+        // R5 C8: abort checked BEFORE spending Groq reserve.
+        if (signal?.aborted) throw new Error("second-leg-aborted");
         // Groq reserve spent correctly; empty = hold clause.
         if (!session.asrPool.spendLeg("groq-whisper", Date.now())) {
           throw new Error("groq-reserve-exhausted");
@@ -6756,14 +6837,21 @@ export default function Home() {
       return encodeWav16kMono(pcm);
     };
 
+    // R5 PROV-e first-words accelerator state (closure).
+    let lastOnset: { id: string; seq: number } | null = null;
+    let bufferedInterim = "";
     const handleVadEvents = (events: ReturnType<VadSegmenter["pushFrame"]>) => {
       for (const ev of events) {
         if (ev.type === "onset") {
-          // Provisional caption at onset (publishInterim live
-          // call site; ellipsis only, no invented words).
+          lastOnset = { id: ev.id, seq: ev.seq };
+          // Provisional caption at onset: recognition interim
+          // words if already heard (labelled provisional),
+          // else ellipsis only — never invented words.
           capture.publishInterim({
-            id: ev.id, seq: ev.seq, clauseSeq: 0, interimSeq: 1, heard: "…",
+            id: ev.id, seq: ev.seq, clauseSeq: 0, interimSeq: 1,
+            heard: bufferedInterim || "…",
           });
+          bufferedInterim = "";
         } else if (ev.type === "clause") {
           const wav = sliceWav(ev.audioStartMs, ev.clauseEndMs + 120);
           void capture.handleClause(ev, wav, {
@@ -6776,6 +6864,96 @@ export default function Home() {
         }
       }
     };
+
+    // R5 PROV-e: iOS recognition interim accelerator.
+    // Push-to-talk from a real tap (iOS gesture-only start;
+    // timer restart refused and never reported as mic-blocked),
+    // interim words publish as provisional row for the current
+    // onset, final ignored (PCM clause ASR authoritative),
+    // 15 s watchdog, plain-language errors. Desktop continuous
+    // + auto-restart. Recognition never commits/translates.
+    const accelerator = new InterimAccelerator({ isIOS: plan.isIOS });
+    type RecogLike = {
+      lang: string; interimResults: boolean; continuous: boolean;
+      onresult: ((e: unknown) => void) | null;
+      onerror: ((e: unknown) => void) | null;
+      onend: (() => void) | null;
+      start: () => void; stop: () => void;
+    };
+    let recog: RecogLike | null = null;
+    let recogFromGesture = false;
+    const startRecognition = (fromGesture: boolean) => {
+      if (cancelled || voiceModeRef.current === "call") return;
+      const decision = accelerator.requestStart({
+        fromGesture, nowMs: Date.now(),
+      });
+      if (!decision.ok) return;
+      const w = window as unknown as {
+        SpeechRecognition?: new () => RecogLike;
+        webkitSpeechRecognition?: new () => RecogLike;
+      };
+      const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+      if (!Ctor) { accelerator.stop(); return; }
+      try {
+        recog = new Ctor();
+        recogFromGesture = fromGesture;
+        recog.lang = LANG_BCP47[myLangRef.current];
+        recog.interimResults = true;
+        recog.continuous = !plan.isIOS;
+        recog.onresult = (e: unknown) => {
+          const ev = e as {
+            resultIndex?: number;
+            results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }>;
+          };
+          let interim = "", finalSeen = false;
+          for (let i = ev.resultIndex ?? 0; i < ev.results.length; i++) {
+            const r = ev.results[i];
+            if (r.isFinal) finalSeen = true;
+            else interim += r[0]?.transcript ?? "";
+          }
+          if (interim.trim()) {
+            const out = accelerator.onInterim(interim);
+            if (out.publish) {
+              if (lastOnset) {
+                capture.publishInterim({
+                  id: lastOnset.id, seq: lastOnset.seq,
+                  clauseSeq: 0, interimSeq: 2, heard: out.heard,
+                });
+              } else {
+                bufferedInterim = out.heard;
+              }
+            }
+          }
+          if (finalSeen) accelerator.onFinal();
+        };
+        recog.onerror = (e: unknown) => {
+          const code = (e as { error?: string }).error ?? "unknown";
+          const mapped = accelerator.onError(code, recogFromGesture);
+          if (mapped.userMessage) setJtcePill(mapped.userMessage);
+        };
+        recog.onend = () => {
+          const end = accelerator.onEnd(Date.now());
+          recog = null;
+          if (end.restart && !cancelled) {
+            window.setTimeout(() => startRecognition(false), 300);
+          }
+        };
+        recog.start();
+      } catch {
+        accelerator.stop();
+        recog = null;
+      }
+    };
+    const onTapForInterim = () => startRecognition(true);
+    window.addEventListener("pointerdown", onTapForInterim);
+    if (!plan.isIOS) startRecognition(false);
+    else setJtcePill("Tap the screen, then speak — live first words");
+    const recogWatchdog = window.setInterval(() => {
+      if (accelerator.tick(Date.now()).stop) {
+        try { recog?.stop(); } catch { /* gone */ }
+        recog = null;
+      }
+    }, 1000);
 
     let workletStarted = false;
     let workletCtorFailures = 0;
@@ -6823,6 +7001,15 @@ export default function Home() {
       speakerPcmRef.current = { chunks: [], startMs: Date.now() };
       node.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
         if (cancelled) return;
+        if (voiceModeRef.current === "call") {
+          // R5 B7 (packet-critical): Original Voice mode does
+          // not process speaker clauses — never announce
+          // speaker1 (peers would suppress engines and nobody
+          // translates). Pill names the fix plainly.
+          if (jtceCapsStateRef.current.withCap) announceCaps(false);
+          setJtcePill("Choose Hear translation to translate — Original Voice is on");
+          return;
+        }
         if (!workletProvenRef.current) {
           // CAP-c: first PCM frame = worklet proven; only now
           // advertise speaker1 (peers end receiver engines).
@@ -6830,7 +7017,6 @@ export default function Home() {
           workletAnnouncedDown = false;
           announceCaps(true);
         }
-        if (voiceModeRef.current === "call") return;
         const int16 = new Int16Array(event.data);
         const pcm = new Float32Array(int16.length);
         for (let i = 0; i < int16.length; i++) pcm[i] = int16[i] / 32768;
@@ -6894,6 +7080,10 @@ export default function Home() {
       window.clearInterval(muteTick);
       window.clearInterval(workletTick);
       window.clearInterval(syncTick);
+      window.clearInterval(recogWatchdog);
+      window.removeEventListener("pointerdown", onTapForInterim);
+      accelerator.stop();
+      try { recog?.stop(); } catch { /* gone */ }
       try { speakerNodesRef.current.source?.disconnect(); } catch { /* gone */ }
       try { speakerNodesRef.current.node?.disconnect(); } catch { /* gone */ }
       speakerNodesRef.current = { source: null, node: null };
@@ -13786,14 +13976,20 @@ export default function Home() {
           // legacy) CLEARS caps + roster, so maybeStart below
           // resumes legacy receiver engines — no deafness.
           if (data.jtceCaps !== undefined) {
-            jtceSession().notePeerCaps(id, data.jtceCaps, {
+            // R5 B4: roster relay stores caps ONLY when the
+            // host session applied them — a delayed stale hello
+            // rejected here must not be re-broadcast to a late
+            // joiner (re-suppress deaf / re-duplicate).
+            const capsApplied = jtceSession().notePeerCaps(id, data.jtceCaps, {
               seq: data.jtceCapsSeq, epoch: data.jtceCapsEpoch,
             });
-            setRosterProfile(id, {
-              jtceCaps: data.jtceCaps,
-              jtceCapsSeq: data.jtceCapsSeq ?? null,
-              jtceCapsEpoch: data.jtceCapsEpoch ?? null,
-            });
+            if (capsApplied) {
+              setRosterProfile(id, {
+                jtceCaps: data.jtceCaps,
+                jtceCapsSeq: data.jtceCapsSeq ?? null,
+                jtceCapsEpoch: data.jtceCapsEpoch ?? null,
+              });
+            }
           }
           if (data.jtceGeneration && jtceOn(jtceModeRef.current)) {
             const verdict = jtceSession().negotiateGeneration(
@@ -17329,9 +17525,8 @@ export default function Home() {
     <main className="jt-main">
       {jtceOn(jtceMode) && screen !== "calling" && (
         <div
-          className="text-muted small text-center"
+          className="jtce-marker-pill"
           data-testid="jtce-vnext-marker"
-          style={{ padding: "4px 8px" }}
         >
           {jtceMode === "speaker" ? JTCE_SPEAKER_MARKER : JTCE_BUILD_MARKER} · ledger on · ?jtce=0 to exit
         </div>
@@ -18124,16 +18319,34 @@ export default function Home() {
             </div>
           )}
           {jtceOn(jtceMode) && (
-            <div className="text-muted small" data-testid="jtce-vnext-marker">
-              {jtceMode === "speaker" ? JTCE_SPEAKER_MARKER : JTCE_BUILD_MARKER}
-              {jtcePill ? ` · ${jtcePill}` : ""}
-              {jtceGeneration ? ` · gen ${generationShortHash(jtceGeneration)}` : ""}
-              {jtceDiagLine ? ` · ${jtceDiagLine.replace(/^JTCE vNext · /, "")}` : ""}
+            <div className="jtce-marker-pill" data-testid="jtce-vnext-marker">
+              <span>
+                {jtceMode === "speaker" ? JTCE_SPEAKER_MARKER : JTCE_BUILD_MARKER}
+                {jtcePill ? ` · ${jtcePill}` : ""}
+                {jtceGeneration ? ` · gen ${generationShortHash(jtceGeneration)}` : ""}
+                {jtceDiagLine ? ` · ${jtceDiagLine.replace(/^JTCE vNext · /, "")}` : ""}
+              </span>
+              <button
+                type="button"
+                className="jtce-same-room-btn"
+                data-testid="jtce-same-room"
+                aria-pressed={jtceSameRoom}
+                onClick={() => {
+                  const next = !jtceSameRoomRef.current;
+                  jtceSameRoomRef.current = next;
+                  setJtceSameRoom(next);
+                  setJtcePill(next
+                    ? "Same room: one voice at a time"
+                    : "Remote: voices serialized");
+                }}
+              >
+                Same room {jtceSameRoom ? "on" : "off"}
+              </button>
             </div>
           )}
           {jtceOn(jtceMode) && jtceHeldLines.length > 0 && (
-            <div className="text-muted small" data-testid="jtce-held-lines" aria-live="polite">
-              {jtceHeldLines.map((line, i) => (
+            <div className="jtce-held-lines" data-testid="jtce-held-lines" aria-live="polite">
+              {jtceHeldLines.slice(-4).map((line, i) => (
                 <div key={`${i}-${line.slice(0, 24)}`}>{line}</div>
               ))}
             </div>

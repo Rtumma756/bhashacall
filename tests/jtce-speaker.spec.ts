@@ -6,7 +6,7 @@ import { test, expect } from "@playwright/test";
 test("speaker flag shows r4 marker at phone width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r4/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r5/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 390);
   expect(overflow).toBe(false);
@@ -19,7 +19,7 @@ test("speaker flag shows r4 marker at phone width, no overflow", async ({ page }
 
 test("vnext unchanged, kill switch clears speaker", async ({ page }) => {
   await page.goto("/?jtce=vnext");
-  await expect(page.getByText(/JTCE vNext · build 20261230-r4/)).toBeVisible();
+  await expect(page.getByText(/JTCE vNext · build 20261230-r5/)).toBeVisible();
   await page.goto("/?jtce=0");
   await expect(page.getByText(/JTCE (speaker|vNext) · build/)).toHaveCount(0);
 });
