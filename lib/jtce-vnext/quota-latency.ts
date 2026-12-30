@@ -1,0 +1,384 @@
+/**
+ * JTCE vNext — quota budget + latency scorecard (Dec 30, 2026).
+ *
+ * Pure: no DOM, no env, no provider. Unit-tested in node.
+ *
+ * Free-tier ceilings are the real architecture constraint
+ * (Groq translate 10 RPM is the binding one; Dec 20 finals
+ * starved behind speculative partials). vNext budgets
+ * explicitly: finals/clauses ONLY spend provider quota —
+ * speculation bucket = 0, permanently. A 429 goes to the
+ * alternate leg immediately, never retries the same leg into
+ * the same window, and the cooldown registry can always answer
+ * "which leg serves the next final, and when".
+ *
+ * Latency: per-utterance stage timestamps, p50/p95 per
+ * direction, budget verdicts vs AUDIT-DESIGN §2.11. A missing
+ * stage is `unknown`, never zero — a fast caption must not
+ * hide slow voice.
+ */
+
+export type QuotaStage = "asr" | "translate" | "speculation";
+
+export interface BucketConfig {
+  /** Sustained tokens per minute. */
+  perMinute: number;
+  burst: number;
+}
+
+export const VNEXT_QUOTA: Record<QuotaStage, BucketConfig> = {
+  // Groq Whisper 20 RPM shared: stay under with headroom.
+  asr: { perMinute: 16, burst: 4 },
+  // Groq translate 10 RPM shared: finals/clauses only.
+  translate: { perMinute: 8, burst: 3 },
+  // Dec 20 lesson, permanent: speculation spends NOTHING.
+  speculation: { perMinute: 0, burst: 0 },
+};
+
+export class TokenBucket {
+  private tokens: number;
+  private lastRefillMs: number;
+  constructor(
+    private readonly config: BucketConfig,
+    nowMs: number,
+  ) {
+    this.tokens = config.burst;
+    this.lastRefillMs = nowMs;
+  }
+
+  private refill(nowMs: number): void {
+    const elapsedMin = Math.max(0, nowMs - this.lastRefillMs) / 60_000;
+    this.tokens = Math.min(
+      this.config.burst,
+      this.tokens + elapsedMin * this.config.perMinute,
+    );
+    this.lastRefillMs = nowMs;
+  }
+
+  /** Spend one token if available. Speculation (0/0) never can. */
+  trySpend(nowMs: number): boolean {
+    this.refill(nowMs);
+    if (this.tokens >= 1) {
+      this.tokens -= 1;
+      return true;
+    }
+    return false;
+  }
+
+  available(nowMs: number): number {
+    this.refill(nowMs);
+    return this.tokens;
+  }
+
+  /** ms until one token is available (Infinity when bucket is 0). */
+  waitMs(nowMs: number): number {
+    this.refill(nowMs);
+    if (this.tokens >= 1) return 0;
+    if (this.config.perMinute <= 0) return Number.POSITIVE_INFINITY;
+    return ((1 - this.tokens) / this.config.perMinute) * 60_000;
+  }
+}
+
+export class QuotaBudget {
+  private buckets: Record<QuotaStage, TokenBucket>;
+  counters = { finalsServed: 0, finalsDeferred: 0, speculationDenied: 0, coalesced: 0 };
+
+  constructor(nowMs: number, config: Record<QuotaStage, BucketConfig> = VNEXT_QUOTA) {
+    this.buckets = {
+      asr: new TokenBucket(config.asr, nowMs),
+      translate: new TokenBucket(config.translate, nowMs),
+      speculation: new TokenBucket(config.speculation, nowMs),
+    };
+  }
+
+  /**
+   * May this work spend provider quota? Finals/clauses draw on
+   * their stage bucket; speculation is always denied in vNext
+   * mode, so it can never starve a finished turn.
+   */
+  authorize(stage: QuotaStage, nowMs: number): { allowed: boolean; waitMs: number } {
+    if (stage === "speculation") {
+      this.counters.speculationDenied += 1;
+      return { allowed: false, waitMs: Number.POSITIVE_INFINITY };
+    }
+    const allowed = this.buckets[stage].trySpend(nowMs);
+    if (allowed) this.counters.finalsServed += 1;
+    else this.counters.finalsDeferred += 1;
+    return { allowed, waitMs: allowed ? 0 : this.buckets[stage].waitMs(nowMs) };
+  }
+
+  /**
+   * Under quota pressure, short clauses coalesce into one
+   * translate call instead of queueing behind the bucket.
+   */
+  shouldCoalesce(pendingClauses: number, nowMs: number): boolean {
+    const coalesce =
+      pendingClauses >= 2 && this.buckets.translate.available(nowMs) < 1;
+    if (coalesce) this.counters.coalesced += 1;
+    return coalesce;
+  }
+}
+
+/**
+ * Budget math check: worst-case sustained translate demand at
+ * N speakers × clause rate must stay under the provider cap.
+ * Returns demand RPM and whether it fits.
+ */
+export function quotaDemandCheck(input: {
+  speakers: number;
+  clausesPerSpeakerPerMinute: number;
+  providerCapRpm: number;
+}): { demandRpm: number; fits: boolean } {
+  const demandRpm = input.speakers * input.clausesPerSpeakerPerMinute;
+  return { demandRpm, fits: demandRpm <= input.providerCapRpm };
+}
+
+/* ------------------------------------------------------------------ */
+/* Leg cooldowns: one place that answers "next leg, and when"         */
+/* ------------------------------------------------------------------ */
+
+export class LegCooldowns {
+  private cooledUntil = new Map<string, number>();
+
+  /** Record a leg failure. 429 cools for retry-after (capped);
+   *  deterministic shape refusals cool briefly (fail fast to
+   *  the next leg, never burn the retry budget in silence). */
+  cool(leg: string, nowMs: number, opts: { status?: number; retryAfterMs?: number }): void {
+    let coolMs = 5_000;
+    if (opts.status === 429) coolMs = Math.min(opts.retryAfterMs ?? 15_000, 30_000);
+    else if (opts.status === 502) coolMs = 60_000;
+    else if (opts.status !== undefined && opts.status >= 400 && opts.status < 500) {
+      coolMs = 2_000;
+    }
+    this.cooledUntil.set(leg, nowMs + coolMs);
+  }
+
+  isCooled(leg: string, nowMs: number): boolean {
+    return (this.cooledUntil.get(leg) ?? 0) > nowMs;
+  }
+
+  /**
+   * Pick the next leg for a final: first uncooled leg in the
+   * fixed order. On 429 the failed leg is never retried into
+   * the same window — the alternate serves THIS clause.
+   * Returns null only when every leg is cooled, with the
+   * earliest recovery time.
+   */
+  nextLeg(
+    order: string[],
+    nowMs: number,
+  ): { leg: string } | { leg: null; retryAtMs: number } {
+    for (const leg of order) {
+      if (!this.isCooled(leg, nowMs)) return { leg };
+    }
+    const retryAtMs = Math.min(...order.map((l) => this.cooledUntil.get(l) ?? nowMs));
+    return { leg: null, retryAtMs };
+  }
+}
+
+/** Fixed fallback orders (AUDIT-DESIGN §2.8). Every engagement
+ *  is named on screen + in the envelope (`servedBy`). */
+export const ASR_LEG_ORDER = ["groq-whisper", "gemini-transcribe", "web-speech"] as const;
+export const TRANSLATE_LEG_ORDER = ["groq", "openrouter-ernie", "gemini-flash-lite"] as const;
+
+/* ------------------------------------------------------------------ */
+/* Latency scorecard                                                  */
+/* ------------------------------------------------------------------ */
+
+export type LatencyStageName =
+  | "onset"
+  | "firstCaption"
+  | "clauseFinal"
+  | "translationHeld"
+  | "voiceStart"
+  | "receipt";
+
+export interface UtteranceLatency {
+  utteranceId: string;
+  /** e.g. "te->en" — each direction is its own result. */
+  direction: string;
+  servedBy?: string;
+  stages: Partial<Record<LatencyStageName, number>>;
+}
+
+export const LATENCY_BUDGETS_MS = {
+  firstCaption: { p50: 700, p95: 1_200 },
+  translationHeldFromClauseEnd: { p50: 1_600, p95: 2_500 },
+  voiceStartFromClauseEnd: { p50: 2_200, p95: 3_200 },
+} as const;
+
+export function percentile(values: number[], p: number): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
+  return sorted[Math.max(0, idx)];
+}
+
+export interface DirectionScorecard {
+  direction: string;
+  utterances: number;
+  firstCaptionMs: { p50: number | null; p95: number | null; unknown: number; pass: boolean | null };
+  translationHeldMs: { p50: number | null; p95: number | null; unknown: number; pass: boolean | null };
+  voiceStartMs: { p50: number | null; p95: number | null; unknown: number; pass: boolean | null };
+  servedBy: Record<string, number>;
+}
+
+function stageDeltas(
+  rows: UtteranceLatency[],
+  from: LatencyStageName,
+  to: LatencyStageName,
+): { values: number[]; unknown: number } {
+  const values: number[] = [];
+  let unknown = 0;
+  for (const row of rows) {
+    const a = row.stages[from];
+    const b = row.stages[to];
+    if (a === undefined || b === undefined) {
+      unknown += 1;
+      continue;
+    }
+    // Stage order enforced: a negative delta is a clock/order
+    // bug, counted unknown rather than averaged in as speed.
+    if (b < a) {
+      unknown += 1;
+      continue;
+    }
+    values.push(b - a);
+  }
+  return { values, unknown };
+}
+
+function score(
+  rows: UtteranceLatency[],
+  from: LatencyStageName,
+  to: LatencyStageName,
+  budget: { p50: number; p95: number },
+): DirectionScorecard["firstCaptionMs"] {
+  const { values, unknown } = stageDeltas(rows, from, to);
+  const p50 = percentile(values, 50);
+  const p95 = percentile(values, 95);
+  return {
+    p50,
+    p95,
+    unknown,
+    pass: p50 === null || p95 === null ? null : p50 <= budget.p50 && p95 <= budget.p95,
+  };
+}
+
+/** Per-direction scorecard vs §2.11 budgets. Unknowns counted,
+ *  never zero-filled. */
+export function latencyScorecard(rows: UtteranceLatency[]): DirectionScorecard[] {
+  const byDirection = new Map<string, UtteranceLatency[]>();
+  for (const row of rows) {
+    const list = byDirection.get(row.direction) ?? [];
+    list.push(row);
+    byDirection.set(row.direction, list);
+  }
+  return [...byDirection.entries()].map(([direction, dirRows]) => {
+    const servedBy: Record<string, number> = {};
+    for (const row of dirRows) {
+      const leg = row.servedBy ?? "unknown";
+      servedBy[leg] = (servedBy[leg] ?? 0) + 1;
+    }
+    return {
+      direction,
+      utterances: dirRows.length,
+      firstCaptionMs: score(dirRows, "onset", "firstCaption", LATENCY_BUDGETS_MS.firstCaption),
+      translationHeldMs: score(
+        dirRows,
+        "clauseFinal",
+        "translationHeld",
+        LATENCY_BUDGETS_MS.translationHeldFromClauseEnd,
+      ),
+      voiceStartMs: score(
+        dirRows,
+        "clauseFinal",
+        "voiceStart",
+        LATENCY_BUDGETS_MS.voiceStartFromClauseEnd,
+      ),
+      servedBy,
+    };
+  });
+}
+
+/** One-line diagnostics naming serving engine + direction +
+ *  stage timings for the on-screen diag pill. */
+export function latencyDiagLine(row: UtteranceLatency): string {
+  const delta = (from: LatencyStageName, to: LatencyStageName): string => {
+    const a = row.stages[from];
+    const b = row.stages[to];
+    return a === undefined || b === undefined || b < a ? "?" : `${b - a}ms`;
+  };
+  return (
+    `JTCE vNext · ${row.servedBy ?? "engine?"} · ${row.direction} · ` +
+    `caption ${delta("onset", "firstCaption")} · ` +
+    `translation ${delta("clauseFinal", "translationHeld")} · ` +
+    `voice ${delta("clauseFinal", "voiceStart")}`
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* On-screen reading hold (Rakesh Dec 30: "holding the translation   */
+/* for person to read and understand on screen")                      */
+/* ------------------------------------------------------------------ */
+
+/** Comfortable reading speed for a held translation line. */
+export const READING_CHARS_PER_SECOND = 14;
+export const HOLD_FLOOR_MS = 2_500;
+export const HOLD_CAP_MS = 15_000;
+
+/** Minimum time a translation stays readable, scaled by length:
+ *  floor 2.5 s even for "Okay", cap 15 s for a paragraph. */
+export function readingHoldMs(text: string): number {
+  const chars = [...text.trim()].length;
+  const scaled = (chars / READING_CHARS_PER_SECOND) * 1_000;
+  return Math.round(Math.min(HOLD_CAP_MS, Math.max(HOLD_FLOOR_MS, scaled)));
+}
+
+export interface HeldLine {
+  text: string;
+  shownAtMs: number;
+  holdUntilMs: number;
+}
+
+/**
+ * Display hold state model: the latest line stays; the
+ * previous line is retained visible until its reading hold
+ * expires — no blink, disappear or shrink when a new turn
+ * lands. Box geometry is fixed by participant count (room.ts),
+ * so retention never resizes anything.
+ */
+export class DisplayHold {
+  private currentLine: HeldLine | null = null;
+  private previousLine: HeldLine | null = null;
+
+  show(text: string, atMs: number): HeldLine {
+    if (this.currentLine && this.currentLine.text !== text) {
+      this.previousLine = this.currentLine;
+    }
+    this.currentLine = {
+      text,
+      shownAtMs: atMs,
+      holdUntilMs: atMs + readingHoldMs(text),
+    };
+    return this.currentLine;
+  }
+
+  /** Lines visible at `atMs`: previous (while its hold runs)
+   *  above latest. Latest never expires on its own. */
+  visibleLines(atMs: number): string[] {
+    const lines: string[] = [];
+    if (this.previousLine && atMs < this.previousLine.holdUntilMs) {
+      lines.push(this.previousLine.text);
+    }
+    if (this.currentLine) lines.push(this.currentLine.text);
+    return lines;
+  }
+
+  get current(): HeldLine | null {
+    return this.currentLine;
+  }
+  get previous(): HeldLine | null {
+    return this.previousLine;
+  }
+}

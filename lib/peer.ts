@@ -1033,8 +1033,53 @@ export type TurnSyncMessage = {
    * timeout. Receivers accept it only while the designated
    * translator is still silent on their side (D4). */
   takeover?: boolean;
+  /** JTCE vNext (Dec 30, ?jtce=vnext only): additive ledger
+   * identity for this turn. Old clients ignore it; absence is
+   * always tolerated (mixed-version rooms degrade to legacy). */
+  jtce?: {
+    generation?: string;
+    ledgerId?: string;
+    servedBy?: string;
+  };
   at: number;
 };
+
+/** JTCE vNext playback-intent (Dec 30): a phone announces the
+ * exact TTS text it is ABOUT to play, before first audio, so
+ * every phone in the room pre-registers the echo fingerprint
+ * (same-room speakerphone). Additive: old clients ignore the
+ * unknown type; sent only in ?jtce=vnext mode. */
+export type PlaybackIntentMessage = {
+  type: "playback-intent";
+  from: string;
+  generation?: string;
+  utteranceId: string;
+  text: string;
+  lang: Lang;
+  startsAtMs: number;
+  estimatedDurationMs: number;
+  at: number;
+};
+
+export function isPlaybackIntentMessage(m: unknown): m is PlaybackIntentMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as {
+    type?: unknown; from?: unknown; generation?: unknown;
+    utteranceId?: unknown; text?: unknown; lang?: unknown;
+    startsAtMs?: unknown; estimatedDurationMs?: unknown; at?: unknown;
+  };
+  return (
+    o.type === "playback-intent" &&
+    typeof o.from === "string" &&
+    (o.generation === undefined || typeof o.generation === "string") &&
+    typeof o.utteranceId === "string" &&
+    typeof o.text === "string" && o.text.length > 0 && o.text.length <= 2000 &&
+    (o.lang === "hi" || o.lang === "te" || o.lang === "gu" || o.lang === "en") &&
+    typeof o.startsAtMs === "number" &&
+    typeof o.estimatedDurationMs === "number" &&
+    typeof o.at === "number"
+  );
+}
 
 /** Conference profile update (Dec 11): name / language / mute
  * changed mid-call. Broadcast to every peer; the host folds it
@@ -1097,6 +1142,7 @@ export type PeerMessage =
   | LeavingMessage
   | WsTextMessage
   | TurnSyncMessage
+  | PlaybackIntentMessage
   | ProfileMessage
   | PresenceMessage
   | HostControlMessage;

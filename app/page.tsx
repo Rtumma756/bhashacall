@@ -174,6 +174,7 @@ import {
   isReplacedMessage,
   isReturnedMessage,
   isRosterMessage,
+  isPlaybackIntentMessage,
   isSpeakingMessage,
   isTurnSyncMessage,
   isValidRoomCode,
@@ -208,6 +209,26 @@ import {
   type VoiceMode,
   type WsTextMessage,
 } from "@/lib/peer";
+import {
+  JTCE_BUILD_MARKER,
+  JTCE_STORAGE_KEY,
+  resolveJtceMode,
+  withJtceParam,
+  type JtceMode,
+} from "@/lib/jtce-vnext/flag";
+import { JtceLedger } from "@/lib/jtce-vnext/ledger";
+import { aliasKeyFor } from "@/lib/jtce-vnext/envelope";
+import {
+  PlaybackIntentRegistry,
+  isStockPhrase,
+  silenceGateDecision,
+} from "@/lib/jtce-vnext/gates";
+import { mintRoomGeneration } from "@/lib/jtce-vnext/room";
+import {
+  latencyDiagLine,
+  readingHoldMs,
+  type UtteranceLatency,
+} from "@/lib/jtce-vnext/quota-latency";
 import type { Peer } from "peerjs";
 
 type Screen = "home" | "waiting" | "calling" | "ended";
@@ -2519,6 +2540,43 @@ export default function Home() {
   // (lib/utterance-registry). Every writer crosses
   // updateTranscriptTurn, so identity resolves there, once.
   const utteranceRegistryRef = useRef(new UtteranceRegistry());
+  // JTCE vNext (Dec 30): ?jtce=vnext turns on the single-writer
+  // ledger at the turn funnel + echo pre-registration + diag
+  // line; ?jtce=0 is the kill switch. Default OFF — legacy
+  // pipeline byte-identical when off, seamless fallback always.
+  const [jtceMode, setJtceMode] = useState<JtceMode>("off");
+  const jtceModeRef = useRef<JtceMode>("off");
+  const jtceLedgerRef = useRef<JtceLedger | null>(null);
+  const jtceIntentsRef = useRef(new PlaybackIntentRegistry());
+  const jtceGenerationRef = useRef("");
+  const jtceTimingRef = useRef(new Map<string, UtteranceLatency>());
+  const [jtceDiagLine, setJtceDiagLine] = useState("");
+  // Broadcast hook for playback-intent (assigned where
+  // sendToAllDataConns is defined, below).
+  const jtceBroadcastRef = useRef<(msg: PeerMessage) => boolean>(() => false);
+  useEffect(() => {
+    try {
+      const resolved = resolveJtceMode({
+        search: window.location.search,
+        stored: window.localStorage.getItem(JTCE_STORAGE_KEY),
+      });
+      if (resolved.store) window.localStorage.setItem(JTCE_STORAGE_KEY, resolved.store);
+      if (resolved.clearStored) window.localStorage.removeItem(JTCE_STORAGE_KEY);
+      jtceModeRef.current = resolved.mode;
+      setJtceMode(resolved.mode);
+    } catch {
+      /* storage unavailable: stay legacy */
+    }
+  }, []);
+  const jtceLedger = useCallback((): JtceLedger => {
+    if (!jtceLedgerRef.current) {
+      if (!jtceGenerationRef.current) {
+        jtceGenerationRef.current = mintRoomGeneration();
+      }
+      jtceLedgerRef.current = new JtceLedger(jtceGenerationRef.current);
+    }
+    return jtceLedgerRef.current;
+  }, []);
   // Turns already claimed by the lag rescue / catch-up (Dec 4):
   // the rescue fires from two places (the 1 s watchdog and the
   // session-end catch-up) and must never translate the same turn
@@ -3571,6 +3629,13 @@ export default function Home() {
         takeoverSpeakers: [...takeoverSpeakersRef.current],
         peerLastSeen: Object.fromEntries(peerLastSeenRef.current),
         utteranceRegistry: utteranceRegistryRef.current.snapshot(),
+        jtce: {
+          mode: jtceModeRef.current,
+          generation: jtceGenerationRef.current,
+          ledger: jtceLedgerRef.current?.snapshot() ?? null,
+          intents: { ...jtceIntentsRef.current.counters },
+          diagLine: jtceDiagLine,
+        },
         voiceQueueSize: confVoiceQueueRef.current.size,
         voiceQueueOrder: confVoiceQueueRef.current.peekOrder(),
       },
@@ -5343,6 +5408,98 @@ export default function Home() {
           return true;
         }
       }
+      // JTCE vNext (Dec 30, ?jtce=vnext only): the ledger is
+      // the single writer at this funnel. Duplicate identities
+      // (local/sync/fan-out/rescue copies of one utterance) drop
+      // here once; genuine repeats carry a new turn id and are
+      // kept — dedupe by identity, never text alone. Interim
+      // revisions that would shake shown words are withheld
+      // until the final replaces in place once. Silence never
+      // delivered: a stock-phrase heard-final at ambient energy
+      // is dropped + tombstoned. Legacy path untouched when off.
+      if (jtceModeRef.current === "vnext") {
+        const nowMs = Date.now();
+        if (patch.removeForce === true && patch.guardDropped === true && patch.turnId) {
+          const alias = aliasKeyFor(peerId, patch.turnId);
+          if (alias) jtceLedger().retract(`legacy:${alias}`, "guard-force-remove", true);
+        } else if (
+          patch.remove !== true && patch.guardDropped !== true &&
+          patch.failed === undefined &&
+          (patch.heard?.trim() || patch.translated?.trim())
+        ) {
+          if (
+            patch.heardFinal === true && patch.heard?.trim() &&
+            patch.turnRms !== undefined && isStockPhrase(patch.heard)
+          ) {
+            const gate = silenceGateDecision({
+              text: patch.heard,
+              evidence: {
+                turnRms: patch.turnRms,
+                gate: 0.004,
+                speechMs: patch.turnRms < 0.004 ? 0 : 1000,
+                peakRms: patch.turnRms,
+              },
+            });
+            if (gate.action !== "deliver") {
+              if (patch.turnId) guardDroppedTurnIdsRef.current.add(patch.turnId);
+              diagRef.current?.noteEngineEvent(
+                "quiet-note",
+                `jtce-vnext silence gate ${gate.action}: ${gate.reason}`,
+                shortPeerId(peerId),
+              );
+              return true;
+            }
+          }
+          const verdict = jtceLedger().applyLegacyPatch({
+            speakerId: peerId,
+            turnId: patch.turnId,
+            heard: patch.heard,
+            heardFinal: patch.heardFinal === true,
+            translated: patch.translated,
+            translatedFinal: patch.translatedFinal === true,
+            speakerLang: fromLang ?? undefined,
+            atMs: nowMs,
+          });
+          if (verdict.action === "duplicate" || verdict.action === "reject") {
+            diagRef.current?.noteEngineEvent(
+              "quiet-note",
+              `jtce-vnext ledger ${verdict.action}: ${verdict.utteranceId ?? ""} ${verdict.reason ?? ""}`,
+              shortPeerId(peerId),
+            );
+            return true;
+          }
+          // Latency diag: serving engine + direction + stage ms.
+          const timingKey = `${peerId}|${patch.turnId ?? verdict.utteranceId ?? ""}`;
+          let timing = jtceTimingRef.current.get(timingKey);
+          if (!timing) {
+            timing = {
+              utteranceId: verdict.utteranceId ?? timingKey,
+              direction: `${fromLang ?? "?"}->${myLangRef.current}`,
+              servedBy: "ledger",
+              stages: { onset: nowMs },
+            };
+            jtceTimingRef.current.set(timingKey, timing);
+            if (jtceTimingRef.current.size > 200) {
+              jtceTimingRef.current = new Map(
+                [...jtceTimingRef.current].slice(-100),
+              );
+            }
+          }
+          if (patch.heard?.trim() && timing.stages.firstCaption === undefined) {
+            timing.stages.firstCaption = nowMs;
+          }
+          if (patch.heardFinal === true && timing.stages.clauseFinal === undefined) {
+            timing.stages.clauseFinal = nowMs;
+          }
+          if (patch.translatedFinal === true && patch.translated?.trim()) {
+            if (timing.stages.clauseFinal === undefined) timing.stages.clauseFinal = nowMs;
+            timing.stages.translationHeld = nowMs;
+            setJtceDiagLine(
+              `${latencyDiagLine(timing)} · hold ${Math.round(readingHoldMs(patch.translated) / 100) / 10}s`,
+            );
+          }
+        }
+      }
       if (patch.heard !== undefined && patch.heard.trim() && patch.heardFinal !== true) {
         lastHeardInterimAtRef.current = Date.now();
       }
@@ -5420,7 +5577,7 @@ export default function Home() {
       if (patch.heard !== undefined) setHeardCaption(patched.heard);
       return false;
     },
-    [],
+    [jtceLedger],
   );
 
   // Dec 9 (P2, turn sync): send one side's turn to the speaker's
@@ -5565,6 +5722,15 @@ export default function Home() {
                 null,
             }
           : {}),
+        // JTCE vNext additive identity (old clients ignore).
+        ...(jtceModeRef.current === "vnext"
+          ? {
+              jtce: {
+                generation: jtceGenerationRef.current || undefined,
+                ledgerId: aliasKeyFor(speakerPeerId, turnId) ?? undefined,
+              },
+            }
+          : {}),
       };
       // Via the ref (same pattern as sendBackgrounded): the
       // real sender is declared below this callback, and the
@@ -5649,6 +5815,38 @@ export default function Home() {
       identity?: { speakerId?: string; turnKey?: string },
     ) => {
       echoGuardRef.current.recordPlayed(text, source, Date.now(), identity);
+      // JTCE vNext: pre-register playback intent locally AND
+      // broadcast it to the room, so every phone's echo gate
+      // knows the exact text before/at first audio (same-room
+      // speakerphone). Mic is never held; this is subtractive
+      // fingerprinting, not muting.
+      if (jtceModeRef.current === "vnext" && text.trim()) {
+        const nowMs = Date.now();
+        const intent = {
+          kind: "playback-intent" as const,
+          roomGeneration: jtceGenerationRef.current || "local",
+          participantId: myPeerIdRef.current ?? "me",
+          utteranceId: identity?.turnKey ?? `played-${nowMs}`,
+          clauseSeq: 0,
+          text: text.trim(),
+          lang: myLangRef.current,
+          startsAtMs: nowMs + 50,
+          estimatedDurationMs: 0,
+          atMs: nowMs,
+        };
+        jtceIntentsRef.current.register(intent, nowMs);
+        jtceBroadcastRef.current({
+          type: "playback-intent",
+          from: myPeerIdRef.current ?? "",
+          generation: jtceGenerationRef.current || undefined,
+          utteranceId: intent.utteranceId,
+          text: intent.text,
+          lang: myLangRef.current,
+          startsAtMs: intent.startsAtMs,
+          estimatedDurationMs: 0,
+          at: nowMs,
+        });
+      }
     },
     [],
   );
@@ -5693,12 +5891,21 @@ export default function Home() {
         speakerId: peerId,
         turnKey: meta?.turnId ? `${peerId}|${meta.turnId}` : undefined,
       });
-      if (!verdict.suppress) return false;
+      // JTCE vNext: pre-registered playback intents (own +
+      // room-broadcast) judge echo with the fingerprint that
+      // existed BEFORE the audio. Genuine repeat/quote after
+      // the tail is kept by the registry's window rules.
+      const jtceVerdict =
+        jtceModeRef.current === "vnext"
+          ? jtceIntentsRef.current.check(text, Date.now(), { isFinal })
+          : null;
+      if (!verdict.suppress && !jtceVerdict?.suppress) return false;
       const detail =
         `echo suppressed (${verdict.source ?? "played"}, ` +
         `containment ${verdict.containment.toFixed(2)}, ` +
         `coverage ${verdict.coverage.toFixed(2)}, ` +
         `${verdict.matchedTokens}/${verdict.candidateTokens} tokens` +
+        `${jtceVerdict?.suppress ? `, jtce:${jtceVerdict.reason}` : ""}` +
         `${isFinal ? "" : ", interim"}) — "${text.trim().slice(0, 60)}"`;
       if (!isFinal) {
         // Interim: caption withheld only; the final is judged
@@ -10977,6 +11184,7 @@ export default function Home() {
     peerUnavailableRef.current.set(goneId, { count, firstAt: prev.firstAt });
   };
   sendToAllDataConnsRef.current = sendToAllDataConns;
+  jtceBroadcastRef.current = sendToAllDataConns;
 
   const onRemoteStream = useCallback(
     (stream: MediaStream, peerId: string, isFake = false) => {
@@ -12464,6 +12672,29 @@ export default function Home() {
           // on my side of the transcript. Never diag-counted
           // (the transcriber counted it), never re-synced.
           applyTurnSync(data, id);
+        } else if (isPlaybackIntentMessage(data)) {
+          // JTCE vNext: peer phone is about to play this exact
+          // TTS text — pre-register the echo fingerprint here
+          // too (same-room speakerphone). VNext mode only;
+          // legacy rooms never receive these.
+          if (jtceModeRef.current === "vnext") {
+            jtceIntentsRef.current.register(
+              {
+                kind: "playback-intent",
+                roomGeneration: data.generation ?? "peer",
+                participantId: data.from,
+                utteranceId: data.utteranceId,
+                clauseSeq: 0,
+                text: data.text,
+                lang: data.lang,
+                startsAtMs: data.startsAtMs,
+                estimatedDurationMs: data.estimatedDurationMs,
+                atMs: data.at,
+              },
+              Date.now(),
+            );
+            echoGuardRef.current.recordPlayed(data.text, "peer-tts", Date.now());
+          }
         } else if (isFullMessage(data)) {
           // The host says the room is full.
           handleFull();
@@ -15173,7 +15404,10 @@ export default function Home() {
     // Dec 12 hero: the link also carries the full catalogue
     // codes — my real pick and the guest language I suggested.
     // hostLang (core) stays for old clients / the joiner cards.
-    return `${window.location.origin}/?room=${roomCode}&hostLang=${myLang}&hostLangCode=${myLangCode}&guestLang=${theirLangCode}`;
+    return withJtceParam(
+      `${window.location.origin}/?room=${roomCode}&hostLang=${myLang}&hostLangCode=${myLangCode}&guestLang=${theirLangCode}`,
+      jtceModeRef.current,
+    );
   }, [roomCode, myLang, myLangCode, theirLangCode]);
 
   const copyLink = useCallback(async () => {
@@ -15695,6 +15929,15 @@ export default function Home() {
 
   return (
     <main className="jt-main">
+      {jtceMode === "vnext" && screen !== "calling" && (
+        <div
+          className="text-muted small text-center"
+          data-testid="jtce-vnext-marker"
+          style={{ padding: "4px 8px" }}
+        >
+          {JTCE_BUILD_MARKER} · ledger on · ?jtce=0 to exit
+        </div>
+      )}
       {/* Raw-audio fallback (hidden): the remote stream is attached
           here, so the call carries voice from the moment it connects.
           It plays continuously — while the translation speaks it
@@ -16480,6 +16723,12 @@ export default function Home() {
                   : engineUi === "fallback"
                     ? `${FALLBACK_ENGINE_LABEL} — Gemini 4 unavailable`
                     : FALLBACK_ENGINE_LABEL}
+            </div>
+          )}
+          {jtceMode === "vnext" && (
+            <div className="text-muted small" data-testid="jtce-vnext-marker">
+              {JTCE_BUILD_MARKER}
+              {jtceDiagLine ? ` · ${jtceDiagLine.replace(/^JTCE vNext · /, "")}` : ""}
             </div>
           )}
           {infoOpen && (
