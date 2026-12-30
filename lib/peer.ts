@@ -1081,6 +1081,39 @@ export function isPlaybackIntentMessage(m: unknown): m is PlaybackIntentMessage 
   );
 }
 
+/** JTCE vNext control (fix round 1): generation negotiation,
+ *  anti-entropy sync request/response (legacy replay entries),
+ *  and delivery receipts for the hearing matrix. Additive:
+ *  old clients ignore the unknown type; sent only in
+ *  ?jtce=vnext mode. Entries are size-capped on receipt. */
+export type JtceControlMessage = {
+  type: "jtce";
+  kind: "generation" | "sync-request" | "sync" | "receipt";
+  from: string;
+  generation?: string;
+  /** sync-request: per-speaker seen seq sets (gap-safe). */
+  seen?: Record<string, number[]>;
+  /** sync: replay entries (ledger ReplayEntry shapes). */
+  entries?: unknown[];
+  /** receipt: ledger utterance id rendered/voiced here. */
+  utteranceId?: string;
+  at: number;
+};
+
+export function isJtceControlMessage(m: unknown): m is JtceControlMessage {
+  if (!m || typeof m !== "object") return false;
+  const o = m as Record<string, unknown>;
+  return (
+    o.type === "jtce" &&
+    (o.kind === "generation" || o.kind === "sync-request" ||
+      o.kind === "sync" || o.kind === "receipt") &&
+    typeof o.from === "string" &&
+    (o.generation === undefined || typeof o.generation === "string") &&
+    (o.entries === undefined || (Array.isArray(o.entries) && o.entries.length <= 200)) &&
+    typeof o.at === "number"
+  );
+}
+
 /** Conference profile update (Dec 11): name / language / mute
  * changed mid-call. Broadcast to every peer; the host folds it
  * into the roster so late joiners converge too. */
@@ -1143,6 +1176,7 @@ export type PeerMessage =
   | WsTextMessage
   | TurnSyncMessage
   | PlaybackIntentMessage
+  | JtceControlMessage
   | ProfileMessage
   | PresenceMessage
   | HostControlMessage;

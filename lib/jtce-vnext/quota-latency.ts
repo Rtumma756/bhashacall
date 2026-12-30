@@ -35,6 +35,24 @@ export const VNEXT_QUOTA: Record<QuotaStage, BucketConfig> = {
   speculation: { perMinute: 0, burst: 0 },
 };
 
+/** Provider caps are SHARED by the whole room (fix round 1):
+ *  three phones each budgeting 8/min authorize 24/min against
+ *  a 10 RPM cap. Per-phone buckets divide the shared budget
+ *  by participant count, so the room total stays under cap:
+ *  translate floor(8/N)/min + burst 1 each (N=3 -> 6/min +
+ *  3 burst <= 10 cap in minute one), ASR floor(16/N). */
+export function quotaConfigForParticipants(
+  participants: number,
+): Record<QuotaStage, BucketConfig> {
+  const n = Math.max(1, Math.floor(participants) || 1);
+  if (n === 1) return VNEXT_QUOTA;
+  return {
+    asr: { perMinute: Math.max(1, Math.floor(16 / n)), burst: 2 },
+    translate: { perMinute: Math.max(1, Math.floor(8 / n)), burst: 1 },
+    speculation: { perMinute: 0, burst: 0 },
+  };
+}
+
 export class TokenBucket {
   private tokens: number;
   private lastRefillMs: number;
@@ -82,8 +100,39 @@ export class TokenBucket {
 export class QuotaBudget {
   private buckets: Record<QuotaStage, TokenBucket>;
   counters = { finalsServed: 0, finalsDeferred: 0, speculationDenied: 0, coalesced: 0 };
+  participants = 1;
 
-  constructor(nowMs: number, config: Record<QuotaStage, BucketConfig> = VNEXT_QUOTA) {
+  constructor(
+    nowMs: number,
+    config: Record<QuotaStage, BucketConfig> = VNEXT_QUOTA,
+    participants = 1,
+  ) {
+    this.participants = Math.max(1, participants);
+    const effective = participants > 1 ? quotaConfigForParticipants(participants) : config;
+    this.buckets = {
+      asr: new TokenBucket(effective.asr, nowMs),
+      translate: new TokenBucket(effective.translate, nowMs),
+      speculation: new TokenBucket(effective.speculation, nowMs),
+    };
+  }
+
+  /** Roster grew/shrank: re-divide the shared cap. Buckets
+   *  restart at the new burst (conservative, never over cap). */
+  setParticipants(participants: number, nowMs: number): void {
+    const n = Math.max(1, Math.floor(participants) || 1);
+    if (n === this.participants) return;
+    this.participants = n;
+    const config = quotaConfigForParticipants(n);
+    this.buckets = {
+      asr: new TokenBucket(config.asr, nowMs),
+      translate: new TokenBucket(config.translate, nowMs),
+      speculation: new TokenBucket(config.speculation, nowMs),
+    };
+  }
+
+  clear(nowMs: number): void {
+    this.counters = { finalsServed: 0, finalsDeferred: 0, speculationDenied: 0, coalesced: 0 };
+    const config = quotaConfigForParticipants(this.participants);
     this.buckets = {
       asr: new TokenBucket(config.asr, nowMs),
       translate: new TokenBucket(config.translate, nowMs),
@@ -257,11 +306,17 @@ function score(
   const { values, unknown } = stageDeltas(rows, from, to);
   const p50 = percentile(values, 50);
   const p95 = percentile(values, 95);
+  // Unknowns dominate -> verdict UNKNOWN, never pass (fix
+  // round 1: 19/20 stages unknown previously "passed").
+  const unknownDominates = unknown > values.length;
   return {
     p50,
     p95,
     unknown,
-    pass: p50 === null || p95 === null ? null : p50 <= budget.p50 && p95 <= budget.p95,
+    pass:
+      p50 === null || p95 === null || unknownDominates
+        ? null
+        : p50 <= budget.p50 && p95 <= budget.p95,
   };
 }
 
@@ -349,36 +404,43 @@ export interface HeldLine {
  * so retention never resizes anything.
  */
 export class DisplayHold {
-  private currentLine: HeldLine | null = null;
-  private previousLine: HeldLine | null = null;
+  private lines: Array<HeldLine & { id: number }> = [];
+  private nextId = 1;
 
   show(text: string, atMs: number): HeldLine {
-    if (this.currentLine && this.currentLine.text !== text) {
-      this.previousLine = this.currentLine;
-    }
-    this.currentLine = {
+    // Every show is its own line instance (fix round 1): a
+    // genuine repeat of identical text is a second held line,
+    // and rapid A,B,C keeps A until ITS hold expires instead
+    // of evicting it when C lands.
+    const line = {
+      id: this.nextId++,
       text,
       shownAtMs: atMs,
       holdUntilMs: atMs + readingHoldMs(text),
     };
-    return this.currentLine;
+    this.lines.push(line);
+    // Bound memory only by expiry + a generous cap; expiry is
+    // judged at read time against the caller's clock.
+    if (this.lines.length > 12) this.lines = this.lines.slice(-12);
+    return line;
   }
 
-  /** Lines visible at `atMs`: previous (while its hold runs)
-   *  above latest. Latest never expires on its own. */
+  /** Lines visible at `atMs`: every unexpired held line in
+   *  arrival order; the latest never expires on its own. */
   visibleLines(atMs: number): string[] {
-    const lines: string[] = [];
-    if (this.previousLine && atMs < this.previousLine.holdUntilMs) {
-      lines.push(this.previousLine.text);
-    }
-    if (this.currentLine) lines.push(this.currentLine.text);
-    return lines;
+    return this.lines
+      .filter((line, i) => i === this.lines.length - 1 || atMs < line.holdUntilMs)
+      .map((line) => line.text);
   }
 
   get current(): HeldLine | null {
-    return this.currentLine;
+    return this.lines[this.lines.length - 1] ?? null;
   }
   get previous(): HeldLine | null {
-    return this.previousLine;
+    return this.lines[this.lines.length - 2] ?? null;
+  }
+
+  clear(): void {
+    this.lines = [];
   }
 }

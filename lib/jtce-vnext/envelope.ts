@@ -256,11 +256,47 @@ export function validateEnvelope(
     if (o.translated !== undefined && typeof o.translated !== "string") {
       return { ok: false, reason: "bad-translated" };
     }
+    if (o.targetLang !== undefined && (typeof o.targetLang !== "string" || !LANGS.has(o.targetLang))) {
+      return { ok: false, reason: "bad-target-lang" };
+    }
+    if (typeof o.finalClause !== "boolean") return { ok: false, reason: "bad-final-clause" };
+    if (kind === "utterance-final" && o.finalClause !== true) {
+      return { ok: false, reason: "final-not-final-clause" };
+    }
+    for (const key of ["heardFinal", "translatedFinal"] as const) {
+      if (o[key] !== undefined && typeof o[key] !== "boolean") {
+        return { ok: false, reason: `bad-${key}` };
+      }
+    }
+    if (o.onsetAtMs !== undefined && (typeof o.onsetAtMs !== "number" || !Number.isFinite(o.onsetAtMs))) {
+      return { ok: false, reason: "bad-onset" };
+    }
   }
   if (kind === "playback-intent") {
     if (typeof o.text !== "string" || !o.text.trim()) return { ok: false, reason: "bad-text" };
     if (typeof o.startsAtMs !== "number" || !Number.isFinite(o.startsAtMs)) {
       return { ok: false, reason: "bad-starts-at" };
+    }
+    if (typeof o.lang !== "string" || !LANGS.has(o.lang)) return { ok: false, reason: "bad-lang" };
+    if (typeof o.clauseSeq !== "number" || !Number.isInteger(o.clauseSeq) || o.clauseSeq < 0) {
+      return { ok: false, reason: "bad-clause-seq" };
+    }
+    if (
+      typeof o.estimatedDurationMs !== "number" ||
+      !Number.isFinite(o.estimatedDurationMs) || o.estimatedDurationMs < 0
+    ) {
+      return { ok: false, reason: "bad-duration" };
+    }
+    if (typeof o.utteranceId !== "string" || !o.utteranceId) {
+      return { ok: false, reason: "bad-utterance-id" };
+    }
+  }
+  if (kind === "delivery-receipt") {
+    if (typeof o.utteranceId !== "string" || !o.utteranceId) {
+      return { ok: false, reason: "bad-utterance-id" };
+    }
+    if (typeof o.clauseSeq !== "number" || !Number.isInteger(o.clauseSeq) || o.clauseSeq < 0) {
+      return { ok: false, reason: "bad-clause-seq" };
     }
   }
   if (kind === "presence") {

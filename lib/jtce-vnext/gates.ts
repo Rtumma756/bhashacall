@@ -93,11 +93,16 @@ export const VOICED_MIN_HARMONICITY = 0.35;
 export const VOICED_MAX_ZCR = 0.35;
 
 export function classifyFrame(f: FrameFeatures): FrameClass {
-  if (f.rms < VOICED_MIN_RMS) return "ambient";
+  if (!Number.isFinite(f.rms) || f.rms < VOICED_MIN_RMS) return "ambient";
   if (
     f.harmonicity >= VOICED_MIN_HARMONICITY &&
     f.zcr <= VOICED_MAX_ZCR
   ) {
+    return "voiced";
+  }
+  // Breathy quiet speech (fix round 1): lower harmonicity but
+  // very low ZCR at quiet-speech energy is voice, not noise.
+  if (f.harmonicity >= 0.28 && f.zcr <= 0.22 && f.rms >= 0.002) {
     return "voiced";
   }
   // Loud, aperiodic, high-ZCR: cough / knock / door slam.
@@ -114,22 +119,29 @@ export type SilenceVerdict =
   | { action: "hold"; reason: string }
   | { action: "drop"; reason: string };
 
-/** Token containment of the shorter text in the longer. */
+/**
+ * Order-aware agreement (fix round 1): Dice coefficient over
+ * the longest common token subsequence. A 2-word second leg
+ * cannot corroborate a long invention (recall counts), and a
+ * scrambled negation does not agree with the original (order
+ * counts) — bag-of-words containment failed both.
+ */
 export function textAgreement(a: string, b: string): number {
   const ta = normalizeEchoTokens(a);
   const tb = normalizeEchoTokens(b);
   if (ta.length === 0 || tb.length === 0) return 0;
-  const setB = new Map<string, number>();
-  for (const t of tb) setB.set(t, (setB.get(t) ?? 0) + 1);
-  let matched = 0;
-  for (const t of ta) {
-    const left = setB.get(t) ?? 0;
-    if (left > 0) {
-      matched += 1;
-      setB.set(t, left - 1);
+  // LCS DP, capped token counts keep this trivially cheap.
+  const A = ta.slice(0, 120);
+  const B = tb.slice(0, 120);
+  let prev = new Array<number>(B.length + 1).fill(0);
+  for (let i = 1; i <= A.length; i++) {
+    const cur = new Array<number>(B.length + 1).fill(0);
+    for (let j = 1; j <= B.length; j++) {
+      cur[j] = A[i - 1] === B[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
     }
+    prev = cur;
   }
-  return matched / Math.min(ta.length, tb.length);
+  return (2 * prev[B.length]) / (A.length + B.length);
 }
 
 export const SECOND_LEG_AGREEMENT_MIN = 0.6;
@@ -156,11 +168,20 @@ export function silenceGateDecision(input: {
   if (!text) return { action: "drop", reason: "empty" };
   if (
     input.confidence !== undefined &&
-    Number.isFinite(input.confidence) &&
-    input.confidence < LOW_CONFIDENCE_MAX
+    (!Number.isFinite(input.confidence) ||
+      input.confidence < 0 ||
+      input.confidence > 1 ||
+      input.confidence < LOW_CONFIDENCE_MAX)
   ) {
+    // Invalid confidence (NaN/out-of-range) fails CLOSED: hold
+    // pending a second leg, never deliver on a broken number.
     if (input.secondLegText === undefined) {
-      return { action: "hold", reason: `low-confidence ${input.confidence.toFixed(2)}` };
+      return {
+        action: "hold",
+        reason: Number.isFinite(input.confidence)
+          ? `low-confidence ${input.confidence.toFixed(2)}`
+          : "invalid-confidence",
+      };
     }
     if (!input.secondLegText?.trim()) {
       return { action: "drop", reason: "low-confidence-second-leg-silent" };
@@ -204,7 +225,21 @@ export interface RegisteredIntent {
   registeredAtMs: number;
   /** True when registered before first audio (the design). */
   preRegistered: boolean;
+  /** Effective window on THIS phone's clock (fix round 1):
+   *  sender wall-clock startsAtMs is never compared against
+   *  the receiver's Date.now() — clock skew leaked echo at
+   *  -60 s and suppressed genuine speech at +60 s. The lead
+   *  (startsAt - sentAt) is rebased onto receipt time. */
+  startsAtMs: number;
   endsAtMs: number;
+}
+
+export interface EchoCandidate {
+  candidateId: string;
+  speakerId: string;
+  text: string;
+  atMs: number;
+  isFinal: boolean;
 }
 
 export interface EchoGateVerdict {
@@ -216,24 +251,44 @@ export interface EchoGateVerdict {
 
 export class PlaybackIntentRegistry {
   private intents: RegisteredIntent[] = [];
-  counters = { registered: 0, preRegistered: 0, late: 0, suppressed: 0, keptAfterTail: 0 };
+  private candidates: EchoCandidate[] = [];
+  counters = {
+    registered: 0, preRegistered: 0, late: 0, suppressed: 0,
+    keptAfterTail: 0, retroactiveRetracts: 0,
+  };
 
   /**
    * Register BEFORE playing. The API shape enforces the order:
    * callers build the intent, register it, broadcast it, and
    * only then start audio. Late registration is counted, never
    * silently treated as pre-registration.
+   *
+   * Receiver-clock rebase (fix round 1): the effective start
+   * is registeredAtMs + max(0, startsAtMs - atMs) — the lead
+   * the sender announced, on this phone's clock. For own
+   * intents registeredAtMs ~= atMs so this is identity; for
+   * peer intents any sender/receiver skew cancels.
    */
   register(intent: PlaybackIntentEnvelope, registeredAtMs: number): RegisteredIntent {
     const duration =
       intent.estimatedDurationMs > 0
         ? intent.estimatedDurationMs
         : estimatePlayedDurationMs(intent.text);
+    const leadMs = Math.max(0, intent.startsAtMs - intent.atMs);
+    // Transit time separates the cases: plausible transit
+    // (<5 s) means clocks are comparable, so sender start is
+    // used directly and late registration is honestly late.
+    // Implausible transit means clock skew: rebase the lead
+    // onto receipt time so skew cancels either direction.
+    const transitMs = registeredAtMs - intent.atMs;
+    const skewed = transitMs < 0 || transitMs >= 5_000;
+    const startsAtMs = skewed ? registeredAtMs + leadMs : intent.startsAtMs;
     const entry: RegisteredIntent = {
       intent: { ...intent, estimatedDurationMs: duration },
       registeredAtMs,
-      preRegistered: registeredAtMs <= intent.startsAtMs,
-      endsAtMs: intent.startsAtMs + duration,
+      preRegistered: skewed ? leadMs >= 0 : registeredAtMs <= startsAtMs,
+      startsAtMs,
+      endsAtMs: startsAtMs + duration,
     };
     this.intents.push(entry);
     if (this.intents.length > 100) this.intents = this.intents.slice(-80);
@@ -241,6 +296,77 @@ export class PlaybackIntentRegistry {
     if (entry.preRegistered) this.counters.preRegistered += 1;
     else this.counters.late += 1;
     return entry;
+  }
+
+  /** Note a delivered candidate so an intent arriving AFTER
+   *  the candidate (arrival race) can retract it. Bounded. */
+  noteCandidate(candidate: EchoCandidate): void {
+    this.candidates.push(candidate);
+    if (this.candidates.length > 60) this.candidates = this.candidates.slice(-40);
+  }
+
+  /**
+   * Arrival-race repair: candidates already delivered that
+   * this (late-arriving) intent proves were echo. The caller
+   * force-removes those rows; genuine candidates outside the
+   * window or below threshold are untouched.
+   */
+  retractCandidatesFor(entry: RegisteredIntent): EchoCandidate[] {
+    const out: EchoCandidate[] = [];
+    this.candidates = this.candidates.filter((c) => {
+      const verdict = this.checkAgainst(entry, c.text, c.atMs, {
+        isFinal: c.isFinal,
+        candidateUtteranceId: c.candidateId,
+      });
+      if (verdict.suppress) {
+        out.push(c);
+        this.counters.retroactiveRetracts += 1;
+        return false;
+      }
+      return true;
+    });
+    return out;
+  }
+
+  private checkAgainst(
+    entry: RegisteredIntent,
+    text: string,
+    atMs: number,
+    opts: { isFinal: boolean; candidateUtteranceId?: string; candidateOnsetAtMs?: number },
+  ): EchoGateVerdict & { afterTailMatch?: boolean } {
+    if (opts.candidateUtteranceId && entry.intent.utteranceId === opts.candidateUtteranceId) {
+      return { suppress: false, reason: "identity-exempt" };
+    }
+    // Speech that STARTED before playback cannot be its echo:
+    // a genuine overlap quote beginning first is kept whole.
+    if (
+      opts.candidateOnsetAtMs !== undefined &&
+      opts.candidateOnsetAtMs < entry.startsAtMs - INTENT_LEAD_MS
+    ) {
+      return { suppress: false, reason: "onset-before-playback" };
+    }
+    const windowStart = entry.startsAtMs - INTENT_LEAD_MS;
+    const windowEnd = entry.endsAtMs + INTENT_TAIL_MS;
+    if (atMs < windowStart) return { suppress: false, reason: "before-window" };
+    if (atMs > windowEnd) {
+      const sim = echoSimilarity(text, entry.intent.text);
+      return {
+        suppress: false,
+        reason: "after-tail",
+        afterTailMatch: sim.matchedTokens >= 3 && sim.containment >= 0.8,
+      };
+    }
+    const strongWindow = atMs <= entry.endsAtMs + INTENT_STRONG_TAIL_MS;
+    const sim = echoSimilarity(text, entry.intent.text);
+    if (echoShouldSuppress(sim, { isFinal: opts.isFinal, strongWindow })) {
+      return {
+        suppress: true,
+        reason: entry.preRegistered ? "pre-registered-echo" : "late-registered-echo",
+        matchedUtteranceId: entry.intent.utteranceId,
+        containment: sim.containment,
+      };
+    }
+    return { suppress: false, reason: "no-match" };
   }
 
   /**
@@ -252,45 +378,45 @@ export class PlaybackIntentRegistry {
   check(
     candidateText: string,
     atMs: number,
-    opts: { isFinal: boolean; candidateUtteranceId?: string },
+    opts: { isFinal: boolean; candidateUtteranceId?: string; candidateOnsetAtMs?: number },
   ): EchoGateVerdict {
     const text = candidateText.trim();
     if (!text) return { suppress: false, reason: "empty" };
     let keptAfterTail = false;
+    let exemptReason: string | null = null;
     for (const entry of this.intents) {
-      if (opts.candidateUtteranceId && entry.intent.utteranceId === opts.candidateUtteranceId) {
-        continue;
-      }
-      const windowStart = entry.intent.startsAtMs - INTENT_LEAD_MS;
-      const windowEnd = entry.endsAtMs + INTENT_TAIL_MS;
-      if (atMs < windowStart) continue;
-      if (atMs > windowEnd) {
-        // Would it have matched inside the window? Then this is
-        // a genuine repeat/quote after the tail — keep, count.
-        const sim = echoSimilarity(text, entry.intent.text);
-        if (sim.matchedTokens >= 3 && sim.containment >= 0.8) keptAfterTail = true;
-        continue;
-      }
-      const strongWindow = atMs <= entry.endsAtMs + INTENT_STRONG_TAIL_MS;
-      const sim = echoSimilarity(text, entry.intent.text);
-      if (echoShouldSuppress(sim, { isFinal: opts.isFinal, strongWindow })) {
+      const verdict = this.checkAgainst(entry, text, atMs, opts);
+      if (verdict.suppress) {
         this.counters.suppressed += 1;
-        return {
-          suppress: true,
-          reason: entry.preRegistered ? "pre-registered-echo" : "late-registered-echo",
-          matchedUtteranceId: entry.intent.utteranceId,
-          containment: sim.containment,
-        };
+        return verdict;
+      }
+      if (verdict.afterTailMatch) keptAfterTail = true;
+      if (verdict.reason === "onset-before-playback" || verdict.reason === "identity-exempt") {
+        exemptReason = verdict.reason;
       }
     }
     if (keptAfterTail) this.counters.keptAfterTail += 1;
-    return { suppress: false, reason: keptAfterTail ? "kept-after-tail" : "no-match" };
+    return {
+      suppress: false,
+      reason: keptAfterTail ? "kept-after-tail" : exemptReason ?? "no-match",
+    };
   }
 
   activeCount(atMs: number): number {
     return this.intents.filter(
-      (e) => atMs >= e.intent.startsAtMs - INTENT_LEAD_MS && atMs <= e.endsAtMs + INTENT_TAIL_MS,
+      (e) => atMs >= e.startsAtMs - INTENT_LEAD_MS && atMs <= e.endsAtMs + INTENT_TAIL_MS,
     ).length;
+  }
+
+  /** Call-session reset (fix round 1): intents/candidates from
+   *  a previous call must never suppress the next call. */
+  clear(): void {
+    this.intents = [];
+    this.candidates = [];
+    this.counters = {
+      registered: 0, preRegistered: 0, late: 0, suppressed: 0,
+      keptAfterTail: 0, retroactiveRetracts: 0,
+    };
   }
 }
 
@@ -315,7 +441,13 @@ export function residualVerdict(input: {
     // Residual proves a live voice beyond the echo; only a
     // verbatim fingerprint with weak residual is echo. Strong
     // residual = genuine overlap/quote — keep whole.
-    if (input.residualRms >= input.micRms * 0.5) {
+    if (
+      input.residualRms >= input.micRms * 0.5 ||
+      // Quiet genuine overlap (fix round 1): residual at/above
+      // quiet-speech level is a live voice beyond the echo,
+      // even when the played voice dominates the mic.
+      input.residualRms >= 0.0025
+    ) {
       return { mintSegment: true, reason: "overlap-residual-speech" };
     }
     return { mintSegment: false, reason: "fingerprint-echo-weak-residual" };
@@ -342,16 +474,27 @@ export class NlmsCanceller {
   private refRing: Float32Array;
   private head = 0;
   readonly taps: number;
+  /** Bulk delay (samples) skipped before the adaptive span —
+   *  speaker->mic paths run 20-80 ms; the span must START
+   *  before the echo arrives and END after its reverb tail. */
+  readonly delaySamples: number;
   private readonly mu: number;
   private readonly leak: number;
   resets = 0;
 
-  constructor(opts?: { taps?: number; mu?: number; leak?: number }) {
-    this.taps = opts?.taps ?? 256; // 16 ms at 16 kHz
-    this.mu = opts?.mu ?? 0.5;
+  constructor(opts?: { taps?: number; mu?: number; leak?: number; delaySamples?: number }) {
+    // Fix round 1: 256 taps = 16 ms could not cancel a 50 ms
+    // delay echo (measured -0.6 dB). Default span is now
+    // 1536 taps = 96 ms at 16 kHz, covering bulk delay +
+    // reverb. NOTE: not wired into the live audio path (no
+    // AudioWorklet reference feed yet) — module-proven only,
+    // and no live claim is made for it.
+    this.taps = opts?.taps ?? 1536;
+    this.delaySamples = Math.max(0, Math.floor(opts?.delaySamples ?? 0));
+    this.mu = opts?.mu ?? 1.0; // faster convergence over long span
     this.leak = opts?.leak ?? 0.9999;
     this.weights = new Float32Array(this.taps);
-    this.refRing = new Float32Array(this.taps);
+    this.refRing = new Float32Array(this.taps + this.delaySamples + 1);
   }
 
   reset(): void {
@@ -359,6 +502,11 @@ export class NlmsCanceller {
     this.refRing.fill(0);
     this.head = 0;
     this.resets += 1;
+  }
+
+  private ringIndex(back: number): number {
+    const n = this.refRing.length;
+    return (((this.head - back) % n) + n) % n;
   }
 
   /** Process one block; reference and mic must be same length. */
@@ -372,8 +520,7 @@ export class NlmsCanceller {
       let estimate = 0;
       let refEnergy = 1e-8;
       for (let k = 0; k < this.taps; k++) {
-        const idx = (this.head - k + this.taps) % this.taps;
-        const ref = this.refRing[idx];
+        const ref = this.refRing[this.ringIndex(this.delaySamples + k)];
         estimate += this.weights[k] * ref;
         refEnergy += ref * ref;
       }
@@ -388,11 +535,12 @@ export class NlmsCanceller {
       if (!doubleTalk) {
         const step = (this.mu * error) / refEnergy;
         for (let k = 0; k < this.taps; k++) {
-          const idx = (this.head - k + this.taps) % this.taps;
-          this.weights[k] = this.weights[k] * this.leak + step * this.refRing[idx];
+          this.weights[k] =
+            this.weights[k] * this.leak +
+            step * this.refRing[this.ringIndex(this.delaySamples + k)];
         }
       }
-      this.head = (this.head + 1) % this.taps;
+      this.head = (this.head + 1) % this.refRing.length;
     }
     if (n > 0 && residualEnergy > micEnergy * 4 + 1e-6) {
       // Diverged (silence step blow-up / path change): reset
@@ -442,26 +590,38 @@ export const PLAYBACK_GAP_MS = 120;
  */
 export class PlaybackScheduler {
   private intervals: PlaybackInterval[] = [];
+  private scheduledIds = new Set<string>();
   private lastEndMs = 0;
-  counters = { scheduled: 0, droppedStale: 0 };
+  counters = { scheduled: 0, droppedStale: 0, deduped: 0 };
 
   schedule(input: {
     utteranceId: string;
     text: string;
     requestedAtMs: number;
+    /** When the schedule decision is being made (stale-age
+     *  check measures total age, not only queue wait). */
+    nowMs?: number;
     durationMs?: number;
     maxAgeMs?: number;
   }): PlaybackInterval | null {
+    // One voice per utterance (fix round 1): scheduling the
+    // same utterance twice voices it twice — dedupe by id.
+    if (this.scheduledIds.has(input.utteranceId)) {
+      this.counters.deduped += 1;
+      return null;
+    }
     const duration =
       input.durationMs && input.durationMs > 0
         ? input.durationMs
         : estimatePlayedDurationMs(input.text);
-    const startMs = Math.max(input.requestedAtMs, this.lastEndMs + PLAYBACK_GAP_MS);
+    const nowMs = input.nowMs ?? input.requestedAtMs;
+    const startMs = Math.max(nowMs, this.lastEndMs + PLAYBACK_GAP_MS);
     const maxAge = input.maxAgeMs ?? 30_000;
-    if (startMs - input.requestedAtMs > maxAge) {
+    if (startMs - input.requestedAtMs > maxAge || nowMs - input.requestedAtMs > maxAge) {
       this.counters.droppedStale += 1;
       return null;
     }
+    this.scheduledIds.add(input.utteranceId);
     const interval: PlaybackInterval = {
       utteranceId: input.utteranceId,
       text: input.text,
@@ -486,5 +646,12 @@ export class PlaybackScheduler {
 
   get scheduled(): PlaybackInterval[] {
     return [...this.intervals];
+  }
+
+  clear(): void {
+    this.intervals = [];
+    this.scheduledIds.clear();
+    this.lastEndMs = 0;
+    this.counters = { scheduled: 0, droppedStale: 0, deduped: 0 };
   }
 }

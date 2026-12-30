@@ -190,7 +190,7 @@ scenario("3-person hearing matrix + late joiner hears from next turn", () => {
   const all = [a, b, c];
   for (const p of all) { p.connect(all); for (const q of all) p.boxes.assign(q.id); }
   // Anti-entropy: late joiner replays committed finals it missed.
-  for (const env of a.ledger.missingSince(c.ledger.vector())) c.receive(env, 15_500);
+  for (const entry of a.ledger.missingSinceSeen(c.ledger.seenSeqs())) c.receive(entry.envelope, 15_500);
   b.speak({ heard: "Second sentence for everyone",
     translations: { te: "అందరికీ రెండవ వాక్యం", hi: "सबके लिए दूसरा वाक्य" }, atMs: 20_000 });
   c.speak({ heard: "तीसरा वाक्य यहाँ है",
@@ -395,7 +395,7 @@ scenario("ledger fuzz 10000 sequences: no dup rows, box purity, claim uniqueness
 /* ---- Rakesh Dec 30 acceptance criteria, measured ---- */
 
 /* 12 — No delay: stage budgets p50/p95, first meaningful clause fast */
-scenario("CRITERION no-delay: p50/p95 within budget, clause before sentence end", () => {
+scenario("CRITERION no-delay ARITHMETIC ONLY (synthetic stage stamps, not measured latency): p50/p95 math + clause cut", () => {
   const rows = [];
   for (let i = 0; i < 40; i++) {
     const onset = i * 10000;
@@ -459,9 +459,9 @@ scenario("CRITERION maintain-context: pronoun context carried + survives drop/re
   assert.ok(prompt.includes("Priya"), "turn-3 prompt carries pronoun antecedent");
   // Drop/rejoin: fresh ledger + anti-entropy replay rebuilds context.
   const fresh = new L.JtceLedger(GEN);
-  for (const env of host.ledger.missingSince(fresh.vector())) fresh.applyEnvelope(env);
+  for (const entry of host.ledger.missingSinceSeen(fresh.seenSeqs())) fresh.applyReplayEntry(entry);
   // missingSince replays host-speaker finals; guest turn replays from guest ledger.
-  for (const env of guest.ledger.missingSince(fresh.vector())) fresh.applyEnvelope(env);
+  for (const entry of guest.ledger.missingSinceSeen(fresh.seenSeqs())) fresh.applyReplayEntry(entry);
   const rebuilt = X.contextFromLedger(fresh);
   assert.ok(rebuilt.lines().some((l) => l.includes("Priya")), "context survives rejoin");
 });

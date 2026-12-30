@@ -111,20 +111,27 @@ export class RoomLifecycle {
   /** Unintentional drop: presence away, ledger + box retained,
    *  call continues, rejoin resumes the same generation. */
   drop(participantId: string): void {
+    if (this.ended) return; // ended is terminal, never overwritten
     const p = this.participants.get(participantId);
     if (p && p.presence === "joined") p.presence = "away";
   }
 
   /** Deliberate leave: box retained, call continues. */
   leave(participantId: string): void {
+    if (this.ended) return; // leave-after-End keeps "ended"
     const p = this.participants.get(participantId);
-    if (p) p.presence = "left";
+    if (p && p.presence !== "ended") p.presence = "left";
   }
 
   /** Host ends for everyone: tombstone the generation. */
   endForAll(hostId: string): boolean {
+    if (this.ended) return false;
     const host = this.participants.get(hostId);
-    if (!host?.isHost || this.ended) return false;
+    // A host who created the room but was never admit()ed (the
+    // page knows its own role) may still end it; a known
+    // non-host may not.
+    if (host && !host.isHost) return false;
+    if (!host && [...this.participants.values()].some((p) => p.isHost)) return false;
     this.ended = true;
     for (const p of this.participants.values()) p.presence = "ended";
     return true;
@@ -221,5 +228,7 @@ export class BoxAssigner {
 export function boxGrid(count: number): { columns: number; rows: number } {
   if (count <= 1) return { columns: 1, rows: 1 };
   if (count === 2) return { columns: 2, rows: 1 };
-  return { columns: 2, rows: 2 };
+  if (count <= 4) return { columns: 2, rows: 2 };
+  const columns = Math.ceil(Math.sqrt(count));
+  return { columns, rows: Math.ceil(count / columns) };
 }

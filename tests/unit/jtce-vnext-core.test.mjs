@@ -139,7 +139,7 @@ check("ledger: truncated translated final keeps fuller shown text", () => {
   assert.equal(clause.translatedFinal, true);
 });
 
-check("ledger legacy: sync twin duplicate, genuine repeat kept, id-less unidentified", () => {
+check("ledger legacy: sync twin duplicate, genuine repeat kept, id-less minted identity", () => {
   const l = new L.JtceLedger(GEN);
   const patch = { speakerId: "bc-a", heard: "that one week", heardFinal: true, atMs: 100 };
   assert.equal(l.applyLegacyPatch({ ...patch, turnId: "v4-e1-24" }).action, "commit");
@@ -148,8 +148,12 @@ check("ledger legacy: sync twin duplicate, genuine repeat kept, id-less unidenti
   assert.equal(l.applyLegacyPatch({ ...patch, turnId: "v4-e1-40", atMs: 300 }).action, "commit");
   // Quote by other speaker, same words — kept.
   assert.equal(l.applyLegacyPatch({ ...patch, speakerId: "bc-b", turnId: "v4-e1-24", atMs: 400 }).action, "commit");
-  assert.equal(l.applyLegacyPatch({ speakerId: "bc-a", heard: "hi", atMs: 500 }).action, "unidentified");
-  assert.equal(l.boxUtterances("bc-a").length, 2);
+  // Fix round 1: id-less gets ledger-minted identity (never
+  // passed through unidentified to duplicate on screen).
+  const idless = l.applyLegacyPatch({ speakerId: "bc-a", heard: "hi", atMs: 500 });
+  assert.notEqual(idless.action, "unidentified");
+  assert.ok(idless.utteranceId.includes("idless"));
+  assert.equal(l.boxUtterances("bc-a").length, 3);
 });
 
 check("ledger: voice claim once per utterance+clause+lang; failure releases, sounded doesn't", () => {
@@ -543,12 +547,17 @@ check("meaning prompt: meaning/idiom/negation/numbers/gender/script + context ca
 
 /* ---------------- integration seam (source contract) ---------------- */
 
-check("page seam: flag-gated ledger at funnel, marker, kill switch", () => {
-  assert.match(page, /jtce-vnext\/ledger/);
+check("page seam: flag-gated session ledger at funnel, marker, kill switch", () => {
+  assert.match(page, /jtce-vnext\/live/);
+  assert.match(page, /JtceCallSession/);
   assert.match(page, /resolveJtceMode/);
   assert.match(page, /JTCE_BUILD_MARKER|JTCE vNext/);
-  assert.match(page, /applyLegacyPatch/);
+  assert.match(page, /session\.applyPatch/);
+  assert.match(page, /jtceStartCall\(true\)/);
+  assert.match(page, /jtceStartCall\(false\)/);
+  assert.match(page, /jtceResetCall\(\)/);
   assert.match(page, /data-testid="jtce-vnext-marker"/);
+  assert.doesNotMatch(page, /servedBy: "ledger"/);
 });
 
 check("peer wire: additive jtce fields only, old clients tolerate absence", () => {

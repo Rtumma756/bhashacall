@@ -151,6 +151,13 @@ export interface TranscriptTurnPatch {
   delayed?: boolean;
   /** Canonical utterance id from lib/utterance-registry. */
   canonicalId?: string;
+  /** JTCE vNext fix round 1: honest diag evidence — ASR
+   *  confidence, serving engine/leg, speech onset. Absent =
+   *  unavailable, never fabricated downstream. */
+  confidence?: number;
+  servedBy?: string;
+  onsetAtMs?: number;
+  secondLegText?: string | null;
 }
 
 /** Dec 9: the engine turn id carried through a callback, plus
@@ -168,6 +175,10 @@ export interface EngineTurnMeta {
    * (stream reset, all legs rejected) — see clearTranslated. */
   clearTranslated?: boolean;
   delayed?: boolean;
+  confidence?: number;
+  servedBy?: string;
+  onsetAtMs?: number;
+  secondLegText?: string | null;
 }
 
 /** Dec 9: a turn's two feed lines. Line 1 is always

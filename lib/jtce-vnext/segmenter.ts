@@ -67,6 +67,26 @@ export class ClauseSegmenter {
     const events: SegmenterEvent[] = [];
     const dur = frame.durationMs ?? 20;
     const frameEnd = frame.atMs + dur;
+    // Frame gap (tab suspended / analyser stalled): a voiced
+    // frame seconds after the last one is a NEW utterance, not
+    // a continuation — close the old one first (fix round 1).
+    if (
+      this.inUtterance &&
+      this.lastVoicedEndMs > 0 &&
+      frame.atMs - this.lastVoicedEndMs >= UTTERANCE_CLOSE_MS &&
+      this.silenceSinceMs === null
+    ) {
+      if (this.clauseHasVoice) events.push(this.cutClause(this.lastVoicedEndMs, "pause"));
+      events.push({
+        type: "utterance-close",
+        clauseCount: this.clauseSeq,
+        voicedMs: this.voicedMs,
+        backchannel: this.voicedMs < BACKCHANNEL_MAX_VOICED_MS,
+        endMs: this.lastVoicedEndMs,
+      });
+      this.inUtterance = false;
+      this.clauseHasVoice = false;
+    }
     if (frame.frameClass === "voiced") {
       if (!this.inUtterance) {
         this.inUtterance = true;
@@ -155,14 +175,44 @@ export class ClauseSegmenter {
  * clause split are re-checked whole — AUDIT-DESIGN §2.3).
  * Out-of-order clause arrival assembles by clauseSeq.
  */
+export function assembleClausesChecked(
+  clauses: Array<{ clauseSeq: number; text: string }>,
+): { text: string; complete: boolean; missing: number[]; duplicatesDropped: number } {
+  const bySeq = new Map<number, string>();
+  let duplicatesDropped = 0;
+  for (const c of clauses) {
+    if (bySeq.has(c.clauseSeq)) {
+      duplicatesDropped += 1; // same clause twice never doubles
+      continue;
+    }
+    bySeq.set(c.clauseSeq, c.text.trim());
+  }
+  const seqs = [...bySeq.keys()].sort((a, b) => a - b);
+  const missing: number[] = [];
+  const parts: string[] = [];
+  if (seqs.length > 0) {
+    for (let seq = seqs[0]; seq <= seqs[seqs.length - 1]; seq++) {
+      const text = bySeq.get(seq);
+      if (text === undefined) {
+        missing.push(seq);
+        // A missing clause (it may carry the negation) is
+        // marked, never silently joined across.
+        parts.push("[…]");
+      } else if (text) {
+        parts.push(text);
+      }
+    }
+  }
+  return {
+    text: parts.join(" ").replace(/\s+/g, " ").trim(),
+    complete: missing.length === 0,
+    missing,
+    duplicatesDropped,
+  };
+}
+
 export function assembleClauses(
   clauses: Array<{ clauseSeq: number; text: string }>,
 ): string {
-  return [...clauses]
-    .sort((a, b) => a.clauseSeq - b.clauseSeq)
-    .map((c) => c.text.trim())
-    .filter(Boolean)
-    .join(" ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return assembleClausesChecked(clauses).text;
 }
