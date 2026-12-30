@@ -253,6 +253,24 @@ export function validateSpeakerEnvelope(
   return { ok: errors.length === 0, errors };
 }
 
+/** R6 B5-complete: a cap known-CLEARED peer (capture-failure
+ *  fallback, legacy receiver engines resumed) must not write
+ *  through ANY speaker-owned envelope kind — clause, interim,
+ *  interim-clear, retract, utterance-final alike (r5 gated
+ *  clause only, so a cleared peer's interim could still show
+ *  a provisional row beside legacy engines). Unknown cap
+ *  (mixed room, no announcement yet) accepts; own envelopes
+ *  always pass; receipt/intent/sync are not writer kinds. */
+export function shouldDropClearedCapEnvelope(input: {
+  kind: string; participantId?: string; myId?: string;
+  peerState: "speaker" | "cleared" | "unknown";
+}): boolean {
+  if (input.peerState !== "cleared") return false;
+  if (!input.participantId || input.participantId === input.myId) return false;
+  return ["clause", "interim", "interim-clear", "retract",
+    "utterance-final"].includes(input.kind);
+}
+
 export function speakerEnvelopeKey(env: SpeakerEnvelope): string {
   switch (env.kind) {
     case "clause": return `clause:${env.id}#${env.clauseSeq}r${env.revision}`;
@@ -670,6 +688,12 @@ export class SpeakerPlaybackScheduler {
 
 /* ---------------- echo intent (receiver-relative) + NLMS ---------------- */
 
+/** R6: same-room voice wait cap. A clause is ~220 chars max
+ *  in practice; estimateSpeechMs(220) ~= 14.3 s, so 15 s covers
+ *  a full legitimate clause + tail while bounding forged or
+ *  runaway intents. */
+export const SAME_ROOM_MAX_WAIT_MS = 15_000;
+
 export class SpeakerIntentRegistry {
   private intents: Array<{
     from: string; utteranceId: string; text: string; lang: JtceLang;
@@ -687,17 +711,27 @@ export class SpeakerIntentRegistry {
       (i) => i.endsAtLocalMs + this.tailMs > receivedAtLocalMs - 60000,
     );
   }
-  /** R5 same-room strict: latest peer playback end (+tail)
-   *  still in the future — my TTS waits past it so two phones
-   *  in one room never sound together. */
-  activeUntilMs(nowMs: number): number {
+  /** R5 same-room strict + R6 cap: latest PEER playback end
+   *  (+tail) still in the future — my TTS waits past it so
+   *  two phones in one room never sound together. Own intents
+   *  never delay my own voice, and the wait is CAPPED at
+   *  SAME_ROOM_MAX_WAIT_MS: a forged/buggy/very-long intent
+   *  (validator allows 60 s) must not silence voice for a
+   *  minute — past ~15 s the clause is stale anyway and a
+   *  possible brief overlap beats a minute of no voice. Text
+   *  is never gated. Echo-check window is NOT capped. */
+  activeUntilMs(nowMs: number, opts: {
+    excludeFrom?: string; maxWaitMs?: number;
+  } = {}): number {
     let until = 0;
     for (const i of this.intents) {
+      if (opts.excludeFrom && i.from === opts.excludeFrom) continue;
       if (nowMs <= i.endsAtLocalMs + this.tailMs) {
         until = Math.max(until, i.endsAtLocalMs + this.tailMs);
       }
     }
-    return until;
+    if (!until) return 0;
+    return Math.min(until, nowMs + (opts.maxWaitMs ?? SAME_ROOM_MAX_WAIT_MS));
   }
   check(candidate: {
     text: string; nowMs: number; residualRms?: number | null;
@@ -946,7 +980,7 @@ export type SpeakerTranslateLeg = (input: {
 export type SpeakerTranslateMultiLeg = (input: {
   text: string; from: JtceLang; tos: JtceLang[]; context: string[];
   signal?: AbortSignal;
-}) => Promise<{ translations: Partial<Record<JtceLang, string>>; servedBy?: string }>;
+}) => Promise<{ translations: Partial<Record<JtceLang, string>>; servedBy?: string; retryAfterMs?: number }>;
 
 /** R3: hard leg deadline — AbortController + race, so a hung
  *  provider can never hang the clause (SRC4/LEG3). */
@@ -966,6 +1000,58 @@ export async function withLegTimeout<T>(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/** R6 latency tail: hedged leg race. Leg 0 starts now; the
+ *  next leg starts immediately on failure OR after hedgeMs
+ *  if leg 0 is still pending (slow-tail hedge, not parallel
+ *  burn on the normal path). First success wins; losers are
+ *  aborted and their late results ignored, so the winner is
+ *  the ONLY text that can commit (no duplicate/hallucination
+ *  surface). Quota spend stays inside each starter, so a
+ *  leg that never starts never spends. */
+export async function hedgedRace<T>(
+  starters: Array<(signal: AbortSignal) => Promise<T>>,
+  opts: { hedgeMs: number },
+): Promise<{ value: T; legIndex: number }> {
+  if (!starters.length) throw new Error("hedgedRace: no legs");
+  return new Promise((resolve, reject) => {
+    const controllers = starters.map(() => new AbortController());
+    let started = 0, failed = 0, settled = false;
+    let lastError: unknown = new Error("hedgedRace: all legs failed");
+    let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+    const armHedge = () => {
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+      if (started < starters.length && !settled) {
+        hedgeTimer = setTimeout(() => startNext(), opts.hedgeMs);
+      }
+    };
+    const startNext = () => {
+      if (settled || started >= starters.length) return;
+      const idx = started++;
+      armHedge();
+      let run: Promise<T>;
+      try { run = starters[idx](controllers[idx].signal); }
+      catch (err) { run = Promise.reject(err); }
+      run.then((value) => {
+        if (settled) return;
+        settled = true;
+        if (hedgeTimer) clearTimeout(hedgeTimer);
+        controllers.forEach((c, i) => { if (i !== idx) c.abort(); });
+        resolve({ value, legIndex: idx });
+      }, (err) => {
+        if (settled) return;
+        lastError = err; failed++;
+        if (started < starters.length) startNext();
+        else if (failed >= starters.length) {
+          settled = true;
+          if (hedgeTimer) clearTimeout(hedgeTimer);
+          reject(lastError);
+        }
+      });
+    };
+    startNext();
+  });
 }
 
 /** Option A LEG-b: combine the module leg-deadline signal
@@ -1021,6 +1107,27 @@ export const HELD_MAX_ATTEMPTS = 4;
 export const HELD_EXPIRY_MS = 90_000;
 export const PENDING_RETRY_MAX_ATTEMPTS = 6;
 
+/** R6 latency tail: held-clause retry delay by reason.
+ *  Transient leg failure (timeout/network) retries fast
+ *  (1.2/2.4/4.8/9.6 s) — the provider blip is usually over;
+ *  quota/429 and corroboration-disagreement keep the slow
+ *  ladder (4/8/16/32 s) so attempts are not burned inside a
+ *  cooldown window or re-asking a deterministic second leg. */
+export function heldRetryDelayMs(reason: string, attempts: number): number {
+  const slow = /429|quota|rate|disagrees|awaiting-corroboration/i.test(reason);
+  return slow
+    ? Math.min(32_000, 4_000 * 2 ** attempts)
+    : Math.min(9_600, 1_200 * 2 ** attempts);
+}
+/** R6: pending-translation retry delay (page timer). First
+ *  retry at 2 s (was 4 s), then 4/8/16/16/16 — cumulative
+ *  window ~62 s, close to the old ~72 s, so a provider that
+ *  recovers late still finds attempts left. Server
+ *  retryAfterMs floors this per clause. */
+export function pendingRetryDelayMs(attempt: number): number {
+  return Math.min(16_000, 2_000 * 2 ** Math.max(0, attempt - 1));
+}
+
 export interface HeldClauseSnapshot {
   clauseKey: string; reason: string; attempts: number;
   heldAtMs: number; expiresAtMs: number; nextRetryAtMs: number;
@@ -1044,6 +1151,10 @@ export class SpeakerCapture {
    *  (target language learned later / quota window moves). */
   private pendingRetry = new Map<string, ClauseEnvelope>();
   private pendingAttempts = new Map<string, number>();
+  /** R6: server retryAfterMs hint PER CLAUSE (was one global
+   *  page ref — clause A's hint floored clause B's retry and
+   *  was consumed by whichever timer fired first). */
+  private pendingRetryAfter = new Map<string, number>();
   /** Option A PROV-b: interimSeq is assigned HERE, monotonic
    *  per clause — onset (seq 1) then clause-cut can never
    *  reuse seq 1 and be dropped as stale by the receiver. */
@@ -1111,6 +1222,10 @@ export class SpeakerCapture {
     return Math.max(2, Math.min(8, Math.floor(12 / this.participants)));
   }
   get pendingRetryCount(): number { return this.pendingRetry.size; }
+  /** Server retryAfterMs floor for THIS clause only. */
+  retryAfterFor(clauseKey: string): number {
+    return this.pendingRetryAfter.get(clauseKey) ?? 0;
+  }
   async retryPending(): Promise<number> {
     if (this.retryPendingInFlight) return 0;
     this.retryPendingInFlight = true;
@@ -1148,7 +1263,8 @@ export class SpeakerCapture {
   reset(generation: string): void {
     (this.opts as { generation: string }).generation = generation;
     this.context = []; this.held.clear(); this.pendingRetry.clear();
-    this.pendingAttempts.clear(); this.interimSeqs.clear();
+    this.pendingAttempts.clear(); this.pendingRetryAfter.clear();
+    this.interimSeqs.clear();
     this.publishChains.clear(); this.translateTimestamps = [];
   }
   observeRemote(env: SpeakerEnvelope): void {
@@ -1281,7 +1397,7 @@ export class SpeakerCapture {
       heldAtMs: prev?.heldAtMs ?? nowMs,
       expiresAtMs: prev?.expiresAtMs ??
         nowMs + (this.opts.heldExpiryMs ?? HELD_EXPIRY_MS),
-      nextRetryAtMs: nowMs + Math.min(32_000, 4_000 * 2 ** attempts),
+      nextRetryAtMs: nowMs + heldRetryDelayMs(reason, attempts),
     });
     this.opts.onHeldEvent?.({ type: "held", clauseKey: key, reason, attempts });
   }
@@ -1387,7 +1503,7 @@ export class SpeakerCapture {
 
   /**
    * Option A LEG-d/e: bounded held retry. Only due entries
-   * (backoff 4/8/16/32 s) re-run, at most HELD_MAX_ATTEMPTS
+   * (reason-shaped backoff, heldRetryDelayMs) re-run, at most HELD_MAX_ATTEMPTS
    * times and never past expiry; exhausted/expired clauses
    * clear their interim row and fire the pill event instead
    * of vanishing or burning quota every tick forever.
@@ -1425,7 +1541,7 @@ export class SpeakerCapture {
         // the next 4 s tick (attempts still bound the total).
         const cur = this.held.get(key);
         if (cur) cur.nextRetryAtMs = now +
-          Math.min(32_000, 4_000 * 2 ** cur.attempts);
+          heldRetryDelayMs(cur.reason, cur.attempts);
       } else if (result.envelope) {
         this.held.delete(key);
         this.publish(result.envelope);
@@ -1502,9 +1618,22 @@ export class SpeakerCapture {
               servedBy[`translate:${to}`] = out.servedBy ?? "translate-multi";
             }
           }
+          if (out?.retryAfterMs && out.retryAfterMs > 0) {
+            this.pendingRetryAfter.set(
+              `${clause.id}#${clause.clauseSeq}`,
+              Math.min(out.retryAfterMs, 300_000));
+          }
           if (!Object.keys(translations).length) state = "delayed";
           else if (Object.keys(translations).length < this.targetLangs.length) state = "partial";
-        } catch { state = "delayed"; }
+        } catch (err) {
+          state = "delayed";
+          const hint = (err as { retryAfterMs?: unknown })?.retryAfterMs;
+          if (typeof hint === "number" && hint > 0) {
+            this.pendingRetryAfter.set(
+              `${clause.id}#${clause.clauseSeq}`,
+              Math.min(hint, 300_000));
+          }
+        }
       }
     }
     for (const to of this.opts.translateMulti ? [] : wantedLangs) {
@@ -1561,6 +1690,7 @@ export class SpeakerCapture {
     } else {
       this.pendingRetry.delete(`${envelope.id}#${envelope.clauseSeq}`);
       this.pendingAttempts.delete(`${envelope.id}#${envelope.clauseSeq}`);
+      this.pendingRetryAfter.delete(`${envelope.id}#${envelope.clauseSeq}`);
     }
     return { action: "commit", envelope };
   }
@@ -2225,7 +2355,12 @@ export class InterimAccelerator {
   state: "idle" | "listening" | "watchdog" = "idle";
   private startedAtMs = 0;
   private lastInterim = "";
-  counters = { starts: 0, interims: 0, finalsIgnored: 0, errors: 0, watchdogStops: 0 };
+  /** R6: after a final, interim is stale shake — rejected
+   *  until the next start (iOS) / next utterance (desktop
+   *  continuous clears it in onFinal). */
+  private finalSeen = false;
+  counters = { starts: 0, interims: 0, finalsIgnored: 0, errors: 0, watchdogStops: 0,
+    interimsRejected: 0 };
   constructor(private readonly opts: { isIOS: boolean; watchdogMs?: number }) {}
   get mode(): "push-to-talk" | "continuous" {
     return this.opts.isIOS ? "push-to-talk" : "continuous";
@@ -2236,17 +2371,26 @@ export class InterimAccelerator {
     { ok: boolean; reason: string; userMessage?: string } {
     if (this.state === "listening") return { ok: false, reason: "already-listening" };
     if (this.opts.isIOS && !input.fromGesture) {
-      return { ok: false, reason: "needs-tap", userMessage: "Tap the screen, then speak — live first words." };
+      return { ok: false, reason: "needs-tap", userMessage: "Tap your box, then speak — live first words." };
     }
     this.state = "listening";
     this.startedAtMs = input.nowMs;
     this.lastInterim = "";
+    this.finalSeen = false;
     this.counters.starts++;
     return { ok: true, reason: this.opts.isIOS ? "ios-gesture-push-to-talk" : "desktop-continuous" };
   }
-  /** Interim result: publish only growing/changed text. */
-  onInterim(text: string): { publish: boolean; heard: string } {
+  /** Interim result: publish only growing/changed text, and
+   *  ONLY while listening before any final (R6: interim after
+   *  final / after error / after watchdog / never started is
+   *  stale provisional shake, rejected — PCM stays authority). */
+  onInterim(text: string): { publish: boolean; heard: string; reason?: string } {
     const heard = String(text ?? "").trim().slice(0, 280);
+    if (this.state !== "listening" || this.finalSeen) {
+      this.counters.interimsRejected++;
+      return { publish: false, heard,
+        reason: this.finalSeen ? "interim-after-final" : "not-listening" };
+    }
     if (!heard || heard === this.lastInterim) return { publish: false, heard };
     this.lastInterim = heard;
     this.counters.interims++;
@@ -2255,7 +2399,16 @@ export class InterimAccelerator {
   /** Final is ignored by design (PCM clause ASR commits). */
   onFinal(): { publish: false; reason: string } {
     this.counters.finalsIgnored++;
-    if (this.opts.isIOS) this.state = "idle";
+    if (this.opts.isIOS) {
+      // One tap = one utterance: interim after this final is
+      // rejected until the next gesture start.
+      this.finalSeen = true;
+      this.state = "idle";
+    } else {
+      // Desktop continuous: final ends THIS utterance; the
+      // next interim is a new utterance, dedupe reset.
+      this.lastInterim = "";
+    }
     return { publish: false, reason: "pcm-authoritative" };
   }
   onError(code: string, startedFromGesture: boolean):
@@ -2285,5 +2438,69 @@ export class InterimAccelerator {
     }
     return { stop: false, reason: "ok" };
   }
-  stop(): void { this.state = "idle"; }
+  stop(): void { this.state = "idle"; this.finalSeen = true; }
+}
+
+/** R6 provisional binding: which onset/clause recognition
+ *  interim may attach to, with expiry — the r5 page kept
+ *  lastOnset forever (stale attach / shake) and buffered
+ *  pre-onset interim with no expiry (stale first words).
+ *  Binding lives for ONE utterance: onset binds clauseSeq 0,
+ *  each clause cut advances clauseSeq (interim then targets
+ *  the NEXT clause row, never the committed one — closes the
+ *  hardcoded clauseSeq:0), utterance-final / recognition
+ *  final / expiry clears it. Buffered interim (heard before
+ *  VAD onset) expires in BUFFERED_INTERIM_TTL_MS. */
+export const ONSET_BINDING_TTL_MS = 15_000;
+export const BUFFERED_INTERIM_TTL_MS = 2_500;
+export class InterimOnsetBinding {
+  private bound: { id: string; seq: number; clauseSeq: number;
+    expiresAtMs: number } | null = null;
+  private buffered: { heard: string; expiresAtMs: number } | null = null;
+  bindOnset(id: string, seq: number, nowMs: number): string {
+    this.bound = { id, seq, clauseSeq: 0,
+      expiresAtMs: nowMs + ONSET_BINDING_TTL_MS };
+    const heard = this.buffered && nowMs <= this.buffered.expiresAtMs
+      ? this.buffered.heard : "";
+    this.buffered = null;
+    return heard;
+  }
+  /** Clause cut: interim now belongs to the next clause row. */
+  advanceClause(id: string, clauseSeq: number, nowMs: number): void {
+    if (this.bound?.id !== id) return;
+    this.bound.clauseSeq = clauseSeq;
+    this.bound.expiresAtMs = nowMs + ONSET_BINDING_TTL_MS;
+  }
+  current(nowMs: number):
+    { id: string; seq: number; clauseSeq: number } | null {
+    if (!this.bound) return null;
+    if (nowMs > this.bound.expiresAtMs) { this.bound = null; return null; }
+    const { id, seq, clauseSeq } = this.bound;
+    return { id, seq, clauseSeq };
+  }
+  buffer(heard: string, nowMs: number): void {
+    this.buffered = { heard,
+      expiresAtMs: nowMs + BUFFERED_INTERIM_TTL_MS };
+  }
+  clear(id?: string): void {
+    if (!id || this.bound?.id === id) this.bound = null;
+    this.buffered = null;
+  }
+}
+
+/** R6: iOS push-to-talk tap must land on the talk surface
+ *  (person boxes / transcript / marker pill), never on a
+ *  control — taps on mute / End / same-room toggle / any
+ *  button, link or input must not start recognition. */
+export function isTalkSurfaceTap(target: {
+  closest?: (selector: string) => unknown;
+} | null | undefined): boolean {
+  if (!target || typeof target.closest !== "function") return false;
+  if (target.closest(
+    'button, a, input, select, textarea, [role="button"], [data-jtce-no-talk]')) {
+    return false;
+  }
+  return Boolean(target.closest(
+    '[data-jtce-talk-surface], [data-testid="transcript-panel"], ' +
+    '.jt-person-box, .jtce-marker-pill'));
 }

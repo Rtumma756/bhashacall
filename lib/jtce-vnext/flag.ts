@@ -8,16 +8,17 @@
  * Activation priority (AUDIT-DESIGN §2.12):
  *   ?jtce=vnext  → on, and stored so invite/rejoin keeps it
  *   ?jtce=0      → kill switch: off, clears stored opt-in
- *   stored "vnext" → on (guest stripped the param)
+ *   stored + room/gen → on (guest stripped the param);
+ *   stored on a plain link → off (R6, no plain-link enable)
  *   otherwise    → off (legacy pipeline, seamless fallback)
  * A new param value, so old ?jtce=0/1 benchmark links cannot
  * half-enable vNext, and ?engine= is not overloaded further.
  */
 
 export const JTCE_STORAGE_KEY = "justalk-jtce-vnext";
-export const JTCE_BUILD_MARKER = "JTCE vNext · build 20261230-r5";
+export const JTCE_BUILD_MARKER = "JTCE vNext · build 20261230-r6";
 
-export const JTCE_SPEAKER_MARKER = "JTCE speaker · build 20261230-r5";
+export const JTCE_SPEAKER_MARKER = "JTCE speaker · build 20261230-r6";
 
 /** Round 2: "speaker" = speaker-owned capture inversion on top
  *  of the vnext ledger/context/quota layer. Distinct mode so
@@ -46,8 +47,15 @@ export function resolveJtceMode(input: {
   // An explicit non-vnext value (old ?jtce=1 benchmark link)
   // must not half-enable vNext from a stored opt-in.
   if (all.length > 0) return { mode: "off", store: null, clearStored: false };
-  if (input.stored === "speaker") return { mode: "speaker", store: null, clearStored: false };
-  if (input.stored === "vnext") return { mode: "vnext", store: null, clearStored: false };
+  // R6 stored-enable close: a stored opt-in must NOT turn a
+  // later PLAIN link into JTCE (tester dock: plain-link
+  // enable). Stored mode applies only when joining a room
+  // (room/gen in the URL — invite/rejoin whose jtce param was
+  // stripped); the home/plain link stays legacy until the
+  // explicit ?jtce=speaker link is used again.
+  const joining = params.has("room") || params.has("gen");
+  if (joining && input.stored === "speaker") return { mode: "speaker", store: null, clearStored: false };
+  if (joining && input.stored === "vnext") return { mode: "vnext", store: null, clearStored: false };
   return { mode: "off", store: null, clearStored: false };
 }
 

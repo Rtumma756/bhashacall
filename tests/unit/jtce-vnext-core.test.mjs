@@ -471,7 +471,8 @@ check("flag: vnext on + stored, ?jtce=0 kill switch, default off", () => {
     { mode: "vnext", store: "vnext", clearStored: false });
   assert.equal(F.resolveJtceMode({ search: "?jtce=0", stored: "vnext" }).mode, "off");
   assert.equal(F.resolveJtceMode({ search: "?jtce=0", stored: "vnext" }).clearStored, true);
-  assert.equal(F.resolveJtceMode({ search: "", stored: "vnext" }).mode, "vnext");
+  assert.equal(F.resolveJtceMode({ search: "", stored: "vnext" }).mode, "off"); // R6 plain-link
+  assert.equal(F.resolveJtceMode({ search: "?room=abc123", stored: "vnext" }).mode, "vnext");
   assert.equal(F.resolveJtceMode({ search: "?jtce=1", stored: null }).mode, "off");
   assert.equal(F.resolveJtceMode({ search: "", stored: null }).mode, "off");
   assert.equal(F.withJtceParam("https://x.test/?room=abc123", "vnext"),

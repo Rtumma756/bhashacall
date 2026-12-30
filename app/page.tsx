@@ -238,7 +238,13 @@ import {
   speakerFrameFeatures,
   speakerReadingHoldMs,
   InterimAccelerator,
+  InterimOnsetBinding,
   PENDING_RETRY_MAX_ATTEMPTS,
+  hedgedRace,
+  isTalkSurfaceTap,
+  pendingRetryDelayMs,
+  shouldDropClearedCapEnvelope,
+  validateSpeakerEnvelope,
   type ClauseVadEvent,
   type SpeakerEnvelope,
 } from "@/lib/jtce-vnext/speaker";
@@ -2626,7 +2632,6 @@ export default function Home() {
   }, []);
   const [jtcePill, setJtcePill] = useState("");
   /** R5 QUOTA-e: server retry-after hint for the next retry. */
-  const jtceRetryAfterRef = useRef(0);
   /** R5 same-room strict toggle (explicit; no auto signal). */
   const [jtceSameRoom, setJtceSameRoom] = useState(false);
   const jtceSameRoomRef = useRef(false);
@@ -6265,13 +6270,18 @@ export default function Home() {
       // legacy: envelopes dropped, engines run.
       if (!jtceOn(jtceModeRef.current)) return;
       const session = jtceSession();
-      // R5 B5: cap known-CLEARED peer (capture-failure fallback,
-      // legacy receiver engines resumed) must not also write
-      // via held-retry envelopes — duplicate writer window.
-      // Unknown cap (mixed room, no announcement yet) accepts.
-      if (env.kind === "clause" &&
-          env.participantId !== myPeerIdRef.current &&
-          session.peerSpeakerState(env.participantId) === "cleared") {
+      // R5 B5 + R6 complete: cap known-CLEARED peer (capture-
+      // failure fallback, legacy receiver engines resumed)
+      // must not write via ANY speaker-owned kind — clause,
+      // interim, interim-clear, retract, utterance-final
+      // (r5 gated clause only). Unknown cap accepts.
+      if (shouldDropClearedCapEnvelope({
+        kind: env.kind,
+        participantId: "participantId" in env ? env.participantId : undefined,
+        myId: myPeerIdRef.current ?? undefined,
+        peerState: "participantId" in env
+          ? session.peerSpeakerState(env.participantId) : "unknown",
+      })) {
         diagRef.current?.noteEngineEvent(
           "quiet-note",
           "jtce-speaker envelope dropped: peer cap cleared, legacy engines own this speaker",
@@ -6285,6 +6295,21 @@ export default function Home() {
       session.receiver.participantId = myPeerIdRef.current ?? "";
       const nowMs = Date.now();
       if (env.kind === "playback-intent") {
+        // R6: page intent path validates like the transport —
+        // sender, generation, shape (duration <=60 s) — and
+        // own intents never register as peer voice. (Direct
+        // apply when transport is absent bypassed all three.)
+        const check = validateSpeakerEnvelope(env, {
+          generation: session.generation, senderId,
+        });
+        if (!check.ok || env.from === myPeerIdRef.current) {
+          diagRef.current?.noteEngineEvent(
+            "quiet-note",
+            `jtce playback-intent dropped: ${check.errors.join(",") || "own-intent"}`,
+            shortPeerId(senderId),
+          );
+          return;
+        }
         session.speakerIntents.register(env, nowMs);
         echoGuardRef.current.recordPlayed(env.text, "peer-tts", nowMs);
         return;
@@ -6376,9 +6401,11 @@ export default function Home() {
           // retry stopping silently under a "retrying" pill.
           // R5 QUOTA-e: server retryAfterMs floors the delay.
           if (attempt <= PENDING_RETRY_MAX_ATTEMPTS) {
-            const backoff = Math.min(16000, 4000 * attempt);
-            const delay = Math.max(backoff, jtceRetryAfterRef.current);
-            jtceRetryAfterRef.current = 0;
+            // R6: faster first retry; server hint floors THIS
+            // clause only (per-clause map in the capture).
+            const delay = Math.max(
+              pendingRetryDelayMs(attempt),
+              capture.retryAfterFor(`${env.id}#${env.clauseSeq}`));
             window.setTimeout(() => {
               void capture.retryPending().catch(() => {});
             }, delay);
@@ -6433,7 +6460,9 @@ export default function Home() {
         durationMs: estimateSpeechMs(translated), roomMode,
       });
       const peerVoiceWait = roomMode === "same-room"
-        ? Math.max(0, session.speakerIntents.activeUntilMs(Date.now()) - Date.now())
+        ? Math.max(0, session.speakerIntents.activeUntilMs(Date.now(), {
+            excludeFrom: myPeerIdRef.current ?? undefined,
+          }) - Date.now())
         : 0;
       const waitMs = Math.max(
         scheduled ? scheduled.startMs - Date.now() : 0,
@@ -6623,10 +6652,9 @@ export default function Home() {
           form: () => buildSttFormData("groq-whisper", wav, undefined, input.speakerLang),
         },
       ];
-      let lastError: Error | null = null;
       // R3 SRC10/QUOTA: ASR buckets are SPENT (dispatch picks
       // + spends Gemini primary; Groq reserve spent only when
-      // it actually serves). Empty buckets = explicit degrade.
+      // it actually starts). Empty buckets = explicit degrade.
       const dispatch = session.asrPool.dispatch({ speakerId: myId, nowMs: Date.now() });
       if (!dispatch) {
         setJtcePill("ASR quota — clause held, retrying");
@@ -6634,14 +6662,22 @@ export default function Home() {
       }
       const orderedLegs = [...legs].sort(
         (a, b) => dispatch.order.indexOf(a.name) - dispatch.order.indexOf(b.name));
-      for (const leg of orderedLegs) {
-        // LEG-b: module deadline aborted — no orphan next leg,
-        // no duplicate quota spend past the deadline.
+      // R6 latency tail: hedged race — alternate leg starts on
+      // failure OR after 900 ms of primary silence (slow tail
+      // only; normal path spends one leg). First success is
+      // the only text; loser aborted. Spend/cooldown checked
+      // inside each starter, at actual start.
+      const starters = orderedLegs.map((leg) => async (hedgeSignal: AbortSignal) => {
         if (input.signal?.aborted) throw new Error("asr-aborted");
-        if (session.asrPool.isCooled(leg.name, Date.now())) continue;
+        if (session.asrPool.isCooled(leg.name, Date.now())) {
+          throw new Error(`asr-cooled:${leg.name}`);
+        }
         if (leg.name !== dispatch.leg &&
-            !session.asrPool.spendLeg(leg.name, Date.now())) continue;
-        const combined = combineAbortSignals([input.signal], 2500);
+            !session.asrPool.spendLeg(leg.name, Date.now())) {
+          throw new Error(`asr-quota:${leg.name}`);
+        }
+        const combined = combineAbortSignals(
+          [input.signal, hedgeSignal], 2500);
         try {
           const res = await fetch(leg.url, {
             method: "POST", body: leg.form(),
@@ -6650,50 +6686,60 @@ export default function Home() {
           if (res.status === 429) {
             session.asrPool.recordFailure(leg.name, Date.now(), { status: 429 });
             setJtcePill(`ASR ${leg.name} rate-limited — alternate leg`);
-            continue;
+            throw new Error(`asr-429:${leg.name}`);
           }
           if (!res.ok) {
             session.asrPool.recordFailure(leg.name, Date.now(), { status: res.status });
-            continue;
+            throw new Error(`asr-${res.status}:${leg.name}`);
           }
           const data = (await res.json()) as {
             text?: string; detectedLanguage?: string; confidence?: number;
           };
-          session.asrPool.recordSuccess(leg.name);
-          speakerFailuresRef.current = 0;
-          if (jtceCaptureFailedRef.current && workletProvenRef.current) {
-            announceCaps(true);
-          }
-          const stall = stallVerdict({ stage: "asr", elapsedMs: Date.now() - started });
-          if (stall.stalled && stall.pill) setJtcePill(stall.pill);
-          return {
-            text: data.text ?? "",
-            lang: data.detectedLanguage ?? input.speakerLang,
-            confidence: typeof data.confidence === "number" ? data.confidence : null,
-            servedBy: leg.name,
-          };
+          return { leg, data };
         } catch (err) {
-          if (input.signal?.aborted) throw new Error("asr-aborted");
-          lastError = err instanceof Error ? err : new Error("asr failed");
-          session.asrPool.recordFailure(leg.name, Date.now(), { timeout: true });
+          // Hedge-loser abort is not a leg failure (no cooldown
+          // poison); module-deadline abort likewise.
+          if (!hedgeSignal.aborted && !input.signal?.aborted &&
+              !(err instanceof Error && /^asr-(429|\d+):/.test(err.message))) {
+            session.asrPool.recordFailure(leg.name, Date.now(), { timeout: true });
+          }
+          throw err;
         } finally {
           combined.cleanup();
         }
+      });
+      try {
+        const { value } = await hedgedRace(starters, { hedgeMs: 900 });
+        session.asrPool.recordSuccess(value.leg.name);
+        speakerFailuresRef.current = 0;
+        if (jtceCaptureFailedRef.current && workletProvenRef.current) {
+          announceCaps(true);
+        }
+        const stall = stallVerdict({ stage: "asr", elapsedMs: Date.now() - started });
+        if (stall.stalled && stall.pill) setJtcePill(stall.pill);
+        return {
+          text: value.data.text ?? "",
+          lang: value.data.detectedLanguage ?? input.speakerLang,
+          confidence: typeof value.data.confidence === "number"
+            ? value.data.confidence : null,
+          servedBy: value.leg.name,
+        };
+      } catch (err) {
+        if (input.signal?.aborted) throw new Error("asr-aborted");
+        speakerFailuresRef.current += 1;
+        if (speakerFailuresRef.current >= 3) {
+          setJtcePill("speaker capture unavailable — legacy engines resumed");
+          diagRef.current?.noteEngineEvent(
+            "quiet-note",
+            "jtce-speaker capture failure budget hit; per-speaker legacy fallback",
+            shortPeerId(myId),
+          );
+          // Seamless fallback: stamped no-cap hello now, so peers
+          // resume receiver engines for me immediately.
+          announceCaps(false);
+        }
+        throw err instanceof Error ? err : new Error("asr unavailable");
       }
-      if (input.signal?.aborted) throw new Error("asr-aborted");
-      speakerFailuresRef.current += 1;
-      if (speakerFailuresRef.current >= 3) {
-        setJtcePill("speaker capture unavailable — legacy engines resumed");
-        diagRef.current?.noteEngineEvent(
-          "quiet-note",
-          "jtce-speaker capture failure budget hit; per-speaker legacy fallback",
-          shortPeerId(myId),
-        );
-        // Seamless fallback: stamped no-cap hello now, so peers
-        // resume receiver engines for me immediately.
-        announceCaps(false);
-      }
-      throw lastError ?? new Error("asr unavailable");
     };
 
     const capture = new SpeakerCapture({
@@ -6734,23 +6780,22 @@ export default function Home() {
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
-            // R5 QUOTA-e: honour server retryAfterMs.
+            // R5 QUOTA-e + R6 per-clause: hint rides the throw
+            // into the capture's per-clause map.
             const hint = (data as { retryAfterMs?: unknown }).retryAfterMs;
-            if (typeof hint === "number" && hint > 0) {
-              jtceRetryAfterRef.current = Math.min(hint, 300_000);
-            }
-            throw new Error(`translate-multi ${res.status}`);
+            throw Object.assign(
+              new Error(`translate-multi ${res.status}`),
+              typeof hint === "number" && hint > 0
+                ? { retryAfterMs: Math.min(hint, 300_000) } : {});
           }
           const parsed = parseTranslateMultiResponse(data, tos);
-          if (parsed.retryAfterMs) {
-            jtceRetryAfterRef.current = parsed.retryAfterMs;
-          }
           const stall = stallVerdict({ stage: "held", elapsedMs: Date.now() - started });
           if (stall.stalled && stall.pill) setJtcePill(stall.pill);
           if (parsed.missing.length && Object.keys(parsed.translations).length) {
             setJtcePill("translation partial — retrying missing language");
           }
-          return { translations: parsed.translations, servedBy: parsed.servedBy };
+          return { translations: parsed.translations, servedBy: parsed.servedBy,
+            retryAfterMs: parsed.retryAfterMs };
         } finally {
           combined.cleanup();
         }
@@ -6758,6 +6803,12 @@ export default function Home() {
       onHeldEvent: (ev) => {
         if (ev.type === "held") {
           setJtcePill("clause held — will retry");
+          // R6: don't wait for the 4 s tick — first transient
+          // retry is due ~1.2 s (capture single-flight + due
+          // check make extra calls harmless).
+          window.setTimeout(() => {
+            void speakerCaptureRef.current?.retryHeld().catch(() => {});
+          }, 1300);
         } else if (ev.type === "expired") {
           setJtcePill("a clause could not be confirmed — please repeat it");
         } else {
@@ -6837,22 +6888,24 @@ export default function Home() {
       return encodeWav16kMono(pcm);
     };
 
-    // R5 PROV-e first-words accelerator state (closure).
-    let lastOnset: { id: string; seq: number } | null = null;
-    let bufferedInterim = "";
+    // R5 PROV-e + R6 binding: onset/clauseSeq binding with
+    // expiry (stale onset never receives interim; buffered
+    // pre-onset words expire in 2.5 s; clauseSeq advances so
+    // interim targets the next clause row, not clause 0).
+    const interimBinding = new InterimOnsetBinding();
     const handleVadEvents = (events: ReturnType<VadSegmenter["pushFrame"]>) => {
       for (const ev of events) {
         if (ev.type === "onset") {
-          lastOnset = { id: ev.id, seq: ev.seq };
+          const buffered = interimBinding.bindOnset(ev.id, ev.seq, Date.now());
           // Provisional caption at onset: recognition interim
           // words if already heard (labelled provisional),
           // else ellipsis only — never invented words.
           capture.publishInterim({
             id: ev.id, seq: ev.seq, clauseSeq: 0, interimSeq: 1,
-            heard: bufferedInterim || "…",
+            heard: buffered || "…",
           });
-          bufferedInterim = "";
         } else if (ev.type === "clause") {
+          interimBinding.advanceClause(ev.id, ev.clauseSeq + 1, Date.now());
           const wav = sliceWav(ev.audioStartMs, ev.clauseEndMs + 120);
           void capture.handleClause(ev, wav, {
             kind: "own-mic", participantId: myId,
@@ -6860,6 +6913,7 @@ export default function Home() {
             setJtcePill("clause held — will retry");
           });
         } else if (ev.type === "utterance-final") {
+          interimBinding.clear(ev.id);
           void capture.handleUtteranceFinal(ev);
         }
       }
@@ -6909,29 +6963,43 @@ export default function Home() {
           for (let i = ev.resultIndex ?? 0; i < ev.results.length; i++) {
             const r = ev.results[i];
             if (r.isFinal) finalSeen = true;
-            else interim += r[0]?.transcript ?? "";
+            // R6: interim AFTER a final in the same event is
+            // stale on iOS (one utterance per tap) — never
+            // collected; desktop continuous keeps it as the
+            // next utterance's first words.
+            else if (!finalSeen || !plan.isIOS) interim += r[0]?.transcript ?? "";
+          }
+          if (finalSeen && plan.isIOS) {
+            accelerator.onFinal();
+            interimBinding.clear();
           }
           if (interim.trim()) {
             const out = accelerator.onInterim(interim);
             if (out.publish) {
-              if (lastOnset) {
+              const bound = interimBinding.current(Date.now());
+              if (bound) {
                 capture.publishInterim({
-                  id: lastOnset.id, seq: lastOnset.seq,
-                  clauseSeq: 0, interimSeq: 2, heard: out.heard,
+                  id: bound.id, seq: bound.seq,
+                  clauseSeq: bound.clauseSeq, interimSeq: 2, heard: out.heard,
                 });
               } else {
-                bufferedInterim = out.heard;
+                interimBinding.buffer(out.heard, Date.now());
               }
             }
           }
-          if (finalSeen) accelerator.onFinal();
+          if (finalSeen && !plan.isIOS) {
+            accelerator.onFinal();
+            interimBinding.clear();
+          }
         };
         recog.onerror = (e: unknown) => {
           const code = (e as { error?: string }).error ?? "unknown";
+          interimBinding.clear();
           const mapped = accelerator.onError(code, recogFromGesture);
           if (mapped.userMessage) setJtcePill(mapped.userMessage);
         };
         recog.onend = () => {
+          interimBinding.clear();
           const end = accelerator.onEnd(Date.now());
           recog = null;
           if (end.restart && !cancelled) {
@@ -6944,10 +7012,17 @@ export default function Home() {
         recog = null;
       }
     };
-    const onTapForInterim = () => startRecognition(true);
+    // R6: tap-to-talk only on the talk surface (person boxes /
+    // transcript / marker pill) — mute, End, same-room toggle
+    // and every other control never start recognition.
+    const onTapForInterim = (e: PointerEvent) => {
+      if (isTalkSurfaceTap(e.target as { closest?: (s: string) => unknown })) {
+        startRecognition(true);
+      }
+    };
     window.addEventListener("pointerdown", onTapForInterim);
     if (!plan.isIOS) startRecognition(false);
-    else setJtcePill("Tap the screen, then speak — live first words");
+    else setJtcePill("Tap your box, then speak — live first words");
     const recogWatchdog = window.setInterval(() => {
       if (accelerator.tick(Date.now()).stop) {
         try { recog?.stop(); } catch { /* gone */ }
@@ -8742,7 +8817,7 @@ export default function Home() {
     };
 
     return (
-      <section className="transcript-panel ref-feed jt-person-window" data-testid="transcript-panel" aria-label="Live transcript">
+      <section className="transcript-panel ref-feed jt-person-window" data-testid="transcript-panel" data-jtce-talk-surface="true" aria-label="Live transcript">
         <div
           className="jt-person-boxes"
           data-testid="conference-stage"
@@ -18319,7 +18394,7 @@ export default function Home() {
             </div>
           )}
           {jtceOn(jtceMode) && (
-            <div className="jtce-marker-pill" data-testid="jtce-vnext-marker">
+            <div className="jtce-marker-pill" data-testid="jtce-vnext-marker" data-jtce-talk-surface="true">
               <span>
                 {jtceMode === "speaker" ? JTCE_SPEAKER_MARKER : JTCE_BUILD_MARKER}
                 {jtcePill ? ` · ${jtcePill}` : ""}

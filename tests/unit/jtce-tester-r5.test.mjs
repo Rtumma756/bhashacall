@@ -96,7 +96,7 @@ function makeCapture(over = {}) {
     now: () => 5000, ...over });
   return { capture, all, clauses: () => all.filter((e) => e.kind === "clause") };
 }
-await check("marker r5", () => assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r5/));
+await check("marker r5", () => assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r6/));
 // A4/A5/A6 contract brittleness
 await check("A4 plain-text tos=1 accepted as translation", async () => {
   providerScript = null; providerReply = "గేటు దగ్గర కలవండి";
@@ -130,7 +130,7 @@ await check("QUOTA-e failure carries retryAfterMs, client parser surfaces it", a
   assert.ok(status === 502 || status === 429, `status=${status}`);
   assert.equal(typeof data.retryAfterMs, "number");
   assert.equal(TC.parseTranslateMultiResponse(data, ["te"]).retryAfterMs, Math.min(data.retryAfterMs, 300000));
-  assert.match(page, /jtceRetryAfterRef\.current = Math\.min\(hint/);
+  assert.match(page, /retryAfterMs: Math\.min\(hint, 300_000\)/); // r6 per-clause
 });
 await check("QUOTA-f ASR aggregate model named per-phone", () => {
   assert.equal(POOL.ASR_AGGREGATE_MODEL.perPhone, true);
@@ -156,7 +156,7 @@ await check("B3 retired epoch rejected after >4 incarnations", () => {
 await check("B4 roster relay only when caps applied", () =>
   assert.match(page, /const capsApplied = jtceSession\(\)\.notePeerCaps[\s\S]{0,200}if \(capsApplied\)/));
 await check("B5 cleared-cap envelope gate + peerSpeakerState", () => {
-  assert.match(page, /peerSpeakerState\(env\.participantId\) === "cleared"/);
+  assert.match(page, /shouldDropClearedCapEnvelope/); // r6 all writer kinds
   const s = new LIVE.JtceCallSession({ generation: "genA", nowMs: 0 });
   assert.equal(s.peerSpeakerState("x"), "unknown");
   s.notePeerCaps("x", []); assert.equal(s.peerSpeakerState("x"), "cleared");

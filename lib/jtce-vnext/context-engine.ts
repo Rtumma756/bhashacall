@@ -296,16 +296,109 @@ const NEGATION: Record<JtceLang, RegExp> = {
   gu: /(નથી|નહીં|નહિ|ના\b|મત)/,
 };
 
-const NUMBER_WORDS: Record<string, number> = {
-  eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
-  sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
+const NUMBER_ONES: Record<string, number> = {
+  zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
+  seven: 7, eight: 8, nine: 9,
+};
+const NUMBER_TEENS: Record<string, number> = {
+  ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14,
+  fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
+};
+const NUMBER_TENS: Record<string, number> = {
   twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60,
-  seventy: 70, eighty: 80, ninety: 90, hundred: 100, thousand: 1000,
+  seventy: 70, eighty: 80, ninety: 90,
 };
-const NUMBER_WORD_ONES: Record<string, number> = {
-  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
-  eight: 8, nine: 9,
+/** R6 MEAN: big scales incl. Indian lakh/crore (natural in
+ *  Rakesh's rooms: "two lakh" = 200000). "and" is consumed
+ *  ONLY inside a compound ("two hundred and fifty" = 250),
+ *  never joining a list ("fifteen and fifteen" stays two
+ *  numbers, multiplicity preserved). */
+const NUMBER_SCALES: Record<string, number> = {
+  thousand: 1_000, lakh: 100_000, million: 1_000_000,
+  crore: 10_000_000,
 };
+/** Remainder under 100: tens[+ones] | teen | ones. */
+function parseUnder100(words: string[], i: number):
+  { value: number; next: number } | null {
+  const w = words[i];
+  if (w in NUMBER_TENS) {
+    let value = NUMBER_TENS[w], next = i + 1;
+    if (words[next] in NUMBER_ONES && NUMBER_ONES[words[next]] > 0) {
+      value += NUMBER_ONES[words[next]]; next++;
+    }
+    return { value, next };
+  }
+  if (w in NUMBER_TEENS) return { value: NUMBER_TEENS[w], next: i + 1 };
+  if (w in NUMBER_ONES) return { value: NUMBER_ONES[w], next: i + 1 };
+  return null;
+}
+/** Group under 1000: [small] hundred [[and] remainder] |
+ *  hundred [[and] remainder] | remainder. A remainder that is
+ *  itself followed by "hundred" belongs to the NEXT number
+ *  ("two hundred five hundred" = 200 + 500, never 205 + 100). */
+function parseGroup(words: string[], i: number):
+  { value: number; next: number } | null {
+  const head = parseUnder100(words, i) ??
+    ((words[i] === "a" || words[i] === "an") && words[i + 1] === "hundred"
+      ? { value: 1, next: i + 1 } : null);
+  const hundredAt = head ? head.next : i;
+  if (words[hundredAt] === "hundred" &&
+      (head === null || (head.value > 0 && head.value < 100))) {
+    let value = (head?.value ?? 1) * 100;
+    let next = hundredAt + 1;
+    const andAt = words[next] === "and" ? next + 1 : next;
+    const rem = parseUnder100(words, andAt);
+    if (rem && rem.value > 0 && words[rem.next] !== "hundred") {
+      value += rem.value; next = rem.next;
+    }
+    return { value, next };
+  }
+  if (head) return head;
+  // "a hundred / a thousand / a lakh" = 1 x scale.
+  if ((words[i] === "a" || words[i] === "an") &&
+      (words[i + 1] === "hundred" || words[i + 1] in NUMBER_SCALES)) {
+    return { value: 1, next: i + 1 };
+  }
+  return null;
+}
+/** One maximal English number phrase at i, or null. Scales
+ *  strictly descend ("one lakh fifty thousand" = 150000;
+ *  "fifty thousand and fifty thousand" stays two numbers);
+ *  "one thousand five hundred" = 1500 (remainder group after
+ *  the scale), "one thousand and five hundred" likewise. */
+function parseEnglishNumber(words: string[], i: number):
+  { value: number; next: number } | null {
+  let total = 0, next = i, lastScale = Infinity, consumed = false;
+  for (;;) {
+    const group = parseGroup(words, next);
+    const scaleWord = words[group ? group.next : next];
+    const scale = NUMBER_SCALES[scaleWord];
+    if (scale !== undefined && (group !== null || !consumed)) {
+      if (scale >= lastScale) break;
+      total += (group?.value ?? 1) * scale;
+      lastScale = scale;
+      next = (group ? group.next : next) + 1;
+      consumed = true;
+      // Optional "and" before a smaller remainder only.
+      if (words[next] === "and") {
+        const peek = parseGroup(words, next + 1);
+        const peekScale = peek ? NUMBER_SCALES[words[peek.next]] : undefined;
+        if (peek && peek.value < scale &&
+            (peekScale === undefined || peekScale < scale)) next++;
+        else break;
+      }
+      continue;
+    }
+    if (group) {
+      if (consumed && group.value >= lastScale) break;
+      total += group.value;
+      next = group.next;
+      consumed = true;
+    }
+    break;
+  }
+  return consumed ? { value: total, next } : null;
+}
 /** R5 MEAN: common TE/HI/GU number words, so "పదిహేను" and
  *  "fifteen" are the same number to the guard (not invented /
  *  lost). Longest-first matching in numbersIn. */
@@ -331,50 +424,18 @@ export function numbersIn(text: string): string[] {
     return String(cp - base);
   });
   const digits = (norm.match(NUMBER_RE) ?? []).map((n) => n.replace(/%$/, ""));
-  // R3 MEAN1/2: fifteen <-> 15 is the SAME number, never
-  // invented/lost. Tens compounds ("twenty five" = 25) too.
+  // R3/R5/R6 MEAN: fifteen <-> 15 is the SAME number, never
+  // invented/lost; compounds parse as ONE number ("two
+  // hundred and fifty" = 250, "one thousand five hundred" =
+  // 1500, "two lakh" = 200000), lists stay separate.
   const words = norm.toLowerCase().replace(/-/g, " ")
     .split(/[^a-z]+/).filter(Boolean);
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i];
-    // R5 MEAN hundred/thousand compounds: "two hundred
-    // fifty" = 250, "fifteen hundred" = 1500, "two thousand
-    // five hundred" = 2500 — one number, not 2 + 100 + 50.
-    const ones = NUMBER_WORD_ONES[w] ??
-      (w in NUMBER_WORDS && NUMBER_WORDS[w] < 20 ? NUMBER_WORDS[w] : undefined);
-    if (ones !== undefined &&
-        (words[i + 1] === "hundred" || words[i + 1] === "thousand")) {
-      let value = ones * (words[i + 1] === "hundred" ? 100 : 1000);
-      i++;
-      // Optional remainder: "fifty", "twenty five", "five".
-      const rem = words[i + 1];
-      if (rem !== undefined && rem in NUMBER_WORDS && NUMBER_WORDS[rem] >= 20) {
-        value += NUMBER_WORDS[rem]; i++;
-        const tail = words[i + 1];
-        if (tail !== undefined && tail in NUMBER_WORD_ONES) {
-          value += NUMBER_WORD_ONES[tail]; i++;
-        }
-      } else if (rem !== undefined && rem in NUMBER_WORD_ONES) {
-        value += NUMBER_WORD_ONES[rem]; i++;
-      } else if (rem !== undefined && rem in NUMBER_WORDS) {
-        value += NUMBER_WORDS[rem]; i++;
-      }
-      digits.push(String(value));
-      continue;
-    }
-    if (w in NUMBER_WORDS) {
-      let value = NUMBER_WORDS[w];
-      const next = words[i + 1];
-      if (value >= 20 && value < 100 && next in NUMBER_WORD_ONES) {
-        value += NUMBER_WORD_ONES[next];
-        i++;
-      }
-      digits.push(String(value));
-    } else if (w in NUMBER_WORD_ONES) {
-      // R5: standalone ones ("gate four" = 4). Without this a
-      // correct "గేటు 4" read as an invented number.
-      digits.push(String(NUMBER_WORD_ONES[w]));
-    }
+  for (let i = 0; i < words.length;) {
+    const parsed = parseEnglishNumber(words, i);
+    if (parsed) {
+      digits.push(String(parsed.value));
+      i = parsed.next;
+    } else i++;
   }
   // Indic number words (count every occurrence: multiplicity).
   // Longest-first with masking so పది inside పదిహేను is not

@@ -1,12 +1,14 @@
 import { test, expect } from "@playwright/test";
+import { waitForHook } from "./helpers";
 
-/** JTCE round 2 Playwright layer (Track C): speaker flag,
- *  marker, kill switch, phone geometry. Synthetic/local only —
- *  not phone proof. */
-test("speaker flag shows r4 marker at phone width, no overflow", async ({ page }) => {
+/** JTCE Playwright layer: speaker flag, r6 marker, kill
+ *  switch, phone + desktop geometry, same-room toggle and
+ *  held strip in a real 2-page local room. Synthetic/local
+ *  only — not phone proof. */
+test("speaker flag shows r6 marker at phone width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r5/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r6/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 390);
   expect(overflow).toBe(false);
@@ -17,9 +19,73 @@ test("speaker flag shows r4 marker at phone width, no overflow", async ({ page }
   expect(mode).toBe("speaker");
 });
 
-test("vnext unchanged, kill switch clears speaker", async ({ page }) => {
+test("speaker marker at desktop width, no overflow", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/?jtce=speaker");
+  await expect(page.getByText(/JTCE speaker · build 20261230-r6/)).toBeVisible();
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > 1280);
+  expect(overflow).toBe(false);
+});
+
+test("vnext unchanged, kill switch clears speaker, plain link stays legacy", async ({ page }) => {
   await page.goto("/?jtce=vnext");
-  await expect(page.getByText(/JTCE vNext · build 20261230-r5/)).toBeVisible();
+  await expect(page.getByText(/JTCE vNext · build 20261230-r6/)).toBeVisible();
+  await page.goto("/?jtce=speaker");
+  await expect(page.getByText(/JTCE speaker · build 20261230-r6/)).toBeVisible();
+  // R6 stored-enable close: plain link after storing speaker
+  // must NOT enable JTCE.
+  await page.goto("/");
+  await expect(page.getByText(/JTCE (speaker|vNext) · build/)).toHaveCount(0);
   await page.goto("/?jtce=0");
   await expect(page.getByText(/JTCE (speaker|vNext) · build/)).toHaveCount(0);
+});
+
+test("2-page speaker room: marker, same-room toggle, held strip bounded, talk surface", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const hostCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const host = await hostCtx.newPage();
+  await host.goto("/?jtce=speaker");
+  await host.getByTestId("name-input").fill("Rakesh Tumma");
+  await host.getByTestId("your-lang-btn").click();
+  await host.getByTestId("lang-en").click();
+  await host.getByTestId("create-btn").click();
+  await host.getByTestId("room-code").waitFor({ timeout: 15_000 });
+  const code = ((await host.getByTestId("room-code").textContent()) ?? "")
+    .trim().toLowerCase();
+  expect(code.length).toBeGreaterThan(0);
+
+  const guestCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const guest = await guestCtx.newPage();
+  await guest.goto(`/?room=${code}&hostLang=en&jtce=speaker`);
+  await guest.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await guest.getByTestId("joiner-name-input").fill("Guest");
+  await guest.getByTestId("joiner-lang-te").click();
+  await waitForHook(guest,
+    (h) => h.screen === "calling" && h.callState === "connected", 60_000);
+  await waitForHook(host,
+    (h) => h.screen === "calling" && h.callState === "connected", 60_000);
+
+  for (const page of [host, guest]) {
+    await expect(page.getByTestId("jtce-vnext-marker")).toContainText("20261230-r6");
+    await expect(page.getByTestId("transcript-panel"))
+      .toHaveAttribute("data-jtce-talk-surface", "true");
+    const held = page.getByTestId("jtce-held-lines");
+    if (await held.count()) {
+      expect(await held.locator("> div").count()).toBeLessThanOrEqual(4);
+    }
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > 390);
+    expect(overflow).toBe(false);
+  }
+
+  const toggle = host.getByTestId("jtce-same-room");
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(toggle).toContainText("Same room on");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect(toggle).toContainText("Same room off");
 });
