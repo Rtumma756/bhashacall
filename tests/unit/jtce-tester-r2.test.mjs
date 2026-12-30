@@ -84,19 +84,20 @@ await check("mixed-version: legacy peer no cap keeps engines, speaker1 suppresse
   assert.equal(s.peerIsSpeakerOwned("speaker"), true);
 });
 // 6-13 fallback deafness
-await check("CAP1 notePeerCaps empty/undefined clears", () => {
+await check("CAP1 explicit [] clears; absent is unknown (Option A SRC-d)", () => {
   const s = new LIVE.JtceCallSession({ generation: "genA", nowMs: 0 });
   s.notePeerCaps("p", ["speaker1"]); assert.equal(s.peerIsSpeakerOwned("p"), true);
   s.notePeerCaps("p", []); assert.equal(s.peerIsSpeakerOwned("p"), false);
   s.notePeerCaps("p", ["speaker1"]); s.notePeerCaps("p", undefined);
-  assert.equal(s.peerIsSpeakerOwned("p"), false);
+  assert.equal(s.peerIsSpeakerOwned("p"), true);
 });
-await check("SRC2 hello without caps clears caps+roster", () => {
-  assert.match(page, /notePeerCaps\(id, data\.jtceCaps \?\? \[\]\)/);
-  assert.match(page, /jtceCaps: data\.jtceCaps \?\? null/);
+await check("SRC2 hello caps stamped; absent never clears", () => {
+  assert.match(page, /notePeerCaps\(id, data\.jtceCaps, \{/);
+  assert.match(page, /data\.jtceCaps !== undefined/);
 });
-await check("SRC2 roster without caps clears + restarts engines", () => {
-  assert.match(page, /notePeerCaps\(peer\.id, peer\.jtceCaps \?\? \[\]\)/);
+await check("SRC2 roster caps stamped + maybeStart ends/restarts engines", () => {
+  assert.match(page, /notePeerCaps\(peer\.id, peer\.jtceCaps, \{/);
+  assert.match(page, /peer\.jtceCaps === undefined \|\| peer\.jtceCaps === null/);
 });
 await check("SRC3 worklet failure pills + no-cap hello", () => {
   assert.match(page, /announceCaps\(false\)/);
@@ -107,7 +108,7 @@ await check("SRC3 worklet retry when stream/ctx late", () => {
   assert.match(page, /legacy engines until ready/);
 });
 await check("SRC15 generation/lang restart capture deps", () => {
-  assert.match(page, /jtceGeneration, myLang\]/);
+  assert.match(page, /jtceGeneration, myLang, jtceCapsWire, jtceSetCapsState\]/);
 });
 await check("SRC8 mute events handled at 250ms", () => {
   assert.match(page, /handleVadEvents\(vad\.setMuted\(mutedRef\.current\)\), 250\)/);
@@ -148,7 +149,7 @@ await check("LEG2 ASR throw holds, retryHeld recovers", async () => {
   });
   assert.equal((await capture.handleClause(clauseEv(), "wav", ownMic)).action, "hold");
   fail = false;
-  assert.equal(await capture.retryHeld(), 1);
+  assert.equal(await capture.retryHeld(9001), 1);
   assert.equal(clauses().length, 1);
 });
 await check("SRC5 publishInterim live call sites (page + capture)", async () => {
@@ -443,9 +444,9 @@ await check("RECV1 truncated correction does not shrink shown translation", () =
   assert.equal(l.boxLines("p-te")[0].text, "Meet at gate fifteen tomorrow");
 });
 // 59-66 marker / server quota / live wiring / sync revisions
-await check("marker r3", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r3/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r3/);
+await check("marker r4", () => {
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r4/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r4/);
 });
 await check("server quota cap explicit 429 + single dispatched leg", () => {
   assert.match(route, /quota-delayed/);
@@ -485,9 +486,10 @@ await check("requestSync carries seenRevisions", () => {
   const speaker = readFileSync(join(ROOT, "lib/jtce-vnext/speaker.ts"), "utf8");
   assert.match(speaker, /seenRevisions: this\.opts\.ledger/);
 });
-await check("capture-failure hello explicit jtceCaps: []", () => {
-  assert.match(page, /jtceCaps: \[\], jtceGeneration: session\.generation/);
-  assert.match(page, /jtceCaps: withCap \? \["speaker1"\] : \[\]/);
+await check("capture-failure hello explicit stamped no-cap (Option A)", () => {
+  assert.match(page, /announceCaps\(false\)/);
+  assert.match(page, /jtceCaps: st\.withCap \? \["speaker1"\] : \[\]/);
+  assert.match(page, /jtceCapsSeq: st\.seq/);
 });
 
 console.log(`\njtce-tester-r2: ${passed} checks passed`);

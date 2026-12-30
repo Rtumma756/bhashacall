@@ -225,6 +225,15 @@ export async function POST(req: Request): Promise<NextResponse> {
 
   // JTCE multi-target: ONE provider call returns JSON for all
   // listener languages (1 quota unit per clause, not per lang).
+  // Option A / TESTER-R3 QUOTA-g: tos=1 (every 2-person call)
+  // is a multi call too — the page always sends tos and reads
+  // `translations`; gating on tos.length > 1 made the core
+  // 2-person path return {translated} the page never read, so
+  // every clause landed delayed with no translation/voice.
+  // QUOTA-h: partial is success — langs present + meaning-ok
+  // are returned, missing/failed langs are named in `missing`
+  // for the client's bounded retry; one bad lang never kills
+  // the others.
   const tosRaw = body && typeof body === "object" && "tos" in body
     ? (body as { tos?: unknown }).tos : undefined;
   const tos = jtce && Array.isArray(tosRaw)
@@ -232,13 +241,40 @@ export async function POST(req: Request): Promise<NextResponse> {
         typeof t === "string" && GROQ_LANGS.has(t) && t !== from))]
         .slice(0, 3)
     : [];
-  if (jtce && jtceSource && tos.length > 1) {
+  if (jtce && jtceSource && tos.length >= 1) {
     const multi = buildMeaningPromptSplit({
       heard: cleanText, sourceLang: jtceSource,
       targetLang: tos[0] as JtceLang, contextLines,
       speakerGender: speakerGender(cleanText),
     });
     const langList = tos.map((t) => `${t} (${GROQ_LANG_NAME[t]})`).join(", ");
+    const parseMulti = (raw: string): Record<string, unknown> | null => {
+      try {
+        const parsed = JSON.parse(
+          raw.replace(/^```(?:json)?|```$/g, "").trim()) as unknown;
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>) : null;
+      } catch { return null; }
+    };
+    // Langs usable from one provider reply: present, non-empty,
+    // meaning check passes, guard does not empty it.
+    const usableLangs = (raw: string): Record<string, string> => {
+      const parsed = parseMulti(raw);
+      const out: Record<string, string> = {};
+      if (!parsed) return out;
+      for (const t of tos) {
+        const v = parsed[t];
+        if (typeof v !== "string" || !v.trim()) continue;
+        const meaning = checkMeaning({
+          heard: cleanText, sourceLang: jtceSource,
+          targetLang: t as JtceLang, candidate: v,
+        });
+        if (!meaning.ok) continue;
+        const guarded = guardTranslation(v, cleanText, t as Lang);
+        if (guarded.trim()) out[t] = guarded;
+      }
+      return out;
+    };
     let multiResult;
     try {
       multiResult = await translateWithFallback({
@@ -248,20 +284,11 @@ export async function POST(req: Request): Promise<NextResponse> {
         speakerLang: typeof speakerLang === "string" ? speakerLang : undefined,
         forceGemini, legOrder: jtceLegOrder, onLegOutcome,
         validate: (translated: string) => {
-          try {
-            const parsed = JSON.parse(
-              translated.replace(/^```(?:json)?|```$/g, "").trim()) as Record<string, unknown>;
-            for (const t of tos) {
-              const v = parsed[t];
-              if (typeof v !== "string" || !v.trim()) return "multi-missing-lang";
-              const meaning = checkMeaning({
-                heard: cleanText, sourceLang: jtceSource,
-                targetLang: t as JtceLang, candidate: v,
-              });
-              if (!meaning.ok) return `meaning:${meaning.violations.join(",")}`;
-            }
-            return null;
-          } catch { return "multi-bad-json"; }
+          if (!parseMulti(translated)) return "multi-bad-json";
+          // At least one usable lang = accept (partial ok);
+          // zero usable = hard reject, never an empty success.
+          return Object.keys(usableLangs(translated)).length > 0
+            ? null : "multi-no-valid-lang";
         },
         fetchFn: fetch,
       });
@@ -275,13 +302,12 @@ export async function POST(req: Request): Promise<NextResponse> {
       }
       return groqUpstreamError(502);
     }
-    const parsed = JSON.parse(
-      multiResult.translated.replace(/^```(?:json)?|```$/g, "").trim()) as Record<string, string>;
-    const translations: Record<string, string> = {};
-    for (const t of tos) {
-      translations[t] = guardTranslation(parsed[t], cleanText, t as Lang);
-    }
-    return NextResponse.json({ translations, via: multiResult.via, multiTarget: true });
+    const translations = usableLangs(multiResult.translated);
+    const missing = tos.filter((t) => !translations[t]);
+    return NextResponse.json({
+      translations, via: multiResult.via, multiTarget: true,
+      ...(missing.length ? { missing } : {}),
+    });
   }
 
   let result;

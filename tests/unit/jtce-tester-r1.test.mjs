@@ -70,7 +70,7 @@ check("P5 diag negative delta prints ?", () => {
 
 /* --- S1-S5 generation --- */
 check("S1 link generation cleared on reset/start", () => {
-  assert.match(page, /jtceResetCall[\s\S]{0,200}jtceLinkGenerationRef\.current = null/);
+  assert.match(page, /jtceResetCall[\s\S]{0,600}jtceLinkGenerationRef\.current = null/);
   assert.match(page, /Consumed: a later call never reuses/);
 });
 check("S2 adopt resets holds/timing/intents/scheduler", () => {

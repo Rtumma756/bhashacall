@@ -111,6 +111,15 @@ export interface SyncResponseEnvelope {
   v: 1; kind: "sync-response"; generation: string; from: string;
   envelopes: SpeakerEnvelope[];
 }
+/** Option A PROV-c: provisional ellipsis row is cleared when
+ *  its clause is held past expiry / rejected / echo-suppressed
+ *  — a permanent "…" in the box is a defect. Additive kind:
+ *  old clients reject it and keep the row (named mixed limit). */
+export interface InterimClearEnvelope {
+  v: 1; kind: "interim-clear"; id: string; generation: string;
+  participantId: string; seq: number; clauseSeq: number;
+  reason: string;
+}
 export interface RetractEnvelope {
   v: 1; kind: "retract"; id: string; generation: string;
   participantId: string; seq: number;
@@ -118,7 +127,8 @@ export interface RetractEnvelope {
 export type SpeakerEnvelope =
   | ClauseEnvelope | InterimEnvelope | UtteranceFinalEnvelope
   | SpeakerIntentEnvelope | SpeakerReceiptEnvelope
-  | SyncRequestEnvelope | SyncResponseEnvelope | RetractEnvelope;
+  | SyncRequestEnvelope | SyncResponseEnvelope | RetractEnvelope
+  | InterimClearEnvelope;
 
 export function createClauseEnvelope(f: {
   generation: string; participantId: string; seq: number;
@@ -160,12 +170,12 @@ export function validateSpeakerEnvelope(
   const env = raw as Record<string, unknown>;
   if (env.v !== 1) errors.push("bad-version");
   const kinds = ["clause", "interim", "utterance-final", "playback-intent",
-    "receipt", "sync-request", "sync-response", "retract"];
+    "receipt", "sync-request", "sync-response", "retract", "interim-clear"];
   if (!kinds.includes(env.kind as string)) errors.push("bad-kind");
   if (opts.generation !== undefined && env.generation !== opts.generation) {
     errors.push("foreign-generation");
   }
-  if (["clause", "interim", "utterance-final", "retract"].includes(env.kind as string)) {
+  if (["clause", "interim", "utterance-final", "retract", "interim-clear"].includes(env.kind as string)) {
     const parsed = parseSpeakerUtteranceId(env.id);
     if (!parsed) errors.push("bad-id");
     else {
@@ -212,6 +222,10 @@ export function validateSpeakerEnvelope(
     if (!isText(env.heard)) errors.push("bad-heard");
     if (!SPEAKER_LANGS.includes(env.speakerLang as JtceLang)) errors.push("bad-speakerLang");
   }
+  if (env.kind === "interim-clear") {
+    if (!Number.isInteger(env.clauseSeq) || (env.clauseSeq as number) < 0) errors.push("bad-clauseSeq");
+    if (typeof env.reason !== "string" || !env.reason || env.reason.length > 80) errors.push("bad-reason");
+  }
   if (env.kind === "playback-intent") {
     if (opts.senderId !== undefined && env.from !== opts.senderId) errors.push("speaker-mismatch");
     if (!parseSpeakerUtteranceId(env.utteranceId)) errors.push("bad-utteranceId");
@@ -244,6 +258,7 @@ export function speakerEnvelopeKey(env: SpeakerEnvelope): string {
     case "clause": return `clause:${env.id}#${env.clauseSeq}r${env.revision}`;
     case "interim": return `interim:${env.id}#${env.clauseSeq}.${env.interimSeq}`;
     case "utterance-final": return `final:${env.id}`;
+    case "interim-clear": return `interim-clear:${env.id}#${env.clauseSeq}:${env.reason}`;
     case "playback-intent": return `intent:${env.from}:${env.utteranceId}:${env.text}`;
     case "receipt": return `receipt:${env.from}:${env.utteranceId}#${env.clauseSeq}:${env.rendered}:${env.voiced ?? ""}:${env.voiceSkippedReason ?? ""}`;
     default: return `${env.kind}:${"id" in env ? env.id : env.from}`;
@@ -941,6 +956,36 @@ export async function withLegTimeout<T>(
   }
 }
 
+/** Option A LEG-b: combine the module leg-deadline signal
+ *  with a per-fetch timeout so the page ASR leg honours BOTH.
+ *  Manual combine (AbortSignal.any is not on older iOS Safari).
+ *  Returns the signal plus a cleanup for listeners/timer. */
+export function combineAbortSignals(
+  signals: Array<AbortSignal | undefined>,
+  timeoutMs?: number,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const cleanups: Array<() => void> = [];
+  for (const sig of signals) {
+    if (!sig) continue;
+    if (sig.aborted) { controller.abort(); continue; }
+    const onAbort = () => controller.abort();
+    sig.addEventListener("abort", onAbort, { once: true });
+    cleanups.push(() => sig.removeEventListener("abort", onAbort));
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (timeoutMs !== undefined && timeoutMs > 0 && !controller.signal.aborted) {
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      if (timer) clearTimeout(timer);
+      for (const c of cleanups) c();
+    },
+  };
+}
+
 export interface SpeakerTransportLike {
   broadcast: (env: SpeakerEnvelope) => unknown;
 }
@@ -956,16 +1001,41 @@ export type ClauseRunResult = {
  *  call = 1 quota unit) → publish envelope. Context lines are
  *  supplied by the session's ContextEngine (committed-only);
  *  the internal fallback context is capped/escaped. */
+/** Option A LEG-d/e: held clauses are bounded — at most this
+ *  many retry attempts, expiring after this long, then the
+ *  interim row clears and the page pill says so. Never an
+ *  unbounded 4 s quota burn, never a silent vanish. */
+export const HELD_MAX_ATTEMPTS = 4;
+export const HELD_EXPIRY_MS = 90_000;
+export const PENDING_RETRY_MAX_ATTEMPTS = 6;
+
+export interface HeldClauseSnapshot {
+  clauseKey: string; reason: string; attempts: number;
+  heldAtMs: number; expiresAtMs: number; nextRetryAtMs: number;
+  hasAudio: boolean;
+}
+
+interface HeldEntry {
+  clause: ClauseVadEvent; heard: string; reason: string;
+  audio?: unknown; attempts: number; heldAtMs: number;
+  expiresAtMs: number; nextRetryAtMs: number;
+}
+
 export class SpeakerCapture {
   targetLangs: JtceLang[];
   /** Mutable leg seam (fallback swap / tests). */
   translate: SpeakerTranslateLeg;
-  stats = { published: 0, held: 0, rejected: 0, remoteRejected: 0, quotaDelayed: 0 };
+  stats = { published: 0, held: 0, rejected: 0, remoteRejected: 0, quotaDelayed: 0, heldExpired: 0 };
   private context: string[] = [];
-  private held = new Map<string, { clause: ClauseVadEvent; heard: string; reason: string; audio?: unknown }>();
+  private held = new Map<string, HeldEntry>();
   /** R3 CAPT/SRC13: delayed/partial envelopes awaiting retry
    *  (target language learned later / quota window moves). */
   private pendingRetry = new Map<string, ClauseEnvelope>();
+  private pendingAttempts = new Map<string, number>();
+  /** Option A PROV-b: interimSeq is assigned HERE, monotonic
+   *  per clause — onset (seq 1) then clause-cut can never
+   *  reuse seq 1 and be dropped as stale by the receiver. */
+  private interimSeqs = new Map<string, number>();
   private participants = 3;
   private publishChains = new Map<string, Promise<unknown>>();
   private translateTimestamps: number[] = [];
@@ -989,6 +1059,13 @@ export class SpeakerCapture {
     asrTimeoutMs?: number;
     translateTimeoutMs?: number;
     secondLegTimeoutMs?: number;
+    /** Option A LEG-d/e pill path: held / expired events. */
+    onHeldEvent?: (ev: {
+      type: "held" | "expired" | "pending-expired";
+      clauseKey: string; reason: string; attempts: number;
+    }) => void;
+    heldMaxAttempts?: number;
+    heldExpiryMs?: number;
   }) {
     this.targetLangs = this.filterTargets(opts.targetLangs ?? []);
     this.translate = opts.translate;
@@ -1020,8 +1097,24 @@ export class SpeakerCapture {
   async retryPending(): Promise<number> {
     let retried = 0;
     for (const env of [...this.pendingRetry.values()]) {
+      const key = `${env.id}#${env.clauseSeq}`;
       const missing = this.targetLangs.filter((l) => !env.translations[l]);
-      if (!missing.length) { this.pendingRetry.delete(`${env.id}#${env.clauseSeq}`); continue; }
+      if (!missing.length) {
+        this.pendingRetry.delete(key); this.pendingAttempts.delete(key);
+        continue;
+      }
+      const attempts = (this.pendingAttempts.get(key) ?? 0) + 1;
+      if (attempts > PENDING_RETRY_MAX_ATTEMPTS) {
+        // Bounded: shown text stays (monotonic), retry stops,
+        // pill names it — no unbounded quota burn.
+        this.pendingRetry.delete(key); this.pendingAttempts.delete(key);
+        this.opts.onHeldEvent?.({
+          type: "pending-expired", clauseKey: key,
+          reason: "translation-retry-exhausted", attempts: attempts - 1,
+        });
+        continue;
+      }
+      this.pendingAttempts.set(key, attempts);
       retried++;
       await this.reviseClause(env, env.heard).catch(() => null);
     }
@@ -1032,6 +1125,7 @@ export class SpeakerCapture {
   reset(generation: string): void {
     (this.opts as { generation: string }).generation = generation;
     this.context = []; this.held.clear(); this.pendingRetry.clear();
+    this.pendingAttempts.clear(); this.interimSeqs.clear();
     this.publishChains.clear(); this.translateTimestamps = [];
   }
   observeRemote(env: SpeakerEnvelope): void {
@@ -1110,16 +1204,70 @@ export class SpeakerCapture {
     id: string; seq: number; clauseSeq: number;
     interimSeq: number; heard: string;
   }): unknown {
+    // PROV-b: never reuse a seq for this clause (onset 1 then
+    // clause-cut 1 was dropped stale; only the onset ellipsis
+    // ever showed). Assigned seq is strictly increasing.
+    const key = `${input.id}#${input.clauseSeq}`;
+    const interimSeq = Math.max(
+      input.interimSeq, (this.interimSeqs.get(key) ?? 0) + 1);
+    this.interimSeqs.set(key, interimSeq);
     const env: InterimEnvelope = {
       v: 1, kind: "interim", id: input.id,
       generation: this.opts.generation,
       participantId: this.opts.participantId,
       seq: input.seq, clauseSeq: input.clauseSeq,
-      interimSeq: input.interimSeq,
+      interimSeq,
       speakerLang: this.opts.speakerLang, heard: input.heard,
     };
     this.opts.onLocalEnvelope?.(env, this.opts.participantId, this.now());
     return this.opts.transport?.broadcast(env);
+  }
+
+  /** PROV-c: clear the provisional row for a clause that will
+   *  not commit (reject/echo/held-expired). */
+  publishInterimClear(clause: ClauseVadEvent, reason: string): void {
+    const env: InterimClearEnvelope = {
+      v: 1, kind: "interim-clear", id: clause.id,
+      generation: this.opts.generation,
+      participantId: this.opts.participantId,
+      seq: clause.seq, clauseSeq: clause.clauseSeq, reason,
+    };
+    this.interimSeqs.delete(`${clause.id}#${clause.clauseSeq}`);
+    try {
+      this.opts.onLocalEnvelope?.(env, this.opts.participantId, this.now());
+      this.opts.transport?.broadcast(env);
+    } catch { /* provisional never blocks the pipeline */ }
+  }
+
+  /** LEG-d/e: hold with retained audio + bounded retry state.
+   *  Re-holding the same clause (retry that holds again)
+   *  preserves attempts/expiry — the bound cannot reset. */
+  private holdClause(
+    clause: ClauseVadEvent, heard: string, reason: string, audio?: unknown,
+  ): void {
+    const key = `${clause.id}#${clause.clauseSeq}`;
+    const nowMs = this.now();
+    const prev = this.held.get(key);
+    const attempts = prev?.attempts ?? 0;
+    this.stats.held++;
+    this.held.set(key, {
+      clause, heard, reason,
+      audio: audio !== undefined ? audio : prev?.audio,
+      attempts,
+      heldAtMs: prev?.heldAtMs ?? nowMs,
+      expiresAtMs: prev?.expiresAtMs ??
+        nowMs + (this.opts.heldExpiryMs ?? HELD_EXPIRY_MS),
+      nextRetryAtMs: nowMs + Math.min(32_000, 4_000 * 2 ** attempts),
+    });
+    this.opts.onHeldEvent?.({ type: "held", clauseKey: key, reason, attempts });
+  }
+
+  heldSnapshot(): HeldClauseSnapshot[] {
+    return [...this.held.entries()].map(([clauseKey, h]) => ({
+      clauseKey, reason: h.reason, attempts: h.attempts,
+      heldAtMs: h.heldAtMs, expiresAtMs: h.expiresAtMs,
+      nextRetryAtMs: h.nextRetryAtMs, hasAudio: h.audio !== undefined,
+    }));
   }
 
   private async runClause(
@@ -1128,6 +1276,7 @@ export class SpeakerCapture {
     const ev = clause.evidence ?? { voicedMs: 0, meanRms: 0, peakRms: 0 };
     if ((ev.voicedMs ?? 0) < 80) {
       this.stats.rejected++;
+      this.publishInterimClear(clause, "too-short");
       return { action: "reject", reason: "too-short" };
     }
     let heard: AsrResult;
@@ -1141,15 +1290,14 @@ export class SpeakerCapture {
     } catch (err) {
       // R3 LEG2: ASR throw/timeout HOLDS the clause (audio
       // retained for retry), never silently loses it.
-      this.stats.held++;
-      this.held.set(`${clause.id}#${clause.clauseSeq}`, {
-        clause, heard: "", reason: `asr-failed:${err instanceof Error ? err.message : "error"}`, audio,
-      });
+      this.holdClause(clause, "",
+        `asr-failed:${err instanceof Error ? err.message : "error"}`, audio);
       return { action: "hold", reason: "asr-failed-held" };
     }
     const text = String(heard?.text ?? "").trim();
     if (!text) {
       this.stats.rejected++;
+      this.publishInterimClear(clause, "empty-asr");
       return { action: "reject", reason: "empty-asr" };
     }
     const detected = heard.lang ?? this.opts.speakerLang;
@@ -1158,17 +1306,20 @@ export class SpeakerCapture {
     // only a non-core detection trips the language lock.
     if (!(SPEAKER_LANGS as readonly string[]).includes(detected)) {
       this.stats.rejected++;
+      this.publishInterimClear(clause, "language-lock");
       return { action: "reject", reason: `language-lock:${detected}` };
     }
     const confidence = heard.confidence ?? null;
     if (confidence !== null &&
         !(Number.isFinite(confidence) && confidence >= 0 && confidence <= 1)) {
       this.stats.rejected++;
+      this.publishInterimClear(clause, "bad-confidence");
       return { action: "reject", reason: "bad-confidence" };
     }
     const echo = this.opts.echoCheck?.(text, clause);
     if (echo?.suppress) {
       this.stats.rejected++;
+      this.publishInterimClear(clause, "echo");
       return { action: "reject", reason: `echo:${echo.reason}` };
     }
     const ambient = (ev.meanRms ?? 1) < 0.0045;
@@ -1192,39 +1343,60 @@ export class SpeakerCapture {
         } catch {
           // R3 LEG2: second-leg throw (Groq 429/timeout)
           // retains the held clause, never loses it.
-          this.stats.held++;
-          this.held.set(`${clause.id}#${clause.clauseSeq}`,
-            { clause, heard: text, reason: "second-leg-failed", audio });
+          this.holdClause(clause, text, "second-leg-failed", audio);
           return { action: "hold", reason: "second-leg-failed-held" };
         }
         const agree = orderedTextAgreement(text, second?.text ?? "");
         if (agree < 0.6) {
-          this.stats.held++;
-          this.held.set(`${clause.id}#${clause.clauseSeq}`,
-            { clause, heard: text, reason: "second-leg-disagrees" });
+          // LEG-d: audio retained — retry re-runs ASR+second
+          // leg bounded; expiry clears interim + pills.
+          this.holdClause(clause, text, "second-leg-disagrees", audio);
           return { action: "hold", reason: "second-leg-disagrees", agreement: agree };
         }
       } else {
-        this.stats.held++;
-        this.held.set(`${clause.id}#${clause.clauseSeq}`,
-          { clause, heard: text, reason: "awaiting-corroboration" });
+        this.holdClause(clause, text, "awaiting-corroboration", audio);
         return { action: "hold", reason: "awaiting-corroboration" };
       }
     }
     return this.translateAndBuild(clause, text, heard);
   }
 
-  /** R3: re-run held clauses (ASR/second-leg failure) with
-   *  retained audio once legs recover. */
-  async retryHeld(): Promise<number> {
+  /**
+   * Option A LEG-d/e: bounded held retry. Only due entries
+   * (backoff 4/8/16/32 s) re-run, at most HELD_MAX_ATTEMPTS
+   * times and never past expiry; exhausted/expired clauses
+   * clear their interim row and fire the pill event instead
+   * of vanishing or burning quota every tick forever.
+   * Returns clauses actually retried this call.
+   */
+  async retryHeld(nowMs?: number): Promise<number> {
+    const now = nowMs ?? this.now();
+    const maxAttempts = this.opts.heldMaxAttempts ?? HELD_MAX_ATTEMPTS;
     let retried = 0;
     for (const [key, held] of [...this.held]) {
-      if (held.audio === undefined) continue;
-      this.held.delete(key);
+      if (now >= held.expiresAtMs || held.attempts >= maxAttempts) {
+        this.held.delete(key);
+        this.stats.heldExpired++;
+        this.publishInterimClear(held.clause, "held-expired");
+        this.opts.onHeldEvent?.({
+          type: "expired", clauseKey: key,
+          reason: held.reason, attempts: held.attempts,
+        });
+        continue;
+      }
+      if (held.audio === undefined || now < held.nextRetryAtMs) continue;
+      held.attempts++;
       retried++;
       const result = await this.runClause(held.clause, held.audio)
         .catch(() => null);
-      if (result?.envelope) this.publish(result.envelope);
+      if (result?.envelope) {
+        this.held.delete(key);
+        this.publish(result.envelope);
+      } else if (result?.action === "reject") {
+        this.held.delete(key);
+      }
+      // hold again: holdClause preserved attempts/expiry and
+      // pushed nextRetryAtMs out by the backoff ladder.
     }
     return retried;
   }
@@ -1247,12 +1419,29 @@ export class SpeakerCapture {
     clause: ClauseVadEvent & { revision?: number; finalClause?: boolean },
     text: string,
     heard: AsrResult,
+    prior?: ClauseEnvelope,
   ): Promise<ClauseRunResult> {
-    const translations: Partial<Record<JtceLang, string>> = {};
-    const servedBy: Record<string, string> = { asr: heard.servedBy ?? "asr" };
+    // Option A LEG-f: a retry revision SEEDS from the shown
+    // translations — a failed/partial retry can add langs but
+    // can never publish an empty/shorter map that erases what
+    // the listener already read. Only a fresh valid translation
+    // for a lang overwrites that lang.
+    const translations: Partial<Record<JtceLang, string>> = {
+      ...(prior?.translations ?? {}),
+    };
+    const servedBy: Record<string, string> = {
+      ...(prior?.servedBy ?? {}), asr: heard.servedBy ?? "asr",
+    };
     let state: ClauseEnvelope["translationState"] = "ready";
     const context = this.contextNow();
-    if (this.opts.translateMulti && this.targetLangs.length) {
+    // Same-heard retry fills only missing langs; shown langs
+    // are never re-worded by a retry (no shake). A correction
+    // (heard changed) re-translates every lang.
+    const fillOnlyMissing = Boolean(prior && prior.heard === text);
+    const wantedLangs = fillOnlyMissing
+      ? this.targetLangs.filter((l) => !translations[l])
+      : this.targetLangs;
+    if (this.opts.translateMulti && wantedLangs.length) {
       if (!this.quotaAllows()) {
         state = "delayed"; this.stats.quotaDelayed++;
       } else {
@@ -1260,11 +1449,11 @@ export class SpeakerCapture {
           const out = await withLegTimeout(
             (signal) => this.opts.translateMulti!({
               text, from: this.opts.speakerLang,
-              tos: [...this.targetLangs], context, signal,
+              tos: [...wantedLangs], context, signal,
             }),
             this.opts.translateTimeoutMs ?? 3000,
           );
-          for (const to of this.targetLangs) {
+          for (const to of wantedLangs) {
             const translated = String(out?.translations?.[to] ?? "").trim();
             if (translated && scriptOk(to, translated)) {
               translations[to] = translated;
@@ -1276,7 +1465,7 @@ export class SpeakerCapture {
         } catch { state = "delayed"; }
       }
     }
-    for (const to of this.opts.translateMulti ? [] : this.targetLangs) {
+    for (const to of this.opts.translateMulti ? [] : wantedLangs) {
       if (!this.quotaAllows()) {
         state = Object.keys(translations).length ? "partial" : "delayed";
         this.stats.quotaDelayed++;
@@ -1303,6 +1492,14 @@ export class SpeakerCapture {
     // R3 CAPT1: no/unknown target language is DELAYED, never
     // "ready" with zero translations.
     if (!this.targetLangs.length) state = "delayed";
+    // LEG-f state from the MERGED map: prior partial + failed
+    // retry stays partial (shown text intact), never delayed-
+    // empty; full merged map is ready.
+    if (this.targetLangs.length) {
+      const have = this.targetLangs.filter((l) => translations[l]).length;
+      state = have === 0 ? "delayed"
+        : have < this.targetLangs.length ? "partial" : "ready";
+    }
     const envelope = createClauseEnvelope({
       generation: this.opts.generation,
       participantId: this.opts.participantId, seq: clause.seq,
@@ -1321,6 +1518,7 @@ export class SpeakerCapture {
       this.pendingRetry.set(`${envelope.id}#${envelope.clauseSeq}`, envelope);
     } else {
       this.pendingRetry.delete(`${envelope.id}#${envelope.clauseSeq}`);
+      this.pendingAttempts.delete(`${envelope.id}#${envelope.clauseSeq}`);
     }
     return { action: "commit", envelope };
   }
@@ -1338,6 +1536,7 @@ export class SpeakerCapture {
 
   private publish(envelope: ClauseEnvelope): unknown {
     this.stats.published++;
+    this.interimSeqs.delete(`${envelope.id}#${envelope.clauseSeq}`);
     // Own box through the SAME receiver ledger path: no
     // special case, no sync-back copy, no duplicate identity.
     this.opts.onLocalEnvelope?.(envelope, this.opts.participantId, this.now());
@@ -1362,7 +1561,8 @@ export class SpeakerCapture {
       },
     };
     const result = await this.translateAndBuild(
-      clause, newHeardText, { text: newHeardText, servedBy: "correction" });
+      clause, newHeardText, { text: newHeardText, servedBy: "correction" },
+      original);
     if (result.envelope) this.publish(result.envelope);
     return result;
   }
@@ -1427,6 +1627,12 @@ export class ReceiverLedger {
     }
     if (env.kind === "clause") return this.applyClause(env, nowMs);
     if (env.kind === "interim") return this.applyInterim(env);
+    if (env.kind === "interim-clear") {
+      // PROV-c: provisional row dies with its clause's fate;
+      // a committed clause for the same key is untouched.
+      this.interims.delete(`${env.id}#${env.clauseSeq}`);
+      return { action: "commit", reason: `interim-cleared:${env.reason}` };
+    }
     if (env.kind === "utterance-final") {
       const u = this.utterance(env);
       u.finalClauseCount = env.clauseCount;
@@ -1437,6 +1643,9 @@ export class ReceiverLedger {
       // this identity is refused (no resurrection).
       const u = this.utterance(env);
       u.retracted = true;
+      for (const key of [...this.interims.keys()]) {
+        if (key.startsWith(`${env.id}#`)) this.interims.delete(key);
+      }
       return { action: "commit", reason: "retracted" };
     }
     if (env.kind === "receipt") return this.recordReceipt(env);
@@ -1468,19 +1677,27 @@ export class ReceiverLedger {
       return { action: "duplicate", reason: "same-id-clause-revision" };
     }
     const isCorrection = Boolean(existing);
+    // Option A LEG-f/HOLD-c monotonic shown text: a partial/
+    // delayed revision (retry that failed or came back short)
+    // NEVER shrinks or erases shown heard/translation — empty,
+    // missing-lang and non-prefix-shorter all keep the shown
+    // text. A ready revision may still correct (shorter ready
+    // text replaces, except the R3 prefix-truncation shape).
+    const retryShaped = env.translationState !== "ready";
     let shownHeard = env.heard;
     if (existing && env.heard.length < existing.heard.length &&
-        existing.heard.startsWith(env.heard)) {
+        (retryShaped || existing.heard.startsWith(env.heard))) {
       shownHeard = existing.heard;
     }
-    // R3 RECV1: truncated correction never shrinks the shown
-    // translation (monotonic shown text per language).
     const shownTranslations = { ...env.translations };
     if (existing) {
       for (const [lang, prevText] of Object.entries(existing.translations)) {
+        if (!prevText) continue;
         const nextText = shownTranslations[lang as JtceLang];
-        if (prevText && nextText && nextText.length < prevText.length &&
-            prevText.startsWith(nextText)) {
+        if (!nextText || !nextText.trim()) {
+          shownTranslations[lang as JtceLang] = prevText;
+        } else if (nextText.length < prevText.length &&
+            (retryShaped || prevText.startsWith(nextText))) {
           shownTranslations[lang as JtceLang] = prevText;
         }
       }
@@ -1523,6 +1740,8 @@ export class ReceiverLedger {
       displayText, envelope: stored,
     };
   }
+
+  get interimCount(): number { return this.interims.size; }
 
   private applyInterim(env: InterimEnvelope): ReceiverVerdict {
     const u = this.utterances.get(env.id);

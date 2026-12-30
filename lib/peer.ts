@@ -805,6 +805,12 @@ export type HelloMessage = {
   /** JTCE round 2: capabilities ("speaker1" = speaker-owned
    *  capture) + room generation. Absent = legacy peer. */
   jtceCaps?: string[];
+  /** Option A SRC-f: cap announcement stamp — sender epoch
+   *  (per call-session incarnation) + monotonic seq bumped on
+   *  every cap-state change, so a delayed hello/roster can
+   *  never rewind caps. Absent from old clients. */
+  jtceCapsSeq?: number;
+  jtceCapsEpoch?: string;
   jtceGeneration?: string;
 };
 export type ByeMessage = { type: "bye"; endForAll?: boolean };
@@ -871,8 +877,11 @@ export type RosterPeer = {
    * (Dec 11 conference fix D9) — a departure never recolours
    * the survivors. Absent from old clients (roster index). */
   colorIndex?: number | null;
-  /** JTCE round 2 capability list, host-relayed. */
+  /** JTCE round 2 capability list, host-relayed. Absent/null
+   *  = host does not know (legacy host) — never a clear. */
   jtceCaps?: string[] | null;
+  jtceCapsSeq?: number | null;
+  jtceCapsEpoch?: string | null;
 };
 // The host's current voice mode rides along (modeAt is its
 // switch timestamp) so a late joiner — or a peer whose data
@@ -1255,6 +1264,12 @@ export function isHelloMessage(m: unknown): m is HelloMessage {
     ((m as { jtceCaps?: unknown }).jtceCaps === undefined ||
       (Array.isArray((m as { jtceCaps?: unknown }).jtceCaps) &&
         ((m as { jtceCaps: unknown[] }).jtceCaps.length <= 8))) &&
+    ((m as { jtceCapsSeq?: unknown }).jtceCapsSeq === undefined ||
+      (typeof (m as { jtceCapsSeq?: unknown }).jtceCapsSeq === "number" &&
+        Number.isFinite((m as { jtceCapsSeq: number }).jtceCapsSeq))) &&
+    ((m as { jtceCapsEpoch?: unknown }).jtceCapsEpoch === undefined ||
+      (typeof (m as { jtceCapsEpoch?: unknown }).jtceCapsEpoch === "string" &&
+        ((m as { jtceCapsEpoch: string }).jtceCapsEpoch.length <= 64))) &&
     ((m as { langCode?: unknown }).langCode === undefined ||
       (typeof (m as { langCode?: unknown }).langCode === "string" &&
         ((m as { langCode: string }).langCode.length <= 12)))

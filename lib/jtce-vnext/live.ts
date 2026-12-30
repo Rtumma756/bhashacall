@@ -76,6 +76,16 @@ export class JtceCallSession {
   asrPool: LegPool;
   /** Per-peer capabilities from hello/roster ("speaker1"). */
   peerCaps = new Map<string, string[]>();
+  /** Option A SRC-f: cap staleness state per peer. Caps carry
+   *  a sender epoch (per call-session incarnation) + monotonic
+   *  seq (incremented on every cap-state change). A delayed
+   *  speaker1 hello/roster arriving after a clear can no longer
+   *  re-suppress engines (deafness race), and a delayed clear
+   *  cannot resurrect duplicate writers. Retired epochs (peer
+   *  rejoined under a new incarnation) stay rejected. */
+  private peerCapStamps = new Map<string, {
+    epoch: string | null; seq: number; retiredEpochs: string[];
+  }>();
   /** Single-writer session coordinator (ChatGPT adopt). */
   coordinator: SessionCoordinator;
   myId = "";
@@ -249,12 +259,60 @@ export class JtceCallSession {
     return verdict;
   }
 
-  /** R3 SRC2/CAP1: empty/undefined caps CLEAR the peer —
-   *  capture-failure hello without speaker1 resumes legacy
-   *  receiver engines instead of deafness. */
-  notePeerCaps(peerId: string, caps: string[] | undefined): void {
-    if (caps && caps.length > 0) this.peerCaps.set(peerId, [...caps]);
+  /**
+   * Record a peer's caps from hello (direct) or roster (host
+   * relay). Returns true when the announcement was applied.
+   *
+   * - caps === undefined means ABSENT (legacy host roster that
+   *   carries no cap field, old client): unknown, never a
+   *   clear — SRC-d: a legacy host's roster must not wipe caps
+   *   learned directly from the peer's hello. Only an explicit
+   *   [] (capture failure / not speaker) clears.
+   * - Stamped announcements (epoch+seq) apply only when newer
+   *   than the last applied stamp for that peer; a new epoch
+   *   (rejoin incarnation) retires the old one.
+   * - Unstamped announcements (old clients) apply only while
+   *   no stamped state exists for the peer.
+   */
+  notePeerCaps(
+    peerId: string,
+    caps: string[] | undefined,
+    stamp?: { seq?: number; epoch?: string },
+  ): boolean {
+    if (caps === undefined) return false;
+    const seq = typeof stamp?.seq === "number" && Number.isFinite(stamp.seq)
+      ? stamp.seq : null;
+    const epoch = typeof stamp?.epoch === "string" && stamp.epoch
+      ? stamp.epoch : null;
+    const prev = this.peerCapStamps.get(peerId);
+    if (seq !== null || epoch !== null) {
+      if (prev) {
+        if (epoch !== null && prev.retiredEpochs.includes(epoch)) return false;
+        if (epoch !== null && prev.epoch !== null && epoch !== prev.epoch) {
+          // New incarnation: retire the old epoch, accept.
+          this.peerCapStamps.set(peerId, {
+            epoch, seq: seq ?? 0,
+            retiredEpochs: [...prev.retiredEpochs, prev.epoch].slice(-4),
+          });
+        } else if (seq !== null && seq <= prev.seq && prev.epoch === epoch) {
+          return false; // stale / duplicate announcement
+        } else {
+          this.peerCapStamps.set(peerId, {
+            epoch: epoch ?? prev.epoch, seq: seq ?? prev.seq,
+            retiredEpochs: prev.retiredEpochs,
+          });
+        }
+      } else {
+        this.peerCapStamps.set(peerId, {
+          epoch, seq: seq ?? 0, retiredEpochs: [],
+        });
+      }
+    } else if (prev && (prev.epoch !== null || prev.seq > 0)) {
+      return false; // unstamped cannot override stamped state
+    }
+    if (caps.length > 0) this.peerCaps.set(peerId, [...caps]);
     else this.peerCaps.delete(peerId);
+    return true;
   }
   peerIsSpeakerOwned(peerId: string): boolean {
     return (this.peerCaps.get(peerId) ?? []).includes("speaker1");
