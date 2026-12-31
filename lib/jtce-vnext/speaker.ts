@@ -985,6 +985,61 @@ export type SpeakerTranslateMultiLeg = (input: {
   signal?: AbortSignal;
 }) => Promise<{ translations: Partial<Record<JtceLang, string>>; servedBy?: string; retryAfterMs?: number }>;
 
+/** R14 voice root cause (Dec 30 23:09 EST r12 call): leg
+ *  deadlines were BELOW measured provider latency — ASR
+ *  2.5 s vs Gemini transcribe >4 s upstream, translate 3 s
+ *  vs Gemini 1.66-7.68 s / cold >30 s — so clauses held,
+ *  retried into quota 429s, and never voiced. Deadlines now
+ *  sit above measured p95-ish latency; the hedged race and
+ *  stall pill still name slowness instead of hiding it. */
+export const ASR_LEG_TIMEOUT_MS = 6000;
+export const TRANSLATE_LEG_TIMEOUT_MS = 8000;
+
+/** R14: minimum usable clause audio (100 ms at 16 kHz). A
+ *  shorter slice is an audio gap, never an ASR upload: the
+ *  r12 call sent 44-byte header-only WAVs repeatedly, each
+ *  400 burned quota/cooldown and the 3-failure budget, and
+ *  capture fell back to legacy en->en call mode. */
+export const MIN_CLAUSE_SAMPLES = 1600;
+
+/** R14 PCM ring slice anchored to the ring END (wall time of
+ *  the latest frame), not its start. The old start-anchored
+ *  clock desynced permanently after any frame stall
+ *  (backgrounding, audio interruption, worklet restart):
+ *  startMs advanced only by dropped-sample duration while
+ *  wall time jumped, so clause windows mapped past the ring
+ *  end and sliced to zero samples (44-byte WAV) forever.
+ *  End-anchoring self-heals on the next frame; a window
+ *  entirely before the ring returns empty and the caller
+ *  treats it as an audio gap, not an ASR failure. */
+export function slicePcmRing(input: {
+  chunks: Float32Array[]; ringEndMs: number;
+  fromMs: number; toMs: number; rate?: number;
+}): Float32Array {
+  const rate = input.rate ?? 16000;
+  const total = input.chunks.reduce((n, c) => n + c.length, 0);
+  if (!total || input.toMs <= input.fromMs) return new Float32Array(0);
+  const ringStartMs = input.ringEndMs - (total / rate) * 1000;
+  const startSample = Math.max(0,
+    Math.floor(((input.fromMs - ringStartMs) / 1000) * rate));
+  const endSample = Math.min(total, Math.max(startSample,
+    Math.ceil(((input.toMs - ringStartMs) / 1000) * rate)));
+  if (endSample <= startSample) return new Float32Array(0);
+  const out = new Float32Array(endSample - startSample);
+  let offset = 0;
+  for (const chunk of input.chunks) {
+    const chunkEnd = offset + chunk.length;
+    if (chunkEnd > startSample && offset < endSample) {
+      const s = Math.max(0, startSample - offset);
+      const e = Math.min(chunk.length, endSample - offset);
+      out.set(chunk.subarray(s, e), offset + s - startSample);
+    }
+    offset = chunkEnd;
+    if (offset >= endSample) break;
+  }
+  return out;
+}
+
 /** R3: hard leg deadline — AbortController + race, so a hung
  *  provider can never hang the clause (SRC4/LEG3). */
 export async function withLegTimeout<T>(
@@ -1430,7 +1485,7 @@ export class SpeakerCapture {
         (signal) => this.opts.asr({
           audio, speakerLang: this.opts.speakerLang, clause, signal,
         }),
-        this.opts.asrTimeoutMs ?? 2500,
+        this.opts.asrTimeoutMs ?? ASR_LEG_TIMEOUT_MS,
       );
     } catch (err) {
       // R3 LEG2: ASR throw/timeout HOLDS the clause (audio
@@ -1483,7 +1538,7 @@ export class SpeakerCapture {
             (signal) => this.opts.secondLegAsr!({
               audio, speakerLang: this.opts.speakerLang, clause, signal,
             }),
-            this.opts.secondLegTimeoutMs ?? 2500,
+            this.opts.secondLegTimeoutMs ?? ASR_LEG_TIMEOUT_MS,
           );
         } catch {
           // R3 LEG2: second-leg throw (Groq 429/timeout)
@@ -1614,7 +1669,7 @@ export class SpeakerCapture {
               text, from: this.opts.speakerLang,
               tos: [...wantedLangs], context, signal,
             }),
-            this.opts.translateTimeoutMs ?? 3000,
+            this.opts.translateTimeoutMs ?? TRANSLATE_LEG_TIMEOUT_MS,
           );
           for (const to of wantedLangs) {
             const translated = String(out?.translations?.[to] ?? "").trim();
@@ -1652,7 +1707,7 @@ export class SpeakerCapture {
           (signal) => this.translate({
             text, from: this.opts.speakerLang, to, context, signal,
           }),
-          this.opts.translateTimeoutMs ?? 3000,
+          this.opts.translateTimeoutMs ?? TRANSLATE_LEG_TIMEOUT_MS,
         );
         const translated = String(out?.text ?? "").trim();
         if (!translated || !scriptOk(to, translated)) {

@@ -27,10 +27,10 @@ const check = (name, fn) => { fn(); n++; console.log("ok", name); };
 const cm = (heard, s, t, cand) =>
   CE.checkMeaning({ heard, sourceLang: s, targetLang: t, candidate: cand });
 
-// Marker r13
-check("marker r13", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r13/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r13/);
+// Marker bumped r14 (voice root-cause round); r13 guards otherwise stand
+check("marker r14", () => {
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r14/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r14/);
 });
 
 // UAT D1/D2/D5/D6 CSS unhide + targets + z-index

@@ -248,7 +248,7 @@ await check("LEG-b combineAbortSignals honours module signal + timeout", async (
 });
 await check("LEG-b page ASR leg checks abort between legs, no orphan", () => {
   assert.match(page, /if \(input\.signal\?\.aborted\) throw new Error\("asr-aborted"\)/);
-  assert.match(page, /combineAbortSignals\(\s*\[input\.signal, hedgeSignal\], 2500\)/); // r6 hedge
+  assert.match(page, /combineAbortSignals\(\s*\[input\.signal, hedgeSignal\], ASR_LEG_TIMEOUT_MS\)/); // r6 hedge
 });
 await check("LEG-b module deadline aborts ASR leg signal, clause held", async () => {
   let sawAbort = false;
@@ -384,7 +384,7 @@ await check("pending retry bounded with pill event", async () => {
 });
 await check("marker r4", async () => {
   const FLAG = await import(join(outDir, "lib", "jtce-vnext", "flag.js"));
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r13/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r14/);
 });
 
 console.log(`jtce-tester-r3: ${passed} checks passed`);

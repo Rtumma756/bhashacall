@@ -43,32 +43,43 @@ export interface LegBudget {
 
 export const TRANSLATE_LEG_BUDGETS: LegBudget[] = [
   {
-    leg: "gemini", perMinute: 6, burst: 2, capPerMinute: 8,
-    medianLatencyMs: 800, group: "google",
-    assumption: "ASSUMED Gemini Flash-Lite free ~6 RPM budget (Boost B 65k TPM claim unverified; route header reports ~5 RPM/20 RPD for Flash-Lite — measure before trusting)",
+    // R14 measured (Dec 30 23:09 EST r12 call + synthetic
+    // probes): Gemini translate 1.66-7.68 s and r12 cold
+    // timeouts >30 s vs the old 3 s client abort — primary
+    // could never land. Groq measured 1.11 s. Groq primary,
+    // ERNIE rotation, Gemini fallback; budgets stay inside
+    // the named free caps, daily burn remains a named limit.
+    leg: "groq", perMinute: 6, burst: 2, capPerMinute: 10,
+    medianLatencyMs: 1100, group: "groq",
+    assumption: "MEASURED Dec 30 synthetic en->te 1.11 s via groq; Boost B ~100 req/day daily concern remains a named limit, budget 6/min",
   },
   {
     leg: "ernie", perMinute: 6, burst: 2, capPerMinute: 8,
-    medianLatencyMs: 900, group: "openrouter",
+    medianLatencyMs: 1400, group: "openrouter",
     assumption: "ASSUMED ERNIE free ~6 RPM (1,000/day reported in route header)",
   },
   {
-    leg: "groq", perMinute: 2, burst: 1, capPerMinute: 10,
-    medianLatencyMs: 650, group: "groq",
-    assumption: "FALLBACK ONLY: Boost B ~100 req/day free vs LATENCY-QUOTA 10 RPM sim — budget 2/min reserve so a dense call cannot burn the day; Groq-only proven infeasible either way",
+    leg: "gemini", perMinute: 4, burst: 1, capPerMinute: 8,
+    medianLatencyMs: 1700, group: "google",
+    assumption: "MEASURED Dec 30 synthetic 1.66-7.68 s, cold >30 s; fallback only, route header reports ~5 RPM/20 RPD for Flash-Lite",
   },
 ];
 
 export const ASR_LEG_BUDGETS: LegBudget[] = [
   {
-    leg: "gemini-transcribe", perMinute: 8, burst: 2, capPerMinute: 10,
-    medianLatencyMs: 800, group: "google",
-    assumption: "ASSUMED Gemini transcribe free ~8 RPM; Gemini primary per Boost B",
+    // R14 measured: r12 call Gemini transcribe threw at its
+    // 4 s server timeout on every real clause (client abort
+    // was 2.5 s — primary could NEVER succeed); Groq Whisper
+    // gate=pass in ~0.2 s in-call, 1.49 s synthetic 5.3 s
+    // clip. Groq primary within its 20 RPM cap; Gemini hedge.
+    leg: "groq-whisper", perMinute: 12, burst: 4, capPerMinute: 20,
+    medianLatencyMs: 550, group: "groq",
+    assumption: "MEASURED Dec 30: in-call gate=pass ~0.2 s, synthetic 1.49 s; Whisper 20 RPM cap, daily budget named limit",
   },
   {
-    leg: "groq-whisper", perMinute: 4, burst: 2, capPerMinute: 20,
-    medianLatencyMs: 550, group: "groq",
-    assumption: "FALLBACK ONLY (Boost B daily cap): Whisper 20 RPM cap but daily budget binds first",
+    leg: "gemini-transcribe", perMinute: 4, burst: 1, capPerMinute: 10,
+    medianLatencyMs: 2400, group: "google",
+    assumption: "MEASURED Dec 30: >4 s upstream in-call (thrown), 2.44 s synthetic; hedge/fallback only",
   },
 ];
 
@@ -183,8 +194,10 @@ export class LegPool {
     // reserve penalty so rotation spends them last, not first
     // on raw latency.
     const fallbackPenalty = b.assumption.startsWith("FALLBACK") ? 500 : 0;
-    // R3 POOL1: Gemini is PRIMARY — no Google-group penalty
-    // pushing ERNIE first (gemini 800 < ernie 900 < groq+500).
+    // R14 POOL1 measured order: groq 1100 < ernie 1400 <
+    // gemini 1700 (translate); groq-whisper 550 <
+    // gemini-transcribe 2400 (ASR). No FALLBACK penalty: the
+    // measured-fast leg leads, slow legs rotate/hedge.
     return bucket.waitMs(nowMs) + b.medianLatencyMs +
       fallbackPenalty + coolWait;
   }

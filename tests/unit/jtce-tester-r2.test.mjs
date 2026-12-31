@@ -166,7 +166,7 @@ await check("PROV1 interim revision replaces shown words", () => {
 });
 // 20-26 quota / targets
 await check("POOL1 Gemini primary in translate order", () => {
-  assert.deepEqual(P.LegPool.translate(0).order(0), ["gemini", "ernie", "groq"]);
+  assert.deepEqual(P.LegPool.translate(0).order(0), ["groq", "ernie", "gemini"]); // R14 measured order
 });
 await check("POOL2 buckets empty = capped null, never dispatch-anyway", () => {
   const pool = P.LegPool.translate(0);
@@ -182,10 +182,9 @@ await check("QUOTA1 aggregate 3-speaker cap = 4/min each (12 room)", () => {
   capture.setParticipants(1);
   assert.equal(capture.translateCapPerMinute, 8);
 });
-await check("SRC10 Groq reserve spent via spendLeg, empty refuses", () => {
+await check("SRC10 Groq ASR budget spent via spendLeg, empty refuses (R14 burst 4)", () => {
   const pool = P.LegPool.asr(0);
-  assert.equal(pool.spendLeg("groq-whisper", 0), true);
-  assert.equal(pool.spendLeg("groq-whisper", 0), true);
+  for (let i = 0; i < 4; i++) assert.equal(pool.spendLeg("groq-whisper", 0), true);
   assert.equal(pool.spendLeg("groq-whisper", 0), false);
   assert.match(page, /spendLeg\("groq-whisper"/);
   assert.match(page, /asrPool\.dispatch/);
@@ -445,8 +444,8 @@ await check("RECV1 truncated correction does not shrink shown translation", () =
 });
 // 59-66 marker / server quota / live wiring / sync revisions
 await check("marker r4", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r13/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r13/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r14/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r14/);
 });
 await check("server quota cap explicit 429 + single dispatched leg", () => {
   assert.match(route, /quota-delayed/);

@@ -170,6 +170,24 @@ export function setJtceTtsProtected(on: boolean): void {
 export function jtceTtsProtectedActive(): boolean {
   return jtceTtsProtectedCount > 0;
 }
+/** R14 iOS TTS prime: Safari only honours speechSynthesis
+ *  after a speak() inside a user gesture; clause voice fires
+ *  from a timer seconds later and can queue silently on a
+ *  phone that never primed (text lands, no voice). Called
+ *  from unlockAudio (Create/Join tap). Silent, once. */
+let speechPrimed = false;
+export function primeSpeechSynthesis(): void {
+  if (speechPrimed) return;
+  try {
+    if (typeof window === "undefined" || !window.speechSynthesis) return;
+    const u = new SpeechSynthesisUtterance(".");
+    u.volume = 0;
+    u.rate = 2;
+    window.speechSynthesis.speak(u);
+    speechPrimed = true;
+  } catch { /* text stays on screen */ }
+}
+
 export function speakWithSpeechSynthesis(
   text: string,
   lang: Lang,

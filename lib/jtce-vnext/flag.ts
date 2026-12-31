@@ -16,9 +16,9 @@
  */
 
 export const JTCE_STORAGE_KEY = "justalk-jtce-vnext";
-export const JTCE_BUILD_MARKER = "JTCE vNext · build 20261230-r13";
+export const JTCE_BUILD_MARKER = "JTCE vNext · build 20261230-r14";
 
-export const JTCE_SPEAKER_MARKER = "JTCE speaker · build 20261230-r13";
+export const JTCE_SPEAKER_MARKER = "JTCE speaker · build 20261230-r14";
 
 /** Round 2: "speaker" = speaker-owned capture inversion on top
  *  of the vnext ledger/context/quota layer. Distinct mode so

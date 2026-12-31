@@ -48,6 +48,7 @@ import {
   setJtceTtsProtected,
   jtceTtsProtectedActive,
   speakWithSpeechSynthesis,
+  primeSpeechSynthesis,
   type WebSpeechFailureKind,
 } from "@/lib/call-webspeech";
 import { CallDiag, type DiagEngineEventKind } from "@/lib/call-diag";
@@ -245,6 +246,10 @@ import {
   pendingRetryDelayMs,
   shouldDropClearedCapEnvelope,
   validateSpeakerEnvelope,
+  slicePcmRing,
+  MIN_CLAUSE_SAMPLES,
+  ASR_LEG_TIMEOUT_MS,
+  TRANSLATE_LEG_TIMEOUT_MS,
   type ClauseVadEvent,
   type SpeakerEnvelope,
 } from "@/lib/jtce-vnext/speaker";
@@ -2608,9 +2613,9 @@ export default function Home() {
   const speakerCaptureRef = useRef<SpeakerCapture | null>(null);
   const speakerVadRef = useRef<VadSegmenter | null>(null);
   const envelopeTransportRef = useRef<EnvelopeTransport | null>(null);
-  const speakerPcmRef = useRef<{ chunks: Float32Array[]; startMs: number }>({
-    chunks: [], startMs: 0,
-  });
+  const speakerPcmRef = useRef<{
+    chunks: Float32Array[]; startMs: number; endMs: number;
+  }>({ chunks: [], startMs: 0, endMs: 0 });
   const speakerNodesRef = useRef<{
     source: MediaStreamAudioSourceNode | null;
     node: AudioWorkletNode | null;
@@ -2675,6 +2680,11 @@ export default function Home() {
         voiceModeRef.current = "translated";
         setVoiceModeState("translated");
         translatedModeEnteredAtRef.current = Date.now();
+        // R14: Hear-by-default is an explicit stamped choice.
+        // Unstamped (stamp 0), a plain-link host roster in
+        // Original/call silently overrode it at join (r12
+        // call: both phones call mode, en->en, no translator).
+        modeStampRef.current = Date.now();
       }
     } catch {
       /* storage unavailable: stay legacy */
@@ -2705,7 +2715,7 @@ export default function Home() {
     speakerCaptureRef.current = null;
     speakerVadRef.current = null;
     envelopeTransportRef.current = null;
-    speakerPcmRef.current = { chunks: [], startMs: 0 };
+    speakerPcmRef.current = { chunks: [], startMs: 0, endMs: 0 };
     speakerFailuresRef.current = 0;
     jtceCapsStateRef.current = {
       withCap: false, seq: 1,
@@ -2738,7 +2748,7 @@ export default function Home() {
     speakerCaptureRef.current = null;
     speakerVadRef.current = null;
     envelopeTransportRef.current = null;
-    speakerPcmRef.current = { chunks: [], startMs: 0 };
+    speakerPcmRef.current = { chunks: [], startMs: 0, endMs: 0 };
     setJtcePill("");
     setJtceGeneration("");
     setJtceDiagLine("");
@@ -4445,6 +4455,9 @@ export default function Home() {
    * suspended context means no capture frames and no playback sound.
    */
   const unlockAudio = useCallback(() => {
+    // R14: prime iOS speechSynthesis inside this gesture so
+    // timer-fired clause voice is honoured later.
+    primeSpeechSynthesis();
     try {
       const AC =
         window.AudioContext ??
@@ -6708,7 +6721,7 @@ export default function Home() {
           throw new Error(`asr-quota:${leg.name}`);
         }
         const combined = combineAbortSignals(
-          [input.signal, hedgeSignal], 2500);
+          [input.signal, hedgeSignal], ASR_LEG_TIMEOUT_MS);
         try {
           const res = await fetch(leg.url, {
             method: "POST", body: leg.form(),
@@ -6720,7 +6733,12 @@ export default function Home() {
             throw new Error(`asr-429:${leg.name}`);
           }
           if (!res.ok) {
-            session.asrPool.recordFailure(leg.name, Date.now(), { status: res.status });
+            // R14: a 400 is our audio shape (empty/too-short),
+            // not provider health — cooling the leg for it
+            // starved every later clause in the r12 call.
+            if (res.status !== 400) {
+              session.asrPool.recordFailure(leg.name, Date.now(), { status: res.status });
+            }
             throw new Error(`asr-${res.status}:${leg.name}`);
           }
           const data = (await res.json()) as {
@@ -6784,7 +6802,7 @@ export default function Home() {
       asr: asrLeg,
       translate: async ({ text, from, to, context, signal }) => {
         const res = await fetch("/api/groq-translate", {
-          method: "POST", signal: signal ?? AbortSignal.timeout(3000),
+          method: "POST", signal: signal ?? AbortSignal.timeout(TRANSLATE_LEG_TIMEOUT_MS),
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             text, from, to, context, speakerLang: from,
@@ -6797,7 +6815,7 @@ export default function Home() {
       },
       translateMulti: async ({ text, from, tos, context, signal }) => {
         const started = Date.now();
-        const combined = combineAbortSignals([signal], 3000);
+        const combined = combineAbortSignals([signal], TRANSLATE_LEG_TIMEOUT_MS);
         try {
           const res = await fetch("/api/groq-translate", {
             method: "POST", signal: combined.signal,
@@ -6861,7 +6879,7 @@ export default function Home() {
         if (!session.asrPool.spendLeg("groq-whisper", Date.now())) {
           throw new Error("groq-reserve-exhausted");
         }
-        const combined = combineAbortSignals([signal], 2500);
+        const combined = combineAbortSignals([signal], ASR_LEG_TIMEOUT_MS);
         try {
           const res = await fetch("/api/groq-transcribe", {
             method: "POST", signal: combined.signal,
@@ -6886,26 +6904,26 @@ export default function Home() {
     speakerVadRef.current = vad;
     capture.setParticipants(Math.max(1, confParticipants().length));
     const langTick = window.setInterval(() => {
+      // R14: both phones same language = nothing to translate
+      // (r12 call was en->en silently). Say so plainly.
+      if (confParticipants().length > 1 && targetLangs().length === 0) {
+        setJtcePill(
+          `Both phones are set to ${LANG_NAME[myLangRef.current]} — change one phone's language to translate`);
+      }
       capture.setTargetLangs(targetLangs());
       capture.setParticipants(Math.max(1, confParticipants().length));
       if (capture.heldCount) void capture.retryHeld().catch(() => {});
     }, 4000);
 
-    const sliceWav = (fromMs: number, toMs: number): Blob => {
+    const sliceWav = (fromMs: number, toMs: number):
+      { blob: Blob; samples: number } => {
       const ring = speakerPcmRef.current;
-      const rate = 16000;
-      const startSample = Math.max(0, Math.floor(((fromMs - ring.startMs) / 1000) * rate));
-      const endSample = Math.max(startSample, Math.ceil(((toMs - ring.startMs) / 1000) * rate));
-      const all: number[] = [];
-      let offset = 0;
-      for (const chunk of ring.chunks) {
-        for (let i = 0; i < chunk.length; i++) {
-          const idx = offset + i;
-          if (idx >= startSample && idx < endSample) all.push(chunk[i]);
-        }
-        offset += chunk.length;
-        if (offset >= endSample) break;
-      }
+      // R14 end-anchored slice (see slicePcmRing): the old
+      // start-anchored clock desynced after any frame stall
+      // and sliced every later clause to a 44-byte empty WAV.
+      const all = slicePcmRing({
+        chunks: ring.chunks, ringEndMs: ring.endMs, fromMs, toMs,
+      });
       // R3 SRC11: quiet-speech gain — lift RMS toward 0.05
       // (cap 8x, peak-safe) so quiet iOS speech reaches ASR.
       const pcm = new Float32Array(all);
@@ -6916,7 +6934,7 @@ export default function Home() {
         const gain = Math.min(8, 0.05 / rms, 0.95 / peak);
         if (gain > 1) for (let i = 0; i < pcm.length; i++) pcm[i] *= gain;
       }
-      return encodeWav16kMono(pcm);
+      return { blob: encodeWav16kMono(pcm), samples: pcm.length };
     };
 
     // R5 PROV-e + R6 binding: onset/clauseSeq binding with
@@ -6938,7 +6956,14 @@ export default function Home() {
         } else if (ev.type === "clause") {
           interimBinding.advanceClause(ev.id, ev.clauseSeq + 1, Date.now());
           const wav = sliceWav(ev.audioStartMs, ev.clauseEndMs + 120);
-          void capture.handleClause(ev, wav, {
+          if (wav.samples < MIN_CLAUSE_SAMPLES) {
+            // R14 audio gap: never upload header-only WAV,
+            // never burn ASR quota/cooldown/failure budget.
+            capture.publishInterimClear(ev, "audio-gap");
+            setJtcePill("audio gap — please repeat that");
+            continue;
+          }
+          void capture.handleClause(ev, wav.blob, {
             kind: "own-mic", participantId: myId,
           }).catch(() => {
             setJtcePill("clause held — will retry");
@@ -7104,7 +7129,7 @@ export default function Home() {
       }
       const provenSource = source;
       speakerNodesRef.current = { source: provenSource, node };
-      speakerPcmRef.current = { chunks: [], startMs: Date.now() };
+      speakerPcmRef.current = { chunks: [], startMs: Date.now(), endMs: Date.now() };
       node.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
         if (cancelled) return;
         if (voiceModeRef.current === "call") {
@@ -7127,15 +7152,20 @@ export default function Home() {
         const pcm = new Float32Array(int16.length);
         for (let i = 0; i < int16.length; i++) pcm[i] = int16[i] / 32768;
         const ring = speakerPcmRef.current;
+        const nowMs = Date.now();
+        // R14: a >1 s frame gap (backgrounding/interruption)
+        // invalidates pre-gap PCM timing — drop it so slices
+        // anchor to fresh frames only.
+        if (ring.endMs && nowMs - ring.endMs > 1000) ring.chunks = [];
         ring.chunks.push(pcm);
+        ring.endMs = nowMs;
         // Keep ~30 s of PCM (clause slices + prefix).
         let total = ring.chunks.reduce((n, c) => n + c.length, 0);
         while (total > 16000 * 30 && ring.chunks.length > 1) {
           const dropped = ring.chunks.shift()!;
           total -= dropped.length;
-          ring.startMs += (dropped.length / 16000) * 1000;
         }
-        const nowMs = Date.now();
+        ring.startMs = ring.endMs - (total / 16000) * 1000;
         const features = speakerFrameFeatures(pcm);
         // Echo residual proxy: while TTS plays, frames that
         // classify as ambient/transient never mint (VAD gate);

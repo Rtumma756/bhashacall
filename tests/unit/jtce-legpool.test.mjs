@@ -27,13 +27,13 @@ check("budgets: stricter compatible (caption600 held1200/1500 voice2000 spec0)",
   assert.equal(P.JTCE_BUDGETS.speculationPerMinute, 0);
 });
 
-check("Gemini primary, Groq fallback-only reserve budget", () => {
+check("R14 measured: Groq primary translate, Gemini fallback", () => {
   const pool = P.LegPool.translate(0);
   const order = pool.order(0);
-  assert.notEqual(order[0], "groq");
+  assert.equal(order[0], "groq");
   const groq = P.TRANSLATE_LEG_BUDGETS.find((b) => b.leg === "groq");
-  assert.ok(groq.perMinute <= 2);
-  assert.match(groq.assumption, /FALLBACK ONLY/);
+  assert.ok(groq.perMinute <= groq.capPerMinute);
+  assert.match(groq.assumption, /MEASURED/);
   for (const b of P.TRANSLATE_LEG_BUDGETS) {
     assert.ok(b.perMinute + b.burst <= b.capPerMinute + 2, b.leg);
     assert.ok(b.assumption.length > 10, `${b.leg} assumption labelled`);
@@ -42,7 +42,7 @@ check("Gemini primary, Groq fallback-only reserve budget", () => {
 
 check("pool rotation spreads load within real cap (R3)", () => {
   const pool = P.LegPool.translate(0);
-  assert.equal(pool.order(0)[0], "gemini"); // R3 POOL1 Gemini primary
+  assert.equal(pool.order(0)[0], "groq"); // R14 POOL1 measured Groq primary
   const legs = new Set();
   for (let i = 0; i < 12; i++) {
     const d = pool.dispatch({ speakerId: i % 3 === 0 ? "A" : "B", nowMs: i * 5000 });
@@ -137,9 +137,9 @@ check("fairness burst cap: other speaker not starved behind 5", () => {
   assert.ok(order.indexOf("b0") <= 2, order.join(","));
 });
 
-check("ASR pool: Gemini primary, Groq fallback", () => {
+check("ASR pool R14 measured: Groq primary, Gemini hedge", () => {
   const pool = P.LegPool.asr(0);
-  assert.equal(pool.order(0)[0], "gemini-transcribe");
+  assert.equal(pool.order(0)[0], "groq-whisper");
   const snap = pool.snapshot(0);
   assert.equal(snap.speculationPerMinute, 0);
 });
