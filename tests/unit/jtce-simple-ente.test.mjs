@@ -17,8 +17,8 @@ let n = 0;
 const check = (name, fn) => { fn(); n++; console.log("ok", name); };
 const acheck = async (name, fn) => { await fn(); n++; console.log("ok", name); };
 
-check("marker simple-ente-r1, page under 1200 lines", () => {
-  assert.equal(S.SIMPLE_MARKER, "simple-ente-r1");
+check("marker simple-ente-r2, page under 1200 lines", () => {
+  assert.equal(S.SIMPLE_MARKER, "simple-ente-r2");
   assert.ok(page.split("\n").length < 1200);
   assert.match(page, /SIMPLE_MARKER/);
 });

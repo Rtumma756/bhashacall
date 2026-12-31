@@ -114,6 +114,64 @@ test("EN host + TE guest: translation both directions, boxes, Hear ON, End both 
   await host.ctx.close(); await guest.ctx.close();
 });
 
+test("r2 share flow: big panel immediately on Create, copy, guest joins via copied link, held boxes", async ({ browser }) => {
+  const host = await phone(browser);
+  const guest = await phone(browser);
+  await host.ctx.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await mockLegs(host.page); await mockLegs(guest.page);
+  await host.page.goto("/simple?hb=500");
+  await expect(host.page.getByText("simple-ente-r2")).toBeVisible();
+  await host.page.getByRole("button", { name: "Create call" }).click();
+  // Panel immediately, while still waiting (no guest yet).
+  const panel = host.page.getByTestId("share-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText("Send this link to the other phone");
+  await expect(panel).toContainText("Waiting for the other phone");
+  const link = await host.page.getByTestId("share-link").inputValue();
+  expect(link).toMatch(/\/simple\?code=[A-Z2-9]{6}&role=guest&lang=te$/);
+  const code = (await state(host.page)).code;
+  await expect(host.page.getByTestId("share-code")).toHaveText(code);
+  await expect(host.page.getByTestId("share-qr").locator("svg")).toBeVisible();
+  await expect(host.page.getByTestId("copy-link")).toBeVisible();
+  await expect(host.page.getByTestId("share-button")).toBeVisible();
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r2-host-waiting.png") });
+  // Copy actually copies + feedback.
+  await host.page.getByTestId("copy-link").click();
+  await expect(host.page.getByTestId("copy-link")).toContainText("Copied");
+  const clipped = await host.page.evaluate(() => navigator.clipboard.readText());
+  expect(clipped).toBe(link);
+  // Guest joins via the copied link exactly as copied.
+  await guest.page.goto(clipped);
+  await expect(guest.page.getByTestId("hear-toggle")).toContainText("ON");
+  await guest.page.getByRole("button", { name: "Join call" }).click();
+  await expect.poll(async () => (await state(host.page)).status, { timeout: 30_000 }).toBe("connected");
+  await expect.poll(async () => (await state(guest.page)).status, { timeout: 30_000 }).toBe("connected");
+  // Panel auto-collapsed, Share still reachable in-call; reopen + hide.
+  await expect(host.page.getByTestId("share-open")).toBeVisible();
+  await host.page.getByTestId("share-open").click();
+  await expect(host.page.getByTestId("share-panel")).toBeVisible();
+  await host.page.getByTestId("share-hide").click();
+  await expect(host.page.getByTestId("share-open")).toBeVisible();
+  // Fixed held boxes: size identical before/after clauses, latest held.
+  const themBefore = await host.page.getByTestId("them-box").boundingBox();
+  const youBefore = await host.page.getByTestId("you-box").boundingBox();
+  await inject(host.page, "Hello, how are you?");
+  await expect(guest.page.getByLabel("Them")).toContainText("నమస్కారం, మీరు ఎలా ఉన్నారు?");
+  await inject(guest.page, "నేను బాగున్నాను");
+  await expect(host.page.getByLabel("Them")).toContainText("I am doing well");
+  await host.page.waitForTimeout(3_000); // held, not disappearing
+  await expect(host.page.getByLabel("Them")).toContainText("I am doing well");
+  await expect(guest.page.getByLabel("Them")).toContainText("నమస్కారం, మీరు ఎలా ఉన్నారు?");
+  const themAfter = await host.page.getByTestId("them-box").boundingBox();
+  const youAfter = await host.page.getByTestId("you-box").boundingBox();
+  expect(themAfter?.height).toBe(themBefore?.height);
+  expect(youAfter?.height).toBe(youBefore?.height);
+  expect(themAfter?.height).toBe(248);
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r2-host-connected.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r2-guest.png") });
+  await host.ctx.close(); await guest.ctx.close();
+});
+
 test("leg-failure drill: translate 500 drops clause visibly, call stays up, next clause recovers", async ({ browser }) => {
   const { host, guest } = await joinPair(browser, 500, { failTranslateTimes: 2 });
   await inject(host.page, "Hello, how are you?");

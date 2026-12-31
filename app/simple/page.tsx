@@ -1,7 +1,9 @@
 "use client";
 /**
  * Simple EN<->Telugu call — stateless clause pipeline (Dec 31, 2026,
- * marker simple-ente-r1, AUDIT-R17.md). One engine, speaker-owned:
+ * marker simple-ente-r2, AUDIT-R17.md). r2: big share panel shown
+ * immediately on Create (copy/share/QR/huge code, before mic/peer),
+ * fixed-height held translation boxes. One engine, speaker-owned:
  * own mic -> worklet 16k PCM ring -> VAD clause (350ms cut, 4s cap)
  * -> /api/groq-transcribe -> /api/groq-translate -> data channel ->
  * peer renders in the speaker's big fixed box + TTS (en: groq-tts,
@@ -11,7 +13,8 @@
  * Leg failure: 429 queue+backoff, other failure retry once then the
  * clause drops visibly; the call itself never tears down for quota.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { renderSVG } from "uqr";
 import type { DataConnection, MediaConnection, Peer } from "peerjs";
 import { createPeer, getPeerConfig } from "@/lib/peer";
 import {
@@ -68,6 +71,8 @@ export default function SimplePage() {
   const [themSpeaking, setThemSpeaking] = useState(false);
   const [diag, setDiag] = useState("ready");
   const [shareLink, setShareLink] = useState("");
+  const [shareOpen, setShareOpen] = useState(true);
+  const [copied, setCopied] = useState(false);
   const [played, setPlayed] = useState(0);
   const [rejoin, setRejoin] = useState<{code:string;role:"host"|"guest";lang:SimpleLang}|null>(null);
 
@@ -93,6 +98,8 @@ export default function SimplePage() {
   const pipelineQueueRef = useRef(new SerialQueue());
   const ttsQueueRef = useRef(new SerialQueue());
   const captureCleanupRef = useRef<(() => void) | null>(null);
+  const themBoxRef = useRef<HTMLDivElement | null>(null);
+  const youBoxRef = useRef<HTMLDivElement | null>(null);
 
   const setStatusBoth = (s: Status) => { statusRef.current = s; setStatus(s); };
   const lastNoteRef = useRef("");
@@ -433,6 +440,12 @@ export default function SimplePage() {
     endedRef.current = false;
     roleRef.current = startRole; setRole(startRole);
     codeRef.current = startCode.toUpperCase(); setCode(startCode.toUpperCase());
+    // r2: share panel IMMEDIATELY on Create tap, before mic/peer —
+    // r1 only set the link after peer creation, as tiny plain text.
+    if (startRole === "host") {
+      setShareOpen(true); setCopied(false);
+      setShareLink(`${window.location.origin}/simple?code=${startCode.toUpperCase()}&role=guest&lang=${otherLang(myLangRef.current)}`);
+    }
     setStatusBoth("starting");
     note("asking for microphone…");
     let stream: MediaStream | null = null;
@@ -478,10 +491,6 @@ export default function SimplePage() {
         try { peer.reconnect(); } catch { scheduleReconnect(type); }
       }
     });
-    if (startRole === "host") {
-      const guestLang = otherLang(myLangRef.current);
-      setShareLink(`${window.location.origin}/simple?code=${startCode.toUpperCase()}&role=guest&lang=${guestLang}`);
-    }
   }, [dialGuest, note, scheduleReconnect, startCapture, wireData, wireMedia]);
 
   const endCall = useCallback(() => {
@@ -558,14 +567,52 @@ export default function SimplePage() {
     return () => { document.removeEventListener("visibilitychange", wake); window.removeEventListener("online", wake); };
   }, [note, scheduleReconnect]);
 
+  /* r2 share panel: QR from existing uqr dep (free, no service). */
+  const qrSvg = useMemo(() => {
+    if (!shareLink) return "";
+    try { return renderSVG(shareLink, { border: 2 }); } catch { return ""; }
+  }, [shareLink]);
+  const copyLink = useCallback(async () => {
+    if (!shareLink) return;
+    let ok = false;
+    try { await navigator.clipboard.writeText(shareLink); ok = true; } catch { /* fallback below */ }
+    if (!ok) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = shareLink; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select();
+        ok = document.execCommand("copy"); ta.remove();
+      } catch { ok = false; }
+    }
+    if (ok) { setCopied(true); setTimeout(() => setCopied(false), 3_000); }
+    else note("copy failed — long-press the link box to copy");
+  }, [note, shareLink]);
+  const shareViaSheet = useCallback(async () => {
+    if (!shareLink) return;
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: "JusTalk Simple call", text: `Join my EN↔Telugu call (code ${codeRef.current})`, url: shareLink });
+        return;
+      } catch (err) {
+        if ((err as { name?: string })?.name === "AbortError") return; // user cancelled sheet
+      }
+    }
+    await copyLink(); // fallback: copy + Copied feedback
+  }, [copyLink, shareLink]);
+  /* Once connected, collapse the big panel (Share button stays). */
+  useEffect(() => { if (status === "connected") setShareOpen(false); }, [status]);
+  /* Held boxes: internal scroll pinned to latest, box size never moves. */
+  useEffect(() => { const el = themBoxRef.current; if (el) el.scrollTop = el.scrollHeight; }, [theirRows]);
+  useEffect(() => { const el = youBoxRef.current; if (el) el.scrollTop = el.scrollHeight; }, [myRows]);
+
   const inCall = ["starting", "waiting", "connecting", "connected", "reconnecting"].includes(status);
   const sameLang = inCall && theirLang === myLang && status === "connected";
 
   const box = (title: string, lang: SimpleLang, rows: SimpleRow[], speaking: boolean, mine: boolean) => (
-    <section aria-label={title} style={{
-      flex: 1, minHeight: 150, border: "2px solid #14532d", borderRadius: 16,
+    <section aria-label={title} data-testid={mine ? "you-box" : "them-box"} style={{
+      flex: "none", height: 248, border: "2px solid #14532d", borderRadius: 16,
       padding: 12, background: mine ? "#f0fdf4" : "#eff6ff", display: "flex",
-      flexDirection: "column", overflow: "hidden",
+      flexDirection: "column", overflow: "hidden", boxSizing: "border-box",
     }}>
       <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700 }}>
         <span>{title} · {langLabel(lang)}</span>
@@ -573,12 +620,13 @@ export default function SimplePage() {
           {speaking ? "● speaking…" : "○"}
         </span>
       </div>
-      <div style={{ flex: 1, display: "flex", flexDirection: "column", justifyContent: "flex-end", gap: 6 }}>
-        {rows.slice(-3).map((r, i, arr) => {
+      <div ref={mine ? youBoxRef : themBoxRef} style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
+        <div style={{ marginTop: "auto" }} />
+        {rows.slice(-6).map((r, i, arr) => {
           const latest = i === arr.length - 1;
           return (
             <div key={r.seq} data-seq={r.seq}>
-              <div style={{ fontSize: latest ? 28 : 16, lineHeight: 1.25, fontWeight: latest ? 700 : 400, color: latest ? "#111827" : "#6b7280" }}>
+              <div style={{ fontSize: latest ? 30 : 16, lineHeight: 1.25, fontWeight: latest ? 700 : 400, color: latest ? "#111827" : "#6b7280" }}>
                 {mine ? r.heard : r.translated}
               </div>
               <div style={{ fontSize: latest ? 16 : 13, color: "#4b5563" }}>
@@ -594,7 +642,7 @@ export default function SimplePage() {
 
   return (
     <main style={{
-      maxWidth: 640, margin: "0 auto", padding: 12, height: "100dvh",
+      maxWidth: 640, margin: "0 auto", padding: 12, minHeight: "100dvh",
       display: "flex", flexDirection: "column", gap: 10, boxSizing: "border-box",
       fontFamily: "system-ui, sans-serif",
     }}>
@@ -654,10 +702,61 @@ export default function SimplePage() {
         </button>
       )}
 
-      {shareLink && inCall && role === "host" && (
-        <div style={{ fontSize: 14, wordBreak: "break-all" }}>
-          Share with the other phone: <a href={shareLink}>{shareLink}</a>
-        </div>
+      {shareLink && role === "host" && status !== "idle" && status !== "ended" && status !== "peer-ended" && (
+        shareOpen ? (
+          <section data-testid="share-panel" aria-label="Share this call" style={{
+            border: "3px solid #14532d", borderRadius: 16, padding: 16,
+            background: "#f0fdf4", display: "flex", flexDirection: "column", gap: 12,
+          }}>
+            <div style={{ fontSize: 24, fontWeight: 800, lineHeight: 1.2 }}>
+              Send this link to the other phone
+            </div>
+            <div style={{ fontSize: 16 }}>
+              {status === "connected"
+                ? "Connected. You can hide this — Share stays on screen."
+                : "Waiting for the other phone to join…"}
+            </div>
+            <input readOnly value={shareLink} data-testid="share-link" aria-label="Guest join link"
+              onFocus={(e) => e.target.select()} onClick={(e) => (e.target as HTMLInputElement).select()}
+              style={{
+                width: "100%", boxSizing: "border-box", padding: 14, fontSize: 16,
+                borderRadius: 12, border: "2px solid #14532d", background: "#fff",
+              }} />
+            <div style={{ display: "flex", gap: 10 }}>
+              <button onClick={() => void copyLink()} data-testid="copy-link"
+                style={{ flex: 1, padding: 18, fontSize: 20, borderRadius: 12, background: copied ? "#16a34a" : "#14532d", color: "#fff", border: 0, fontWeight: 800, cursor: "pointer" }}>
+                {copied ? "Copied ✓" : "Copy link"}
+              </button>
+              <button onClick={() => void shareViaSheet()} data-testid="share-button"
+                style={{ flex: 1, padding: 18, fontSize: 20, borderRadius: 12, background: "#1d4ed8", color: "#fff", border: 0, fontWeight: 800, cursor: "pointer" }}>
+                Share
+              </button>
+            </div>
+            <div style={{ textAlign: "center" }}>
+              <div style={{ fontSize: 15, color: "#374151" }}>or the other phone enters this code</div>
+              <div data-testid="share-code" style={{ fontSize: 48, fontWeight: 900, letterSpacing: 6, lineHeight: 1.1 }}>{code}</div>
+            </div>
+            {qrSvg && (
+              <div style={{ textAlign: "center" }}>
+                <div data-testid="share-qr" aria-label="QR code for guest link"
+                  style={{ width: 190, height: 190, margin: "0 auto", background: "#fff", padding: 8, borderRadius: 12, boxSizing: "border-box" }}
+                  dangerouslySetInnerHTML={{ __html: qrSvg.replace("<svg", '<svg width="100%" height="100%"') }} />
+                <div style={{ fontSize: 15, color: "#374151", marginTop: 6 }}>or point the other phone camera at this QR</div>
+              </div>
+            )}
+            {status === "connected" && (
+              <button onClick={() => setShareOpen(false)} data-testid="share-hide"
+                style={{ padding: 14, fontSize: 17, borderRadius: 12, background: "#fff", color: "#14532d", border: "2px solid #14532d", fontWeight: 800, cursor: "pointer" }}>
+                Hide share panel
+              </button>
+            )}
+          </section>
+        ) : (
+          <button onClick={() => setShareOpen(true)} data-testid="share-open"
+            style={{ padding: 16, fontSize: 19, borderRadius: 12, background: "#1d4ed8", color: "#fff", border: 0, fontWeight: 800, cursor: "pointer" }}>
+            Share link · code {code}
+          </button>
+        )
       )}
 
       <button onClick={() => { const v = !hearOn; setHearOn(v); hearRef.current = v; if (!v) duck(false); }}

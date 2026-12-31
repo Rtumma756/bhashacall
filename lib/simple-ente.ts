@@ -1,12 +1,12 @@
 /**
  * Simple EN<->Telugu rebuild — pure helpers (Dec 31, 2026, marker
- * simple-ente-r1). Stateless clause pipeline per AUDIT-R17.md:
+ * simple-ente-r2). Stateless clause pipeline per AUDIT-R17.md:
  * reuse lib/peer, lib/stt-capture (worklet/WAV/mic ladder), VAD
  * extract from lib/jtce-vnext/speaker, groq routes, TTS prime.
  * No engines/ledger/speculative provisional. This file only holds
  * code/queue/backoff/row/ring-slice logic so it is unit-testable.
  */
-export const SIMPLE_MARKER = "simple-ente-r1";
+export const SIMPLE_MARKER = "simple-ente-r2";
 export type SimpleLang = "en" | "te";
 export const otherLang = (l: SimpleLang): SimpleLang => (l === "en" ? "te" : "en");
 export const langLabel = (l: SimpleLang) => (l === "en" ? "English" : "తెలుగు Telugu");
