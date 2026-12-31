@@ -7,7 +7,10 @@ import {
   groqUnreachable,
   groqUpstreamError,
 } from "@/lib/groq-server";
-import { translateWithFallback } from "@/lib/translate-chain";
+import {
+  planLegTimeoutMs, TRANSLATE_CHAIN_BUDGET_MS,
+  TRANSLATE_MIN_LEG_SLICE_MS, translateWithFallback,
+} from "@/lib/translate-chain";
 import { buildInterpreterPrompt } from "@/lib/v5-latency";
 import { coverageValidation, guardTranslation, speakerGender, stripStrayTrailingToken } from "@/lib/translation-quality";
 import { buildMeaningPromptSplit, checkMeaning } from "@/lib/jtce-vnext/context-engine";
@@ -225,9 +228,21 @@ export async function POST(req: Request): Promise<NextResponse> {
   ) => {
     let leg = jtceDispatch!.leg as LegName;
     let last: Awaited<ReturnType<typeof translateWithFallback>> | null = null;
+    // R15: reroute budget — all attempts together fit inside
+    // the 8 s client abort (was 3 x 4 s = 12 s server; leg 3
+    // could start after the client gave up). Each attempt's
+    // slice reserves time for later legs; no next leg is
+    // dispatched (bucket spent) once the budget cannot answer.
+    const deadlineMs = Date.now() + TRANSLATE_CHAIN_BUDGET_MS;
     for (let attempt = 0; attempt < 3; attempt++) {
+      const remainingMs = deadlineMs - Date.now();
+      const sliceMs = planLegTimeoutMs({
+        remainingMs, legsAfter: 2 - attempt,
+      });
+      if (sliceMs < TRANSLATE_MIN_LEG_SLICE_MS) break;
       const result = await translateWithFallback({
         ...args, legOrder: [leg],
+        legTimeoutMs: sliceMs, totalBudgetMs: sliceMs,
       });
       last = result;
       if (result.ok) {
@@ -241,6 +256,8 @@ export async function POST(req: Request): Promise<NextResponse> {
           result.rateLimitedLeg === "gemini") {
         geminiCoolUntilMs = Date.now() + GEMINI_COOLDOWN_MS;
       }
+      if (attempt >= 2 ||
+          deadlineMs - Date.now() < TRANSLATE_MIN_LEG_SLICE_MS) break;
       const next = jtcePool.dispatch({
         speakerId: jtceSpeakerId, nowMs: Date.now(),
       });

@@ -71,8 +71,8 @@ const n = (t) => CTX.numbersIn(t);
 const fmt = (v) => String(Math.round(v * 1e6) / 1e6);
 
 await check("marker r9", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r14/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r14/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r15/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r15/);
 });
 
 // ---- route: correct accepted (tos=1 and tos=2) ----

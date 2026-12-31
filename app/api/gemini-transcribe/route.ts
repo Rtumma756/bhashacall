@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { geminiTranscribeAudio } from "@/lib/gemini-client";
 import { normalizeAudioMime } from "@/lib/stt-capture";
 import { isNoSpeechWav } from "@/lib/no-speech-audio";
+import { TRANSCRIBE_UPSTREAM_TIMEOUT_MS } from "@/lib/translate-chain";
 
 /**
  * POST /api/gemini-transcribe — Gemini Flash STT (Dec 6, 2026).
@@ -40,7 +41,7 @@ export const dynamic = "force-dynamic";
  * the translate leg's LEG_TIMEOUT_MS (lib/translate-chain.ts,
  * 4 s). A hung Gemini call used to hang the function until
  * Vercel's cap; now it aborts and the chain falls through. */
-const GEMINI_TRANSCRIBE_TIMEOUT_MS = 4000;
+const GEMINI_TRANSCRIBE_TIMEOUT_MS = TRANSCRIBE_UPSTREAM_TIMEOUT_MS;
 
 function geminiApiKey(): string | null {
   return process.env.GEMINI_API_KEY ?? null;

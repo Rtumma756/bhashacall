@@ -250,6 +250,10 @@ import {
   MIN_CLAUSE_SAMPLES,
   ASR_LEG_TIMEOUT_MS,
   TRANSLATE_LEG_TIMEOUT_MS,
+  filterTargetLangs,
+  isSameLanguageRoom,
+  chooseSecondLeg,
+  isDeterministicAsrShapeError,
   type ClauseVadEvent,
   type SpeakerEnvelope,
 } from "@/lib/jtce-vnext/speaker";
@@ -2657,6 +2661,8 @@ export default function Home() {
   const [jtceSameRoom, setJtceSameRoom] = useState(false);
   const jtceSameRoomRef = useRef(false);
   const jtceIntentDedupeRef = useRef(new Map<string, number>());
+  /** R15 bounded stamped-Hear pushes to a default-Original plain host. */
+  const hearPushCountRef = useRef(0);
   const jtceApplyEnvelopeRef = useRef<
     (env: SpeakerEnvelope, senderId: string) => void
   >(() => {});
@@ -2700,6 +2706,48 @@ export default function Home() {
     }
     return jtceSessionRef.current;
   }, []);
+  /** R15 generation convergence NOT data-channel-only
+   * (TESTER-R14 HIGH): the host generation now arrives via
+   * roster (data + media-metadata), media-call metadata
+   * (dial/reply/roster-push/mode-push/envelope fallback), the
+   * invite link, AND the data hello/control plane. Every path
+   * funnels here; adoption resets capture/transport identity
+   * immediately so the next clause/envelope already carries
+   * the converged generation (effect restart also follows via
+   * jtceGeneration state). */
+  const jtceNegotiateGeneration = useCallback((
+    announced: unknown, authoritative: boolean,
+  ): string => {
+    if (!jtceOn(jtceModeRef.current)) return "ignored";
+    if (typeof announced !== "string" || !announced ||
+        announced.length > 64) return "ignored";
+    const session = jtceSession();
+    const verdict = session.negotiateGeneration(
+      announced, { authoritative });
+    setJtceGeneration(session.generation);
+    if (verdict === "adopted") {
+      try { envelopeTransportRef.current?.reset(session.generation); } catch { /* restarting */ }
+      try { speakerCaptureRef.current?.reset(session.generation); } catch { /* restarting */ }
+    }
+    if (verdict === "mismatch") {
+      setError("That link is from an earlier call — ask for a fresh link and join again.");
+      setJtcePill("stale link — ask for a fresh invite");
+    }
+    return verdict;
+  }, [jtceSession]);
+  const jtceNegotiateGenerationRef = useRef(jtceNegotiateGeneration);
+  jtceNegotiateGenerationRef.current = jtceNegotiateGeneration;
+  /** R15 media-metadata JTCE fields (generation + caps) for
+   * every outbound peer.call — the signaling path that works
+   * when the data channel never opens. */
+  const jtceMediaMeta = useCallback(() => (
+    jtceOn(jtceModeRef.current)
+      ? { ...jtceCapsWire(),
+          jtceGeneration: jtceSessionRef.current?.generation }
+      : {}
+  ), [jtceCapsWire]);
+  const jtceMediaMetaRef = useRef(jtceMediaMeta);
+  jtceMediaMetaRef.current = jtceMediaMeta;
   /** Fresh JTCE session for a NEW call (create/join). Host
    *  mints the generation; joiner starts from the link
    *  generation and negotiates with the host announcement. */
@@ -2717,6 +2765,7 @@ export default function Home() {
     envelopeTransportRef.current = null;
     speakerPcmRef.current = { chunks: [], startMs: 0, endMs: 0 };
     speakerFailuresRef.current = 0;
+    hearPushCountRef.current = 0;
     jtceCapsStateRef.current = {
       withCap: false, seq: 1,
       epoch: `e${Math.random().toString(36).slice(2, 10)}`,
@@ -6633,22 +6682,62 @@ export default function Home() {
     // 2 s preserves queues and does not re-request sync;
     // a genuinely new conn does (transport.addConn).
     const connWrappers = new Map<string, { open: boolean; send: (obj: unknown) => void }>();
+    // R15 envelope media fallback: committed clauses must not
+    // queue forever behind a data channel that never opens
+    // (TESTER-R14 synthetic E2E: translate 200s, guest box/TTS
+    // never received). Data channel first; else the clause
+    // rides signaling metadata on a short return call (the
+    // roster/wsText dual transport). Interims/intents/sync
+    // stay data-only (signaling spam bound); receiver dedupe
+    // (seenKeys + ledger revision) makes dual delivery safe.
+    const mediaSendEnvelope = (peerId: string, obj: unknown): boolean => {
+      const kind = (obj as { envelope?: { kind?: string } })
+        ?.envelope?.kind;
+      if (kind !== "clause" && kind !== "utterance-final" &&
+          kind !== "retract") return false;
+      const peer = peerRef.current;
+      if (!peer || peer.destroyed) return false;
+      try {
+        const back = peer.call(
+          peerId, localStreamRef.current ?? new MediaStream(), {
+            metadata: {
+              lang: myLangRef.current,
+              langCode: myLangCodeRef.current,
+              returnCall: true,
+              jtceEnvelope: obj,
+              ...jtceMediaMetaRef.current(),
+            },
+          });
+        back.on("error", () => {});
+        setTimeout(() => { try { back.close(); } catch { /* gone */ } }, 10000);
+        return true;
+      } catch { return false; }
+    };
     const syncConns = () => {
       for (const rec of peersRef.current.values()) {
-        if (rec.dataConn) {
-          let wrapper = connWrappers.get(rec.id);
-          if (!wrapper) {
-            const peerId = rec.id;
-            wrapper = {
-              get open() { return Boolean(peersRef.current.get(peerId)?.dataConn?.open); },
-              send: (obj: unknown) => {
-                try { peersRef.current.get(peerId)?.dataConn?.send(obj as PeerMessage); } catch { /* closing */ }
-              },
-            };
-            connWrappers.set(rec.id, wrapper);
-          }
-          transport.addConn(rec.id, wrapper);
+        let wrapper = connWrappers.get(rec.id);
+        if (!wrapper) {
+          const peerId = rec.id;
+          wrapper = {
+            // Open when EITHER transport can carry a clause:
+            // data channel, or signaling media fallback.
+            get open() {
+              return Boolean(
+                peersRef.current.get(peerId)?.dataConn?.open) ||
+                Boolean(peerRef.current && !peerRef.current.destroyed);
+            },
+            send: (obj: unknown) => {
+              const dc = peersRef.current.get(peerId)?.dataConn;
+              if (dc?.open) {
+                try { dc.send(obj as PeerMessage); return; }
+                catch { /* fall through to media */ }
+              }
+              mediaSendEnvelope(peerId, obj);
+            },
+          };
+          connWrappers.set(rec.id, wrapper);
         }
+        transport.addConn(rec.id, wrapper);
       }
     };
     syncConns();
@@ -6659,24 +6748,52 @@ export default function Home() {
     const announceCaps = (withCap: boolean) => {
       jtceSetCapsState(withCap);
       for (const rec of peersRef.current.values()) {
+        let sent = false;
         try {
-          rec.dataConn?.send({
-            type: "hello", lang: myLangRef.current,
-            langCode: myLangCodeRef.current,
-            name: myNameRef.current || undefined,
-            muted: mutedRef.current, deviceId: deviceIdRef.current,
-            ...jtceCapsWire(), jtceGeneration: session.generation,
-          });
+          if (rec.dataConn?.open) {
+            rec.dataConn.send({
+              type: "hello", lang: myLangRef.current,
+              langCode: myLangCodeRef.current,
+              name: myNameRef.current || undefined,
+              muted: mutedRef.current, deviceId: deviceIdRef.current,
+              ...jtceCapsWire(), jtceGeneration: session.generation,
+            });
+            sent = true;
+          }
         } catch { /* closing */ }
+        // R15: caps + generation also ride signaling metadata
+        // when the data channel is down, so the peer stops
+        // legacy engines for me instead of double-translating.
+        if (!sent && peerRef.current && !peerRef.current.destroyed) {
+          try {
+            const back = peerRef.current.call(
+              rec.id, localStreamRef.current ?? new MediaStream(), {
+                metadata: {
+                  lang: myLangRef.current,
+                  langCode: myLangCodeRef.current,
+                  name: myNameRef.current || undefined,
+                  muted: mutedRef.current,
+                  deviceId: deviceIdRef.current,
+                  returnCall: true,
+                  ...jtceCapsWire(),
+                  jtceGeneration: session.generation,
+                },
+              });
+            back.on("error", () => {});
+            setTimeout(() => { try { back.close(); } catch { /* gone */ } }, 10000);
+          } catch { /* data channel is the other path */ }
+        }
       }
     };
-    const targetLangs = (): JtceLang[] => {
-      const langs = new Set<JtceLang>();
-      for (const p of confParticipants()) {
-        if (p.id !== myId && p.lang) langs.add(p.lang as JtceLang);
-      }
-      return [...langs];
-    };
+    const peerLangs = (): Array<JtceLang | null> =>
+      confParticipants()
+        .filter((p) => p.id !== myId)
+        .map((p) => (p.lang as JtceLang | null) ?? null);
+    // R15: targets EXCLUDE my own language (was unfiltered —
+    // en/en returned ["en"], so the same-language pill's
+    // length===0 test could never fire; TESTER-R14 HIGH).
+    const targetLangs = (): JtceLang[] =>
+      filterTargetLangs(peerLangs(), myLangRef.current as JtceLang);
 
     const asrLeg = async (input: {
       audio: unknown; speakerLang: JtceLang; clause: ClauseVadEvent;
@@ -6733,10 +6850,11 @@ export default function Home() {
             throw new Error(`asr-429:${leg.name}`);
           }
           if (!res.ok) {
-            // R14: a 400 is our audio shape (empty/too-short),
-            // not provider health — cooling the leg for it
-            // starved every later clause in the r12 call.
-            if (res.status !== 400) {
+            // R14/R15: a 400/415 is our audio shape
+            // (empty/too-short/container), not provider health
+            // — cooling the leg for it starved every later
+            // clause in the r12 call.
+            if (res.status !== 400 && res.status !== 415) {
               session.asrPool.recordFailure(leg.name, Date.now(), { status: res.status });
             }
             throw new Error(`asr-${res.status}:${leg.name}`);
@@ -6775,6 +6893,11 @@ export default function Home() {
         };
       } catch (err) {
         if (input.signal?.aborted) throw new Error("asr-aborted");
+        // R15: deterministic shape 400/415 never counts toward
+        // the capture-failure budget (3x 400 used to kill
+        // speaker capture into legacy fallback) and the clause
+        // is terminal in SpeakerCapture (no held retry burn).
+        if (isDeterministicAsrShapeError(err)) throw err;
         speakerFailuresRef.current += 1;
         if (speakerFailuresRef.current >= 3) {
           setJtcePill("speaker capture unavailable — legacy engines resumed");
@@ -6872,25 +6995,30 @@ export default function Home() {
       }),
       // D3/H6: dedicated second ASR leg corroborates held
       // low-evidence clauses (Groq fallback leg).
-      secondLegAsr: async ({ audio, speakerLang, signal }) => {
-        // R5 C8: abort checked BEFORE spending Groq reserve.
+      secondLegAsr: async ({ audio, speakerLang, signal, primaryServedBy }) => {
+        // R5 C8: abort checked BEFORE spending reserve.
         if (signal?.aborted) throw new Error("second-leg-aborted");
-        // Groq reserve spent correctly; empty = hold clause.
-        if (!session.asrPool.spendLeg("groq-whisper", Date.now())) {
-          throw new Error("groq-reserve-exhausted");
+        // R15: corroborate with the OTHER provider — Groq
+        // primary + Groq second leg double-spent the primary
+        // bucket for same-model agreement (TESTER-R14).
+        const leg = chooseSecondLeg(primaryServedBy);
+        if (!session.asrPool.spendLeg(leg, Date.now())) {
+          throw new Error("second-leg-reserve-exhausted");
         }
         const combined = combineAbortSignals([signal], ASR_LEG_TIMEOUT_MS);
         try {
-          const res = await fetch("/api/groq-transcribe", {
+          const res = await fetch(
+            leg === "groq-whisper"
+              ? "/api/groq-transcribe" : "/api/gemini-transcribe", {
             method: "POST", signal: combined.signal,
-            body: buildSttFormData("groq-whisper", audio as Blob, undefined, speakerLang),
+            body: buildSttFormData(leg, audio as Blob, undefined, speakerLang),
           });
-          if (!res.ok) return { text: "", servedBy: "groq-whisper" };
+          if (!res.ok) return { text: "", servedBy: leg };
           const data = (await res.json()) as { text?: string; confidence?: number };
           return {
             text: data.text ?? "",
             confidence: typeof data.confidence === "number" ? data.confidence : null,
-            servedBy: "groq-whisper",
+            servedBy: leg,
           };
         } finally {
           combined.cleanup();
@@ -6903,17 +7031,24 @@ export default function Home() {
     });
     speakerVadRef.current = vad;
     capture.setParticipants(Math.max(1, confParticipants().length));
-    const langTick = window.setInterval(() => {
-      // R14: both phones same language = nothing to translate
-      // (r12 call was en->en silently). Say so plainly.
-      if (confParticipants().length > 1 && targetLangs().length === 0) {
+    const checkSameLanguage = () => {
+      // R15: both phones same language = nothing to translate
+      // (r12 en->en silently; r14 pill was dead code). Fires
+      // on BOTH phones: each sees the other's lang == its own.
+      if (isSameLanguageRoom(peerLangs(), myLangRef.current as JtceLang)) {
         setJtcePill(
           `Both phones are set to ${LANG_NAME[myLangRef.current]} — change one phone's language to translate`);
+      } else {
+        setJtcePill((v) => v.startsWith("Both phones are set to") ? "" : v);
       }
+    };
+    checkSameLanguage();
+    const langTick = window.setInterval(() => {
+      checkSameLanguage();
       capture.setTargetLangs(targetLangs());
       capture.setParticipants(Math.max(1, confParticipants().length));
       if (capture.heldCount) void capture.retryHeld().catch(() => {});
-    }, 4000);
+    }, 2000);
 
     const sliceWav = (fromMs: number, toMs: number):
       { blob: Blob; samples: number } => {
@@ -9112,7 +9247,7 @@ export default function Home() {
       const liveStream = localStreamRef.current;
       if (!peer || !liveStream) return;
       const back = peer.call(peerId, liveStream, {
-        metadata: { lang: myLangRef.current, returnCall: true, wsText: true, wsTextMsg: msg },
+        metadata: { lang: myLangRef.current, returnCall: true, wsText: true, wsTextMsg: msg, ...jtceMediaMetaRef.current() },
       });
       back.on("error", () => {});
       setTimeout(() => {
@@ -11481,6 +11616,12 @@ export default function Home() {
       // (the original host, or a promoted survivor after a
       // handover) — joiners converge on it without a vote.
       host: hostIdRef.current ?? myPeerIdRef.current ?? "",
+      // R15: generation rides the roster on BOTH transports
+      // (data + media-metadata roster push), not hello-only.
+      ...(jtceOn(jtceModeRef.current) &&
+          jtceSessionRef.current?.generation
+        ? { jtceGeneration: jtceSessionRef.current.generation }
+        : {}),
     };
   }, [jtceCapsWire]);
 
@@ -11579,6 +11720,7 @@ export default function Home() {
             returnCall: true,
             rosterPush: true,
             roster: msg,
+            ...jtceMediaMetaRef.current(),
           },
         });
         back.on("error", () => {});
@@ -11878,7 +12020,7 @@ export default function Home() {
         // the host recognises a rejoin from the same browser
         // profile and replaces the stale roster entry instead of
         // counting a second person.
-        metadata: { lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, roster: currentRosterMessage(), deviceId: deviceIdRef.current },
+        metadata: { lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, roster: currentRosterMessage(), deviceId: deviceIdRef.current, ...jtceMediaMetaRef.current() },
       });
       wireMediaConnRef.current(call, id);
     } catch {
@@ -12193,7 +12335,7 @@ export default function Home() {
   // Joiner only: apply the host's roster (versioned — a stale
   // delivery never rewinds it), dial any peer I am not already
   // connected to, and drop anyone who left the roster.
-  const applyRoster = useCallback((msg: RosterMessage) => {
+  const applyRoster = useCallback((msg: RosterMessage, senderId?: string) => {
     // Any roster receipt is proof the host is alive — record it
     // BEFORE the stale-version / membership guards below, so the
     // periodic heartbeat (same version, no state change) still
@@ -12221,6 +12363,15 @@ export default function Home() {
     // a roster at least as new as the last one heard may move
     // the mode.
     if (msg.v < lastRosterVersionRef.current) return; // stale
+    // R15: host generation from the roster itself (media path
+    // included). Authoritative only when the sender is the
+    // roster's named host (or the known host / test seam).
+    if (msg.jtceGeneration) {
+      const authoritative = !senderId ||
+        senderId === msg.host || senderId === hostIdRef.current;
+      jtceNegotiateGenerationRef.current(
+        msg.jtceGeneration, authoritative);
+    }
     // Option A SRC-c/d/e: host-relayed speaker1 caps keyed on
     // the PEER cap in any JTCE mode. Absent caps field (legacy
     // host) is unknown — never clears hello-learned caps.
@@ -12326,6 +12477,43 @@ export default function Home() {
       }
     } else {
       markModeSynced();
+    }
+    // R15 plain/speaker Hear convergence (TESTER-R14): plain
+    // host in Original by DEFAULT (modeAt 0, never tapped) +
+    // speaker guest stamped Hear stayed diverged forever —
+    // the guest's stamped choice was never pushed and the
+    // host roster could not win (guest stamp newer). A stamped
+    // Hear now pushes to a default-Original host over data +
+    // media metadata (modePush), bounded to 3 pushes/call.
+    // An explicit host tap (modeAt > 0) is never overridden.
+    if (jtceModeRef.current === "speaker" &&
+        voiceModeRef.current === "translated" &&
+        msg.mode === "call" && (msg.modeAt ?? 0) === 0 &&
+        modeStampRef.current > 0 &&
+        hearPushCountRef.current < 3) {
+      hearPushCountRef.current += 1;
+      const at = modeStampRef.current;
+      try {
+        sendToAllDataConnsRef.current({ type: "mode", mode: "translated", at });
+      } catch { /* media path below */ }
+      const peer = peerRef.current;
+      const hostId = msg.host || hostIdRef.current;
+      if (peer && hostId && hostId !== myPeerIdRef.current) {
+        try {
+          const push = peer.call(
+            hostId, localStreamRef.current ?? new MediaStream(), {
+              metadata: {
+                lang: myLangRef.current,
+                langCode: myLangCodeRef.current,
+                returnCall: true, modePush: true,
+                mode: "translated", modeAt: at,
+                ...jtceMediaMetaRef.current(),
+              },
+            });
+          push.on("error", () => {});
+          setTimeout(() => { try { push.close(); } catch { /* gone */ } }, 10000);
+        } catch { /* data channel is the other path */ }
+      }
     }
     // Membership guard: a roster that does not list me is not
     // mine — a rejected (full) joiner who receives one anyway
@@ -12549,6 +12737,7 @@ export default function Home() {
                   name: myNameRef.current || undefined,
                   muted: mutedRef.current,
                   presence: true,
+                  ...jtceMediaMetaRef.current(),
                 },
               });
               back.on("error", () => {});
@@ -13027,6 +13216,7 @@ export default function Home() {
             muted: mutedRef.current,
             returnCall: true,
             roster: currentRosterMessage(),
+            ...jtceMediaMetaRef.current(),
           },
         });
         back.on("error", () => {
@@ -13406,6 +13596,13 @@ export default function Home() {
              * path is the reliable handshake when the data
              * channel never opens. */
             langCode?: unknown;
+            /** R15 JTCE on signaling metadata: generation +
+             * caps + clause envelope fallback (data-down). */
+            jtceGeneration?: unknown;
+            jtceCaps?: unknown;
+            jtceCapsSeq?: unknown;
+            jtceCapsEpoch?: unknown;
+            jtceEnvelope?: unknown;
           }
         | undefined;
       const metaLang = meta?.lang;
@@ -13480,6 +13677,36 @@ export default function Home() {
 
       // D2: any incoming call from this peer is proof of life.
       notePeerSeen(fromId);
+      // R15: generation + caps converge on the signaling path,
+      // before any branch below (presence/return/regular) and
+      // before any envelope in this metadata is judged. Only
+      // the host's generation is authoritative; a guest
+      // placeholder never moves the host.
+      if (meta?.jtceGeneration) {
+        jtceNegotiateGenerationRef.current(
+          meta.jtceGeneration, fromId === hostIdRef.current);
+      }
+      if (Array.isArray(meta?.jtceCaps) && jtceOn(jtceModeRef.current)) {
+        const caps = (meta.jtceCaps as unknown[])
+          .filter((c): c is string => typeof c === "string")
+          .slice(0, 8);
+        const applied = jtceSession().notePeerCaps(fromId, caps, {
+          seq: typeof meta.jtceCapsSeq === "number"
+            ? meta.jtceCapsSeq : undefined,
+          epoch: typeof meta.jtceCapsEpoch === "string"
+            ? meta.jtceCapsEpoch : undefined,
+        });
+        if (applied) {
+          setRosterProfile(fromId, {
+            jtceCaps: caps,
+            jtceCapsSeq: typeof meta.jtceCapsSeq === "number"
+              ? meta.jtceCapsSeq : null,
+            jtceCapsEpoch: typeof meta.jtceCapsEpoch === "string"
+              ? meta.jtceCapsEpoch : null,
+          });
+          maybeStartTranslatorFor(fromId);
+        }
+      }
       // 0a. Presence beat on the media path (guest -> host, data
       // channel down): stamp + profile, re-admit a wrongly pruned
       // live peer, close at once — never media.
@@ -13606,7 +13833,7 @@ export default function Home() {
           // Dec 6: the roster entry learns it too (host-side).
           setRosterLang(fromId, validMetaLang);
         }
-        if (meta.roster && isRosterMessage(meta.roster)) applyRoster(meta.roster);
+        if (meta.roster && isRosterMessage(meta.roster)) applyRoster(meta.roster, fromId);
         // R10 mode-push: a guest's in-call Original/Hear switch
         // rides the media path when its data channel is down
         // (host roster already had this fallback; guest mode
@@ -13627,6 +13854,25 @@ export default function Home() {
         if (meta.wsText === true && meta.wsTextMsg && isWsTextMessage(meta.wsTextMsg)) {
           applyWsText(meta.wsTextMsg, fromId);
         }
+        // R15 clause-envelope media fallback: when the data
+        // channel never opens, the committed clause (heard +
+        // translations) rides signaling metadata instead of
+        // queueing forever in EnvelopeTransport — this is the
+        // synthetic-E2E guest box + TTS path (TESTER-R14).
+        // Generation was negotiated above, before judging.
+        if (meta.jtceEnvelope && isJtceEnvelopeMessage(meta.jtceEnvelope) &&
+            jtceOn(jtceModeRef.current)) {
+          const envMsg = meta.jtceEnvelope as {
+            envelope: SpeakerEnvelope; from?: string };
+          if (!envMsg.from || envMsg.from === fromId) {
+            const transport = envelopeTransportRef.current;
+            if (transport) {
+              transport.receive(envMsg.envelope, fromId, Date.now());
+            } else {
+              jtceApplyEnvelopeRef.current(envMsg.envelope, fromId);
+            }
+          }
+        }
         try {
           incoming.close();
         } catch {
@@ -13646,7 +13892,7 @@ export default function Home() {
       // above already reads it; this is the same applyRoster,
       // with the same guards.)
       if (meta?.roster && isRosterMessage(meta.roster) && fromId === hostIdRef.current) {
-        applyRoster(meta.roster);
+        applyRoster(meta.roster, fromId);
       }
 
       // P0-2: mic at JOIN, not create. A real call is the moment
@@ -14145,13 +14391,8 @@ export default function Home() {
             }
           }
           if (data.jtceGeneration && jtceOn(jtceModeRef.current)) {
-            const verdict = jtceSession().negotiateGeneration(
-              data.jtceGeneration,
-              { authoritative: id === hostIdRef.current });
-            setJtceGeneration(jtceSession().generation);
-            if (verdict === "mismatch") {
-              setError("That link is from an earlier call — ask for a fresh link and join again.");
-            }
+            jtceNegotiateGenerationRef.current(
+              data.jtceGeneration, id === hostIdRef.current);
           }
           // Dec 12 hero: full catalogue code (non-core picks).
           // A code change rebuilds my engine for them, same as a
@@ -14264,7 +14505,7 @@ export default function Home() {
           }
           // The host's participant list (joiners only — the host
           // owns the roster and never applies one).
-          if (roleRef.current !== "host") applyRoster(data);
+          if (roleRef.current !== "host") applyRoster(data, id);
         } else if (isWsTextMessage(data)) {
           // Web Speech fallback: a peer's speech, translated on
           // their phone into my language (or the original, when
@@ -14324,6 +14565,17 @@ export default function Home() {
           // speaker-ownership/generation/size, receiver ledger
           // is single writer, render+voice via adapter.
           if (jtceOn(jtceModeRef.current)) {
+            // R15: a host envelope arriving before any hello/
+            // roster announce still converges generation first
+            // (authoritative sender only), instead of being
+            // dropped as foreign-generation.
+            const envGen = (data.envelope as { generation?: unknown })
+              ?.generation;
+            if (typeof envGen === "string" &&
+                envGen !== jtceSession().generation &&
+                id === hostIdRef.current) {
+              jtceNegotiateGenerationRef.current(envGen, true);
+            }
             const transport = envelopeTransportRef.current;
             if (transport) {
               transport.receive(data.envelope, id, Date.now());
@@ -14339,14 +14591,9 @@ export default function Home() {
             const session = jtceSession();
             const fromHost = id === hostIdRef.current;
             if (data.kind === "generation" && data.generation) {
-              const verdict = session.negotiateGeneration(
-                data.generation, { authoritative: fromHost });
-              setJtceGeneration(session.generation);
+              const verdict = jtceNegotiateGenerationRef.current(
+                data.generation, fromHost);
               if (verdict === "mismatch") {
-                setError(
-                  "That link is from an earlier call — ask for a fresh link and join again.",
-                );
-                setJtcePill("stale link — ask for a fresh invite");
                 diagRef.current?.noteEngineEvent(
                   "quiet-note",
                   "jtce-vnext generation mismatch (stale link)",
@@ -15147,7 +15394,7 @@ export default function Home() {
         // id changed since the call started. The device id rides
         // along (Dec 5) so the host (re-)learns it on a re-call.
         const rec2 = p.call(t, s, {
-          metadata: { lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, recall: true, deviceId: deviceIdRef.current },
+          metadata: { lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, recall: true, deviceId: deviceIdRef.current, ...jtceMediaMetaRef.current() },
         });
         wireMediaConn(rec2);
       } catch {
@@ -15818,7 +16065,7 @@ export default function Home() {
       const rec = peer.call(target, stream, {
         // The device id rides along (Dec 5) so the far side
         // (re-)learns it on a re-dial after the mic returns.
-        metadata: { lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, recall: true, deviceId: deviceIdRef.current },
+        metadata: { lang: myLangRef.current, langCode: myLangCodeRef.current, name: myNameRef.current || undefined, muted: mutedRef.current, recall: true, deviceId: deviceIdRef.current, ...jtceMediaMetaRef.current() },
       });
       wireMediaConn(rec);
     } catch {
@@ -16331,6 +16578,7 @@ export default function Home() {
               name: myNameRef.current || undefined,
               muted: mutedRef.current,
               deviceId: deviceIdRef.current,
+              ...jtceMediaMetaRef.current(),
               // The recall identity is the OLD id, not necessarily
               // the id this attempt registers as: the
               // unavailable-id retry mints a FRESH id (the old
@@ -16938,6 +17186,7 @@ export default function Home() {
                 metadata: {
                   lang: myLangRef.current, langCode: myLangCodeRef.current,
                   returnCall: true, modePush: true, mode, modeAt: at,
+                  ...jtceMediaMetaRef.current(),
                 },
               });
               push.on("error", () => {});

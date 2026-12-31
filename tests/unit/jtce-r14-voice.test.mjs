@@ -24,7 +24,7 @@ let n = 0;
 const check = (name, fn) => { fn(); n++; console.log("ok", name); };
 
 check("marker r14", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r14/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r15/);
 });
 
 // Exact r12 failure 1: ring clock desync -> 44-byte WAV.
@@ -78,7 +78,7 @@ check("measured-fast legs lead both pools", () => {
 });
 
 check("ASR 400 does not cool the leg", () => {
-  assert.match(page, /if \(res\.status !== 400\) \{\s*session\.asrPool\.recordFailure/);
+  assert.match(page, /if \(res\.status !== 400 && res\.status !== 415\) \{\s*session\.asrPool\.recordFailure/);
 });
 
 // Exact r12 failure 4: Hear default unstamped, overridden to

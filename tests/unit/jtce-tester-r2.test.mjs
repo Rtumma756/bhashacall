@@ -186,7 +186,7 @@ await check("SRC10 Groq ASR budget spent via spendLeg, empty refuses (R14 burst 
   const pool = P.LegPool.asr(0);
   for (let i = 0; i < 4; i++) assert.equal(pool.spendLeg("groq-whisper", 0), true);
   assert.equal(pool.spendLeg("groq-whisper", 0), false);
-  assert.match(page, /spendLeg\("groq-whisper"/);
+  assert.match(page, /spendLeg\(leg,/); // r15: leg = primary route leg
   assert.match(page, /asrPool\.dispatch/);
 });
 await check("CAPT1 no target language = delayed, never ready-empty", async () => {
@@ -444,8 +444,8 @@ await check("RECV1 truncated correction does not shrink shown translation", () =
 });
 // 59-66 marker / server quota / live wiring / sync revisions
 await check("marker r4", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r14/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r14/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r15/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r15/);
 });
 await check("server quota cap explicit 429 + single dispatched leg", () => {
   assert.match(route, /quota-delayed/);

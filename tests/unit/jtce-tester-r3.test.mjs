@@ -215,7 +215,7 @@ await check("SRC-d legacy roster absent caps never clears hello caps", () => {
 await check("SRC-c suppression+envelope keyed on peer cap, any JTCE mode", () => {
   assert.ok(!/jtceModeRef\.current === "speaker" &&\s*\n?\s*jtceSessionRef\.current\?\.peerIsSpeakerOwned/.test(page));
   assert.match(page, /if \(!jtceOn\(jtceModeRef\.current\)\) return;\s*\n\s*const session = jtceSession\(\);/);
-  assert.match(page, /if \(jtceOn\(jtceModeRef\.current\)\) \{\s*\n\s*const transport = envelopeTransportRef\.current;/);
+  assert.match(page, /jtceNegotiateGenerationRef\.current\(envGen, true\);[\s\S]{0,200}const transport = envelopeTransportRef\.current;/);
 });
 await check("SRC-e roster cap arrival ends engines (maybeStart both ways)", () => {
   const roster = page.slice(page.indexOf("host-relayed speaker1 caps"),
@@ -384,7 +384,7 @@ await check("pending retry bounded with pill event", async () => {
 });
 await check("marker r4", async () => {
   const FLAG = await import(join(outDir, "lib", "jtce-vnext", "flag.js"));
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r14/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r15/);
 });
 
 console.log(`jtce-tester-r3: ${passed} checks passed`);

@@ -96,7 +96,7 @@ function makeCapture(over = {}) {
     now: () => 5000, ...over });
   return { capture, all, clauses: () => all.filter((e) => e.kind === "clause") };
 }
-await check("marker r7", () => assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r14/));
+await check("marker r7", () => assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r15/));
 // A4/A5/A6 contract brittleness
 await check("A4 plain-text tos=1 accepted as translation", async () => {
   providerScript = null; providerReply = "గేటు దగ్గర కలవండి";
@@ -231,7 +231,7 @@ await check("C6 interim seq never reused after clear", () => {
 await check("C7 page retry bound = module bound", () =>
   assert.match(page, /attempt <= PENDING_RETRY_MAX_ATTEMPTS/));
 await check("C8 second-leg abort before reserve spend", () =>
-  assert.match(page, /second-leg-aborted"[\s\S]{0,300}spendLeg\("groq-whisper"/));
+  assert.match(page, /second-leg-aborted"[\s\S]{0,300}spendLeg\(leg,/));
 await check("C9 throwing held retry backs off", async () => {
   let now = 0;
   const { capture } = makeCapture({ now: () => now,

@@ -899,6 +899,13 @@ export type RosterMessage = {
    * to; a promoted survivor steps down if a roster names a
    * higher-authority host (the original host, or a lower id). */
   host?: string;
+  /** R15: host room generation rides the roster (which already
+   * travels data + media-metadata), so generation convergence
+   * is NOT data-channel-only (TESTER-R14 HIGH: hello-only
+   * announce never landed in the VM, generations diverged,
+   * every foreign-generation envelope was dropped). Absent
+   * from legacy/plain hosts. */
+  jtceGeneration?: string;
 };
 /** The room is full (max 4). Sent by the host to a 5th joiner —
  * on the data channel AND as metadata on a short return call, so
@@ -1292,6 +1299,9 @@ export function isRosterMessage(m: unknown): m is RosterMessage {
   return (
     o.type === "roster" &&
     typeof o.v === "number" &&
+    ((o as { jtceGeneration?: unknown }).jtceGeneration === undefined ||
+      (typeof (o as { jtceGeneration?: unknown }).jtceGeneration === "string" &&
+        ((o as { jtceGeneration: string }).jtceGeneration.length <= 64))) &&
     Array.isArray(o.peers) &&
     o.peers.every(
       (p) =>

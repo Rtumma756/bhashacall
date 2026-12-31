@@ -81,6 +81,37 @@ export const OPENROUTER_ERNIE_MAX_TOKENS = 1000;
 /** A leg that hasn't answered in this long is abandoned and
  * the chain falls through to the next leg (see header). */
 export const LEG_TIMEOUT_MS = 4000;
+/** R15 server/client deadline alignment (TESTER-R14 HIGH):
+ * client translate abort is 8000 ms (TRANSLATE_LEG_TIMEOUT_MS)
+ * and client ASR abort 6000 ms, but the server capped every
+ * translate leg at 4000 ms with up to 3 sequential reroutes
+ * (12 s server vs 8 s client — leg 3 could start after the
+ * client gave up, spending quota on a dead request) and both
+ * transcribe routes aborted upstream at 4000 ms. Now the
+ * WHOLE chain (all reroutes) fits inside the client abort:
+ * total budget 7500 ms, each leg's slice reserves time for
+ * later legs, fast failures (429) leave the slow leg most of
+ * the budget (Gemini measured 1.66-7.68 s), and no leg starts
+ * with too little budget to answer. Transcribe upstream
+ * 5500 ms < 6000 ms client, leaving response headroom. */
+export const TRANSLATE_CHAIN_BUDGET_MS = 7500;
+export const TRANSLATE_CLIENT_ABORT_MS = 8000;
+export const TRANSCRIBE_UPSTREAM_TIMEOUT_MS = 5500;
+export const ASR_CLIENT_ABORT_MS = 6000;
+/** Minimum slice worth starting a leg for (production scale). */
+export const TRANSLATE_MIN_LEG_SLICE_MS = 400;
+export function planLegTimeoutMs(input: {
+  remainingMs: number; legsAfter: number;
+  totalBudgetMs?: number; legTimeoutMs?: number;
+}): number {
+  const total = input.totalBudgetMs ?? TRANSLATE_CHAIN_BUDGET_MS;
+  const reservePerLeg = Math.min(1500, total / 5);
+  const slice = input.remainingMs -
+    Math.max(0, input.legsAfter) * reservePerLeg;
+  const capped = input.legTimeoutMs !== undefined
+    ? Math.min(slice, input.legTimeoutMs) : slice;
+  return Math.max(0, Math.min(capped, input.remainingMs));
+}
 
 /**
  * Run one leg with the hard timeout: the fetch is aborted at
@@ -147,8 +178,11 @@ export interface TranslateChainOpts {
   speakerLang?: string;
   /** UAT only: skip Groq + ERNIE so a turn proves via Gemini. */
   forceGemini?: boolean;
-  /** Tests only — per-leg timeout override (default LEG_TIMEOUT_MS). */
+  /** Per-leg timeout cap override (tests; JTCE reroute slice). */
   legTimeoutMs?: number;
+  /** R15: total chain budget across ALL legs/reroutes in this
+   * call. Default TRANSLATE_CHAIN_BUDGET_MS (< client abort). */
+  totalBudgetMs?: number;
   /** Tests only — defaults to the global fetch. */
   fetchFn?: typeof fetch;
   /** Dec 16 coverage/transliteration guard (see v4-translate). */
@@ -313,7 +347,8 @@ async function tryErnie(
  */
 export async function translateWithFallback(opts: TranslateChainOpts): Promise<TranslateResult> {
   const fetchFn = opts.fetchFn ?? fetch;
-  const timeoutMs = opts.legTimeoutMs ?? LEG_TIMEOUT_MS;
+  const totalBudgetMs = opts.totalBudgetMs ?? TRANSLATE_CHAIN_BUDGET_MS;
+  const deadlineMs = Date.now() + totalBudgetMs;
   let sawRateLimit = false;
   let rateLimitedLeg: TranslateVia | undefined;
   // Round 4 exhaustion ranking: soft coverage candidates are
@@ -339,22 +374,42 @@ export async function translateWithFallback(opts: TranslateChainOpts): Promise<T
     }
     return null;
   };
-  const runners: Record<TranslateVia, () => Promise<LayerOutcome> | null> = {
-    groq: () => (!opts.forceGemini && opts.groqKey)
+  const runners: Record<TranslateVia, (timeoutMs: number) =>
+    Promise<LayerOutcome> | null> = {
+    groq: (timeoutMs) => (!opts.forceGemini && opts.groqKey)
       ? tryGroq(opts.systemPrompt, opts.userText, opts.groqKey, fetchFn, timeoutMs)
       : null,
-    ernie: () => (!opts.forceGemini && opts.openRouterKey)
+    ernie: (timeoutMs) => (!opts.forceGemini && opts.openRouterKey)
       ? tryErnie(opts.systemPrompt, opts.userText, opts.openRouterKey, fetchFn, timeoutMs)
       : null,
-    gemini: () => opts.geminiKey
+    gemini: (timeoutMs) => opts.geminiKey
       ? tryGemini(opts.systemPrompt, opts.userText, opts.geminiKey, fetchFn, timeoutMs, opts.speakerLang)
       : null,
   };
   const order: TranslateVia[] = opts.legOrder && opts.legOrder.length > 0
     ? [...new Set(opts.legOrder)]
     : ["groq", "ernie", "gemini"];
-  for (const leg of order) {
-    const run = runners[leg]();
+  // Legs that can actually run (key present) count for reserve.
+  const runnable = order.filter((leg) =>
+    leg === "groq" ? (!opts.forceGemini && !!opts.groqKey)
+    : leg === "ernie" ? (!opts.forceGemini && !!opts.openRouterKey)
+    : !!opts.geminiKey);
+  for (let idx = 0; idx < order.length; idx++) {
+    const leg = order[idx];
+    const remainingMs = deadlineMs - Date.now();
+    const legsAfter = runnable.filter(
+      (l) => order.indexOf(l) > idx).length;
+    const sliceMs = planLegTimeoutMs({
+      remainingMs, legsAfter, totalBudgetMs,
+      legTimeoutMs: opts.legTimeoutMs,
+    });
+    // R15 reroute budget: never start (or spend) a leg that
+    // cannot answer inside the client abort.
+    const minSlice = Math.min(TRANSLATE_MIN_LEG_SLICE_MS,
+      totalBudgetMs / 10,
+      opts.legTimeoutMs ?? TRANSLATE_MIN_LEG_SLICE_MS);
+    if (sliceMs < minSlice) break;
+    const run = runners[leg](sliceMs);
     if (!run) continue;
     const outcome = await run;
     opts.onLegOutcome?.(leg, {

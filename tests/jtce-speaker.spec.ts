@@ -8,7 +8,7 @@ import { waitForHook } from "./helpers";
 test("speaker flag shows r11 marker at phone width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r14/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r15/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 390);
   expect(overflow).toBe(false);
@@ -43,7 +43,7 @@ test("plain home: Hear button present, Original default (legacy unchanged)", asy
 test("speaker marker at desktop width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r14/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r15/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 1280);
   expect(overflow).toBe(false);
@@ -51,9 +51,9 @@ test("speaker marker at desktop width, no overflow", async ({ page }) => {
 
 test("vnext unchanged, kill switch clears speaker, plain link stays legacy", async ({ page }) => {
   await page.goto("/?jtce=vnext");
-  await expect(page.getByText(/JTCE vNext · build 20261230-r14/)).toBeVisible();
+  await expect(page.getByText(/JTCE vNext · build 20261230-r15/)).toBeVisible();
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r14/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r15/)).toBeVisible();
   // R6 stored-enable close: plain link after storing speaker
   // must NOT enable JTCE.
   await page.goto("/");
@@ -97,7 +97,7 @@ test("2-page speaker room: marker, same-room toggle, held strip bounded, talk su
     (h) => h.screen === "calling" && h.callState === "connected", 60_000);
 
   for (const page of [host, guest]) {
-    await expect(page.getByTestId("jtce-vnext-marker")).toContainText("20261230-r14");
+    await expect(page.getByTestId("jtce-vnext-marker")).toContainText("20261230-r15");
     await expect(page.getByTestId("transcript-panel"))
       .toHaveAttribute("data-jtce-talk-surface", "true");
     const held = page.getByTestId("jtce-held-lines");
@@ -241,4 +241,176 @@ test("r13: phone in-call controls visible/usable, joiner Original honoured, desk
     /Room code not found/, { timeout: 45_000 });
   expect(Date.now() - t0).toBeLessThan(45_000);
   await bad.screenshot({ path: "../uat-r13-fixed-invalid-code.png" });
+});
+
+test("r15: EN-EN same-language pill fires on BOTH phones", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const hostCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const host = await hostCtx.newPage();
+  await host.goto("/?jtce=speaker");
+  await host.getByTestId("name-input").fill("Rakesh Tumma");
+  await host.getByTestId("your-lang-btn").click();
+  await host.getByTestId("lang-en").click();
+  await host.getByTestId("create-btn").click();
+  await host.getByTestId("room-code").waitFor({ timeout: 15_000 });
+  const code = ((await host.getByTestId("room-code").textContent()) ?? "")
+    .trim().toLowerCase();
+  const guestCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const guest = await guestCtx.newPage();
+  await guest.goto(`/?room=${code}&hostLang=en&jtce=speaker`);
+  await guest.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await guest.getByTestId("joiner-name-input").fill("Guest");
+  await guest.getByTestId("joiner-lang-en").click();
+  await waitForHook(guest,
+    (h) => h.screen === "calling" && h.callState === "connected", 60_000);
+  await waitForHook(host,
+    (h) => h.screen === "calling" && h.callState === "connected", 60_000);
+  // TESTER-R14 HIGH: pill was dead code; must show on both.
+  for (const page of [host, guest]) {
+    await expect(page.locator("body")).toContainText(
+      "Both phones are set to English", { timeout: 20_000 });
+  }
+  await host.screenshot({ path: "../uat-r15-samelang-host.png" });
+  await guest.screenshot({ path: "../uat-r15-samelang-guest.png" });
+});
+
+test("r15: plain host default Original converges to speaker guest Hear", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const hostCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const host = await hostCtx.newPage();
+  await host.goto("/"); // plain link, Original default, never tapped
+  await host.getByTestId("name-input").fill("Rakesh Tumma");
+  await host.getByTestId("create-btn").click();
+  await host.getByTestId("room-code").waitFor({ timeout: 15_000 });
+  const code = ((await host.getByTestId("room-code").textContent()) ?? "")
+    .trim().toLowerCase();
+  const guestCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const guest = await guestCtx.newPage();
+  await guest.goto(`/?room=${code}&hostLang=en&jtce=speaker`);
+  await guest.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  await guest.getByTestId("joiner-name-input").fill("Guest");
+  await guest.getByTestId("joiner-lang-te").click();
+  await waitForHook(guest,
+    (h) => h.screen === "calling" && h.callState === "connected", 60_000);
+  await waitForHook(host,
+    (h) => h.screen === "calling" && h.callState === "connected", 60_000);
+  await expect(host.getByTestId("jtce-hear-translation-btn"))
+    .toHaveAttribute("aria-pressed", "true", { timeout: 30_000 });
+  await host.screenshot({ path: "../uat-r15-plain-speaker-hear.png" });
+});
+
+test("r15: synthetic E2E host speech -> guest Telugu box + TTS (no inject seam)", async () => {
+  test.setTimeout(240_000);
+  const { chromium } = await import("@playwright/test");
+  const { writeFileSync, mkdirSync } = await import("node:fs");
+  // Voiced-burst WAV for Chromium fake capture: 1.4s harmonic
+  // burst + 1.6s silence, looped by the fake device.
+  mkdirSync("test-results", { recursive: true });
+  const sr = 16000, secs = 9, n = sr * secs;
+  const pcm = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sr, cyc = t % 3;
+    if (cyc < 1.4) {
+      const env = 0.6 + 0.4 * Math.sin(2 * Math.PI * 4 * t);
+      pcm[i] = Math.round(12000 * env * (
+        Math.sin(2 * Math.PI * 120 * t) +
+        0.5 * Math.sin(2 * Math.PI * 240 * t) +
+        0.25 * Math.sin(2 * Math.PI * 360 * t)));
+    }
+  }
+  const wav = Buffer.alloc(44 + n * 2);
+  wav.write("RIFF", 0); wav.writeUInt32LE(36 + n * 2, 4);
+  wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sr, 24); wav.writeUInt32LE(sr * 2, 28);
+  wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write("data", 36); wav.writeUInt32LE(n * 2, 40);
+  for (let i = 0; i < n; i++) wav.writeInt16LE(pcm[i], 44 + i * 2);
+  writeFileSync("test-results/jtce-voiced.wav", wav);
+  const { resolve } = await import("node:path");
+  const browser2 = await chromium.launch({ args: [
+    "--use-fake-ui-for-media-stream",
+    "--use-fake-device-for-media-stream",
+    `--use-file-for-fake-audio-capture=${resolve("test-results/jtce-voiced.wav")}`,
+  ] });
+  const TE = "దయచేసి రేపు ఉదయం పత్రాలు తీసుకురండి";
+  const EN = "Please bring the documents tomorrow morning";
+  try {
+    const mk = async () => {
+      const ctx = await browser2.newContext(
+        { viewport: { width: 390, height: 844 } });
+      await ctx.route("**/api/**", async (route) => {
+        const url = route.request().url();
+        const json = (body: unknown) => route.fulfill({
+          status: 200, contentType: "application/json",
+          body: JSON.stringify(body) });
+        if (url.includes("groq-transcribe") ||
+            url.includes("gemini-transcribe")) {
+          return json({ text: EN, confidence: 0.95 });
+        }
+        if (url.includes("groq-translate")) {
+          const body = route.request().postDataJSON() as
+            { tos?: string[]; to?: string };
+          const tos = body.tos ?? (body.to ? [body.to] : []);
+          const translations: Record<string, string> = {};
+          for (const to of tos) translations[to] = to === "te" ? TE : EN;
+          return json({ translations, translated: TE, via: "groq" });
+        }
+        return route.continue();
+      });
+      const page = await ctx.newPage();
+      await page.addInitScript(() => {
+        const w = window as unknown as { __tts: unknown[] };
+        w.__tts = [];
+        const orig = window.speechSynthesis.speak.bind(
+          window.speechSynthesis);
+        window.speechSynthesis.speak = (u: SpeechSynthesisUtterance) => {
+          w.__tts.push({ text: u.text, lang: u.lang, volume: u.volume });
+          try { orig(u); } catch { /* headless */ }
+        };
+      });
+      return page;
+    };
+    const host = await mk();
+    await host.goto("http://localhost:3000/?jtce=speaker");
+    await host.getByTestId("name-input").fill("Rakesh Tumma");
+    await host.getByTestId("your-lang-btn").click();
+    await host.getByTestId("lang-en").click();
+    await host.getByTestId("create-btn").click();
+    await host.getByTestId("room-code").waitFor({ timeout: 15_000 });
+    const code = ((await host.getByTestId("room-code").textContent()) ?? "")
+      .trim().toLowerCase();
+    const guest = await mk();
+    await guest.goto(
+      `http://localhost:3000/?room=${code}&hostLang=en&jtce=speaker`);
+    await guest.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+    await guest.getByTestId("joiner-name-input").fill("Guest");
+    await guest.getByTestId("joiner-lang-te").click();
+    await waitForHook(guest,
+      (h) => h.screen === "calling" && h.callState === "connected", 60_000);
+    await waitForHook(host,
+      (h) => h.screen === "calling" && h.callState === "connected", 60_000);
+    // Generation convergence (media/roster/signaling, not
+    // data-channel-only): both phones same generation.
+    await expect.poll(async () => {
+      const gen = async (p: typeof host) => p.evaluate(() =>
+        (window as unknown as { __BHASHACALL__?: { conference?: {
+          jtce?: { generation?: string } } } })
+          .__BHASHACALL__?.conference?.jtce?.generation ?? "");
+      const [a, b] = [await gen(host), await gen(guest)];
+      return a && a === b ? a : `host=${a} guest=${b}`;
+    }, { timeout: 30_000 }).not.toContain("host=");
+    // Guest box receives exact Telugu; guest TTS fires te-IN.
+    await expect(guest.locator("body")).toContainText(TE,
+      { timeout: 90_000 });
+    await expect.poll(async () => guest.evaluate(() =>
+      (window as unknown as { __tts?: { text: string; lang: string;
+        volume: number }[] }).__tts ?? []),
+      { timeout: 30_000 }).toContainEqual(
+        expect.objectContaining({ text: TE, lang: "te-IN", volume: 1 }));
+    await guest.screenshot({ path: "../uat-r15-e2e-guest-te.png" });
+    await host.screenshot({ path: "../uat-r15-e2e-host.png" });
+  } finally {
+    await browser2.close();
+  }
 });

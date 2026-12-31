@@ -11,6 +11,7 @@ import {
 import { sanitizedUpstreamDetail } from "@/lib/stt-capture";
 import { isNoSpeechWav, wavSpeechStats } from "@/lib/no-speech-audio";
 import { filterWhisperSegments, rmsBucket } from "@/lib/hallucination-guard";
+import { TRANSCRIBE_UPSTREAM_TIMEOUT_MS } from "@/lib/translate-chain";
 
 /**
  * POST /api/groq-transcribe — Groq fallback STT (Dec 3, 2026).
@@ -140,7 +141,7 @@ export async function POST(req: Request): Promise<NextResponse> {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}` },
       body: upstreamForm,
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(TRANSCRIBE_UPSTREAM_TIMEOUT_MS),
     });
   } catch {
     return groqUnreachable();

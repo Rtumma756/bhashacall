@@ -29,8 +29,8 @@ const cm = (heard, s, t, cand) =>
 
 // Marker bumped r14 (voice root-cause round); r13 guards otherwise stand
 check("marker r14", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r14/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r14/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r15/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r15/);
 });
 
 // UAT D1/D2/D5/D6 CSS unhide + targets + z-index

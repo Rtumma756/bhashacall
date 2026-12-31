@@ -63,6 +63,8 @@ const SENTENCE_STARTERS = new Set([
   "Send","Bring","Take","Come","Wait","Look","Listen","Sorry","Maybe",
   "Filler","Box","Gate","Room","Money","Payment","Call","Number","Time",
   "People","Person","Thing","Things","Work","Home","Office","Market",
+  "Tell","Update","Ask","Give","Pay","Check","Note","Confirm","Share",
+  "Book","Remember","Bring","Keep","Leave","Put","Set","Get","Let",
 ]);
 
 export function extractEntities(
@@ -76,9 +78,12 @@ export function extractEntities(
   // -> "Priya (sister)") so pronoun antecedent survives the
   // 8-turn window sliding.
   const relation = new Map<string, string>();
+  // R15: sentence-initial "My sister Priya" — possessive and
+  // relation word may be capitalised; the NAME stays capitalised
+  // (a fully case-insensitive match would pin ordinary words).
   for (const m of heard.matchAll(
-      /\b(?:my|his|her|their)\s+(sister|brother|mother|father|wife|husband|son|daughter|friend|boss|driver|teacher|uncle|aunt)\s+([A-Z][a-z]{2,})/g)) {
-    relation.set(m[2], m[1]);
+      /\b(?:[Mm]y|[Hh]is|[Hh]er|[Tt]heir)\s+([Ss]ister|[Bb]rother|[Mm]other|[Ff]ather|[Ww]ife|[Hh]usband|[Ss]on|[Dd]aughter|[Ff]riend|[Bb]oss|[Dd]river|[Tt]eacher|[Uu]ncle|[Aa]unt)\s+([A-Z][a-z]{2,})/g)) {
+    relation.set(m[2], m[1].toLowerCase());
   }
   for (const m of heard.matchAll(NAME_RE)) {
     if (SENTENCE_STARTERS.has(m[1])) continue;
@@ -322,11 +327,17 @@ const SCRIPT_RANGES: Record<JtceLang, RegExp> = {
 // Before: "nobody came" -> "somebody came" ACCEPTED, correct
 // "ఎవరూ రాలేదు" REJECTED, "पैसे के बिना आओ" -> "come with
 // the money" ACCEPTED.
+// R15 (TESTER-R13 D1 HIGH): romanized forms live in the
+// SOURCE-language lexicon, not only EN — code-mixed ASR in
+// hi/te/gu ("paise ke bina aao", "dabbu lekunda raa",
+// "paisa vagar aavo") polarity-flipped because NEGATION.hi/te/gu
+// never matched them. GU standalone ના needs letter lookarounds:
+// JS \b is ASCII-only, so "ત્યાં ના જાઓ" never matched ના\b.
 const NEGATION: Record<JtceLang, RegExp> = {
   en: /\b(not|no|never|nobody|no\s?one|none|nothing|nowhere|neither|nor|hardly|scarcely|barely|without|don't|doesn't|didn't|won't|can't|cannot|isn't|aren't|wasn't|weren't|hasn't|haven't|hadn't|wouldn't|shouldn't|couldn't|ain't|bina|bagair|lekunda|vagar|nahi|nahin|kadu|ledu|vaddu)\b/i,
-  te: /(కాదు|లేదు|రాదు|రాను|వద్దు|చేయను|చేయలేదు|కాలేదు|అవదు|రాలేదు|లేరు|కాదా|తెలియదు|కలవకూడదు|చేయొద్దు|రావద్దు|ఇవ్వను|ఇవ్వలేదు|పంపను|పంపలేదు|తెరవద్దు|మూయద్దు|వెళ్లను|వెళ్ళను|రాలేను|చేయలేను|కూడదు|అవ్వదు|ఉండదు|లేవు|లేను|లేకుండా|కాకుండా|ఎవరూ|ఏమీ|ఏదీ|ఎక్కడా|ఎక్కడికీ|అస్సలు|ఇవ్వకండి|చేయకండి|రాకండి|వెళ్లకండి)/,
-  hi: /(?<![\p{L}\p{M}])(नहीं|मत|ना|न|बिना|बगैर|बग़ैर|कोई नहीं|कुछ नहीं|कहीं नहीं|शायद ही)(?![\p{L}\p{M}])/u,
-  gu: /(નથી|નહીં|નહિ|ના\b|મત|વગર|વિના|ભાગ્યે|કોઈ નહીં|કંઈ નહીં|ક્યાંય નહીં)/,
+  te: /(కాదు|లేదు|రాదు|రాను|వద్దు|చేయను|చేయలేదు|కాలేదు|అవదు|రాలేదు|లేరు|కాదా|తెలియదు|కలవకూడదు|చేయొద్దు|రావద్దు|ఇవ్వను|ఇవ్వలేదు|పంపను|పంపలేదు|తెరవద్దు|మూయద్దు|వెళ్లను|వెళ్ళను|రాలేను|చేయలేను|కూడదు|అవ్వదు|ఉండదు|లేవు|లేను|లేకుండా|కాకుండా|ఎవరూ|ఏమీ|ఏదీ|ఎక్కడా|ఎక్కడికీ|అస్సలు|ఇవ్వకండి|చేయకండి|రాకండి|వెళ్లకండి)|\b(lekunda|kakunda|kadu|ledu|vaddu|ivvakandi|cheyakandi|rakandi|vellakandi|evaru|emi|assalu)\b/i,
+  hi: /(?<![\p{L}\p{M}])(नहीं|मत|ना|न|बिना|बगैर|बग़ैर|कोई नहीं|कुछ नहीं|कहीं नहीं|शायद ही)(?![\p{L}\p{M}])|\b(bina|bagair|nahi|nahin|mat)\b/iu,
+  gu: /(?<![\p{L}\p{M}])(નથી|નહીં|નહિ|ના|મત|વગર|વિના|ભાગ્યે|કોઈ નહીં|કંઈ નહીં|ક્યાંય નહીં)(?![\p{L}\p{M}])|\b(vagar|vina|nathi|nahi|nahin)\b/iu,
 };
 
 /** R7 MEAN: ONE number grammar for EN + TE/HI/GU (TESTER-R6
@@ -386,7 +397,11 @@ const NUM_POINT = new Set(["point", "పాయింట్", "पॉइंट", 
 const NUM_MINUS = new Set(["minus", "negative", "మైనస్", "माइनस",
   "માઇનસ"]);
 const NUM_HALF = new Set(["half", "సగం", "అర", "అర్ధ", "आधा",
-  "आधी", "आधे", "અડધું", "અડધો", "અડધી", "અડધા"]);
+  "आधी", "आधे", "અડધું", "અડધો", "અડધી", "અડધા",
+  // R15 romanized half (coefficient-only before a target, like
+  // native అర): "ara lakshalu" = 50000, postposed in
+  // "rendu ara lakshalu" = 250000.
+  "ara", "ardha", "sagam", "aadha", "adha"]);
 /** R8 fraction-prefix coefficients before a scale/hundred/
  *  dozen/time unit only (అర లక్ష, पौन लाख, પા લાખ, quarter
  *  dozen): a bare fraction word elsewhere counts nothing
@@ -610,7 +625,9 @@ for (const w of ["sau", "vanda", "vandalu"]) NUM_HUNDRED.add(w);
 for (const [w, v] of [["sava", 0.25], ["paune", -0.25], ["pauna", -0.25],
   ["saadhe", 0.5], ["sadhe", 0.5], ["saada", 0.5]] as Array<[string, number]>)
   NUM_MODIFIER.set(w, v);
-numWords([["dedh", 1.5], ["dhai", 2.5], ["adhai", 2.5],
+numWords([["dedh", 1.5], ["dodha", 1.5], ["doda", 1.5],
+  ["dyodha", 1.5], ["దోఢ", 1.5], ["డోఢ", 1.5],
+  ["dhai", 2.5], ["adhai", 2.5],
   ["okatinara", 1.5], ["rendunnara", 2.5], ["moodunnara", 3.5],
   ["aidunnara", 5.5], ["aarunnara", 6.5]]);
 const NUM_ROMAN_ONES = new Map<string, number>([
@@ -979,6 +996,40 @@ function parseNumGroup(toks: NumTok[], i: number): NumParse {
   // six = 5.75, quarter past five = 5.25 (word or digit
   // hour 1-12). Before: [5]/[6], correct rendering rejected,
   // wrong "meet at five/six" accepted.
+  // R15 D4 remainder: "ten past five" = 5:10, "ten to six"
+  // = 5:50 (also five/twenty/twenty-five/digit minutes).
+  // Before: [10,5]/[10,6], correct "5:10" rejected. A count
+  // noun after the hour ("ten to six people") is a quantity,
+  // not a clock — never compose then.
+  {
+    const MIN_WORDS = new Map([["five", 5], ["ten", 10],
+      ["fifteen", 15], ["twenty", 20]]);
+    let mins: number | undefined, mNext = i + 1;
+    if (t.digit !== undefined && [5, 10, 15, 20, 25].includes(t.digit)) {
+      mins = t.digit;
+    } else if (MIN_WORDS.has(t.text)) {
+      mins = MIN_WORDS.get(t.text);
+      if (t.text === "twenty" && toks[i + 1]?.text === "five" &&
+          !toks[i + 1].barrier) { mins = 25; mNext = i + 2; }
+    }
+    const dir = toks[mNext]?.text;
+    if (mins !== undefined && (dir === "past" || dir === "to") &&
+        !toks[mNext].barrier) {
+      const hTok = toks[mNext + 1];
+      const hour = hTok && !hTok.barrier
+        ? (hTok.digit !== undefined && Number.isInteger(hTok.digit)
+            ? hTok.digit : NUM_ONES.get(hTok.text) ??
+              (hTok.text === "ten" ? 10 : hTok.text === "eleven" ? 11
+                : hTok.text === "twelve" ? 12 : undefined))
+        : undefined;
+      const after = toks[mNext + 2]?.text ?? "";
+      const countNoun = /^(people|person|boxes|bags|items|rupees|dollars|kilos|kg|liters|litres|meters|metres|seats|tickets)$/.test(after);
+      if (hour !== undefined && hour >= 1 && hour <= 12 && !countNoun) {
+        return { value: dir === "past" ? hour + mins / 60
+          : hour - mins / 60, next: mNext + 2 };
+      }
+    }
+  }
   if ((t.text === "half" || t.text === "quarter") &&
       (toks[i + 1]?.text === "past" || toks[i + 1]?.text === "to") &&
       !toks[i + 1].barrier) {
@@ -1008,6 +1059,13 @@ function parseNumGroup(toks: NumTok[], i: number): NumParse {
         !onesTok.barrier && (NUM_ROMAN_ONES.get(onesTok.text) ?? 99) < 10 &&
         isNumTarget(toks[next + 1])) {
       value += NUM_ROMAN_ONES.get(onesTok.text)!; next++;
+    }
+    // R15: postposed roman half — "rendu ara lakshalu" =
+    // 2.5 lakh (was [100000]: rendu dropped, bare scale read
+    // as one lakh; correct rejected, wrong accepted).
+    if (toks[next] && !toks[next].barrier &&
+        NUM_HALF.has(toks[next].text) && isNumTarget(toks[next + 1])) {
+      value += 0.5; next++;
     }
     if (isNumTarget(toks[next])) {
       if (NUM_UNIT.has(toks[next].text))
@@ -1169,6 +1227,14 @@ function parseNumGroup(toks: NumTok[], i: number): NumParse {
   // scale/hundred/dozen/unit" (and bare, and the
   // "of a" form): one and a half lakh = 1.5 lakh,
   // one and three quarters of a lakh = 175000 (R9).
+  // R15: postposed half before a target (రెండు అర లక్షలు =
+  // 2.5 lakh), same shape as roman rendu ara above.
+  if (andHalf && Number.isInteger(base) && base >= 1 &&
+      toks[next] && !toks[next].barrier &&
+      NUM_HALF.has(toks[next].text) && toks[next].text !== "half" &&
+      isNumTarget(toks[next + 1])) {
+    base += 0.5; next++;
+  }
   if (andHalf && Number.isInteger(base) && base >= 1) {
     const af = andFractionAt(toks, next);
     if (af) {
@@ -1377,7 +1443,14 @@ export function numbersIn(text: string): string[] {
         Math.abs(prevAmount) >= 1e5 &&
         !isNumTarget(toks[i + 1])) { i++; continue; }
     if (toks[i].literal !== undefined) {
-      out.push(toks[i].literal!); i++; continue;
+      // R15: colon clock normalises to decimal hour so
+      // "ten past five" == "5:10" == 5.166667 on both sides.
+      const tm = /^(\d+):(\d{2})(?::(\d{2}))?$/.exec(toks[i].literal!);
+      if (tm && Number(tm[1]) <= 23 && Number(tm[2]) < 60) {
+        out.push(fmtNumber(Number(tm[1]) + Number(tm[2]) / 60 +
+          Number(tm[3] ?? 0) / 3600));
+      } else out.push(toks[i].literal!);
+      i++; continue;
     }
     const parsed = parseNumberPhrase(toks, i);
     if (parsed && parsed.next > i) {
@@ -1516,22 +1589,33 @@ export function checkMeaning(input: {
     if (sp.length && cp.length && sp.join("|") !== cp.join("|")) {
       violations.push("comparative-binding");
     }
-    // Negation scope: names under a negation must stay
-    // under it ("Do not pay Ravi, pay Sravan" swapped).
-    const negNames = (text: string): string[] => {
-      const words = text.split(/[^A-Za-z]+/).filter(Boolean);
+  }
+  // Negation scope: names under a negation must stay under it
+  // ("Do not pay Ravi, pay Sravan" swapped). R15: romanized
+  // source markers count too ("Ravi ki ivvakandi, Sravan ki
+  // ivvandi" — name BEFORE the marker in TE/HI/GU word order,
+  // so scan both sides of the marker), candidate judged in EN.
+  if (input.targetLang === "en") {
+    const negNames = (text: string, roman: boolean): string[] => {
+      const words = text.split(/[^A-Za-z']+/).filter(Boolean);
+      const marker = roman
+        ? /^(not|no|never|don't|dont|without|bina|bagair|lekunda|kakunda|vagar|vina|nahi|nahin|vaddu|ivvakandi|cheyakandi|rakandi)$/i
+        : /^(not|no|never|don't|dont|without)$/i;
       const out: string[] = [];
       words.forEach((w, idx) => {
-        if (/^(not|no|never|don't|dont)$/i.test(w)) {
-          for (const x of words.slice(idx + 1, idx + 5)) {
-            if (/^[A-Z][a-z]{2,}$/.test(x) &&
-                !SENTENCE_STARTERS.has(x)) out.push(x.toLowerCase());
-          }
+        if (!marker.test(w)) return;
+        const romanMarker = /^(bina|bagair|lekunda|kakunda|vagar|vina|nahi|nahin|vaddu|ivvakandi|cheyakandi|rakandi)$/i.test(w);
+        const window = roman && romanMarker
+          ? words.slice(Math.max(0, idx - 3), idx)
+          : words.slice(idx + 1, idx + 5);
+        for (const x of window) {
+          if (/^[A-Z][a-z]{2,}$/.test(x) &&
+              !SENTENCE_STARTERS.has(x)) out.push(x.toLowerCase());
         }
       });
       return [...new Set(out)].sort();
     };
-    const sn = negNames(input.heard), cn = negNames(cand);
+    const sn = negNames(input.heard, true), cn = negNames(cand, false);
     if (sn.length && cn.length && sn.join("|") !== cn.join("|")) {
       violations.push("negation-scope");
     }
@@ -1557,6 +1641,10 @@ export function checkMeaning(input: {
     ["flour", "flour"], ["आटा", "flour"], ["పిండి", "flour"], ["લોટ", "flour"],
     ["oil", "oil"], ["तेल", "oil"], ["నూనె", "oil"], ["તેલ", "oil"],
     ["salt", "salt"], ["नमक", "salt"], ["ఉప్పు", "salt"], ["મીઠું", "salt"],
+    // R15: countable containers bind like items ("15 boxes
+    // and 20 bags" swapped kept the multiset).
+    ["boxes", "boxes"], ["box", "boxes"], ["bags", "bags"],
+    ["bag", "bags"], ["bottles", "bottles"], ["bottle", "bottles"],
   ]);
   const unitPairs = (text: string): string[] => {
     const toks = tokenizeNumbers(text.toLowerCase());
@@ -1570,6 +1658,11 @@ export function checkMeaning(input: {
         const item = ITEM_NORM.get(toks[parsed.next]?.text ?? "") ??
           ITEM_NORM.get(toks[parsed.next + 1]?.text ?? "");
         pairs.push(`${fmtNumber(parsed.value)}:${unit}:${item ?? ""}`);
+      } else {
+        // R15 number-item binding without a unit: "15 boxes
+        // and 20 bags" swapped to "20 boxes and 15 bags".
+        const item = ITEM_NORM.get(toks[parsed.next]?.text ?? "");
+        if (item) pairs.push(`${fmtNumber(parsed.value)}::${item}`);
       }
       k = parsed.next - 1;
     }
@@ -1580,6 +1673,72 @@ export function checkMeaning(input: {
   if (srcPairs.length >= 2 && candPairs.length >= 2 &&
       srcPairs.join("|") !== candPairs.join("|")) {
     violations.push("number-unit-binding");
+  }
+  // R15 guard-blind opposites (TESTER-R13 D3): at-least/at-most,
+  // before/after, left/right, tomorrow/yesterday. Flag ONLY a
+  // clear flip (source A-not-B, candidate B-not-A) in the
+  // respective lexicons incl. romanized source forms — a merely
+  // different phrasing never flags. HI कल = both tomorrow and
+  // yesterday, so HI time pair is deliberately absent.
+  const OPPOSITES: Array<{
+    name: string;
+    a: Record<JtceLang, RegExp>; b: Record<JtceLang, RegExp>;
+  }> = [
+    { name: "at-least-at-most",
+      a: { en: /\bat least\b|\bminimum\b|kam se kam|kanisam|ochhama ochhu/i,
+           hi: /(कम से कम|कम-से-कम)/, te: /(కనీసం)/, gu: /(ઓછામાં ઓછું|ઓછામાં ઓછા)/ },
+      b: { en: /\bat most\b|\bmaximum\b|zyada se zyada|garishtam|vadhuma vadhu/i,
+           hi: /(ज़्यादा से ज़्यादा|ज्यादा से ज्यादा|अधिकतम)/, te: /(గరిష్టం|గరిష్ఠం)/, gu: /(વધુમાં વધુ|મહત્તમ)/ } },
+    { name: "before-after",
+      a: { en: /\bbefore\b|\bpehle\b|\bmundu\b|\bpahela\b/i,
+           hi: /(?<![\p{L}\p{M}])पहले(?![\p{L}\p{M}])/u, te: /(ముందు)/, gu: /(પહેલાં|પહેલા)/ },
+      b: { en: /\bafter\b|\bbaad\b|taruvata|tarvata|\bpachhi\b/i,
+           hi: /(?<![\p{L}\p{M}])बाद(?![\p{L}\p{M}])/u, te: /(తర్వాత|తరువాత)/, gu: /(પછી)/ } },
+    { name: "left-right",
+      a: { en: /\bleft\b|baayein|bayein|edama|daabe/i,
+           hi: /(बाएँ|बायाँ|बाएं|बायां)/, te: /(ఎడమ)/, gu: /(ડાબે|ડાબી|ડાબું)/ },
+      b: { en: /\bright\b|daayein|dayein|kudi|jamne/i,
+           hi: /(दाएँ|दायाँ|दाएं|दायां)/, te: /(కుడి)/, gu: /(જમણે|જમણી|જમણું)/ } },
+    { name: "tomorrow-yesterday",
+      a: { en: /\btomorrow\b|\brepu\b|aavtikaal/i,
+           hi: /$^/, te: /(రేపు)/, gu: /(આવતીકાલ|આવતી કાલ)/ },
+      b: { en: /\byesterday\b|\bninna\b|gaikaal/i,
+           hi: /$^/, te: /(నిన్న)/, gu: /(ગઈકાલ|ગઈ કાલ)/ } },
+  ];
+  for (const pair of OPPOSITES) {
+    const srcA = pair.a[input.sourceLang].test(input.heard) ||
+      (input.sourceLang !== "en" && pair.a.en.test(input.heard));
+    const srcB = pair.b[input.sourceLang].test(input.heard) ||
+      (input.sourceLang !== "en" && pair.b.en.test(input.heard));
+    const candA = pair.a[input.targetLang].test(cand);
+    const candB = pair.b[input.targetLang].test(cand);
+    if ((srcA && !srcB && candB && !candA) ||
+        (srcB && !srcA && candA && !candB)) {
+      violations.push(`opposite-flipped:${pair.name}`);
+    }
+  }
+  // R15 role swap: "Ravi told Sravan" -> "Sravan told Ravi"
+  // keeps every name/number. Ordered name pair around a
+  // directed verb (passive "Sravan was told by Ravi" is the
+  // same roles and never flags).
+  if (input.targetLang === "en") {
+    const rolePair = (text: string): string | null => {
+      const m = text.match(
+        /\b([A-Z][a-z]{2,})\s+(?:told|asked|gave|sent|paid|called|informed|warned|promised)\b[^.!?]*?\b(?:to\s+)?([A-Z][a-z]{2,})\b/);
+      if (!m || SENTENCE_STARTERS.has(m[1]) || SENTENCE_STARTERS.has(m[2])) {
+        return null;
+      }
+      return `${m[1].toLowerCase()}>${m[2].toLowerCase()}`;
+    };
+    const sp = rolePair(input.heard), cp = rolePair(cand);
+    if (sp && cp && sp !== cp) {
+      const [a, b] = sp.split(">");
+      const passive = new RegExp(
+        `\\b${b}\\b[^.!?]*\\bby\\s+${a}\\b`, "i").test(cand);
+      if (cp === `${b}>${a}` && !passive) {
+        violations.push("role-swapped");
+      }
+    }
   }
   return { ok: violations.length === 0, violations };
 }

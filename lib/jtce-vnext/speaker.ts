@@ -975,6 +975,9 @@ export interface AsrResult {
 export type SpeakerAsrLeg = (input: {
   audio: unknown; speakerLang: JtceLang; clause: ClauseVadEvent;
   signal?: AbortSignal;
+  /** R15 second-leg only: provider that served the primary
+   * transcription, so corroboration picks the other one. */
+  primaryServedBy?: string;
 }) => Promise<AsrResult>;
 export type SpeakerTranslateLeg = (input: {
   text: string; from: JtceLang; to: JtceLang; context: string[];
@@ -994,6 +997,44 @@ export type SpeakerTranslateMultiLeg = (input: {
  *  stall pill still name slowness instead of hiding it. */
 export const ASR_LEG_TIMEOUT_MS = 6000;
 export const TRANSLATE_LEG_TIMEOUT_MS = 8000;
+
+/** R15 same-language pill (TESTER-R14 HIGH, dead code): page
+ * targetLangs() returned peer langs UNFILTERED (["en"] when
+ * both phones en), so `targetLangs().length === 0` was false
+ * exactly when both phones shared a language and the pill
+ * never fired. One pure helper now owns both decisions:
+ * targets = peer langs minus my own; same-language = at
+ * least one peer present, every known peer lang == mine. */
+export function filterTargetLangs(
+  peerLangs: Array<JtceLang | null | undefined>, myLang: JtceLang,
+): JtceLang[] {
+  return [...new Set(peerLangs.filter(
+    (l): l is JtceLang => !!l && l !== myLang &&
+      (SPEAKER_LANGS as readonly string[]).includes(l)))];
+}
+export function isSameLanguageRoom(
+  peerLangs: Array<JtceLang | null | undefined>, myLang: JtceLang,
+): boolean {
+  const known = peerLangs.filter((l): l is JtceLang => !!l);
+  return known.length > 0 && known.every((l) => l === myLang);
+}
+/** R15 second-leg corroboration must not double-spend the
+ * primary provider (TESTER-R14: Groq primary + Groq second
+ * leg = same bucket twice, same-model agreement). The second
+ * leg is always the OTHER ASR provider. */
+export function chooseSecondLeg(
+  primaryServedBy: string | undefined,
+): "groq-whisper" | "gemini-transcribe" {
+  return primaryServedBy === "groq-whisper"
+    ? "gemini-transcribe" : "groq-whisper";
+}
+/** R15: deterministic ASR shape rejection (400/415) — same
+ * audio will 400 again on every held retry. Terminal for the
+ * clause: no held retry burn, no capture-failure budget. */
+export function isDeterministicAsrShapeError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /\basr-(400|415)\b/.test(msg);
+}
 
 /** R14: minimum usable clause audio (100 ms at 16 kHz). A
  *  shorter slice is an audio gap, never an ASR upload: the
@@ -1258,8 +1299,7 @@ export class SpeakerCapture {
   }
 
   private filterTargets(langs: JtceLang[]): JtceLang[] {
-    return [...new Set(langs)].filter(
-      (l) => l !== this.opts.speakerLang && SPEAKER_LANGS.includes(l));
+    return filterTargetLangs(langs, this.opts.speakerLang);
   }
   setTargetLangs(langs: JtceLang[]): void {
     const before = this.targetLangs.join(",");
@@ -1488,6 +1528,20 @@ export class SpeakerCapture {
         this.opts.asrTimeoutMs ?? ASR_LEG_TIMEOUT_MS,
       );
     } catch (err) {
+      // R15: deterministic shape 400/415 — retrying the same
+      // audio burns ASR quota 4x for the same answer. Reject
+      // terminally (interim cleared, pill via expired event),
+      // never held, never capture-budget (page side).
+      if (isDeterministicAsrShapeError(err)) {
+        this.stats.rejected++;
+        this.publishInterimClear(clause, "audio-shape");
+        this.opts.onHeldEvent?.({
+          type: "expired",
+          clauseKey: `${clause.id}#${clause.clauseSeq}`,
+          reason: "asr-shape-400", attempts: 0,
+        });
+        return { action: "reject", reason: "asr-shape-400" };
+      }
       // R3 LEG2: ASR throw/timeout HOLDS the clause (audio
       // retained for retry), never silently loses it.
       this.holdClause(clause, "",
@@ -1537,6 +1591,7 @@ export class SpeakerCapture {
           second = await withLegTimeout(
             (signal) => this.opts.secondLegAsr!({
               audio, speakerLang: this.opts.speakerLang, clause, signal,
+              primaryServedBy: heard.servedBy,
             }),
             this.opts.secondLegTimeoutMs ?? ASR_LEG_TIMEOUT_MS,
           );
