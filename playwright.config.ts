@@ -34,7 +34,12 @@ export default defineConfig({
   use: {
     trace: "retain-on-failure",
     launchOptions: {
-      args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"],
+      args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
+        // VM cell blocks UDP: ICE pairs via local TURN-over-TCP
+        // (tests/turn-tcp-server.mjs); loopback relay candidates
+        // must not be filtered, mDNS hostnames never resolve here.
+        "--allow-loopback-in-peer-connection",
+        "--disable-features=WebRtcHideLocalIpsWithMdns"],
     },
   },
   webServer: {
@@ -53,7 +58,7 @@ export default defineConfig({
   projects: [
     {
       name: "local",
-      testMatch: ["call-quality.spec.ts", "session.spec.ts", "translation-local.spec.ts", "v4.spec.ts", "v5-phase3.spec.ts", "conference.spec.ts", "multi-drop.spec.ts", "gemini4.spec.ts", "justtalk-hero.spec.ts", "jtce-speaker.spec.ts"],
+      testMatch: ["call-quality.spec.ts", "session.spec.ts", "translation-local.spec.ts", "v4.spec.ts", "v5-phase3.spec.ts", "conference.spec.ts", "multi-drop.spec.ts", "gemini4.spec.ts", "justtalk-hero.spec.ts", "jtce-speaker.spec.ts", "simple-ente.spec.ts"],
       use: { baseURL: "http://localhost:3000" },
     },
     {

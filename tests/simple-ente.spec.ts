@@ -1,0 +1,158 @@
+import { test, expect, type BrowserContext, type Page } from "@playwright/test";
+import { join } from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
+import net from "node:net";
+
+let turnProc: ChildProcess | null = null;
+test.beforeAll(async () => {
+  const up = await new Promise<boolean>((resolve) => {
+    const sock = net.connect(3479, "127.0.0.1");
+    sock.once("connect", () => { sock.destroy(); resolve(true); });
+    sock.once("error", () => resolve(false));
+  });
+  if (!up) {
+    turnProc = spawn("node", [join(__dirname, "turn-tcp-server.mjs"), "3479"],
+      { stdio: "ignore" });
+    await new Promise((r) => setTimeout(r, 800));
+  }
+});
+test.afterAll(() => { turnProc?.kill(); });
+
+/**
+ * Simple EN<->TE synthetic E2E (390px, two contexts, local PeerServer).
+ * API legs are route-mocked; PeerJS signaling, WebRTC media, data
+ * channel, render and TTS-queue paths run for real. injectSpoken
+ * bypasses ASR only. NOT a phone verdict.
+ */
+const SHOT_DIR = join(__dirname, "..", "..");
+const DICT: Record<string, string> = {
+  "en>te:Hello, how are you?": "నమస్కారం, మీరు ఎలా ఉన్నారు?",
+  "te>en:నేను బాగున్నాను": "I am doing well",
+  "en>te:After the drop": "డ్రాప్ తర్వాత",
+  "en>te:Recovered clause": "కోలుకున్న వాక్యం",
+};
+function tinyWav(): Buffer {
+  const samples = 1600;
+  const buf = Buffer.alloc(44 + samples * 2);
+  buf.write("RIFF", 0); buf.writeUInt32LE(36 + samples * 2, 4);
+  buf.write("WAVEfmt ", 8); buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(16000, 24); buf.writeUInt32LE(32000, 28);
+  buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+  buf.write("data", 36); buf.writeUInt32LE(samples * 2, 40);
+  return buf;
+}
+async function mockLegs(page: Page, opts: { failTranslateTimes?: number } = {}) {
+  let failsLeft = opts.failTranslateTimes ?? 0;
+  // Local TURN-over-TCP relay (UDP is blocked in the VM cell).
+  await page.route("**/api/turn", (r) => r.fulfill({ json: {
+    configured: true,
+    iceServers: [{ urls: "turn:127.0.0.1:3479?transport=tcp",
+      username: "simple", credential: "simple-pass" }],
+  } }));
+  await page.route("**/api/groq-transcribe", (r) =>
+    r.fulfill({ json: { text: "", noSpeech: true } }));
+  await page.route("**/api/groq-translate", async (r) => {
+    if (failsLeft > 0) { failsLeft--; return r.fulfill({ status: 500, json: { error: "drill" } }); }
+    const body = r.request().postDataJSON() as { text: string; from: string; to: string };
+    const key = `${body.from}>${body.to}:${body.text}`;
+    return r.fulfill({ json: { translated: DICT[key] ?? `[${body.to}] ${body.text}` } });
+  });
+  await page.route("**/api/groq-tts", (r) =>
+    r.fulfill({ contentType: "audio/wav", body: tinyWav() }));
+}
+async function phone(browser: import("@playwright/test").Browser): Promise<{ ctx: BrowserContext; page: Page }> {
+  const ctx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    permissions: ["microphone"],
+  });
+  return { ctx, page: await ctx.newPage() };
+}
+async function state(page: Page) {
+  return page.evaluate(() => (window as unknown as { __simple: { getState: () => unknown } }).__simple.getState()) as Promise<{
+    status: string; code: string; hearOn: boolean;
+    counters: { sent: number; rendered: number; ttsStarted: number; dropped: number; reconnects: number; pings: number };
+    diag: string;
+  }>;
+}
+async function joinPair(browser: import("@playwright/test").Browser, hb = 500, hostOpts = {}) {
+  const host = await phone(browser);
+  const guest = await phone(browser);
+  await mockLegs(host.page, hostOpts);
+  await mockLegs(guest.page);
+  await host.page.goto(`/simple?hb=${hb}`);
+  await expect(host.page.getByTestId("hear-toggle")).toContainText("ON");
+  await host.page.getByRole("button", { name: "Create call" }).click();
+  await expect.poll(async () => (await state(host.page)).code).toMatch(/^[A-Z2-9]{6}$/);
+  const code = (await state(host.page)).code;
+  await guest.page.goto(`/simple?code=${code}&role=guest&lang=te&hb=${hb}`);
+  await expect(guest.page.getByTestId("hear-toggle")).toContainText("ON");
+  await guest.page.getByRole("button", { name: "Join call" }).click();
+  await expect.poll(async () => (await state(host.page)).status, { timeout: 30_000 }).toBe("connected");
+  await expect.poll(async () => (await state(guest.page)).status, { timeout: 30_000 }).toBe("connected");
+  return { host, guest, code };
+}
+const inject = (page: Page, text: string) =>
+  page.evaluate((t) => (window as unknown as { __simple: { injectSpoken: (s: string) => Promise<void> } }).__simple.injectSpoken(t), text);
+
+test("EN host + TE guest: translation both directions, boxes, Hear ON, End both sides", async ({ browser }) => {
+  const { host, guest } = await joinPair(browser);
+  await inject(host.page, "Hello, how are you?");
+  await expect(guest.page.getByLabel("Them")).toContainText("నమస్కారం, మీరు ఎలా ఉన్నారు?");
+  await expect(host.page.getByLabel("You")).toContainText("Hello, how are you?");
+  await inject(guest.page, "నేను బాగున్నాను");
+  await expect(host.page.getByLabel("Them")).toContainText("I am doing well");
+  await expect(guest.page.getByLabel("You")).toContainText("నేను బాగున్నాను");
+  // Played-voice counter visible (en TTS via mocked groq-tts on host).
+  await expect(host.page.getByTestId("played")).toBeVisible();
+  await expect.poll(async () => (await state(host.page)).counters.ttsStarted).toBeGreaterThan(0);
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-host.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-guest.png") });
+  await host.page.getByTestId("end-call").click();
+  await expect.poll(async () => (await state(host.page)).status).toBe("ended");
+  await expect.poll(async () => (await state(guest.page)).status, { timeout: 15_000 }).toBe("peer-ended");
+  await host.ctx.close(); await guest.ctx.close();
+});
+
+test("leg-failure drill: translate 500 drops clause visibly, call stays up, next clause recovers", async ({ browser }) => {
+  const { host, guest } = await joinPair(browser, 500, { failTranslateTimes: 2 });
+  await inject(host.page, "Hello, how are you?");
+  await expect.poll(async () => (await state(host.page)).counters.dropped,
+    { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+  expect((await state(host.page)).status).toBe("connected");
+  await inject(host.page, "Recovered clause");
+  await expect(guest.page.getByLabel("Them")).toContainText("కోలుకున్న వాక్యం");
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-legfailure.png") });
+  await host.ctx.close(); await guest.ctx.close();
+});
+
+test("drop is not End: data channel close auto-reconnects, clauses flow again", async ({ browser }) => {
+  const { host, guest } = await joinPair(browser);
+  await guest.page.evaluate(() =>
+    (window as unknown as { __simple: { simulateDrop: () => void } }).__simple.simulateDrop());
+  await expect.poll(async () => (await state(guest.page)).status, { timeout: 30_000 }).toBe("connected");
+  await expect.poll(async () => (await state(guest.page)).counters.reconnects).toBeGreaterThan(0);
+  await inject(host.page, "After the drop");
+  await expect(guest.page.getByLabel("Them")).toContainText("డ్రాప్ తర్వాత");
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-reconnect.png") });
+  await host.ctx.close(); await guest.ctx.close();
+});
+
+test("soak synthetic accelerated: 10min of heartbeats (hb=250ms) + clauses, no teardown", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const { host, guest } = await joinPair(browser, 250);
+  for (let i = 0; i < 12; i++) {
+    await inject(i % 2 ? guest.page : host.page, i % 2 ? "నేను బాగున్నాను" : "Hello, how are you?");
+    await host.page.waitForTimeout(2_000);
+    expect((await state(host.page)).status).toBe("connected");
+    expect((await state(guest.page)).status).toBe("connected");
+  }
+  const hs = await state(host.page);
+  const gs = await state(guest.page);
+  // 24s+ at 250ms heartbeat ≈ 96+ pings ≈ 8-10 min at production 5s cadence.
+  expect(hs.counters.pings + gs.counters.pings).toBeGreaterThan(120);
+  expect(hs.counters.rendered).toBeGreaterThanOrEqual(6);
+  expect(gs.counters.rendered).toBeGreaterThanOrEqual(6);
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-soak.png") });
+  await host.ctx.close(); await guest.ctx.close();
+});
