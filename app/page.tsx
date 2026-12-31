@@ -5667,7 +5667,7 @@ export default function Home() {
       // confirm leg may have corroborated them — page callbacks
       // reject x2 finals on paths with no confirm leg.)
       const heardGateway =
-        origPatch.heard !== undefined && origPatch.heard.trim()
+        origPatch.heard !== undefined && origPatch.heard.trim() && !origPatch.provisional
           ? validateHeardText(origPatch.heard, {
               isFinal: origPatch.heardFinal === true,
               x2Final: "pass",
@@ -6422,6 +6422,9 @@ export default function Home() {
         updateTranscriptTurn(env.participantId, env.speakerLang, {
           heard: verdict.displayText ?? env.heard,
           heardFinal: false,
+          translated: env.translations?.[myLangRef.current as JtceLang],
+          translatedFinal: false,
+          provisional: true,
           turnId: `${env.id}#${env.clauseSeq}`,
           jtceSpeaker: true,
         });
@@ -6690,11 +6693,19 @@ export default function Home() {
     // roster/wsText dual transport). Interims/intents/sync
     // stay data-only (signaling spam bound); receiver dedupe
     // (seenKeys + ledger revision) makes dual delivery safe.
+    const interimMediaAt = new Map<string, number>();
     const mediaSendEnvelope = (peerId: string, obj: unknown): boolean => {
       const kind = (obj as { envelope?: { kind?: string } })
         ?.envelope?.kind;
       if (kind !== "clause" && kind !== "utterance-final" &&
-          kind !== "retract") return false;
+          kind !== "retract" && kind !== "interim" &&
+          kind !== "interim-clear" && kind !== "sync-request") return false;
+      if (kind === "interim") {
+        const nowMs = Date.now();
+        const last = interimMediaAt.get(peerId) ?? 0;
+        if (nowMs - last < 700) return true; // coalesced, latest final follows
+        interimMediaAt.set(peerId, nowMs);
+      }
       const peer = peerRef.current;
       if (!peer || peer.destroyed) return false;
       try {
@@ -7088,6 +7099,24 @@ export default function Home() {
             id: ev.id, seq: ev.seq, clauseSeq: 0, interimSeq: 1,
             heard: buffered || "…",
           });
+          // R16 live provisional: partial-PCM speculative ASR+translate
+          // ~1.4s into speech (iOS no-tap route), separate budget.
+          const onsetEv = ev;
+          window.setTimeout(() => {
+            if (cancelled) return;
+            const wav = sliceWav(onsetEv.onsetMs - 200, Date.now());
+            if (wav.samples < MIN_CLAUSE_SAMPLES) return;
+            const fakeClause = { type: "clause" as const, id: onsetEv.id, seq: onsetEv.seq,
+              clauseSeq: 0, clauseStartMs: onsetEv.onsetMs, clauseEndMs: Date.now(),
+              audioStartMs: onsetEv.onsetMs - 200, onsetMs: onsetEv.onsetMs,
+              reason: "speculative", evidence: { voicedMs: 1000, meanRms: 0.01, peakRms: 0.05 } };
+            void capture.speculativeFromAudio(wav.blob, fakeClause as never).then((r) => {
+              if (r && !cancelled) capture.publishInterim({
+                id: onsetEv.id, seq: onsetEv.seq, clauseSeq: 0, interimSeq: 3,
+                heard: r.heard, translations: r.translations,
+              });
+            }).catch(() => {});
+          }, 1400);
         } else if (ev.type === "clause") {
           interimBinding.advanceClause(ev.id, ev.clauseSeq + 1, Date.now());
           const wav = sliceWav(ev.audioStartMs, ev.clauseEndMs + 120);
@@ -7173,6 +7202,13 @@ export default function Home() {
                   id: bound.id, seq: bound.seq,
                   clauseSeq: bound.clauseSeq, interimSeq: 2, heard: out.heard,
                 });
+                const b2 = bound, h2 = out.heard;
+                void capture.speculativeTranslate(h2).then((tr) => {
+                  if (Object.keys(tr).length) capture.publishInterim({
+                    id: b2.id, seq: b2.seq, clauseSeq: b2.clauseSeq,
+                    interimSeq: 3, heard: h2, translations: tr,
+                  });
+                }).catch(() => {});
               } else {
                 interimBinding.buffer(out.heard, Date.now());
               }

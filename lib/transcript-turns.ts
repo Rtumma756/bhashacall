@@ -164,6 +164,7 @@ export interface TranscriptTurnPatch {
   /** JTCE anti-entropy replay / corroborated release: already
    *  delivered once — silence gate must not re-hold it. */
   jtceReplay?: boolean;
+  provisional?: boolean;
 }
 
 /** Dec 9: the engine turn id carried through a callback, plus
@@ -815,7 +816,7 @@ export function applyTranscriptTurnPatch(
       ? { translated: stripStrayTrailingToken(origPatch.translated) }
       : {}),
   };
-  if (patch.heard !== undefined && patch.heard.trim() !== "" && !hasSpeechText(patch.heard)) {
+  if (!patch.provisional && patch.heard !== undefined && patch.heard.trim() !== "" && !hasSpeechText(patch.heard)) {
     if (patch.translated === undefined) {
       const last = next[next.length - 1];
       if (!last) {

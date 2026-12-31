@@ -85,6 +85,8 @@ export interface InterimEnvelope {
   v: 1; kind: "interim"; id: string; generation: string;
   participantId: string; seq: number; clauseSeq: number;
   interimSeq: number; speakerLang: JtceLang; heard: string;
+  /** R16 provisional translation, replaced by clause final. */
+  translations?: Partial<Record<JtceLang, string>>;
 }
 export interface UtteranceFinalEnvelope {
   v: 1; kind: "utterance-final"; id: string; generation: string;
@@ -1317,7 +1319,7 @@ export class SpeakerCapture {
   }
   get translateCapPerMinute(): number {
     if (this.opts.maxTranslatePerMinute) return this.opts.maxTranslatePerMinute;
-    return Math.max(2, Math.min(8, Math.floor(12 / this.participants)));
+    return Math.max(4, Math.min(16, Math.floor(32 / this.participants))); // R16 clause-rate
   }
   get pendingRetryCount(): number { return this.pendingRetry.size; }
   /** Server retryAfterMs floor for THIS clause only. */
@@ -1442,6 +1444,7 @@ export class SpeakerCapture {
   publishInterim(input: {
     id: string; seq: number; clauseSeq: number;
     interimSeq: number; heard: string;
+    translations?: Partial<Record<JtceLang, string>>;
   }): unknown {
     // PROV-b: never reuse a seq for this clause (onset 1 then
     // clause-cut 1 was dropped stale; only the onset ellipsis
@@ -1457,11 +1460,37 @@ export class SpeakerCapture {
       seq: input.seq, clauseSeq: input.clauseSeq,
       interimSeq,
       speakerLang: this.opts.speakerLang, heard: input.heard,
+      ...(input.translations ? { translations: input.translations } : {}),
     };
     this.opts.onLocalEnvelope?.(env, this.opts.participantId, this.now());
     return this.opts.transport?.broadcast(env);
   }
 
+  private speculativeTimestamps: number[] = [];
+  /** R16 speculative provisional translation: separate budget
+   *  (8/min) so it can never starve committed finals. */
+  async speculativeTranslate(text: string): Promise<Partial<Record<JtceLang,string>>> {
+    const tos=this.targetLangs; if(!tos.length||!text.trim()) return {};
+    const now=this.now(); this.speculativeTimestamps=this.speculativeTimestamps.filter(t=>now-t<60000);
+    if(this.speculativeTimestamps.length>=8) return {};
+    this.speculativeTimestamps.push(now);
+    try{
+      if(this.opts.translateMulti){
+        const r=await this.opts.translateMulti({text,from:this.opts.speakerLang,tos,context:[]});
+        return r.translations??{};
+      }
+      const out:Partial<Record<JtceLang,string>>={};
+      for(const to of tos){ const r=await this.opts.translate({text,from:this.opts.speakerLang,to,context:[]}); if(r.text) out[to]=r.text; }
+      return out;
+    }catch{ return {}; }
+  }
+  async speculativeFromAudio(audio: unknown, clause: ClauseVadEvent): Promise<{heard:string;translations:Partial<Record<JtceLang,string>>}|null> {
+    try{
+      const asr=await this.opts.asr({audio,speakerLang:this.opts.speakerLang,clause});
+      const heard=(asr.text??"").trim(); if(!heard) return null;
+      return {heard, translations: await this.speculativeTranslate(heard)};
+    }catch{ return null; }
+  }
   /** PROV-c: clear the provisional row for a clause that will
    *  not commit (reject/echo/held-expired). */
   publishInterimClear(clause: ClauseVadEvent, reason: string): void {
