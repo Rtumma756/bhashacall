@@ -71,8 +71,8 @@ const n = (t) => CTX.numbersIn(t);
 const fmt = (v) => String(Math.round(v * 1e6) / 1e6);
 
 await check("marker r9", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r12/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r12/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r13/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r13/);
 });
 
 // ---- route: correct accepted (tos=1 and tos=2) ----
@@ -262,7 +262,7 @@ await check("lists never merge; bare ordinals held; freeze dispositions", () => 
   assert.deepEqual(n("ચોથો ગેટ"), []);
   assert.deepEqual(n("a fifth of the boxes"), []);
   assert.deepEqual(n("third of the boxes"), []);
-  assert.deepEqual(n("quarter past four"), ["4"]);
+  assert.deepEqual(n("quarter past four"), ["4.25"]); // R13 D4 time idiom
   // Frozen standing limits (TESTER-R8 §5): eleventh+
   // denominators stay guard-blind, never wrong-merged.
   assert.deepEqual(n("eleventh of a lakh"), ["100000"]);

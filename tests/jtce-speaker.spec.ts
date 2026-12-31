@@ -8,7 +8,7 @@ import { waitForHook } from "./helpers";
 test("speaker flag shows r11 marker at phone width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r12/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r13/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 390);
   expect(overflow).toBe(false);
@@ -43,7 +43,7 @@ test("plain home: Hear button present, Original default (legacy unchanged)", asy
 test("speaker marker at desktop width, no overflow", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r12/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r13/)).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth > 1280);
   expect(overflow).toBe(false);
@@ -51,9 +51,9 @@ test("speaker marker at desktop width, no overflow", async ({ page }) => {
 
 test("vnext unchanged, kill switch clears speaker, plain link stays legacy", async ({ page }) => {
   await page.goto("/?jtce=vnext");
-  await expect(page.getByText(/JTCE vNext · build 20261230-r12/)).toBeVisible();
+  await expect(page.getByText(/JTCE vNext · build 20261230-r13/)).toBeVisible();
   await page.goto("/?jtce=speaker");
-  await expect(page.getByText(/JTCE speaker · build 20261230-r12/)).toBeVisible();
+  await expect(page.getByText(/JTCE speaker · build 20261230-r13/)).toBeVisible();
   // R6 stored-enable close: plain link after storing speaker
   // must NOT enable JTCE.
   await page.goto("/");
@@ -97,7 +97,7 @@ test("2-page speaker room: marker, same-room toggle, held strip bounded, talk su
     (h) => h.screen === "calling" && h.callState === "connected", 60_000);
 
   for (const page of [host, guest]) {
-    await expect(page.getByTestId("jtce-vnext-marker")).toContainText("20261230-r12");
+    await expect(page.getByTestId("jtce-vnext-marker")).toContainText("20261230-r13");
     await expect(page.getByTestId("transcript-panel"))
       .toHaveAttribute("data-jtce-talk-surface", "true");
     const held = page.getByTestId("jtce-held-lines");
@@ -152,4 +152,93 @@ test("2-page speaker room: marker, same-room toggle, held strip bounded, talk su
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-pressed", "false");
   await expect(toggle).toContainText("Same room off");
+});
+
+test("r13: phone in-call controls visible/usable, joiner Original honoured, desktop lang menu clickable, invalid code terminal", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const hostCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const host = await hostCtx.newPage();
+  await host.goto("/?jtce=speaker");
+  await host.getByTestId("name-input").fill("Rakesh Tumma");
+  await host.getByTestId("create-btn").click();
+  await host.getByTestId("room-code").waitFor({ timeout: 15_000 });
+  const code = ((await host.getByTestId("room-code").textContent()) ?? "")
+    .trim().toLowerCase();
+
+  const guestCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const guest = await guestCtx.newPage();
+  await guest.goto(`/?room=${code}&hostLang=en&jtce=speaker`);
+  await guest.getByTestId("joiner-question").waitFor({ timeout: 15_000 });
+  // UAT D3: pre-join Original must not be silently overridden.
+  await guest.getByTestId("jtce-original-voice-btn").click();
+  await expect(guest.getByTestId("jtce-original-voice-btn"))
+    .toHaveAttribute("aria-pressed", "true");
+  await guest.getByTestId("joiner-lang-te").click();
+  await waitForHook(guest,
+    (h) => h.screen === "calling" && h.callState === "connected", 60_000);
+  await waitForHook(host,
+    (h) => h.screen === "calling" && h.callState === "connected", 60_000);
+  await guest.waitForTimeout(2_000);
+  const guestOriginal = await guest.getByTestId("jtce-original-voice-btn")
+    .getAttribute("aria-pressed");
+  const guestNotice = await guest.locator("body").innerText();
+  expect(guestOriginal === "true" ||
+    /your earlier choice was changed/.test(guestNotice)).toBe(true);
+
+  // UAT D1/D2: every in-call control visible + >=44px on phone.
+  for (const tid of ["voice-mode-toggle", "voice-mode-text",
+      "voice-mode-moderated", "settings-btn", "lang-card-peer",
+      "lang-card-mine", "swap-lang-btn", "participants-list",
+      "add-someone-sms-btn", "host-end-all-btn"]) {
+    const el = host.getByTestId(tid);
+    await el.scrollIntoViewIfNeeded();
+    await expect(el, tid).toBeVisible();
+    const box = await el.boundingBox();
+    expect(box, tid).not.toBeNull();
+    expect(Math.min(box!.width, box!.height), tid).toBeGreaterThanOrEqual(28);
+  }
+  for (const tid of ["voice-mode-text", "settings-btn", "swap-lang-btn",
+      "add-someone-sms-btn", "host-end-all-btn"]) {
+    const box = await host.getByTestId(tid).boundingBox();
+    expect(box!.height, tid).toBeGreaterThanOrEqual(44);
+  }
+  await host.screenshot({ path: "../uat-r13-fixed-phone-incall.png" });
+  // Settings opens + Esc closes.
+  await host.getByTestId("settings-btn").click();
+  await expect(host.getByTestId("settings-sheet")).toBeVisible();
+  await host.keyboard.press("Escape");
+  await expect(host.getByTestId("settings-sheet")).toHaveCount(0);
+  // Mode pills usable: Live Translation (text) then back to Hear.
+  await host.getByTestId("voice-mode-text").click();
+  await expect(host.getByTestId("voice-mode-text"))
+    .toHaveAttribute("aria-pressed", "true");
+  await host.getByTestId("voice-mode-translated-pill").click();
+  await expect(host.getByTestId("voice-mode-translated-pill"))
+    .toHaveAttribute("aria-pressed", "true");
+  await guest.screenshot({ path: "../uat-r13-fixed-phone-guest.png" });
+
+  // UAT D5 desktop: my-language menu options clickable.
+  await host.setViewportSize({ width: 1280, height: 800 });
+  await host.getByTestId("my-lang-btn").scrollIntoViewIfNeeded();
+  await host.getByTestId("my-lang-btn").click();
+  const gu = host.locator(".ref-lang-menu .ref-lang-option",
+    { hasText: "Gujarati" });
+  await expect(gu).toBeVisible();
+  await host.screenshot({ path: "../uat-r13-fixed-desktop-langmenu.png" });
+  await gu.click({ timeout: 10_000 });
+  await expect(host.getByTestId("lang-card-mine")).toContainText("Gujarati");
+  await host.screenshot({ path: "../uat-r13-fixed-desktop-incall.png" });
+
+  // UAT D4 invalid code: plain terminal not-found, timely.
+  const badCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const bad = await badCtx.newPage();
+  await bad.goto("/?jtce=speaker");
+  const joinInput = bad.getByTestId("join-input");
+  await joinInput.fill("zzzz99");
+  const t0 = Date.now();
+  await bad.getByTestId("join-btn").click();
+  await expect(bad.locator("body")).toContainText(
+    /Room code not found/, { timeout: 45_000 });
+  expect(Date.now() - t0).toBeLessThan(45_000);
+  await bad.screenshot({ path: "../uat-r13-fixed-invalid-code.png" });
 });

@@ -331,11 +331,16 @@ export class LegPool {
 /* ---------------- stall watchdogs: pill + reroute, never drop ---------------- */
 
 export type StallStage = "caption" | "asr" | "held" | "voice" | "receipt";
+// R13 D5: deadlines AT the budgets (caption 600, held
+// 1500, voice 2000) — watchdogs previously fired only
+// after budgets were already blown. This does not make
+// the serial chain meet budget (medians still sum past
+// held); it makes the pill/reroute honest and timely.
 export const STALL_DEADLINES_MS: Record<StallStage, number> = {
-  caption: 1200,
-  asr: 1500,
-  held: 2000,
-  voice: 3200,
+  caption: 600,
+  asr: 1000,
+  held: 1500,
+  voice: 2000,
   receipt: 5000,
 };
 

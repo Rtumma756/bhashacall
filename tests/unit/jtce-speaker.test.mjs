@@ -442,7 +442,8 @@ test("display hold: rapid A,B,C none lost before hold; latest never expires", ()
   hold.push({ key: "a", text: "First line here" }, 0);
   hold.push({ key: "b", text: "Second line here" }, 400);
   hold.push({ key: "c", text: "Third line here" }, 800);
-  assert.deepEqual(hold.visible(1000).map((l) => l.key), ["a", "b", "c"]);
+  // R13 D9: visible NEVER exceeds maxVisible (was 3 > cap 2).
+  assert.deepEqual(hold.visible(1000).map((l) => l.key), ["b", "c"]);
   assert.ok(readingHoldMs("Okay") >= 2500);
   assert.ok(readingHoldMs("word ".repeat(100)) >= 40000); // R3 HOLD2 no 15s cap
   assert.deepEqual(hold.visible(100000).map((l) => l.key), ["b", "c"]); // window after holds

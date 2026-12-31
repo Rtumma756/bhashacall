@@ -1162,6 +1162,15 @@ export default function Home() {
   // languages), and which language card's dropdown is open
   // ("mine" | "peer" | null). All local UI state, no call effect.
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // R13: Esc closes Settings (was ✕/backdrop only).
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSettingsOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [settingsOpen]);
   const [infoOpen, setInfoOpen] = useState(false);
   const [langMenuOpen, setLangMenuOpen] = useState<"mine" | "peer" | null>(null);
   // Dec 26 fix round 2: language is picked once — a menu opened
@@ -15846,7 +15855,15 @@ export default function Home() {
     // would clear the saved session the restore card needs, so a
     // failed rejoin would strand the user with no way back.
     if (attempt === 0) {
+      const preJoinMode = modeStampRef.current > 0
+        ? voiceModeRef.current : null;
+      const preJoinStamp = modeStampRef.current;
       teardown();
+      if (preJoinMode && !pendingRejoinRef.current) {
+        voiceModeRef.current = preJoinMode;
+        setVoiceModeState(preJoinMode);
+        modeStampRef.current = preJoinStamp;
+      }
       // Dec 5 round 4: the teardown zeroes the mode stamp (a new
       // call starts fresh) — but a rejoin is the SAME call coming
       // back, so its stamp survives: the roster must carry the
@@ -16098,7 +16115,20 @@ export default function Home() {
       // error handler, and a full teardown here would clear the
       // saved session the restore card needs.
       if (attempt === 0) {
+        // R13 D3: an explicit pre-join tap (Original/Hear on
+        // the joiner screen, stamped) must survive teardown —
+        // before, teardown zeroed stamp+pending and the host
+        // roster silently overrode the joiner's choice.
+        const preJoinMode = modeStampRef.current > 0
+          ? voiceModeRef.current : null;
+        const preJoinStamp = modeStampRef.current;
         teardown();
+        if (preJoinMode && !pendingRejoinRef.current) {
+          voiceModeRef.current = preJoinMode;
+          setVoiceModeState(preJoinMode);
+          modeStampRef.current = preJoinStamp;
+          pendingModeRef.current = preJoinMode;
+        }
         // Dec 5 round 4: the teardown zeroes the mode stamp — a
         // rejoin is the SAME call coming back, so its stamp
         // survives (see createCall).
@@ -16447,11 +16477,15 @@ export default function Home() {
           // suspends it, bc-<room> unregisters). Keep finding
           // the room ~45 s so the host returning re-registers
           // and the guest lands instead of "Nobody waiting".
-          if (attemptNow < 10) {
+          // R13 D4: invalid/typo code reaches a plain terminal
+          // "not found" in ~15 s (was attempt 8/10 at 70 s).
+          // 4 re-dials still cover a host registering a beat
+          // late or returning from sharing the link.
+          if (attemptNow < 4) {
             const next = attemptNow + 1;
             setJoinRetryBoth(next);
             diagRef.current?.noteEngineEvent("join-retry", `peer-unavailable attempt ${next} room ${code}`);
-            const backoff = [1000, 2000, 3000, 5000, 5000, 5000, 5000, 5000, 5000, 5000][attemptNow] ?? 5000;
+            const backoff = [1000, 2000, 3000, 5000][attemptNow] ?? 5000;
             if (joinRetryTimerRef.current) clearTimeout(joinRetryTimerRef.current);
             joinRetryTimerRef.current = setTimeout(() => {
               joinRetryTimerRef.current = null;
@@ -16490,10 +16524,10 @@ export default function Home() {
                   return;
                 }
                 diagRef.current?.noteEngineEvent("join-failed", `join budget exhausted room ${code}`);
-                setError(`Nobody is waiting in room ${code.toUpperCase()} yet — ask the host what code their screen shows; if it differs, open their newest link.`);
+                setError(`Room code not found — nobody is waiting in room ${code.toUpperCase()}. Check the code, or ask the host for their newest link.`);
                 teardown();
                 setScreen("home");
-              }, 55000);
+              }, 20000);
             }
             return;
           }
@@ -16527,7 +16561,7 @@ export default function Home() {
         ) {
           return;
         }
-        setError(`Nobody is waiting in room ${code.toUpperCase()} yet — ask the host what code their screen shows; if it differs, open their newest link.`);
+        setError(`Room code not found — nobody is waiting in room ${code.toUpperCase()}. Check the code, or ask the host for their newest link.`);
         teardown();
         setScreen("home");
       } else if (type === "network" || type === "socket-error" || type === "server-error") {
@@ -17112,8 +17146,22 @@ export default function Home() {
       }
       // Silent applies (roster convergence on join) show no
       // "They switched" notice — nobody switched, the guest is
-      // just adopting the room's mode.
-      if (opts?.silent) return;
+      // just adopting the room's mode. R13 D3 exception: if
+      // this phone had an explicit stamped choice, an override
+      // is never silent.
+      if (opts?.silent) {
+        if (lastLocalTapAtRef.current > 0 &&
+            Date.now() - lastLocalTapAtRef.current < 120000) {
+          setModeNotice(
+            `The room is on ${MODE_LABEL[msg.mode]} — your earlier choice was changed to match. Tap Hear translation or Original voice to switch.`);
+          if (modeNoticeTimerRef.current) clearTimeout(modeNoticeTimerRef.current);
+          modeNoticeTimerRef.current = setTimeout(() => {
+            modeNoticeTimerRef.current = null;
+            setModeNotice(null);
+          }, 8000);
+        }
+        return;
+      }
       setModeNotice(`They switched to ${MODE_LABEL[msg.mode]}`);
       if (modeNoticeTimerRef.current) clearTimeout(modeNoticeTimerRef.current);
       modeNoticeTimerRef.current = setTimeout(() => {
@@ -18998,7 +19046,7 @@ export default function Home() {
             own tile shows your own mic level. In Moderated mode
             the floor holder's tile also carries a "Has the floor"
             badge. */}
-          {participants.length > 2 && (
+          {participants.length >= 2 && (
             <div className="card mb-3" data-testid="participants-list">
               <div className="card-body py-2">
                 <div className="text-muted small mb-1">In this call ({participants.length}/4)</div>
@@ -19105,7 +19153,8 @@ export default function Home() {
                         {meParticipant?.isHost && !p.isMe && !p.muted && (
                           <button
                             type="button"
-                            className="btn btn-sm btn-outline-secondary py-0 px-1"
+                            className="btn btn-sm btn-outline-secondary"
+                            aria-label={`Ask ${label} to mute`}
                             data-testid={`host-mute-${i}`}
                             onClick={() => {
                               if (!canHostControl(confParticipants(), myPeerIdRef.current, "mute-request", p.id)) return;
@@ -19119,7 +19168,7 @@ export default function Home() {
                               setHostNotice(`Asked ${label} to mute.`);
                             }}
                           >
-                            Mute
+                            Ask to mute
                           </button>
                         )}
                       </span>
@@ -19130,6 +19179,7 @@ export default function Home() {
                   <button
                     type="button"
                     className="btn btn-sm btn-outline-danger mt-2"
+                    aria-label="End call for everyone"
                     data-testid="host-end-all-btn"
                     onClick={() => {
                       if (!canHostControl(confParticipants(), myPeerIdRef.current, "end-for-all")) return;
@@ -19293,7 +19343,7 @@ export default function Home() {
             host may still be creating it. */}
           {joinRetry > 0 && (
             <div className="alert alert-info" role="status" data-testid="still-finding-room-note">
-              Still finding the room… (attempt {joinRetry} of 10) — you are <strong>not in the call yet</strong>.
+              Still finding the room… (attempt {joinRetry} of 4) — if the code is wrong this stops with a plain message in a few seconds. — you are <strong>not in the call yet</strong>.
               This phone is joining room <strong>{roomCode.toUpperCase()}</strong>; the host screen must show the same code.
               If theirs differs, this is an old link — open the host&apos;s newest link.
             </div>

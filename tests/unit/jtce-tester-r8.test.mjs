@@ -70,8 +70,8 @@ const n = (t) => CTX.numbersIn(t);
 
 
 await check("marker r8", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r12/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r12/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r13/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r13/);
 });
 
 // ---- route: correct accepted (tos=1 and tos=2) ----
@@ -181,7 +181,7 @@ await check("fraction-prefix TE/HI/GU/EN x hundred/thousand/lakh/crore/dozen", (
   // bare fraction words count nothing (no new blind spot)
   assert.deepEqual(n("half the boxes"), []);
   assert.deepEqual(n("पाव में दर्द"), []); // पाव = foot
-  assert.deepEqual(n("quarter past four"), ["4"]);
+  assert.deepEqual(n("quarter past four"), ["4.25"]); // R13 D4 time idiom
   assert.deepEqual(n("అర డజను"), ["6"]);
   assert.deepEqual(n("आधा दर्जन"), ["6"]);
   assert.deepEqual(n("બે ડઝન"), ["24"]);

@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 const page = readFileSync(new URL("../../app/page.tsx", import.meta.url), "utf8");
 const flag = readFileSync(new URL("../../lib/jtce-vnext/flag.ts", import.meta.url), "utf8");
 let n = 0; const check = (name, fn) => { fn(); n++; console.log("ok", name); };
-check("marker r10", () => assert.match(flag, /20261230-r12/));
+check("marker r10", () => assert.match(flag, /20261230-r13/));
 check("speaker defaults Hear", () => assert.match(page,
   /resolved\.mode === "speaker" && voiceModeRef\.current === "call"[\s\S]{0,200}voiceModeRef\.current = "translated"/));
 check("restore does not re-lock Original", () => assert.match(page,

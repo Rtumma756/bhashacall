@@ -623,8 +623,11 @@ export class SpeakerDisplayHold {
       const holdRunning = nowMs - l.shownAtMs < l.holdMs;
       return isLatest || withinWindow || holdRunning;
     });
-    this.lines = kept;
-    return kept;
+    // R13 D9: visible lines NEVER exceed maxVisible (was:
+    // holdRunning overrode the cap, 6 rapid lines showed 6).
+    // Latest always survives; oldest beyond the cap drop.
+    this.lines = kept.slice(-this.maxVisible);
+    return this.lines;
   }
 }
 
@@ -1235,6 +1238,8 @@ export class SpeakerCapture {
   private async retryPendingInner(): Promise<number> {
     let retried = 0;
     for (const env of [...this.pendingRetry.values()]) {
+      // R13 D6: quota window closed -> wait, attempt unburned.
+      if (!this.quotaAvailable()) break;
       const key = `${env.id}#${env.clauseSeq}`;
       const missing = this.targetLangs.filter((l) => !env.translations[l]);
       if (!missing.length) {
@@ -1317,7 +1322,7 @@ export class SpeakerCapture {
       if (result.envelope) {
         await Promise.race([
           prev,
-          new Promise((r) => setTimeout(r, this.opts.publishOrderTimeoutMs ?? 2500)),
+          new Promise((r) => setTimeout(r, this.opts.publishOrderTimeoutMs ?? 1200)),
         ]);
         this.publish(result.envelope);
       }
@@ -1695,6 +1700,15 @@ export class SpeakerCapture {
     return { action: "commit", envelope };
   }
 
+  /** R13 D6: peek without consuming — a pending retry must
+   *  not burn its bounded attempts against a closed quota
+   *  window (it would expire untranslated). */
+  private quotaAvailable(): boolean {
+    const nowMs = this.now();
+    this.translateTimestamps = this.translateTimestamps.filter(
+      (t) => nowMs - t < 60000);
+    return this.translateTimestamps.length < this.translateCapPerMinute;
+  }
   private quotaAllows(): boolean {
     const nowMs = this.now();
     this.translateTimestamps = this.translateTimestamps.filter(

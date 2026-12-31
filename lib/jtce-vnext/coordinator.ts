@@ -36,6 +36,13 @@ export class SessionCoordinator {
   private queuedKeys = new Set<string>();
   private playback = new Map<string, { holder: string; endsAtMs: number }>();
   private floor: { holder: string; untilMs: number } | null = null;
+  /** R13 D7: waiter reservations — each waiter reserves the
+   *  slot after the current holder AND earlier waiters, so
+   *  two waiters never compute the same start and fire
+   *  together (overlap). */
+  private floorWaiters: Array<{
+    holder: string; startMs: number; untilMs: number;
+  }> = [];
   counters = {
     fencedStale: 0, enqueued: 0, deduped: 0, queueDropped: 0,
     floorGranted: 0, floorWaited: 0, provisional: 0, committed: 0,
@@ -52,6 +59,7 @@ export class SessionCoordinator {
     this.queuedKeys.clear();
     this.playback.clear();
     this.floor = null;
+    this.floorWaiters = [];
   }
 
   /** Attempt fencing: only the newest attempt for an
@@ -127,8 +135,21 @@ export class SessionCoordinator {
     roomMode: RoomMode;
   }): { granted: boolean; waitMs: number } {
     const tail = input.roomMode === "same-room" ? 400 : 120;
-    if (!this.floor || this.floor.holder === input.holder ||
-        input.nowMs >= this.floor.untilMs) {
+    // Prune reservations fully in the past.
+    this.floorWaiters = this.floorWaiters.filter(
+      (w) => w.untilMs > input.nowMs);
+    const mine = this.floorWaiters.find(
+      (w) => w.holder === input.holder);
+    const floorFree = !this.floor ||
+      this.floor.holder === input.holder ||
+      input.nowMs >= this.floor.untilMs;
+    const earlierWaiter = this.floorWaiters.some(
+      (w) => w.holder !== input.holder);
+    if (floorFree && !earlierWaiter &&
+        (!mine || mine.startMs <= input.nowMs ||
+         !this.floor || input.nowMs >= (this.floor?.untilMs ?? 0))) {
+      this.floorWaiters = this.floorWaiters.filter(
+        (w) => w.holder !== input.holder);
       this.floor = {
         holder: input.holder,
         untilMs: input.nowMs + input.durationMs + tail,
@@ -136,12 +157,27 @@ export class SessionCoordinator {
       this.counters.floorGranted += 1;
       return { granted: true, waitMs: 0 };
     }
+    if (mine) {
+      this.counters.floorWaited += 1;
+      return { granted: false,
+        waitMs: Math.max(0, mine.startMs - input.nowMs) };
+    }
+    const startMs = Math.max(
+      this.floor?.untilMs ?? input.nowMs,
+      ...this.floorWaiters.map((w) => w.untilMs),
+      input.nowMs);
+    this.floorWaiters.push({
+      holder: input.holder, startMs,
+      untilMs: startMs + input.durationMs + tail,
+    });
     this.counters.floorWaited += 1;
-    return { granted: false, waitMs: this.floor.untilMs - input.nowMs };
+    return { granted: false, waitMs: startMs - input.nowMs };
   }
 
   releaseFloor(holder: string): void {
     if (this.floor?.holder === holder) this.floor = null;
+    this.floorWaiters = this.floorWaiters.filter(
+      (w) => w.holder !== holder);
   }
 
   registerPlayback(utteranceId: string, holder: string, endsAtMs: number): void {

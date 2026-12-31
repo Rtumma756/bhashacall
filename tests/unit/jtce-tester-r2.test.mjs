@@ -445,8 +445,8 @@ await check("RECV1 truncated correction does not shrink shown translation", () =
 });
 // 59-66 marker / server quota / live wiring / sync revisions
 await check("marker r4", () => {
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r12/);
-  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r12/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r13/);
+  assert.match(FLAG.JTCE_BUILD_MARKER, /20261230-r13/);
 });
 await check("server quota cap explicit 429 + single dispatched leg", () => {
   assert.match(route, /quota-delayed/);

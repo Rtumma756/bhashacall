@@ -2068,3 +2068,80 @@ body {
   border-radius: 12px; padding: 6px 12px; font-size: 12.5px;
   max-height: 96px; overflow: hidden;
 }
+
+/* JTCE r13 (UAT D1/D2/D5/D6): connected phone controls are
+   NOT hidden. Dec 26 CSS removed mode pills (Live
+   Translation/Take Turns/Settings), language cards/swap,
+   participants/host controls and Invite-by-SMS on the exact
+   phone Rakesh uses, after r10 unlocked them in logic.
+   Unhide all, 44px targets where touched, language menu
+   above the transcript/person boxes. Person boxes flex to
+   remaining height; call column scrolls if chrome piles up. */
+.jt-connected .ref-mode-pills { display: flex !important; }
+.jt-connected .ref-lang-row {
+  display: flex !important;
+  position: relative;
+  z-index: 60;
+}
+.jt-connected [data-testid="participants-list"] {
+  display: block !important;
+  margin-bottom: 6px !important;
+}
+.jt-connected [data-testid="participants-list"] .card-body { padding: 6px 10px; }
+.jt-connected [data-testid="add-someone-sms-btn"] {
+  display: inline-flex !important;
+  align-items: center;
+}
+.jt-connected .ref-lang-menu {
+  z-index: 200;
+  max-height: 46dvh;
+  overflow-y: auto;
+}
+.jt-connected .ref-lang-option { min-height: 44px; }
+.jt-connected .ref-lang-card { min-height: 48px; }
+.jt-connected .ref-lang-chevron {
+  width: 44px; height: 44px; min-width: 44px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 18px;
+}
+.jt-connected .ref-swap-btn { width: 44px; height: 44px; min-width: 44px; }
+.jt-connected .ref-mode-pill { min-height: 44px; }
+.jt-connected .ref-info-btn { width: 44px; height: 44px; }
+.jt-connected [data-testid="in-call-invite"] .btn { min-height: 44px; }
+.jt-connected [data-testid^="host-mute-"],
+.jt-connected [data-testid="host-end-all-btn"],
+.jt-connected [data-testid="participants-strip"] { min-height: 44px; }
+.jt-connected [data-testid="jtce-hear-translation-btn"],
+.jt-connected [data-testid="jtce-original-voice-btn"],
+[data-testid="mode-switch-home"] .btn,
+[data-testid="mode-switch-joiner"] .btn,
+[data-testid="mode-switch-waiting"] .btn {
+  min-height: 44px;
+  padding: 8px 16px;
+}
+.jt-connected [data-testid="jtce-my-lang-select"] { min-height: 44px; }
+.jtce-same-room-btn { min-height: 44px; }
+.ref-settings-close { width: 44px; height: 44px; }
+@media (max-width: 991.98px) {
+  .jt-connected .ref-mode-pills {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+  .jt-connected .ref-mode-pill {
+    flex: 1 1 30%;
+    padding: 6px 8px;
+    font-size: 12.5px;
+  }
+  .jt-connected .ref-lang-row { margin: 4px 0; }
+}
+/* R13 D2: host-mute/end-for-all inside the collapsed
+   participants details must be reachable on phone without
+   hunting — details always expanded when connected. */
+.jt-connected [data-testid="participants-list"] .d-none {
+  display: block !important;
+}
+/* R13 compact: strip duplicates the expanded details;
+   sticky Hear switch must not cover pills when scrolled. */
+.jt-connected [data-testid="participants-strip"] { display: none !important; }
+.jt-connected .ref-mode-pills, .jt-connected .ref-lang-row,
+.jt-connected [data-testid="participants-list"] { scroll-margin-top: 118px; }

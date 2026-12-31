@@ -367,19 +367,24 @@ await check("PROV-c reject/echo clears interim row at receiver", async () => {
 });
 await check("pending retry bounded with pill event", async () => {
   const events = [];
+  let nowMs = 5000;
   const { capture } = makeCapture({
     targetLangs: ["te", "hi"],
     translateMulti: async () => ({ translations: { te: "గేటు దగ్గర కలవండి" } }),
     onHeldEvent: (e) => events.push(e),
+    now: () => nowMs,
   });
   await capture.handleClause(clauseEv(), "wav", ownMic);
-  for (let i = 0; i < 10; i++) await capture.retryPending();
+  // R13 D6: attempts are not burned while the quota window
+  // is closed; advancing past the window lets them burn
+  // and the bounded expiry + pill still fire.
+  for (let i = 0; i < 10; i++) { nowMs += 61_000; await capture.retryPending(); }
   assert.equal(capture.pendingRetryCount, 0);
   assert.ok(events.some((e) => e.type === "pending-expired"));
 });
 await check("marker r4", async () => {
   const FLAG = await import(join(outDir, "lib", "jtce-vnext", "flag.js"));
-  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r12/);
+  assert.match(FLAG.JTCE_SPEAKER_MARKER, /20261230-r13/);
 });
 
 console.log(`jtce-tester-r3: ${passed} checks passed`);
