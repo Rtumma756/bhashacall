@@ -106,12 +106,21 @@ export interface SimpleRow {
   heard: string;
   translated: string;
   at: number;
+  /** Utterance identity (r3 architecture): dedupe/correction by id,
+   *  never by text. Optional for rows saved by older builds. */
+  id?: string;
+  state?: "provisional" | "committed" | "delivered" | "played" | "superseded";
+  replacesId?: string;
 }
-/** Append a final clause once (dedupe by seq across reconnects),
- *  held on screen, capped. No provisional rows (AUDIT-R17). */
+/** Append a final clause once, held on screen, capped. Dedupe by
+ *  utterance id when present (seq fallback for older peers); a
+ *  correction removes the row it replaces. No provisional text rows
+ *  (speaking indicator only, AUDIT-R17). */
 export function applyClause(rows: SimpleRow[], row: SimpleRow, cap = 12): SimpleRow[] {
-  if (rows.some((r) => r.seq === row.seq)) return rows;
-  return [...rows, row].sort((a, b) => a.seq - b.seq).slice(-cap);
+  if (row.id ? rows.some((r) => r.id === row.id)
+             : rows.some((r) => r.seq === row.seq)) return rows;
+  const kept = row.replacesId ? rows.filter((r) => r.id !== row.replacesId) : rows;
+  return [...kept, row].sort((a, b) => a.seq - b.seq).slice(-cap);
 }
 
 /**

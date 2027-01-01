@@ -290,3 +290,64 @@ test("r3 GU-TE non-English pair both ways, then in-call language change propagat
   await expect.poll(async () => (await state(guest.page)).status, { timeout: 15_000 }).toBe("peer-ended");
   await host.ctx.close(); await guest.ctx.close();
 });
+
+test("r3 architecture: notebook local+context hint, serving engine diag, correction replaces, interruption pauses voice", async ({ browser }) => {
+  const host = await phone(browser);
+  const guest = await phone(browser);
+  await mockLegs(host.page); await mockLegs(guest.page);
+  await host.page.goto("/simple?hb=500");
+  // Notebook: add on home, persists across reload (localStorage), clear works.
+  await expect(host.page.getByTestId("notebook")).toContainText("saved on this phone only");
+  await host.page.getByTestId("notebook-input").fill("Rakesh");
+  await host.page.getByTestId("notebook-add").click();
+  await expect(host.page.getByTestId("notebook")).toContainText("name: Rakesh");
+  await host.page.reload();
+  await expect(host.page.getByTestId("notebook")).toContainText("name: Rakesh");
+  await host.page.getByTestId("notebook-clear").click();
+  await expect(host.page.getByTestId("notebook")).not.toContainText("name: Rakesh");
+  await host.page.getByTestId("notebook-input").fill("Rakesh");
+  await host.page.getByTestId("notebook-add").click();
+  // Create EN host / TE guest (defaults) and join guest via panel link.
+  await host.page.getByRole("button", { name: "Create call" }).click();
+  const link = await host.page.getByTestId("share-link").inputValue();
+  await guest.page.goto(`${link}&hb=500`);
+  await guest.page.getByRole("button", { name: "Join call" }).click();
+  await expect.poll(async () => (await state(host.page)).status, { timeout: 30_000 }).toBe("connected");
+  await expect.poll(async () => (await state(guest.page)).status, { timeout: 30_000 }).toBe("connected");
+  // Clause carries notebook context hint; diag names serving engine.
+  await inject(host.page, "Hello, how are you?");
+  await expect(guest.page.getByLabel("Them")).toContainText("నమస్కారం, మీరు ఎలా ఉన్నారు?");
+  const hs = await state(host.page) as unknown as { lastEngine: string; lastContext: string[]; notebook: string[] };
+  expect(hs.notebook).toEqual(["Rakesh"]);
+  expect(hs.lastContext.join(" ")).toContain("Rakesh");
+  expect(hs.lastEngine).toContain("translate=groq-translate-chain");
+  await expect(host.page.getByTestId("engine")).toContainText("groq-translate-chain");
+  // Correction: next host clause replaces the greeting on both screens.
+  await host.page.getByTestId("correct-last").click();
+  await expect(host.page.getByTestId("correct-last")).toContainText("Speak correction now");
+  await inject(host.page, "Recovered clause");
+  await expect(guest.page.getByLabel("Them")).toContainText("కోలుకున్న వాక్యం");
+  await expect(guest.page.getByLabel("Them")).not.toContainText("నమస్కారం");
+  await expect(host.page.getByLabel("You")).not.toContainText("Hello, how are you?");
+  // Interruption: host speaking while English translation voice
+  // starts -> voice pauses; host stops -> resumes. (Hook drives the
+  // same handler VAD onset/final drive.)
+  await host.page.evaluate(() =>
+    (window as unknown as { __simple: { simulateInterruption: (b: boolean) => void } })
+      .__simple.simulateInterruption(true));
+  await inject(guest.page, "నేను బాగున్నాను");
+  await expect(host.page.getByLabel("Them")).toContainText("I am doing well");
+  await expect.poll(async () =>
+    ((await state(host.page)) as unknown as { ttsPaused: boolean }).ttsPaused,
+    { timeout: 15_000 }).toBe(true);
+  await expect(host.page.getByTestId("tts-paused")).toBeVisible();
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-architecture.png") });
+  await host.page.evaluate(() =>
+    (window as unknown as { __simple: { simulateInterruption: (b: boolean) => void } })
+      .__simple.simulateInterruption(false));
+  await expect.poll(async () =>
+    ((await state(host.page)) as unknown as { ttsPaused: boolean }).ttsPaused).toBe(false);
+  await host.page.getByTestId("end-call").click();
+  await expect.poll(async () => (await state(guest.page)).status, { timeout: 15_000 }).toBe("peer-ended");
+  await host.ctx.close(); await guest.ctx.close();
+});

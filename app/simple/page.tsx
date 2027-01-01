@@ -15,6 +15,9 @@
  * Leg failure: 429 queue+backoff, other failure retry once then the
  * clause drops visibly; the call itself never tears down for quota.
  * No live provisional text (speaking indicator only, as r1/r2).
+ * Architecture slices (Jan 1): model-independent runtime providers
+ * (lib/jtce-runtime), memory notebook (local only), utterance
+ * states + correction + interruption pause. See BUILD-ARCHITECTURE.md.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { renderSVG } from "uqr";
@@ -26,7 +29,17 @@ import {
   encodeWav16kMono,
 } from "@/lib/stt-capture";
 import { VadSegmenter, speakerFrameFeatures } from "@/lib/jtce-vnext/speaker";
-import { primeSpeechSynthesis, speakWithSpeechSynthesis } from "@/lib/call-webspeech";
+import { primeSpeechSynthesis } from "@/lib/call-webspeech";
+import {
+  ProviderRegistry, providerStatus, runWithFallback,
+  addNotebookEntry, notebookContextHint, parseNotebook, removeNotebookEntry,
+  serializeNotebook, NOTEBOOK_STORAGE_KEY, makeUtteranceId,
+  type AsrProvider, type NotebookEntry, type NotebookKind,
+  type TranslateProvider, type TtsProvider,
+} from "@/lib/jtce-runtime";
+import {
+  browserTtsProvider, groqAsrProvider, groqEnglishTtsProvider, groqTranslateProvider,
+} from "@/lib/jtce-runtime/providers";
 import { warmUpVoices } from "@/lib/voice-warmup";
 import {
   SIMPLE_LANGS,
@@ -58,12 +71,20 @@ type Status = "idle" | "starting" | "waiting" | "connecting" | "connected"
 type Msg =
   | { type: "hello"; lang: SimpleLang }
   | { type: "speaking"; on: boolean }
-  | { type: "clause"; seq: number; heard: string; translated: string }
+  | { type: "clause"; seq: number; id?: string; heard: string; translated: string;
+      from?: SimpleLang; to?: SimpleLang; replacesId?: string }
   | { type: "ping"; t: number }
   | { type: "pong"; t: number }
   | { type: "bye" };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/* Model-independent runtime: legs are provider chains (fallback +
+ * serving-engine diag), not hard-coded fetches. Free providers only. */
+const asrProviders = new ProviderRegistry<AsrProvider>().register(groqAsrProvider).list();
+const translateProviders = new ProviderRegistry<TranslateProvider>().register(groqTranslateProvider).list();
+const ttsProviders = new ProviderRegistry<TtsProvider>()
+  .register(groqEnglishTtsProvider).register(browserTtsProvider).list();
 
 export default function SimplePage() {
   const [status, setStatus] = useState<Status>("idle");
@@ -82,6 +103,12 @@ export default function SimplePage() {
   const [shareOpen, setShareOpen] = useState(true);
   const [copied, setCopied] = useState(false);
   const [played, setPlayed] = useState(0);
+  const [notebook, setNotebook] = useState<NotebookEntry[]>([]);
+  const [notebookText, setNotebookText] = useState("");
+  const [notebookKind, setNotebookKind] = useState<NotebookKind>("name");
+  const [correctionArmed, setCorrectionArmed] = useState(false);
+  const [lastEngine, setLastEngine] = useState("none yet");
+  const [ttsPaused, setTtsPaused] = useState(false);
   const [rejoin, setRejoin] = useState<{code:string;role:"host"|"guest";lang:SimpleLang;peer:SimpleLang}|null>(null);
 
   const statusRef = useRef<Status>("idle");
@@ -97,6 +124,14 @@ export default function SimplePage() {
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const seqRef = useRef(0);
   const receivedSeqRef = useRef(new Set<number>());
+  const receivedIdRef = useRef(new Set<string>());
+  const notebookRef = useRef<NotebookEntry[]>([]);
+  const correctionArmedRef = useRef(false);
+  const myRowsRef = useRef<SimpleRow[]>([]);
+  const ttsPlayingRef = useRef(false);
+  const ttsPausedRef = useRef(false);
+  const userSpeakingRef = useRef(false);
+  const lastContextRef = useRef<string[]>([]);
   const lastSeenRef = useRef(0);
   const endedRef = useRef(false);
   const redialAttemptRef = useRef(0);
@@ -136,6 +171,10 @@ export default function SimplePage() {
         if (saved.seq) seqRef.current = saved.seq;
       }
     } catch { /* nothing saved */ }
+    try {
+      const entries = parseNotebook(localStorage.getItem(NOTEBOOK_STORAGE_KEY));
+      notebookRef.current = entries; setNotebook(entries);
+    } catch { /* private mode: notebook is session-only */ }
     warmUpVoices();
   }, []);
 
@@ -147,59 +186,64 @@ export default function SimplePage() {
   const duck = (on: boolean) => {
     if (remoteAudioRef.current) remoteAudioRef.current.volume = on ? 0.15 : 1;
   };
-  const speakTranslation = useCallback((text: string) => {
+  const speakTranslation = useCallback((text: string, rowId?: string) => {
     if (!hearRef.current || !text.trim()) return;
     void ttsQueueRef.current.run(async () => {
       if (!hearRef.current) return;
       const lang = myLangRef.current;
       try {
-        if (lang === "en") {
-          const res = await fetch("/api/groq-tts", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: text.slice(0, 200), lang: "en" }),
-          });
-          if (!res.ok) throw new Error(`tts ${res.status}`);
-          const url = URL.createObjectURL(await res.blob());
-          const audio = new Audio(url);
-          await new Promise<void>((resolve) => {
-            audio.onplay = () => { markPlayed(); duck(true); };
-            audio.onended = () => resolve();
-            audio.onerror = () => resolve();
-            void audio.play().catch(() => resolve());
-            setTimeout(resolve, 30_000);
-          });
-          URL.revokeObjectURL(url);
-        } else {
-          // hi/gu/te: device voice hi-IN/gu-IN/te-IN (primed on
-          // Create/Join tap); original stays audible until it plays.
-          await speakWithSpeechSynthesis(text, lang, {
-            queue: true,
-            onStart: () => { markPlayed(); duck(true); },
-          });
-        }
-      } catch {
-        // TTS leg failed: fall back to device voice (en) / text stands.
-        try {
-          await speakWithSpeechSynthesis(text, lang, {
-            queue: true,
-            onStart: () => { markPlayed(); duck(true); },
-          });
-        } catch { /* text on screen carries it */ }
+        // Provider chain: groq-tts-en first for English, browser
+        // device voice (hi-IN/gu-IN/te-IN, primed on tap) otherwise
+        // and as English fallback. Original audible until onStart.
+        const { providerId } = await runWithFallback(
+          ttsProviders.filter((p) => p.canSpeak(lang)),
+          (provider) => provider.speak({
+            text, lang,
+            onStart: () => {
+              markPlayed(); duck(true); ttsPlayingRef.current = true;
+              // User already speaking: pause at once, resume on stop.
+              if (userSpeakingRef.current && !ttsPausedRef.current) {
+                ttsProviders.forEach((p) => p.pause?.());
+                ttsPausedRef.current = true; setTtsPaused(true);
+              }
+              if (rowId) setTheirRows((rows) => rows.map((r) =>
+                r.id === rowId ? { ...r, state: "played" as const } : r));
+            },
+          }),
+        );
+        setLastEngine((prev) => `tts=${providerId} · ${prev.replace(/^tts=[^·]+· /, "")}`);
+      } catch (err) {
+        note(`voice failed (${err instanceof Error ? err.message : "tts"}) — text on screen, original audible`);
       } finally {
+        ttsPlayingRef.current = false;
         duck(false);
       }
     });
-  }, [markPlayed]);
+  }, [markPlayed, note]);
+
+  /* Interruption: I start speaking while translation voice plays ->
+   * pause it (never talk over the user), resume when I stop. New
+   * incoming clauses queue behind it in the serial TTS queue. */
+  const handleInterruption = useCallback((speaking: boolean) => {
+    userSpeakingRef.current = speaking;
+    if (speaking && ttsPlayingRef.current && !ttsPausedRef.current) {
+      ttsProviders.forEach((p) => p.pause?.());
+      ttsPausedRef.current = true; setTtsPaused(true);
+      note("interrupted — translation voice paused while you speak");
+    } else if (!speaking && ttsPausedRef.current) {
+      ttsProviders.forEach((p) => p.resume?.());
+      ttsPausedRef.current = false; setTtsPaused(false);
+      note("translation voice resumed");
+    }
+  }, [note]);
 
   /* ---------- clause pipeline (speaker side, stateless) ---------- */
-  const fetchLeg = useCallback(async (fn: () => Promise<Response>, leg: string): Promise<Response> => {
+  const runLeg = useCallback(async <T,>(fn: () => Promise<T>, leg: string): Promise<T> => {
     let quotaRetries = 0;
     let legRetries = 0;
     for (;;) {
-      let res: Response | null = null;
-      try { res = await fn(); } catch { res = null; }
-      if (res?.ok) return res;
-      const status = res?.status ?? 0;
+      try { return await fn(); } catch (err) {
+      const status = providerStatus(err);
       if (isQuotaStatus(status) && quotaRetries < MAX_QUOTA_RETRIES) {
         countersRef.current.quotaWaits++;
         note(`${leg} quota — queued, retrying (call stays up)`);
@@ -212,6 +256,7 @@ export default function SimplePage() {
         continue;
       }
       throw new Error(`${leg} failed (${status || "network"})`);
+      }
     }
   }, [note]);
 
@@ -219,40 +264,47 @@ export default function SimplePage() {
     const from = myLangRef.current;
     const to = theirLangRef.current;
     if (from === to) { note("same language — plain voice call, no translation"); return; }
-    const res = await fetchLeg(() => fetch("/api/groq-translate", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: heard, from, to, speakerLang: from }),
-    }), "translate");
-    const data = (await res.json()) as { translated?: string };
-    const translated = (data.translated || "").trim();
-    if (!translated) throw new Error("translate empty");
+    const context = notebookContextHint(notebookRef.current);
+    lastContextRef.current = context;
+    const { value, providerId } = await runLeg(
+      () => runWithFallback(translateProviders,
+        (p) => p.translate({ text: heard, from, to, context })), "translate");
+    const translated = value.translated;
+    setLastEngine((prev) => prev.startsWith("tts=")
+      ? `${prev.split(" · ")[0]} · translate=${providerId}`
+      : `translate=${providerId}`);
     const seq = ++seqRef.current;
-    setMyRows((rows) => applyClause(rows, { seq, heard, translated, at: Date.now() }));
-    send({ type: "clause", seq, heard, translated });
+    const id = makeUtteranceId(roleRef.current, seq);
+    // Correction: next clause replaces my last utterance by id.
+    const replacesId = correctionArmedRef.current
+      ? myRowsRef.current[myRowsRef.current.length - 1]?.id : undefined;
+    if (correctionArmedRef.current) {
+      correctionArmedRef.current = false; setCorrectionArmed(false);
+    }
+    setMyRows((rows) => applyClause(rows,
+      { seq, id, state: "delivered", heard, translated, at: Date.now(), replacesId }));
+    send({ type: "clause", seq, id, heard, translated, from, to, replacesId });
     countersRef.current.sent++;
-    note(`clause ${seq} sent ${from}→${to}`);
-  }, [fetchLeg, note, send]);
+    note(replacesId ? `correction sent ${from}→${to}` : `clause ${seq} sent ${from}→${to}`);
+  }, [runLeg, note, send]);
 
   const processClauseAudio = useCallback((pcm: Float32Array) => {
     void pipelineQueueRef.current.run(async () => {
       try {
         const wav = encodeWav16kMono(pcm);
-        const form = new FormData();
-        form.append("file", wav, "clause.wav");
-        form.append("language", myLangRef.current);
-        form.append("speakerLang", myLangRef.current);
-        const res = await fetchLeg(
-          () => fetch("/api/groq-transcribe", { method: "POST", body: form }), "transcribe");
-        const data = (await res.json()) as { text?: string; noSpeech?: boolean };
-        const heard = (data.text || "").trim();
-        if (!heard || data.noSpeech) { note("no speech in clause — nothing sent"); return; }
+        const { value, providerId } = await runLeg(
+          () => runWithFallback(asrProviders,
+            (p) => p.transcribe({ wav, language: myLangRef.current })), "transcribe");
+        setLastEngine((prev) => `${prev} · asr=${providerId}`.replace("none yet · ", ""));
+        const heard = (value.text || "").trim();
+        if (!heard || value.noSpeech) { note("no speech in clause — nothing sent"); return; }
         await publishClause(heard);
       } catch (err) {
         countersRef.current.dropped++;
         note(`clause dropped: ${err instanceof Error ? err.message : "leg failed"} — voice continues`);
       }
     });
-  }, [fetchLeg, note, publishClause]);
+  }, [runLeg, note, publishClause]);
 
   /* ---------- capture: worklet 16k frames -> ring + VAD ---------- */
   const startCapture = useCallback(async (stream: MediaStream) => {
@@ -268,12 +320,12 @@ export default function SimplePage() {
       ring.push(tMs, pcm);
       const events = vad.pushFrame({ ...speakerFrameFeatures(pcm), tMs });
       for (const ev of events) {
-        if (ev.type === "onset") { setMeSpeaking(true); send({ type: "speaking", on: true }); }
+        if (ev.type === "onset") { setMeSpeaking(true); handleInterruption(true); send({ type: "speaking", on: true }); }
         if (ev.type === "clause") {
           const audio = ring.slice(ev.clauseStartMs - 300, ev.clauseEndMs + 100);
           if (audio.length >= 1600) processClauseAudio(audio);
         }
-        if (ev.type === "utterance-final") { setMeSpeaking(false); send({ type: "speaking", on: false }); }
+        if (ev.type === "utterance-final") { setMeSpeaking(false); handleInterruption(false); send({ type: "speaking", on: false }); }
       }
     };
     let node: AudioNode | null = null;
@@ -307,7 +359,7 @@ export default function SimplePage() {
       try { node?.disconnect(); source.disconnect(); void ctx.close(); } catch { /* done */ }
       ring.clear();
     };
-  }, [processClauseAudio, send]);
+  }, [handleInterruption, processClauseAudio, send]);
 
   /* ---------- peer wiring + reconnect state machine ---------- */
   const teardown = useCallback((final: Status) => {
@@ -340,12 +392,16 @@ export default function SimplePage() {
     if (msg.type === "bye") { note("peer ended the call"); teardown("peer-ended"); return; }
     if (msg.type === "clause") {
       setThemSpeaking(false);
-      if (receivedSeqRef.current.has(msg.seq)) return; // dedupe across reconnects
+      // Dedupe by utterance id (seq fallback), never by text.
+      if (msg.id ? receivedIdRef.current.has(msg.id)
+                 : receivedSeqRef.current.has(msg.seq)) return;
+      if (msg.id) receivedIdRef.current.add(msg.id);
       receivedSeqRef.current.add(msg.seq);
       setTheirRows((rows) => applyClause(rows,
-        { seq: msg.seq, heard: msg.heard, translated: msg.translated, at: Date.now() }));
+        { seq: msg.seq, id: msg.id, state: "delivered", heard: msg.heard,
+          translated: msg.translated, at: Date.now(), replacesId: msg.replacesId }));
       countersRef.current.rendered++;
-      speakTranslation(msg.translated);
+      speakTranslation(msg.translated, msg.id);
     }
   }, [note, send, speakTranslation, teardown]);
 
@@ -519,6 +575,9 @@ export default function SimplePage() {
         status: statusRef.current, code: codeRef.current, role: roleRef.current,
         myLang: myLangRef.current, theirLang: theirLangRef.current, hearOn: hearRef.current,
         counters: { ...countersRef.current }, diag,
+        lastEngine, notebook: notebookRef.current.map((e) => e.text),
+        lastContext: lastContextRef.current, correctionArmed: correctionArmedRef.current,
+        ttsPaused: ttsPausedRef.current,
         peerOpen: !!peerRef.current && !peerRef.current.disconnected && !peerRef.current.destroyed,
         dataOpen: !!dataRef.current?.open, mediaOpen: !!mediaRef.current?.open,
         dataPeer: dataRef.current?.peer ?? null,
@@ -545,9 +604,10 @@ export default function SimplePage() {
         return { ice: pc.iceConnectionState, gathering: pc.iceGatheringState, out };
       },
       simulateDrop: () => { try { dataRef.current?.close(); } catch { /* drop */ } },
+      simulateInterruption: (on: boolean) => handleInterruption(on),
       endCall,
     };
-  }, [diag, endCall, note, publishClause]);
+  }, [diag, endCall, handleInterruption, lastEngine, note, publishClause]);
 
   useEffect(() => {
     if (!code || endedRef.current) return;
@@ -558,6 +618,13 @@ export default function SimplePage() {
       }));
     } catch { /* private mode */ }
   }, [code, myRows, theirRows, myLang, theirLang]);
+
+  useEffect(() => { myRowsRef.current = myRows; }, [myRows]);
+  const saveNotebook = (entries: NotebookEntry[]) => {
+    notebookRef.current = entries; setNotebook(entries);
+    try { localStorage.setItem(NOTEBOOK_STORAGE_KEY, serializeNotebook(entries)); }
+    catch { /* private mode */ }
+  };
 
   /* Background/drop is first-class (r16: tab hidden, data dead,
    * reconnects 0). On return to foreground / back online: resume
@@ -689,6 +756,7 @@ export default function SimplePage() {
               </div>
               <div style={{ fontSize: latest ? 16 : 13, color: "#4b5563" }}>
                 {mine ? r.translated : r.heard}
+                {r.state && <span style={{ fontSize: 11, color: "#9ca3af" }}> · {r.state}</span>}
               </div>
             </div>
           );
@@ -842,6 +910,78 @@ export default function SimplePage() {
       {box("You", myLang, myRows, meSpeaking, true)}
 
       {inCall && (
+        <button disabled={myRows.length === 0}
+          onClick={() => {
+            const v = !correctionArmed;
+            correctionArmedRef.current = v; setCorrectionArmed(v);
+            note(v ? "correction armed — your next sentence replaces your last"
+                   : "correction cancelled");
+          }}
+          aria-pressed={correctionArmed} data-testid="correct-last"
+          style={{ padding: 14, fontSize: 17, borderRadius: 12, cursor: "pointer", fontWeight: 800,
+            border: "3px solid #b45309", background: correctionArmed ? "#b45309" : "#fff",
+            color: correctionArmed ? "#fff" : "#92400e" }}>
+          {correctionArmed ? "Speak correction now — replaces your last sentence (tap to cancel)"
+                           : "Correct my last sentence"}
+        </button>
+      )}
+      <section data-testid="notebook" aria-label="Memory notebook" style={{
+        border: "2px solid #d1d5db", borderRadius: 16, padding: 12,
+        display: "flex", flexDirection: "column", gap: 8,
+      }}>
+        <strong style={{ fontSize: 17 }}>Memory notebook</strong>
+        <div style={{ fontSize: 14, color: "#4b5563" }}>
+          Names and terms saved on this phone only. They are sent as a
+          translation hint with each sentence you speak — nothing else
+          leaves this phone. Clear anytime.
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          {(["name", "term", "note"] as NotebookKind[]).map((k) => (
+            <button key={k} onClick={() => setNotebookKind(k)} aria-pressed={notebookKind === k}
+              data-testid={`notebook-kind-${k}`}
+              style={{ flex: 1, padding: 10, fontSize: 15, borderRadius: 10, cursor: "pointer",
+                fontWeight: 700, textTransform: "capitalize",
+                border: notebookKind === k ? "3px solid #14532d" : "1px solid #d1d5db",
+                background: notebookKind === k ? "#dcfce7" : "#fff" }}>
+              {k}
+            </button>
+          ))}
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <input value={notebookText} onChange={(e) => setNotebookText(e.target.value)}
+            placeholder="e.g. Rakesh, Priya, Toronto" aria-label="Notebook entry"
+            data-testid="notebook-input" maxLength={120}
+            style={{ flex: 1, padding: 12, fontSize: 16, borderRadius: 10, border: "1px solid #d1d5db" }} />
+          <button data-testid="notebook-add"
+            onClick={() => {
+              saveNotebook(addNotebookEntry(notebookRef.current, notebookKind, notebookText));
+              setNotebookText("");
+            }}
+            style={{ padding: "12px 18px", fontSize: 16, borderRadius: 10, background: "#14532d",
+              color: "#fff", border: 0, fontWeight: 800, cursor: "pointer" }}>
+            Add
+          </button>
+        </div>
+        {notebook.map((e) => (
+          <div key={e.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 16 }}>
+            <span><strong style={{ textTransform: "capitalize" }}>{e.kind}:</strong> {e.text}</span>
+            <button aria-label={`Remove ${e.text}`} data-testid={`notebook-remove-${e.id}`}
+              onClick={() => saveNotebook(removeNotebookEntry(notebookRef.current, e.id))}
+              style={{ padding: "6px 12px", fontSize: 15, borderRadius: 8, cursor: "pointer",
+                border: "1px solid #d1d5db", background: "#fff" }}>
+              Remove
+            </button>
+          </div>
+        ))}
+        {notebook.length > 0 && (
+          <button data-testid="notebook-clear" onClick={() => saveNotebook([])}
+            style={{ padding: 12, fontSize: 16, borderRadius: 10, cursor: "pointer", fontWeight: 800,
+              border: "2px solid #b91c1c", background: "#fff", color: "#b91c1c" }}>
+            Clear notebook
+          </button>
+        )}
+      </section>
+      {inCall && (
         <button onClick={endCall} data-testid="end-call"
           style={{ padding: 16, fontSize: 19, borderRadius: 12, background: "#b91c1c", color: "#fff", border: 0, fontWeight: 800, cursor: "pointer" }}>
           End call
@@ -851,6 +991,8 @@ export default function SimplePage() {
         {diag} · sent {countersRef.current.sent} · rendered {countersRef.current.rendered}
         {" "}· <strong data-testid="played">voice played: {played}</strong> · dropped {countersRef.current.dropped}
         {" "}· quota-waits {countersRef.current.quotaWaits} · reconnects {countersRef.current.reconnects}
+        {" "}· <span data-testid="engine">engine: {lastEngine}</span>
+        {ttsPaused && <span data-testid="tts-paused"> · voice paused (you are speaking)</span>}
       </footer>
       <audio ref={remoteAudioRef} autoPlay playsInline />
     </main>

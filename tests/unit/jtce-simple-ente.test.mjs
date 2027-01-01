@@ -7,12 +7,19 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const outDir = join(ROOT, ".unit-tmp", "jtce-simple");
 rmSync(outDir, { recursive: true, force: true });
 execFileSync("npx", ["tsc", "lib/simple-ente.ts", "lib/stt-capture.ts", "lib/jtce-vnext/speaker.ts",
+  "lib/jtce-runtime/types.ts", "lib/jtce-runtime/registry.ts",
+  "lib/jtce-runtime/notebook.ts", "lib/jtce-runtime/utterance.ts",
   "--outDir", outDir, "--module", "commonjs", "--target", "es2022",
   "--moduleResolution", "node", "--skipLibCheck", "--esModuleInterop"], { cwd: ROOT, stdio: "pipe" });
 const S = await import(join(outDir, "simple-ente.js"));
 const STT = await import(join(outDir, "stt-capture.js"));
 const SPK = await import(join(outDir, "jtce-vnext/speaker.js"));
+const RT = await import(join(outDir, "jtce-runtime/registry.js"));
+const NB = await import(join(outDir, "jtce-runtime/notebook.js"));
+const UT = await import(join(outDir, "jtce-runtime/utterance.js"));
+const TY = await import(join(outDir, "jtce-runtime/types.js"));
 const page = readFileSync(join(ROOT, "app/simple/page.tsx"), "utf8");
+const providers = readFileSync(join(ROOT, "lib/jtce-runtime/providers.ts"), "utf8");
 let n = 0;
 const check = (name, fn) => { fn(); n++; console.log("ok", name); };
 const acheck = async (name, fn) => { await fn(); n++; console.log("ok", name); };
@@ -133,10 +140,13 @@ check("page wiring: Hear ON default, original volume 1 first, duck 0.15, prime o
   assert.match(page, /primeSpeechSynthesis\(\)/);
   assert.match(page, /visibilitychange/);
   assert.match(page, /voice played:/);
-  assert.match(page, /groq-transcribe/);
-  assert.match(page, /groq-translate/);
-  assert.match(page, /groq-tts/);
-  assert.match(page, /speakWithSpeechSynthesis\(text, lang,/);
+  // Legs now live behind runtime providers, not page fetches.
+  assert.match(providers, /groq-transcribe/);
+  assert.match(providers, /groq-translate/);
+  assert.match(providers, /groq-tts/);
+  assert.match(providers, /speakWithSpeechSynthesis\(text, lang,/);
+  assert.match(page, /runWithFallback/);
+  assert.doesNotMatch(page, /fetch\("\/api\/groq-/);
   assert.match(page, /my-lang/);
   assert.match(page, /peer-lang/);
   assert.match(page, /incall-lang/);
@@ -145,3 +155,72 @@ check("page wiring: Hear ON default, original volume 1 first, duck 0.15, prime o
   assert.doesNotMatch(page, /gemini|live-token|ledger/i);
 });
 console.log(`simple-ente ${n} checks passed`);
+
+await acheck("runtime registry + fallback chain reports serving provider, 429 not fallback", async () => {
+  const reg = new RT.ProviderRegistry()
+    .register({ id: "a" }).register({ id: "b" }).register({ id: "a" });
+  assert.deepEqual(reg.ids(), ["b", "a"]); // re-register replaces + moves last
+  const ok = await RT.runWithFallback([{ id: "bad" }, { id: "good" }],
+    async (p) => { if (p.id === "bad") throw new TY.ProviderError(502, "down"); return "x"; });
+  assert.equal(ok.providerId, "good");
+  assert.deepEqual(ok.attempts, ["bad", "good"]);
+  await assert.rejects(
+    RT.runWithFallback([{ id: "q" }, { id: "next" }],
+      async () => { throw new TY.ProviderError(429, "quota"); }),
+    /quota/); // quota bubbles to caller queue, next provider untouched
+  assert.deepEqual(RT.DEFAULT_RUNTIME_CONFIG.tts, ["groq-tts-en", "browser-tts"]);
+});
+check("notebook: add/dedupe/remove/parse/hint bounded", () => {
+  let e = NB.addNotebookEntry([], "name", " Rakesh ", 1, "id1");
+  e = NB.addNotebookEntry(e, "name", "rakesh", 2, "id2");
+  assert.equal(e.length, 1);
+  e = NB.addNotebookEntry(e, "term", "Toronto", 3, "id3");
+  assert.deepEqual(NB.parseNotebook(NB.serializeNotebook(e)), e);
+  assert.deepEqual(NB.parseNotebook("junk"), []);
+  assert.deepEqual(NB.parseNotebook(null), []);
+  const hint = NB.notebookContextHint(e);
+  assert.match(hint[0], /Names \(keep exactly\): Rakesh/);
+  assert.match(hint[0], /Terms \(keep exactly\): Toronto/);
+  assert.ok(hint[0].length <= 500);
+  assert.deepEqual(NB.notebookContextHint([]), []);
+  assert.equal(NB.removeNotebookEntry(e, "id1").length, 1);
+});
+check("utterance states + correction replaces by id, dedupe by id not text", () => {
+  const u = { id: "h-1-a", seq: 1, state: "provisional", heard: "hi",
+    translated: "नमस्ते", from: "en", to: "hi", at: 1 };
+  assert.equal(UT.transitionUtterance(u, "committed").state, "committed");
+  assert.equal(UT.transitionUtterance(u, "played").state, "provisional"); // no skipping
+  assert.equal(UT.canTransition("delivered", "played"), true);
+  let rows = UT.applyUtterance([], { ...u, state: "delivered" });
+  rows = UT.applyUtterance(rows, { ...u, state: "delivered" }); // same id = no-op
+  assert.equal(rows.length, 1);
+  // Genuine repeat (same text, new id) still rows.
+  rows = UT.applyUtterance(rows, { ...u, id: "h-2-b", seq: 2, state: "delivered" });
+  assert.equal(rows.length, 2);
+  // Correction replaces h-2-b by id.
+  rows = UT.applyUtterance(rows, { ...u, id: "h-3-c", seq: 3, heard: "hello",
+    state: "delivered", replacesId: "h-2-b" });
+  assert.deepEqual(rows.map((r) => r.id), ["h-1-a", "h-3-c"]);
+  // SimpleRow applyClause mirrors id dedupe/replace.
+  let sr = S.applyClause([], { seq: 1, id: "a", heard: "x", translated: "X", at: 1 });
+  sr = S.applyClause(sr, { seq: 2, id: "b", heard: "y", translated: "Y", at: 2, replacesId: "a" });
+  assert.deepEqual(sr.map((r) => r.id), ["b"]);
+});
+await acheck("eval seed: 24 core + 12 directed pairs, runner scores + rejects bad output", async () => {
+  const doc = JSON.parse(readFileSync(join(ROOT, "eval/jtce-scenarios.json"), "utf8"));
+  assert.equal(doc.core.length, 24);
+  assert.equal(doc.pairs.length, 12);
+  const pairKeys = doc.pairs.map((p) => `${p.from}>${p.to}`).sort();
+  const langs = ["en", "hi", "gu", "te"];
+  const want = langs.flatMap((a) => langs.filter((b) => b !== a).map((b) => `${a}>${b}`)).sort();
+  assert.deepEqual(pairKeys, want);
+  for (const pair of doc.pairs)
+    assert.deepEqual(pair.samples.map((x) => x.category), ["negation", "numbers", "names"]);
+  const ev = await import(join(ROOT, "scripts/jtce-eval.mjs"));
+  const refs = Object.fromEntries(ev.flattenScenarios(doc).map((r) => [r.id, r.reference]));
+  assert.equal(ev.scoreAll(doc, refs).passed, 60);
+  const bad = { ...refs, "en>hi:negation": "I am going", "core-07-silence": "hello" };
+  const scored = ev.scoreAll(doc, bad);
+  assert.equal(scored.passed, 58);
+});
+console.log(`simple-ente+runtime ${n} checks passed (incl. above)`);

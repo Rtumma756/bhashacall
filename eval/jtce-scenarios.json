@@ -1,0 +1,560 @@
+{
+  "version": 1,
+  "note": "JTCE evaluation seed (Jan 1 2027): 24 core scenarios + 12 directed pairs x meaning battery (negation/numbers/names). Expandable toward the proposed 570; reference = expected example, runner scores real outputs with --results.",
+  "core": [
+    {
+      "id": "core-01-greeting",
+      "category": "greeting",
+      "source": "Hello, how are you?",
+      "from": "en",
+      "to": "hi",
+      "reference": "नमस्ते, आप कैसे हैं?"
+    },
+    {
+      "id": "core-02-negation",
+      "category": "negation",
+      "source": "I will not come tomorrow.",
+      "from": "en",
+      "to": "te",
+      "reference": "నేను రేపు రాను."
+    },
+    {
+      "id": "core-03-number-time",
+      "category": "numbers",
+      "source": "The train leaves at 6:45, platform 12.",
+      "from": "en",
+      "to": "gu",
+      "reference": "ટ્રેન 6:45 વાગ્યે, પ્લેટફોર્મ 12 પરથી ઉપડે છે."
+    },
+    {
+      "id": "core-04-name",
+      "category": "names",
+      "source": "Rakesh will meet Priya in Toronto.",
+      "from": "en",
+      "to": "hi",
+      "reference": "राकेश टोरंटो में प्रिया से मिलेगा।"
+    },
+    {
+      "id": "core-05-correction",
+      "category": "correction",
+      "source": "No, I meant Tuesday, not Monday.",
+      "from": "en",
+      "to": "te",
+      "reference": "కాదు, నేను సోమవారం కాదు, మంగళవారం అన్నాను."
+    },
+    {
+      "id": "core-06-interruption",
+      "category": "interruption",
+      "source": "Wait, let me finish first.",
+      "from": "hi",
+      "to": "en",
+      "reference": "Wait, let me finish first."
+    },
+    {
+      "id": "core-07-silence",
+      "category": "silence",
+      "source": "",
+      "from": "en",
+      "to": "hi",
+      "reference": ""
+    },
+    {
+      "id": "core-08-overlap",
+      "category": "overlap",
+      "source": "Yes, I agree with you.",
+      "from": "gu",
+      "to": "te",
+      "reference": "అవును, నేను మీతో ఏకీభవిస్తున్నాను."
+    },
+    {
+      "id": "core-09-same-lang",
+      "category": "same-language",
+      "source": "We both speak Hindi.",
+      "from": "hi",
+      "to": "hi",
+      "reference": "हम दोनों हिन्दी बोलते हैं।"
+    },
+    {
+      "id": "core-10-drop-rejoin",
+      "category": "recovery",
+      "source": "Can you hear me now?",
+      "from": "te",
+      "to": "en",
+      "reference": "Can you hear me now?"
+    },
+    {
+      "id": "core-11-end",
+      "category": "end",
+      "source": "Thank you, goodbye.",
+      "from": "en",
+      "to": "gu",
+      "reference": "આભાર, આવજો."
+    },
+    {
+      "id": "core-12-share-link",
+      "category": "share",
+      "source": "I sent you the link.",
+      "from": "en",
+      "to": "hi",
+      "reference": "मैंने आपको लिंक भेजा है।"
+    },
+    {
+      "id": "core-13-question",
+      "category": "question",
+      "source": "Where is the hospital?",
+      "from": "hi",
+      "to": "gu",
+      "reference": "હોસ્પિટલ ક્યાં છે?"
+    },
+    {
+      "id": "core-14-money",
+      "category": "numbers",
+      "source": "It costs 2,500 rupees.",
+      "from": "en",
+      "to": "te",
+      "reference": "దీని ధర 2,500 రూపాయలు."
+    },
+    {
+      "id": "core-15-date",
+      "category": "numbers",
+      "source": "My appointment is on January 15.",
+      "from": "gu",
+      "to": "en",
+      "reference": "My appointment is on January 15."
+    },
+    {
+      "id": "core-16-family",
+      "category": "names",
+      "source": "Mother is resting at home.",
+      "from": "te",
+      "to": "hi",
+      "reference": "माँ घर पर आराम कर रही हैं।"
+    },
+    {
+      "id": "core-17-urgent",
+      "category": "urgent",
+      "source": "Please call the doctor quickly.",
+      "from": "en",
+      "to": "hi",
+      "reference": "कृपया जल्दी डॉक्टर को बुलाइए।"
+    },
+    {
+      "id": "core-18-codemix",
+      "category": "code-mix",
+      "source": "Meeting tomorrow morning, ठीक है?",
+      "from": "hi",
+      "to": "en",
+      "reference": "Meeting tomorrow morning, okay?"
+    },
+    {
+      "id": "core-19-polite",
+      "category": "register",
+      "source": "Could you please repeat that slowly?",
+      "from": "en",
+      "to": "gu",
+      "reference": "શું તમે તે ધીમે ધીમે ફરી કહી શકો છો?"
+    },
+    {
+      "id": "core-20-direction",
+      "category": "directions",
+      "source": "Turn left after the signal.",
+      "from": "te",
+      "to": "gu",
+      "reference": "સિગ્નલ પછી ડાબે વળો."
+    },
+    {
+      "id": "core-21-health",
+      "category": "health",
+      "source": "I have a fever since yesterday.",
+      "from": "gu",
+      "to": "hi",
+      "reference": "मुझे कल से बुखार है।"
+    },
+    {
+      "id": "core-22-work",
+      "category": "work",
+      "source": "The report is ready for review.",
+      "from": "en",
+      "to": "te",
+      "reference": "నివేదిక సమీక్ష కోసం సిద్ధంగా ఉంది."
+    },
+    {
+      "id": "core-23-food",
+      "category": "daily",
+      "source": "Have you eaten lunch?",
+      "from": "hi",
+      "to": "te",
+      "reference": "మీరు మధ్యాహ్న భోజనం చేశారా?"
+    },
+    {
+      "id": "core-24-farewell",
+      "category": "greeting",
+      "source": "See you again soon.",
+      "from": "gu",
+      "to": "en",
+      "reference": "See you again soon."
+    }
+  ],
+  "pairs": [
+    {
+      "from": "en",
+      "to": "hi",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "I am not going.",
+          "reference": "मैं नहीं जा रहा हूँ।",
+          "mustContain": [
+            "नहीं"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "There are 3 tickets.",
+          "reference": "3 टिकट हैं।",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "Anita is my sister.",
+          "reference": "अनीता मेरी बहन है।",
+          "mustContain": [
+            "अनीता"
+          ]
+        }
+      ]
+    },
+    {
+      "from": "en",
+      "to": "gu",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "I am not going.",
+          "reference": "હું જતો નથી.",
+          "mustContain": [
+            "નથી"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "There are 3 tickets.",
+          "reference": "3 ટિકિટ છે.",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "Anita is my sister.",
+          "reference": "અનીતા મારી બહેન છે.",
+          "mustContain": [
+            "અનીતા"
+          ]
+        }
+      ]
+    },
+    {
+      "from": "en",
+      "to": "te",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "I am not going.",
+          "reference": "నేను వెళ్ళడం లేదు.",
+          "mustContain": [
+            "లేదు"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "There are 3 tickets.",
+          "reference": "3 టిక్కెట్లు ఉన్నాయి.",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "Anita is my sister.",
+          "reference": "అనిత నా సోదరి.",
+          "mustContain": [
+            "అనిత"
+          ]
+        }
+      ]
+    },
+    {
+      "from": "hi",
+      "to": "en",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "मैं नहीं जा रहा हूँ।",
+          "reference": "I am not going.",
+          "mustContain": [
+            "not"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "3 टिकट हैं।",
+          "reference": "There are 3 tickets.",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "अनीता मेरी बहन है।",
+          "reference": "Anita is my sister.",
+          "mustContain": [
+            "Anita"
+          ]
+        }
+      ]
+    },
+    {
+      "from": "hi",
+      "to": "gu",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "मैं नहीं जा रहा हूँ।",
+          "reference": "હું જતો નથી.",
+          "mustContain": [
+            "નથી"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "3 टिकट हैं।",
+          "reference": "3 ટિકિટ છે.",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "अनीता मेरी बहन है।",
+          "reference": "અનીતા મારી બહેન છે.",
+          "mustContain": [
+            "અનીતા"
+          ]
+        }
+      ]
+    },
+    {
+      "from": "hi",
+      "to": "te",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "मैं नहीं जा रहा हूँ।",
+          "reference": "నేను వెళ్ళడం లేదు.",
+          "mustContain": [
+            "లేదు"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "3 टिकट हैं।",
+          "reference": "3 టిక్కెట్లు ఉన్నాయి.",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "अनीता मेरी बहन है।",
+          "reference": "అనిత నా సోదరి.",
+          "mustContain": [
+            "అనిత"
+          ]
+        }
+      ]
+    },
+    {
+      "from": "gu",
+      "to": "en",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "હું જતો નથી.",
+          "reference": "I am not going.",
+          "mustContain": [
+            "not"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "3 ટિકિટ છે.",
+          "reference": "There are 3 tickets.",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "અનીતા મારી બહેન છે.",
+          "reference": "Anita is my sister.",
+          "mustContain": [
+            "Anita"
+          ]
+        }
+      ]
+    },
+    {
+      "from": "gu",
+      "to": "hi",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "હું જતો નથી.",
+          "reference": "मैं नहीं जा रहा हूँ।",
+          "mustContain": [
+            "नहीं"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "3 ટિકિટ છે.",
+          "reference": "3 टिकट हैं।",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "અનીતા મારી બહેન છે.",
+          "reference": "अनीता मेरी बहन है।",
+          "mustContain": [
+            "अनीता"
+          ]
+        }
+      ]
+    },
+    {
+      "from": "gu",
+      "to": "te",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "હું જતો નથી.",
+          "reference": "నేను వెళ్ళడం లేదు.",
+          "mustContain": [
+            "లేదు"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "3 ટિકિટ છે.",
+          "reference": "3 టిక్కెట్లు ఉన్నాయి.",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "અનીતા મારી બહેન છે.",
+          "reference": "అనిత నా సోదరి.",
+          "mustContain": [
+            "అనిత"
+          ]
+        }
+      ]
+    },
+    {
+      "from": "te",
+      "to": "en",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "నేను వెళ్ళడం లేదు.",
+          "reference": "I am not going.",
+          "mustContain": [
+            "not"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "3 టిక్కెట్లు ఉన్నాయి.",
+          "reference": "There are 3 tickets.",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "అనిత నా సోదరి.",
+          "reference": "Anita is my sister.",
+          "mustContain": [
+            "Anita"
+          ]
+        }
+      ]
+    },
+    {
+      "from": "te",
+      "to": "hi",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "నేను వెళ్ళడం లేదు.",
+          "reference": "मैं नहीं जा रहा हूँ।",
+          "mustContain": [
+            "नहीं"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "3 టిక్కెట్లు ఉన్నాయి.",
+          "reference": "3 टिकट हैं।",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "అనిత నా సోదరి.",
+          "reference": "अनीता मेरी बहन है।",
+          "mustContain": [
+            "अनीता"
+          ]
+        }
+      ]
+    },
+    {
+      "from": "te",
+      "to": "gu",
+      "samples": [
+        {
+          "category": "negation",
+          "source": "నేను వెళ్ళడం లేదు.",
+          "reference": "હું જતો નથી.",
+          "mustContain": [
+            "નથી"
+          ]
+        },
+        {
+          "category": "numbers",
+          "source": "3 టిక్కెట్లు ఉన్నాయి.",
+          "reference": "3 ટિકિટ છે.",
+          "mustContain": [
+            "3"
+          ]
+        },
+        {
+          "category": "names",
+          "source": "అనిత నా సోదరి.",
+          "reference": "અનીતા મારી બહેન છે.",
+          "mustContain": [
+            "અનીતા"
+          ]
+        }
+      ]
+    }
+  ]
+}
