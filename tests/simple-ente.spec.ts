@@ -19,7 +19,9 @@ test.beforeAll(async () => {
 test.afterAll(() => { turnProc?.kill(); });
 
 /**
- * Simple EN<->TE synthetic E2E (390px, two contexts, local PeerServer).
+ * Simple 4-language synthetic E2E (390px, two contexts, local PeerServer).
+ * r3: EN/HI/GU/TE any pair, pair-encoded share link, same-language
+ * home guard, in-call language change propagating to the peer.
  * API legs are route-mocked; PeerJS signaling, WebRTC media, data
  * channel, render and TTS-queue paths run for real. injectSpoken
  * bypasses ASR only. NOT a phone verdict.
@@ -30,6 +32,12 @@ const DICT: Record<string, string> = {
   "te>en:నేను బాగున్నాను": "I am doing well",
   "en>te:After the drop": "డ్రాప్ తర్వాత",
   "en>te:Recovered clause": "కోలుకున్న వాక్యం",
+  "en>hi:Hello, how are you?": "नमस्ते, आप कैसे हैं?",
+  "hi>en:मैं ठीक हूँ": "I am fine",
+  "gu>te:તમે કેમ છો?": "మీరు ఎలా ఉన్నారు?",
+  "te>gu:నేను బాగున్నాను": "હું ઠીક છું",
+  "hi>gu:मैं ठीक हूँ": "હું ઠીક છું",
+  "gu>hi:ફરી મળીએ": "फिर मिलेंगे",
 };
 function tinyWav(): Buffer {
   const samples = 1600;
@@ -69,23 +77,33 @@ async function phone(browser: import("@playwright/test").Browser): Promise<{ ctx
   return { ctx, page: await ctx.newPage() };
 }
 async function state(page: Page) {
+  // Hydration race: __simple is set in an effect after first paint.
+  await page.waitForFunction(
+    () => !!(window as unknown as { __simple?: unknown }).__simple,
+    undefined, { timeout: 30_000 });
   return page.evaluate(() => (window as unknown as { __simple: { getState: () => unknown } }).__simple.getState()) as Promise<{
-    status: string; code: string; hearOn: boolean;
+    status: string; code: string; hearOn: boolean; myLang: string; theirLang: string;
     counters: { sent: number; rendered: number; ttsStarted: number; dropped: number; reconnects: number; pings: number };
     diag: string;
   }>;
 }
-async function joinPair(browser: import("@playwright/test").Browser, hb = 500, hostOpts = {}) {
+async function joinPair(browser: import("@playwright/test").Browser, hb = 500, hostOpts = {},
+  hostLang = "en", guestLang = "te") {
   const host = await phone(browser);
   const guest = await phone(browser);
   await mockLegs(host.page, hostOpts);
   await mockLegs(guest.page);
   await host.page.goto(`/simple?hb=${hb}`);
   await expect(host.page.getByTestId("hear-toggle")).toContainText("ON");
+  if (hostLang !== "en") await host.page.getByTestId(`my-lang-${hostLang}`).click();
+  if (guestLang !== "te") await host.page.getByTestId(`peer-lang-${guestLang}`).click();
   await host.page.getByRole("button", { name: "Create call" }).click();
   await expect.poll(async () => (await state(host.page)).code).toMatch(/^[A-Z2-9]{6}$/);
   const code = (await state(host.page)).code;
-  await guest.page.goto(`/simple?code=${code}&role=guest&lang=te&hb=${hb}`);
+  await guest.page.goto(`/simple?code=${code}&role=guest&lang=${guestLang}&peer=${hostLang}&hb=${hb}`);
+  // Guest preset from the pair-encoded link, before joining.
+  await expect.poll(async () => (await state(guest.page)).myLang).toBe(guestLang);
+  await expect.poll(async () => (await state(guest.page)).theirLang).toBe(hostLang);
   await expect(guest.page.getByTestId("hear-toggle")).toContainText("ON");
   await guest.page.getByRole("button", { name: "Join call" }).click();
   await expect.poll(async () => (await state(host.page)).status, { timeout: 30_000 }).toBe("connected");
@@ -106,21 +124,39 @@ test("EN host + TE guest: translation both directions, boxes, Hear ON, End both 
   // Played-voice counter visible (en TTS via mocked groq-tts on host).
   await expect(host.page.getByTestId("played")).toBeVisible();
   await expect.poll(async () => (await state(host.page)).counters.ttsStarted).toBeGreaterThan(0);
-  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-host.png") });
-  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-guest.png") });
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-host-en-te.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-guest-te.png") });
   await host.page.getByTestId("end-call").click();
   await expect.poll(async () => (await state(host.page)).status).toBe("ended");
   await expect.poll(async () => (await state(guest.page)).status, { timeout: 15_000 }).toBe("peer-ended");
   await host.ctx.close(); await guest.ctx.close();
 });
 
-test("r2 share flow: big panel immediately on Create, copy, guest joins via copied link, held boxes", async ({ browser }) => {
+test("r3 EN-HI share flow: 4-lang picker, same-lang guard, panel immediately, copy, guest joins via copied link preset Hindi, held boxes, End", async ({ browser }) => {
   const host = await phone(browser);
   const guest = await phone(browser);
   await host.ctx.grantPermissions(["clipboard-read", "clipboard-write"]);
   await mockLegs(host.page); await mockLegs(guest.page);
   await host.page.goto("/simple?hb=500");
-  await expect(host.page.getByText("simple-ente-r2")).toBeVisible();
+  await expect(host.page.getByText("simple-4lang-r3")).toBeVisible();
+  // All 4 languages offered for both sides; defaults EN host / TE guest.
+  for (const l of ["en", "hi", "gu", "te"]) {
+    await expect(host.page.getByTestId(`my-lang-${l}`)).toBeVisible();
+    await expect(host.page.getByTestId(`peer-lang-${l}`)).toBeVisible();
+  }
+  await expect(host.page.getByTestId("my-lang-en")).toHaveAttribute("aria-pressed", "true");
+  await expect(host.page.getByTestId("peer-lang-te")).toHaveAttribute("aria-pressed", "true");
+  // Same-language pair: plain warning + Create blocked.
+  await host.page.getByTestId("peer-lang-en").click();
+  await expect(host.page.getByTestId("same-lang-warning")).toBeVisible();
+  await expect(host.page.getByTestId("same-lang-warning")).toContainText("pick two different");
+  await expect(host.page.getByTestId("create-call")).toBeDisabled();
+  // Pick Hindi for the other phone: warning clears, Create enabled.
+  await host.page.getByTestId("peer-lang-hi").click();
+  await expect(host.page.getByTestId("same-lang-warning")).toHaveCount(0);
+  await expect(host.page.getByTestId("create-call")).toBeEnabled();
+  await expect(host.page.getByTestId("hear-toggle")).toContainText("ON");
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-home.png") });
   await host.page.getByRole("button", { name: "Create call" }).click();
   // Panel immediately, while still waiting (no guest yet).
   const panel = host.page.getByTestId("share-panel");
@@ -128,21 +164,26 @@ test("r2 share flow: big panel immediately on Create, copy, guest joins via copi
   await expect(panel).toContainText("Send this link to the other phone");
   await expect(panel).toContainText("Waiting for the other phone");
   const link = await host.page.getByTestId("share-link").inputValue();
-  expect(link).toMatch(/\/simple\?code=[A-Z2-9]{6}&role=guest&lang=te$/);
+  expect(link).toMatch(/\/simple\?code=[A-Z2-9]{6}&role=guest&lang=hi&peer=en$/);
+  await expect(panel).toContainText("हिन्दी Hindi");
   const code = (await state(host.page)).code;
   await expect(host.page.getByTestId("share-code")).toHaveText(code);
   await expect(host.page.getByTestId("share-qr").locator("svg")).toBeVisible();
   await expect(host.page.getByTestId("copy-link")).toBeVisible();
   await expect(host.page.getByTestId("share-button")).toBeVisible();
-  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r2-host-waiting.png") });
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-host-waiting.png") });
   // Copy actually copies + feedback.
   await host.page.getByTestId("copy-link").click();
   await expect(host.page.getByTestId("copy-link")).toContainText("Copied");
   const clipped = await host.page.evaluate(() => navigator.clipboard.readText());
   expect(clipped).toBe(link);
-  // Guest joins via the copied link exactly as copied.
+  // Guest joins via the copied link exactly as copied, preset Hindi/English.
   await guest.page.goto(clipped);
   await expect(guest.page.getByTestId("hear-toggle")).toContainText("ON");
+  await expect.poll(async () => (await state(guest.page)).myLang).toBe("hi");
+  await expect.poll(async () => (await state(guest.page)).theirLang).toBe("en");
+  await expect(guest.page.getByTestId("my-lang-hi")).toHaveAttribute("aria-pressed", "true");
+  await expect(guest.page.getByTestId("peer-lang-en")).toHaveAttribute("aria-pressed", "true");
   await guest.page.getByRole("button", { name: "Join call" }).click();
   await expect.poll(async () => (await state(host.page)).status, { timeout: 30_000 }).toBe("connected");
   await expect.poll(async () => (await state(guest.page)).status, { timeout: 30_000 }).toBe("connected");
@@ -156,19 +197,25 @@ test("r2 share flow: big panel immediately on Create, copy, guest joins via copi
   const themBefore = await host.page.getByTestId("them-box").boundingBox();
   const youBefore = await host.page.getByTestId("you-box").boundingBox();
   await inject(host.page, "Hello, how are you?");
-  await expect(guest.page.getByLabel("Them")).toContainText("నమస్కారం, మీరు ఎలా ఉన్నారు?");
-  await inject(guest.page, "నేను బాగున్నాను");
-  await expect(host.page.getByLabel("Them")).toContainText("I am doing well");
+  await expect(guest.page.getByLabel("Them")).toContainText("नमस्ते, आप कैसे हैं?");
+  // Guest Them box = English host; guest You box = Hindi (preset pair).
+  await expect(guest.page.getByTestId("them-box")).toContainText("Them · English");
+  await expect(guest.page.getByTestId("you-box")).toContainText("हिन्दी Hindi");
+  await inject(guest.page, "मैं ठीक हूँ");
+  await expect(host.page.getByLabel("Them")).toContainText("I am fine");
   await host.page.waitForTimeout(3_000); // held, not disappearing
-  await expect(host.page.getByLabel("Them")).toContainText("I am doing well");
-  await expect(guest.page.getByLabel("Them")).toContainText("నమస్కారం, మీరు ఎలా ఉన్నారు?");
+  await expect(host.page.getByLabel("Them")).toContainText("I am fine");
+  await expect(guest.page.getByLabel("Them")).toContainText("नमस्ते, आप कैसे हैं?");
   const themAfter = await host.page.getByTestId("them-box").boundingBox();
   const youAfter = await host.page.getByTestId("you-box").boundingBox();
   expect(themAfter?.height).toBe(themBefore?.height);
   expect(youAfter?.height).toBe(youBefore?.height);
   expect(themAfter?.height).toBe(248);
-  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r2-host-connected.png") });
-  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r2-guest.png") });
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-host-connected-hi.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-guest-hi.png") });
+  await host.page.getByTestId("end-call").click();
+  await expect.poll(async () => (await state(host.page)).status).toBe("ended");
+  await expect.poll(async () => (await state(guest.page)).status, { timeout: 15_000 }).toBe("peer-ended");
   await host.ctx.close(); await guest.ctx.close();
 });
 
@@ -180,7 +227,7 @@ test("leg-failure drill: translate 500 drops clause visibly, call stays up, next
   expect((await state(host.page)).status).toBe("connected");
   await inject(host.page, "Recovered clause");
   await expect(guest.page.getByLabel("Them")).toContainText("కోలుకున్న వాక్యం");
-  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-legfailure.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-legfailure.png") });
   await host.ctx.close(); await guest.ctx.close();
 });
 
@@ -192,7 +239,7 @@ test("drop is not End: data channel close auto-reconnects, clauses flow again", 
   await expect.poll(async () => (await state(guest.page)).counters.reconnects).toBeGreaterThan(0);
   await inject(host.page, "After the drop");
   await expect(guest.page.getByLabel("Them")).toContainText("డ్రాప్ తర్వాత");
-  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-reconnect.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-reconnect.png") });
   await host.ctx.close(); await guest.ctx.close();
 });
 
@@ -211,6 +258,35 @@ test("soak synthetic accelerated: 10min of heartbeats (hb=250ms) + clauses, no t
   expect(hs.counters.pings + gs.counters.pings).toBeGreaterThan(120);
   expect(hs.counters.rendered).toBeGreaterThanOrEqual(6);
   expect(gs.counters.rendered).toBeGreaterThanOrEqual(6);
-  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-soak.png") });
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-soak.png") });
+  await host.ctx.close(); await guest.ctx.close();
+});
+
+test("r3 GU-TE non-English pair both ways, then in-call language change propagates (guest TE->HI, HI<->GU)", async ({ browser }) => {
+  const { host, guest } = await joinPair(browser, 500, {}, "gu", "te");
+  expect((await state(host.page)).myLang).toBe("gu");
+  expect((await state(host.page)).theirLang).toBe("te");
+  await inject(host.page, "તમે કેમ છો?");
+  await expect(guest.page.getByLabel("Them")).toContainText("మీరు ఎలా ఉన్నారు?");
+  await expect(guest.page.getByLabel("Them")).toContainText("ગુજરાતી Gujarati");
+  await inject(guest.page, "నేను బాగున్నాను");
+  await expect(host.page.getByLabel("Them")).toContainText("હું ઠીક છું");
+  await expect(host.page.getByTestId("them-box")).toContainText("తెలుగు Telugu");
+  const themBox = await host.page.getByTestId("them-box").boundingBox();
+  expect(themBox?.height).toBe(248);
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-connected-gu-te.png") });
+  // In-call change: guest Telugu -> Hindi propagates to host labels/state.
+  await guest.page.getByTestId("incall-lang-hi").click();
+  await expect.poll(async () => (await state(guest.page)).myLang).toBe("hi");
+  await expect.poll(async () => (await state(host.page)).theirLang, { timeout: 15_000 }).toBe("hi");
+  await expect(host.page.getByTestId("them-box")).toContainText("हिन्दी Hindi");
+  // New pair works both ways: guest Hindi -> host Gujarati, host Gujarati -> guest Hindi.
+  await inject(guest.page, "मैं ठीक हूँ");
+  await expect(host.page.getByLabel("Them")).toContainText("હું ઠીક છું");
+  await inject(host.page, "ફરી મળીએ");
+  await expect(guest.page.getByLabel("Them")).toContainText("फिर मिलेंगे");
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-guest-hi-after-change.png") });
+  await host.page.getByTestId("end-call").click();
+  await expect.poll(async () => (await state(guest.page)).status, { timeout: 15_000 }).toBe("peer-ended");
   await host.ctx.close(); await guest.ctx.close();
 });

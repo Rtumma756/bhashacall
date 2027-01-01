@@ -1,17 +1,20 @@
 "use client";
 /**
- * Simple EN<->Telugu call — stateless clause pipeline (Dec 31, 2026,
- * marker simple-ente-r2, AUDIT-R17.md). r2: big share panel shown
- * immediately on Create (copy/share/QR/huge code, before mic/peer),
- * fixed-height held translation boxes. One engine, speaker-owned:
+ * Simple 4-language call — English / Hindi / Gujarati / Telugu, any
+ * pair (Jan 1, 2027, marker simple-4lang-r3; r2 was EN<->Telugu
+ * only, share panel + held boxes unchanged). Stateless clause
+ * pipeline (AUDIT-R17.md), one engine, speaker-owned:
  * own mic -> worklet 16k PCM ring -> VAD clause (350ms cut, 4s cap)
- * -> /api/groq-transcribe -> /api/groq-translate -> data channel ->
- * peer renders in the speaker's big fixed box + TTS (en: groq-tts,
- * te: speechSynthesis te-IN primed on tap). Original voice audible
- * at full volume until TTS actually starts, then ducked to 0.15.
+ * -> /api/groq-transcribe (language hint = speaker) ->
+ * /api/groq-translate (any pair) -> data channel -> peer renders in
+ * the speaker's big fixed box + TTS (en: groq-tts; hi/gu/te:
+ * speechSynthesis hi-IN/gu-IN/te-IN primed on tap). Original voice
+ * audible at full volume until TTS actually starts, then ducked to
+ * 0.15; TTS failure falls back to device voice, never mute.
  * No persistent AI session: nothing expires at 10 minutes.
  * Leg failure: 429 queue+backoff, other failure retry once then the
  * clause drops visibly; the call itself never tears down for quota.
+ * No live provisional text (speaking indicator only, as r1/r2).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { renderSVG } from "uqr";
@@ -26,18 +29,23 @@ import { VadSegmenter, speakerFrameFeatures } from "@/lib/jtce-vnext/speaker";
 import { primeSpeechSynthesis, speakWithSpeechSynthesis } from "@/lib/call-webspeech";
 import { warmUpVoices } from "@/lib/voice-warmup";
 import {
+  SIMPLE_LANGS,
   SIMPLE_MARKER,
   SerialQueue,
   PcmRing,
   applyClause,
   backoffMs,
+  buildGuestLink,
   guestPeerId,
   heartbeatStale,
   hostPeerId,
   isQuotaStatus,
+  isSimpleLang,
+  isValidPair,
   langLabel,
   makeCode,
   otherLang,
+  parseSimpleParams,
   redialDelayMs,
   MAX_LEG_RETRIES,
   MAX_QUOTA_RETRIES,
@@ -74,7 +82,7 @@ export default function SimplePage() {
   const [shareOpen, setShareOpen] = useState(true);
   const [copied, setCopied] = useState(false);
   const [played, setPlayed] = useState(0);
-  const [rejoin, setRejoin] = useState<{code:string;role:"host"|"guest";lang:SimpleLang}|null>(null);
+  const [rejoin, setRejoin] = useState<{code:string;role:"host"|"guest";lang:SimpleLang;peer:SimpleLang}|null>(null);
 
   const statusRef = useRef<Status>("idle");
   const myLangRef = useRef<SimpleLang>("en");
@@ -108,20 +116,21 @@ export default function SimplePage() {
 
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
-    const c = (q.get("code") || "").toUpperCase();
-    const r = q.get("role") === "guest" ? "guest" : "host";
-    const lang = q.get("lang") === "te" ? "te" : q.get("lang") === "en" ? "en" : r === "guest" ? "te" : "en";
+    // r3 link encodes the pair: lang = this phone, peer = other
+    // phone. r2 links (lang only) still parse via otherLang default.
+    const { code: c, role: r, lang, peer } = parseSimpleParams(window.location.search);
     const hb = Number(q.get("hb"));
     if (hb >= 200 && hb <= 10_000) hbMsRef.current = hb;
     setRole(r); roleRef.current = r;
     setMyLang(lang); myLangRef.current = lang;
-    setTheirLang(otherLang(lang)); theirLangRef.current = otherLang(lang);
+    setTheirLang(peer); theirLangRef.current = peer;
     if (c) { setCode(c); setJoinCode(c); codeRef.current = c; }
     try {
       const saved = JSON.parse(sessionStorage.getItem("simple-ente-session") || "null") as
-        { code?: string; role?: "host" | "guest"; lang?: SimpleLang; seq?: number; myRows?: SimpleRow[]; theirRows?: SimpleRow[] } | null;
-      if (saved?.code && (saved.lang === "en" || saved.lang === "te")) {
-        setRejoin({ code: saved.code, role: saved.role === "guest" ? "guest" : "host", lang: saved.lang });
+        { code?: string; role?: "host" | "guest"; lang?: SimpleLang; peer?: SimpleLang; seq?: number; myRows?: SimpleRow[]; theirRows?: SimpleRow[] } | null;
+      if (saved?.code && isSimpleLang(saved.lang)) {
+        setRejoin({ code: saved.code, role: saved.role === "guest" ? "guest" : "host", lang: saved.lang,
+          peer: isSimpleLang(saved.peer) ? saved.peer : otherLang(saved.lang) });
         if (saved.myRows) setMyRows(saved.myRows);
         if (saved.theirRows) setTheirRows(saved.theirRows);
         if (saved.seq) seqRef.current = saved.seq;
@@ -161,7 +170,9 @@ export default function SimplePage() {
           });
           URL.revokeObjectURL(url);
         } else {
-          await speakWithSpeechSynthesis(text, "te", {
+          // hi/gu/te: device voice hi-IN/gu-IN/te-IN (primed on
+          // Create/Join tap); original stays audible until it plays.
+          await speakWithSpeechSynthesis(text, lang, {
             queue: true,
             onStart: () => { markPlayed(); duck(true); },
           });
@@ -318,7 +329,7 @@ export default function SimplePage() {
     if (msg.type === "ping") { send({ type: "pong", t: msg.t }); return; }
     if (msg.type === "pong") return;
     if (msg.type === "hello") {
-      if (msg.lang !== "en" && msg.lang !== "te") { note("refused: EN↔TE pair only"); return; }
+      if (!isSimpleLang(msg.lang)) { note("refused: unknown language"); return; }
       theirLangRef.current = msg.lang; setTheirLang(msg.lang);
       note(msg.lang === myLangRef.current
         ? "same language — plain voice call, no translation"
@@ -444,7 +455,7 @@ export default function SimplePage() {
     // r1 only set the link after peer creation, as tiny plain text.
     if (startRole === "host") {
       setShareOpen(true); setCopied(false);
-      setShareLink(`${window.location.origin}/simple?code=${startCode.toUpperCase()}&role=guest&lang=${otherLang(myLangRef.current)}`);
+      setShareLink(buildGuestLink(window.location.origin, startCode, theirLangRef.current, myLangRef.current));
     }
     setStatusBoth("starting");
     note("asking for microphone…");
@@ -467,13 +478,13 @@ export default function SimplePage() {
     });
     peer.on("connection", (conn) => {
       if (dataRef.current?.open && conn.peer !== dataRef.current.peer) {
-        note("third phone refused — EN↔TE pair only"); conn.close(); return;
+        note("third phone refused — pair only"); conn.close(); return;
       }
       wireData(conn);
     });
     peer.on("call", (call) => {
       if (mediaRef.current?.open && call.peer !== mediaRef.current.peer) {
-        note("third phone refused — EN↔TE pair only"); call.close(); return;
+        note("third phone refused — pair only"); call.close(); return;
       }
       call.answer(streamRef.current ?? undefined); wireMedia(call);
     });
@@ -542,11 +553,11 @@ export default function SimplePage() {
     if (!code || endedRef.current) return;
     try {
       sessionStorage.setItem("simple-ente-session", JSON.stringify({
-        code, role: roleRef.current, lang: myLangRef.current,
+        code, role: roleRef.current, lang: myLangRef.current, peer: theirLangRef.current,
         seq: seqRef.current, myRows, theirRows,
       }));
     } catch { /* private mode */ }
-  }, [code, myRows, theirRows]);
+  }, [code, myRows, theirRows, myLang, theirLang]);
 
   /* Background/drop is first-class (r16: tab hidden, data dead,
    * reconnects 0). On return to foreground / back online: resume
@@ -591,7 +602,7 @@ export default function SimplePage() {
     if (!shareLink) return;
     if (navigator.share) {
       try {
-        await navigator.share({ title: "JusTalk Simple call", text: `Join my EN↔Telugu call (code ${codeRef.current})`, url: shareLink });
+        await navigator.share({ title: "JusTalk Simple call", text: `Join my call — you speak ${langLabel(theirLangRef.current)}, I speak ${langLabel(myLangRef.current)} (code ${codeRef.current})`, url: shareLink });
         return;
       } catch (err) {
         if ((err as { name?: string })?.name === "AbortError") return; // user cancelled sheet
@@ -607,6 +618,53 @@ export default function SimplePage() {
 
   const inCall = ["starting", "waiting", "connecting", "connected", "reconnecting"].includes(status);
   const sameLang = inCall && theirLang === myLang && status === "connected";
+  const pairOk = isValidPair(myLang, theirLang);
+
+  /* Change MY language (before join or in-call): propagate to the
+   * peer over the data channel (hello), update labels/boxes/TTS,
+   * and keep the host share link encoding the current pair. Same
+   * language as peer in-call is allowed with a plain warning +
+   * voice only (publishClause refuses) so a pair can swap sides;
+   * Create/Join are blocked on a same-language pair (home guard). */
+  const changeMyLang = (l: SimpleLang) => {
+    primeSpeechSynthesis(); // gesture: prime hi/gu/te device voice
+    setMyLang(l); myLangRef.current = l;
+    if (dataRef.current?.open) send({ type: "hello", lang: l });
+    if (roleRef.current === "host" && codeRef.current)
+      setShareLink(buildGuestLink(window.location.origin, codeRef.current, theirLangRef.current, l));
+    note(l === theirLangRef.current
+      ? "same language — plain voice call, no translation"
+      : `I speak ${langLabel(l)} · other phone ${langLabel(theirLangRef.current)}`);
+  };
+  const changeTheirLang = (l: SimpleLang) => {
+    setTheirLang(l); theirLangRef.current = l;
+    if (roleRef.current === "host" && codeRef.current && shareLink)
+      setShareLink(buildGuestLink(window.location.origin, codeRef.current, l, myLangRef.current));
+  };
+
+  const langPicker = (
+    label: string, value: SimpleLang, onPick: (l: SimpleLang) => void, testPrefix: string,
+    compact = false,
+  ) => (
+    <div>
+      <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>{label}</div>
+      <div style={{ display: "grid", gridTemplateColumns: compact ? "repeat(4, 1fr)" : "1fr 1fr", gap: 8 }}>
+        {SIMPLE_LANGS.map((m) => (
+          <button key={m.code} onClick={() => onPick(m.code)}
+            aria-pressed={value === m.code} data-testid={`${testPrefix}-${m.code}`}
+            aria-label={`${label}: ${m.label}`}
+            style={{
+              padding: compact ? "10px 2px" : 14, fontSize: compact ? 14 : 18,
+              borderRadius: 12, cursor: "pointer",
+              border: value === m.code ? "3px solid #14532d" : "1px solid #d1d5db",
+              background: value === m.code ? "#dcfce7" : "#fff", fontWeight: 700,
+            }}>
+            {compact ? m.native : m.native === m.label ? m.label : `${m.native} ${m.label}`}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
 
   const box = (title: string, lang: SimpleLang, rows: SimpleRow[], speaking: boolean, mine: boolean) => (
     <section aria-label={title} data-testid={mine ? "you-box" : "them-box"} style={{
@@ -647,8 +705,8 @@ export default function SimplePage() {
       fontFamily: "system-ui, sans-serif",
     }}>
       <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-        <strong style={{ fontSize: 20 }}>JusTalk Simple EN↔తెలుగు</strong>
-        <span style={{ fontSize: 12, color: "#6b7280" }}>{SIMPLE_MARKER}</span>
+        <strong style={{ fontSize: 18 }}>JusTalk Simple · English · हिन्दी · ગુજરાતી · తెలుగు</strong>
+        <span style={{ fontSize: 12, color: "#6b7280", whiteSpace: "nowrap" }}>{SIMPLE_MARKER}</span>
       </header>
       <div aria-live="polite" style={{ fontSize: 15 }}>
         Status: <strong data-testid="status">{status}</strong>
@@ -658,37 +716,36 @@ export default function SimplePage() {
 
       {!inCall && status !== "ended" && status !== "peer-ended" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", gap: 8 }}>
-            {(["en", "te"] as SimpleLang[]).map((l) => (
-              <button key={l} onClick={() => { setMyLang(l); myLangRef.current = l; setTheirLang(otherLang(l)); theirLangRef.current = otherLang(l); }}
-                aria-pressed={myLang === l}
-                style={{
-                  flex: 1, padding: 14, fontSize: 18, borderRadius: 12, cursor: "pointer",
-                  border: myLang === l ? "3px solid #14532d" : "1px solid #d1d5db",
-                  background: myLang === l ? "#dcfce7" : "#fff", fontWeight: 700,
-                }}>
-                I speak {langLabel(l)}
-              </button>
-            ))}
-          </div>
+          {langPicker("I speak", myLang, changeMyLang, "my-lang")}
+          {langPicker("Other phone speaks", theirLang, changeTheirLang, "peer-lang")}
+          {!pairOk && (
+            <div data-testid="same-lang-warning" role="alert" style={{
+              padding: 14, fontSize: 17, fontWeight: 700, borderRadius: 12,
+              border: "3px solid #b45309", background: "#fffbeb", color: "#92400e",
+            }}>
+              Both phones are set to {langLabel(myLang)} — pick two different
+              languages, or there is nothing to translate.
+            </div>
+          )}
           {rejoin && (
-            <button onClick={() => { setMyLang(rejoin.lang); myLangRef.current = rejoin.lang; setTheirLang(otherLang(rejoin.lang)); theirLangRef.current = otherLang(rejoin.lang); void start(rejoin.role, rejoin.code); }}
+            <button onClick={() => { setMyLang(rejoin.lang); myLangRef.current = rejoin.lang; setTheirLang(rejoin.peer); theirLangRef.current = rejoin.peer; void start(rejoin.role, rejoin.code); }}
               data-testid="rejoin"
               style={{ padding: 16, fontSize: 19, borderRadius: 12, background: "#b45309", color: "#fff", border: 0, fontWeight: 800, cursor: "pointer" }}>
               Rejoin call {rejoin.code} ({langLabel(rejoin.lang)})
             </button>
           )}
-          <button onClick={() => void start("host", makeCode())}
-            style={{ padding: 16, fontSize: 19, borderRadius: 12, background: "#14532d", color: "#fff", border: 0, fontWeight: 700, cursor: "pointer" }}>
+          <button onClick={() => void start("host", makeCode())} disabled={!pairOk}
+            data-testid="create-call"
+            style={{ padding: 16, fontSize: 19, borderRadius: 12, background: pairOk ? "#14532d" : "#9ca3af", color: "#fff", border: 0, fontWeight: 700, cursor: pairOk ? "pointer" : "not-allowed" }}>
             Create call
           </button>
           <div style={{ display: "flex", gap: 8 }}>
             <input value={joinCode} onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
               placeholder="CODE" aria-label="Join code" maxLength={6}
               style={{ flex: 1, padding: 14, fontSize: 18, borderRadius: 12, border: "1px solid #d1d5db", textTransform: "uppercase" }} />
-            <button disabled={joinCode.trim().length < 4}
-              onClick={() => void start("guest", joinCode.trim())}
-              style={{ padding: "14px 20px", fontSize: 18, borderRadius: 12, background: "#1d4ed8", color: "#fff", border: 0, fontWeight: 700, cursor: "pointer" }}>
+            <button disabled={joinCode.trim().length < 4 || !pairOk}
+              onClick={() => void start("guest", joinCode.trim())} data-testid="join-call"
+              style={{ padding: "14px 20px", fontSize: 18, borderRadius: 12, background: pairOk ? "#1d4ed8" : "#9ca3af", color: "#fff", border: 0, fontWeight: 700, cursor: pairOk ? "pointer" : "not-allowed" }}>
               Join call
             </button>
           </div>
@@ -715,6 +772,8 @@ export default function SimplePage() {
               {status === "connected"
                 ? "Connected. You can hide this — Share stays on screen."
                 : "Waiting for the other phone to join…"}
+              {" "}You speak <strong>{langLabel(myLang)}</strong>, other phone
+              speaks <strong>{langLabel(theirLang)}</strong>.
             </div>
             <input readOnly value={shareLink} data-testid="share-link" aria-label="Guest join link"
               onFocus={(e) => e.target.select()} onClick={(e) => (e.target as HTMLInputElement).select()}
@@ -759,6 +818,16 @@ export default function SimplePage() {
         )
       )}
 
+      {inCall && langPicker("I speak", myLang, changeMyLang, "incall-lang", true)}
+      {inCall && sameLang && (
+        <div data-testid="same-lang-warning" role="alert" style={{
+          padding: 14, fontSize: 17, fontWeight: 700, borderRadius: 12,
+          border: "3px solid #b45309", background: "#fffbeb", color: "#92400e",
+        }}>
+          Both phones are set to {langLabel(myLang)} — voice only, no
+          translation. Pick a different language above to translate again.
+        </div>
+      )}
       <button onClick={() => { const v = !hearOn; setHearOn(v); hearRef.current = v; if (!v) duck(false); }}
         aria-pressed={hearOn} data-testid="hear-toggle"
         style={{

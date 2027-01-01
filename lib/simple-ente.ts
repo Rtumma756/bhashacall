@@ -1,15 +1,74 @@
 /**
- * Simple EN<->Telugu rebuild — pure helpers (Dec 31, 2026, marker
- * simple-ente-r2). Stateless clause pipeline per AUDIT-R17.md:
- * reuse lib/peer, lib/stt-capture (worklet/WAV/mic ladder), VAD
- * extract from lib/jtce-vnext/speaker, groq routes, TTS prime.
+ * Simple 4-language call — pure helpers (Jan 1, 2027, marker
+ * simple-4lang-r3; r2 was EN<->Telugu only). Stateless clause
+ * pipeline per AUDIT-R17.md: reuse lib/peer, lib/stt-capture
+ * (worklet/WAV/mic ladder), VAD extract from lib/jtce-vnext/speaker,
+ * groq routes (server allowlist already hi/te/gu/en), TTS prime.
  * No engines/ledger/speculative provisional. This file only holds
- * code/queue/backoff/row/ring-slice logic so it is unit-testable.
+ * language/code/queue/backoff/row/ring-slice logic so it is
+ * unit-testable.
  */
-export const SIMPLE_MARKER = "simple-ente-r2";
-export type SimpleLang = "en" | "te";
-export const otherLang = (l: SimpleLang): SimpleLang => (l === "en" ? "te" : "en");
-export const langLabel = (l: SimpleLang) => (l === "en" ? "English" : "తెలుగు Telugu");
+export const SIMPLE_MARKER = "simple-4lang-r3";
+export type SimpleLang = "en" | "hi" | "gu" | "te";
+export interface SimpleLangMeta {
+  code: SimpleLang;
+  /** English name, e.g. "Hindi". */
+  label: string;
+  /** Native-script name, e.g. "हिन्दी". */
+  native: string;
+  /** BCP-47 for speechSynthesis / ASR hint, e.g. "hi-IN". */
+  bcp47: string;
+}
+export const SIMPLE_LANGS: SimpleLangMeta[] = [
+  { code: "en", label: "English", native: "English", bcp47: "en-IN" },
+  { code: "hi", label: "Hindi", native: "हिन्दी", bcp47: "hi-IN" },
+  { code: "gu", label: "Gujarati", native: "ગુજરાતી", bcp47: "gu-IN" },
+  { code: "te", label: "Telugu", native: "తెలుగు", bcp47: "te-IN" },
+];
+export const isSimpleLang = (v: unknown): v is SimpleLang =>
+  v === "en" || v === "hi" || v === "gu" || v === "te";
+export const langMeta = (l: SimpleLang): SimpleLangMeta =>
+  SIMPLE_LANGS.find((m) => m.code === l) ?? SIMPLE_LANGS[0];
+/** "हिन्दी Hindi" style label (English stays plain "English"). */
+export const langLabel = (l: SimpleLang) => {
+  const m = langMeta(l);
+  return m.native === m.label ? m.label : `${m.native} ${m.label}`;
+};
+/** A call pair must be two different languages. */
+export const isValidPair = (a: SimpleLang, b: SimpleLang) => a !== b;
+/** Legacy r2 default counterpart (old links carry no peer param):
+ *  en<->te habit preserved; hi/gu default the other side to English. */
+export const otherLang = (l: SimpleLang): SimpleLang =>
+  l === "en" ? "te" : "en";
+
+/** Guest share link encodes BOTH sides: lang = guest speaks,
+ *  peer = host speaks. Backward compatible: r2 links
+ *  (?code&role=guest&lang=te) still parse, peer defaults via
+ *  otherLang. */
+export function buildGuestLink(
+  origin: string, code: string, guestLang: SimpleLang, hostLang: SimpleLang,
+): string {
+  return `${origin}/simple?code=${code.trim().toUpperCase()}&role=guest&lang=${guestLang}&peer=${hostLang}`;
+}
+export interface SimpleLinkParams {
+  code: string;
+  role: "host" | "guest";
+  /** This phone's language (preset from link, changeable). */
+  lang: SimpleLang;
+  /** The other phone's language as encoded/expected. */
+  peer: SimpleLang;
+}
+export function parseSimpleParams(search: string): SimpleLinkParams {
+  const q = new URLSearchParams(search);
+  const role = q.get("role") === "guest" ? "guest" : "host";
+  const langRaw = q.get("lang");
+  const lang: SimpleLang = isSimpleLang(langRaw)
+    ? langRaw
+    : role === "guest" ? "te" : "en";
+  const peerRaw = q.get("peer");
+  const peer: SimpleLang = isSimpleLang(peerRaw) ? peerRaw : otherLang(lang);
+  return { code: (q.get("code") || "").toUpperCase(), role, lang, peer };
+}
 
 export function makeCode(rand: () => number = Math.random): string {
   const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";

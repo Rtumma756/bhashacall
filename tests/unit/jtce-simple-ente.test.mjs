@@ -17,16 +17,54 @@ let n = 0;
 const check = (name, fn) => { fn(); n++; console.log("ok", name); };
 const acheck = async (name, fn) => { await fn(); n++; console.log("ok", name); };
 
-check("marker simple-ente-r2, page under 1200 lines", () => {
-  assert.equal(S.SIMPLE_MARKER, "simple-ente-r2");
+check("marker simple-4lang-r3, page under 1200 lines", () => {
+  assert.equal(S.SIMPLE_MARKER, "simple-4lang-r3");
   assert.ok(page.split("\n").length < 1200);
   assert.match(page, /SIMPLE_MARKER/);
 });
-check("EN/TE pair only: otherLang + hello refusal + third phone refused", () => {
+check("4 languages: metadata, labels, bcp47, isSimpleLang", () => {
+  assert.deepEqual(S.SIMPLE_LANGS.map((m) => m.code), ["en", "hi", "gu", "te"]);
+  assert.deepEqual(S.SIMPLE_LANGS.map((m) => m.bcp47), ["en-IN", "hi-IN", "gu-IN", "te-IN"]);
+  assert.equal(S.langLabel("en"), "English");
+  assert.equal(S.langLabel("hi"), "हिन्दी Hindi");
+  assert.equal(S.langLabel("gu"), "ગુજરાતી Gujarati");
+  assert.equal(S.langLabel("te"), "తెలుగు Telugu");
+  for (const l of ["en", "hi", "gu", "te"]) assert.equal(S.isSimpleLang(l), true);
+  for (const l of ["fr", "", null, undefined, 3]) assert.equal(S.isSimpleLang(l), false);
+});
+check("any pair, same-language guard, legacy otherLang defaults", () => {
+  for (const a of ["en", "hi", "gu", "te"])
+    for (const b of ["en", "hi", "gu", "te"])
+      assert.equal(S.isValidPair(a, b), a !== b, `${a}/${b}`);
   assert.equal(S.otherLang("en"), "te");
   assert.equal(S.otherLang("te"), "en");
-  assert.match(page, /EN↔TE pair only/);
+  assert.equal(S.otherLang("hi"), "en");
+  assert.equal(S.otherLang("gu"), "en");
+  assert.match(page, /same-lang-warning/);
+  assert.match(page, /disabled=\{!pairOk\}/);
   assert.match(page, /third phone refused/);
+  assert.doesNotMatch(page, /EN↔TE pair only/);
+});
+check("guest link encodes pair; parse round-trip + r2 backward compat", () => {
+  const link = S.buildGuestLink("https://x.example", "abc123", "hi", "gu");
+  assert.equal(link, "https://x.example/simple?code=ABC123&role=guest&lang=hi&peer=gu");
+  assert.deepEqual(S.parseSimpleParams("?code=ABC123&role=guest&lang=hi&peer=gu"),
+    { code: "ABC123", role: "guest", lang: "hi", peer: "gu" });
+  assert.deepEqual(S.parseSimpleParams("?code=ABC123&role=guest&lang=te&peer=en"),
+    { code: "ABC123", role: "guest", lang: "te", peer: "en" });
+  // r2 link: lang only, peer defaults en<->te habit.
+  assert.deepEqual(S.parseSimpleParams("?code=ABC123&role=guest&lang=te"),
+    { code: "ABC123", role: "guest", lang: "te", peer: "en" });
+  assert.deepEqual(S.parseSimpleParams("?code=ABC123&role=guest&lang=en"),
+    { code: "ABC123", role: "guest", lang: "en", peer: "te" });
+  // Bare home defaults EN host / TE guest; junk langs fall back.
+  assert.deepEqual(S.parseSimpleParams(""),
+    { code: "", role: "host", lang: "en", peer: "te" });
+  assert.deepEqual(S.parseSimpleParams("?role=guest&lang=fr&peer=xx"),
+    { code: "", role: "guest", lang: "te", peer: "en" });
+  // Same-language link parses as-is so the home warning can show.
+  assert.deepEqual(S.parseSimpleParams("?code=ABC123&role=guest&lang=hi&peer=hi"),
+    { code: "ABC123", role: "guest", lang: "hi", peer: "hi" });
 });
 check("room code + bc- ids", () => {
   assert.match(S.makeCode(() => 0), /^[A-Z2-9]{6}$/);
@@ -98,7 +136,12 @@ check("page wiring: Hear ON default, original volume 1 first, duck 0.15, prime o
   assert.match(page, /groq-transcribe/);
   assert.match(page, /groq-translate/);
   assert.match(page, /groq-tts/);
-  assert.match(page, /speakWithSpeechSynthesis\(text, "te"/);
+  assert.match(page, /speakWithSpeechSynthesis\(text, lang,/);
+  assert.match(page, /my-lang/);
+  assert.match(page, /peer-lang/);
+  assert.match(page, /incall-lang/);
+  assert.match(page, /buildGuestLink/);
+  assert.match(page, /parseSimpleParams/);
   assert.doesNotMatch(page, /gemini|live-token|ledger/i);
 });
 console.log(`simple-ente ${n} checks passed`);
