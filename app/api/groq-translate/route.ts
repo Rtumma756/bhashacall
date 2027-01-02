@@ -81,7 +81,25 @@ let geminiCoolUntilMs = 0;
  *  Authoritative-ish per warm instance; client pool mirrors. */
 const jtcePool = LegPool.translate(Date.now());
 
+/** r4 evidence logging: one line per request — status, latency,
+ *  language pair only. Never text, context, keys or audio (the
+ *  Jan 1 r3 phone test left zero server evidence because this
+ *  route, unlike groq-transcribe, never logged). Pair is
+ *  allowlist-checked before logging (no log injection). */
 export async function POST(req: Request): Promise<NextResponse> {
+  const t0 = Date.now();
+  let pair = "??";
+  try {
+    const b = (await req.clone().json()) as { from?: unknown; to?: unknown };
+    const ok = (v: unknown) => v === "auto" || (typeof v === "string" && GROQ_LANGS.has(v));
+    if (ok(b?.from) && ok(b?.to)) pair = `${String(b.from)}>${String(b.to)}`;
+  } catch { /* pair stays ?? */ }
+  const res = await postInner(req);
+  console.log(`[groq-translate] status=${res.status} ms=${Date.now() - t0} pair=${pair}`);
+  return res;
+}
+
+async function postInner(req: Request): Promise<NextResponse> {
   const apiKey = groqApiKey();
   // The ERNIE layer is dormant until this is set on the project
   // (Production + Preview). The key lives in the Vercel env only.

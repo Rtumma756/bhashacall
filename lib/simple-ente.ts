@@ -1,6 +1,6 @@
 /**
  * Simple 4-language call — pure helpers (Jan 1, 2027, marker
- * simple-4lang-r3; r2 was EN<->Telugu only). Stateless clause
+ * simple-4lang-r4; r3 was 4-language, r2 EN<->Telugu only). Stateless clause
  * pipeline per AUDIT-R17.md: reuse lib/peer, lib/stt-capture
  * (worklet/WAV/mic ladder), VAD extract from lib/jtce-vnext/speaker,
  * groq routes (server allowlist already hi/te/gu/en), TTS prime.
@@ -8,7 +8,7 @@
  * language/code/queue/backoff/row/ring-slice logic so it is
  * unit-testable.
  */
-export const SIMPLE_MARKER = "simple-4lang-r3";
+export const SIMPLE_MARKER = "simple-4lang-r4";
 export type SimpleLang = "en" | "hi" | "gu" | "te";
 export interface SimpleLangMeta {
   code: SimpleLang;
@@ -149,6 +149,56 @@ export class PcmRing {
 /** Heartbeat health: stale when no pong inside the window. */
 export const heartbeatStale = (lastSeenMs: number, nowMs: number, windowMs = 15_000) =>
   lastSeenMs > 0 && nowMs - lastSeenMs > windowMs;
+
+/** r4 unavailable-id recovery: a fresh host code that is never the
+ *  busy one (the old bc-<code> registration is still held on the
+ *  PeerJS cloud by a prior tab/session). Bounded loop, then a
+ *  deterministic mutation so recovery can never spin. */
+export function recoveryCode(oldCode: string, rand: () => number = Math.random): string {
+  const old = oldCode.trim().toUpperCase();
+  for (let i = 0; i < 20; i++) {
+    const c = makeCode(rand);
+    if (c !== old) return c;
+  }
+  return (old[0] === "A" ? "B" : "A") + old.slice(1).padEnd(5, "2").slice(0, 5);
+}
+
+/** r4 generation guard: only the CURRENT data/media connection may
+ *  schedule a reconnect. A replaced (stale) connection's late
+ *  close/error/ICE-failed must never churn a healthy call. */
+export const isCurrentConn = (connGen: number, currentGen: number) =>
+  connGen === currentGen && connGen > 0;
+export const shouldReconnectForConn = (
+  connGen: number, currentGen: number, ended: boolean,
+) => !ended && isCurrentConn(connGen, currentGen);
+
+export interface IceServerLike {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+/** r4 ICE selection (simple page only): when the server-minted
+ *  Cloudflare TURN is configured (verified configured:true on r3),
+ *  prefer STUN + minted TURN and DROP the five unverified
+ *  static-auth variants of one host — each is a separate TURN
+ *  allocation iOS must gather, slowing/failing gathering for no
+ *  proven relay. When no minted TURN exists, keep the free
+ *  static-auth fallback (relay is never removed blindly).
+ *  Dedupes identical url+username entries. */
+export function selectIceServers<T extends IceServerLike>(
+  stun: T[], staticAuth: T[], minted: T[], preferMintedTurn = false,
+): T[] {
+  const picked = preferMintedTurn && minted.length > 0
+    ? [...stun, ...minted]
+    : [...stun, ...staticAuth, ...minted];
+  const seen = new Set<string>();
+  return picked.filter((s) => {
+    const key = `${Array.isArray(s.urls) ? s.urls.join(",") : s.urls}|${s.username ?? ""}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
 
 /** Reconnect backoff for guest re-dial: 1s/2s/5s, cap 10s (AUDIT-R17). */
 export function redialDelayMs(attempt: number): number {

@@ -20,13 +20,15 @@ const UT = await import(join(outDir, "jtce-runtime/utterance.js"));
 const TY = await import(join(outDir, "jtce-runtime/types.js"));
 const page = readFileSync(join(ROOT, "app/simple/page.tsx"), "utf8");
 const providers = readFileSync(join(ROOT, "lib/jtce-runtime/providers.ts"), "utf8");
+const peerLib = readFileSync(join(ROOT, "lib/peer.ts"), "utf8");
+const translateRoute = readFileSync(join(ROOT, "app/api/groq-translate/route.ts"), "utf8");
 let n = 0;
 const check = (name, fn) => { fn(); n++; console.log("ok", name); };
 const acheck = async (name, fn) => { await fn(); n++; console.log("ok", name); };
 
-check("marker simple-4lang-r3, page under 1200 lines", () => {
-  assert.equal(S.SIMPLE_MARKER, "simple-4lang-r3");
-  assert.ok(page.split("\n").length < 1200);
+check("marker simple-4lang-r4, page under 1350 lines", () => {
+  assert.equal(S.SIMPLE_MARKER, "simple-4lang-r4");
+  assert.ok(page.split("\n").length < 1350);
   assert.match(page, /SIMPLE_MARKER/);
 });
 check("4 languages: metadata, labels, bcp47, isSimpleLang", () => {
@@ -153,6 +155,65 @@ check("page wiring: Hear ON default, original volume 1 first, duck 0.15, prime o
   assert.match(page, /buildGuestLink/);
   assert.match(page, /parseSimpleParams/);
   assert.doesNotMatch(page, /gemini|live-token|ledger/i);
+});
+check("r4 recoveryCode never returns the busy code", () => {
+  for (const old of ["ABC123", "ZZZZZZ", "AAAAAA"])
+    for (let i = 0; i < 50; i++) assert.notEqual(S.recoveryCode(old), old);
+  assert.match(S.recoveryCode("ABC123", () => 0), /^[A-Z2-9]{6}$/);
+  // Degenerate rand always minting the old code still recovers.
+  const stuck = S.makeCode(() => 0);
+  assert.notEqual(S.recoveryCode(stuck, () => 0), stuck);
+});
+check("r4 generation guard: stale conn cannot reconnect, current can", () => {
+  assert.equal(S.shouldReconnectForConn(2, 2, false), true);
+  assert.equal(S.shouldReconnectForConn(1, 2, false), false); // stale close ignored
+  assert.equal(S.shouldReconnectForConn(2, 2, true), false); // ended
+  assert.equal(S.isCurrentConn(0, 0), false);
+});
+check("r4 ICE: minted TURN preferred, static-auth fallback kept, dedupe", () => {
+  const stun = [{ urls: "stun:a" }];
+  const stat = [{ urls: "turn:static:80", username: "u" }, { urls: "turn:static:443", username: "u" }];
+  const minted = [{ urls: "turn:cf:3478", username: "m" }, { urls: "turn:cf:3478", username: "m" }];
+  // Minted configured -> unverified static variants dropped.
+  assert.deepEqual(S.selectIceServers(stun, stat, minted, true).map((x) => x.urls),
+    ["stun:a", "turn:cf:3478"]);
+  // No minted -> free static fallback retained (never relay-blind).
+  assert.deepEqual(S.selectIceServers(stun, stat, [], true).map((x) => x.urls),
+    ["stun:a", "turn:static:80", "turn:static:443"]);
+  // Main-app default: full list.
+  assert.equal(S.selectIceServers(stun, stat, minted, false).length, 4);
+  assert.match(peerLib, /preferMintedTurn/);
+  assert.match(page, /preferMintedTurn: true/);
+});
+check("r4 capture: gesture unlock before getUserMedia, shared ctx, zero-gain sink", () => {
+  const startBody = page.slice(page.indexOf("const start = useCallback"));
+  assert.ok(startBody.indexOf("unlockAudio()") < startBody.indexOf("getUserMedia"),
+    "unlockAudio must run synchronously in the tap, before any await");
+  assert.match(page, /sharedAudioCtxRef/);
+  assert.doesNotMatch(page, /const ctx = new AudioContext\(\)/); // r3 bug shape gone
+  assert.match(page, /sink\.gain\.value = 0/);
+  assert.doesNotMatch(page, /proc\.connect\(ctx\.destination\)/); // r3 echo shape gone
+  assert.match(page, /Pcm16kResampler/);
+  assert.match(page, /worklet timeout/);
+  assert.match(page, /mic-meter/);
+  assert.match(page, /NO frames/);
+});
+check("r4 join/voice: unavailable-id recovery, start guard, tap-to-hear, heartbeat connected-only", () => {
+  assert.match(page, /unavailable-id/);
+  assert.match(page, /recoveryCode\(codeRef\.current\)/);
+  assert.match(page, /share panel updated/);
+  assert.match(page, /startingRef\.current/);
+  assert.match(page, /already starting/);
+  assert.match(page, /tap-to-hear/);
+  assert.match(page, /kickRemoteAudio/);
+  assert.match(page, /statusRef\.current !== "connected"/);
+  assert.match(page, /shouldReconnectForConn/);
+  assert.match(page, /staleIgnored/);
+});
+check("r4 groq-translate logs status/ms/pair only, never text", () => {
+  assert.match(translateRoute, /\[groq-translate\] status=/);
+  assert.match(translateRoute, /pair=\$\{pair\}/);
+  assert.doesNotMatch(translateRoute, /console\.log\([^)]*text/);
 });
 console.log(`simple-ente ${n} checks passed`);
 

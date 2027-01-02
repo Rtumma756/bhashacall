@@ -1,8 +1,19 @@
 "use client";
 /**
  * Simple 4-language call — English / Hindi / Gujarati / Telugu, any
- * pair (Jan 1, 2027, marker simple-4lang-r3; r2 was EN<->Telugu
- * only, share panel + held boxes unchanged). Stateless clause
+ * pair (Jan 1, 2027, marker simple-4lang-r4; r3 phone test: join/
+ * voice/translation/disconnect all broken, zero transcribe logs).
+ * r4 fixes, minimal: ONE AudioContext created+resumed inside the
+ * Create/Join tap (main app/page.tsx unlockAudio lesson — r3 made
+ * it after await getUserMedia, iOS-suspended, no frames ever);
+ * capture graph through a zero-gain sink + worklet timeout +
+ * Pcm16kResampler ScriptProcessor fallback (lib/call-live proven
+ * pattern); remote-audio prime/kick + visible tap-to-hear;
+ * unavailable-id recovery with a fresh code + updated share panel;
+ * start guard; connection generation guards so stale close/error
+ * cannot reconnect-loop; heartbeat only while connected; ICE
+ * prefers minted Cloudflare TURN + STUN. Share panel + held boxes
+ * unchanged. Stateless clause
  * pipeline (AUDIT-R17.md), one engine, speaker-owned:
  * own mic -> worklet 16k PCM ring -> VAD clause (350ms cut, 4s cap)
  * -> /api/groq-transcribe (language hint = speaker) ->
@@ -25,6 +36,7 @@ import type { DataConnection, MediaConnection, Peer } from "peerjs";
 import { createPeer, getPeerConfig } from "@/lib/peer";
 import {
   MIC_CONSTRAINT_LADDER,
+  Pcm16kResampler,
   captureWorkletSource,
   encodeWav16kMono,
 } from "@/lib/stt-capture";
@@ -59,7 +71,9 @@ import {
   makeCode,
   otherLang,
   parseSimpleParams,
+  recoveryCode,
   redialDelayMs,
+  shouldReconnectForConn,
   MAX_LEG_RETRIES,
   MAX_QUOTA_RETRIES,
   type SimpleLang,
@@ -109,6 +123,11 @@ export default function SimplePage() {
   const [correctionArmed, setCorrectionArmed] = useState(false);
   const [lastEngine, setLastEngine] = useState("none yet");
   const [ttsPaused, setTtsPaused] = useState(false);
+  const [audioLocked, setAudioLocked] = useState(false);
+  const [remoteBlocked, setRemoteBlocked] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [captureInfo, setCaptureInfo] = useState("mic: not started");
+  const [recoveredNote, setRecoveredNote] = useState("");
   const [rejoin, setRejoin] = useState<{code:string;role:"host"|"guest";lang:SimpleLang;peer:SimpleLang}|null>(null);
 
   const statusRef = useRef<Status>("idle");
@@ -137,10 +156,25 @@ export default function SimplePage() {
   const redialAttemptRef = useRef(0);
   const redialTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hbMsRef = useRef(5_000);
-  const countersRef = useRef({ sent: 0, rendered: 0, ttsStarted: 0, dropped: 0, quotaWaits: 0, reconnects: 0, pings: 0 });
+  const countersRef = useRef({ sent: 0, rendered: 0, ttsStarted: 0, dropped: 0, quotaWaits: 0, reconnects: 0, pings: 0, frames: 0, clauses: 0, staleIgnored: 0 });
   const pipelineQueueRef = useRef(new SerialQueue());
   const ttsQueueRef = useRef(new SerialQueue());
   const captureCleanupRef = useRef<(() => void) | null>(null);
+  // r4: ONE AudioContext for the whole call, created+resumed inside
+  // the Create/Join tap gesture (main app unlockAudio, page.tsx
+  // 2443-2449/4500-4513). A context made after an await starts
+  // suspended on iOS: no capture frames, no clause, no translation.
+  const sharedAudioCtxRef = useRef<AudioContext | null>(null);
+  const remoteAnalyserRef = useRef<AnalyserNode | null>(null);
+  const remoteAnalyserSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const startingRef = useRef(false);
+  const dataGenRef = useRef(0);
+  const mediaGenRef = useRef(0);
+  const dialGenRef = useRef(0);
+  const unavailableAttemptsRef = useRef(0);
+  const followTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const micPeakRef = useRef(0);
+  const captureModeRef = useRef("none");
   const themBoxRef = useRef<HTMLDivElement | null>(null);
   const youBoxRef = useRef<HTMLDivElement | null>(null);
 
@@ -181,6 +215,57 @@ export default function SimplePage() {
   const send = useCallback((msg: Msg) => {
     try { if (dataRef.current?.open) dataRef.current.send(msg); } catch { /* reconnect handles */ }
   }, []);
+
+  /* ---------- audio unlock (main-app proven pattern, exact) ---------- */
+  const tryPlayRemoteAudio = useCallback(() => {
+    const audio = remoteAudioRef.current;
+    if (!audio?.srcObject) return;
+    audio.muted = false;
+    try {
+      const p = audio.play();
+      if (p) void p.then(() => setRemoteBlocked(false))
+        .catch(() => setRemoteBlocked(true));
+    } catch { setRemoteBlocked(true); }
+  }, []);
+  // WebKit wedged-element kick (main app kickRemoteAudio): pause()
+  // then play() from a real tap re-primes iOS remote playback.
+  const kickRemoteAudio = useCallback(() => {
+    const audio = remoteAudioRef.current;
+    if (!audio?.srcObject) { tryPlayRemoteAudio(); return; }
+    try { audio.pause(); } catch { /* play below still re-primes */ }
+    tryPlayRemoteAudio();
+  }, [tryPlayRemoteAudio]);
+  /** Create + resume ONE context inside the tap gesture and keep it
+   *  for the whole call (capture AND remote analyser). Also primes
+   *  speechSynthesis + the remote <audio> element in the gesture. */
+  const unlockAudio = useCallback(() => {
+    primeSpeechSynthesis();
+    try {
+      const AC = window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AC) return;
+      const ctx = sharedAudioCtxRef.current ?? new AC();
+      sharedAudioCtxRef.current = ctx;
+      // Silent 1-sample buffer: unlocks iOS output in the gesture.
+      try {
+        const src = ctx.createBufferSource();
+        src.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
+        src.connect(ctx.destination);
+        src.start(0);
+      } catch { /* resume below is the real unlock */ }
+      if (ctx.state === "suspended") {
+        void ctx.resume()
+          .then(() => setAudioLocked(ctx.state !== "running"))
+          .catch(() => setAudioLocked(true));
+      } else {
+        setAudioLocked(ctx.state !== "running");
+      }
+    } catch { setAudioLocked(true); }
+    // Prime remote element in the same gesture (if a stream is
+    // already attached, this play() is gesture-authorized).
+    const audio = remoteAudioRef.current;
+    if (audio) { audio.muted = false; audio.volume = 1; tryPlayRemoteAudio(); }
+  }, [tryPlayRemoteAudio]);
 
   /* ---------- TTS (receiver side), original ducked only while speaking ---------- */
   const duck = (on: boolean) => {
@@ -308,69 +393,124 @@ export default function SimplePage() {
 
   /* ---------- capture: worklet 16k frames -> ring + VAD ---------- */
   const startCapture = useCallback(async (stream: MediaStream) => {
-    const ctx = new AudioContext();
-    await ctx.resume().catch(() => undefined);
+    // r4: reuse the gesture-created shared context. Creating one
+    // here (after await getUserMedia) was the r3 iOS failure:
+    // suspended context, resume outside a gesture, zero frames.
+    if (!sharedAudioCtxRef.current) unlockAudio();
+    const ctx = sharedAudioCtxRef.current;
+    if (!ctx) { setCaptureInfo("mic: no audio context — tap Hear"); return; }
+    if (ctx.state === "suspended") await ctx.resume().catch(() => undefined);
+    setAudioLocked(ctx.state !== "running");
+    if (ctx.state !== "running")
+      note("audio locked — tap Hear translation to unlock sound + mic");
     const source = ctx.createMediaStreamSource(stream);
     const ring = new PcmRing();
     const vad = new VadSegmenter({ generation: "simple", participantId: roleRef.current });
+    const framesAtStart = countersRef.current.frames;
     const onFrame = (pcm16: Int16Array) => {
+      countersRef.current.frames++;
       const pcm = new Float32Array(pcm16.length);
-      for (let i = 0; i < pcm16.length; i++) pcm[i] = pcm16[i] / 32768;
+      let peak = 0;
+      for (let i = 0; i < pcm16.length; i++) {
+        pcm[i] = pcm16[i] / 32768;
+        const a = Math.abs(pcm[i]); if (a > peak) peak = a;
+      }
+      if (peak > micPeakRef.current) micPeakRef.current = peak;
       const tMs = performance.now();
       ring.push(tMs, pcm);
-      const events = vad.pushFrame({ ...speakerFrameFeatures(pcm), tMs });
-      for (const ev of events) {
+      for (const ev of vad.pushFrame({ ...speakerFrameFeatures(pcm), tMs })) {
         if (ev.type === "onset") { setMeSpeaking(true); handleInterruption(true); send({ type: "speaking", on: true }); }
         if (ev.type === "clause") {
+          countersRef.current.clauses++;
           const audio = ring.slice(ev.clauseStartMs - 300, ev.clauseEndMs + 100);
           if (audio.length >= 1600) processClauseAudio(audio);
+          else note("clause too short — nothing sent");
         }
         if (ev.type === "utterance-final") { setMeSpeaking(false); handleInterruption(false); send({ type: "speaking", on: false }); }
       }
     };
     let node: AudioNode | null = null;
     try {
-      const blob = new Blob([captureWorkletSource("simple-capture")], { type: "application/javascript" });
-      const url = URL.createObjectURL(blob);
-      await ctx.audioWorklet.addModule(url);
-      URL.revokeObjectURL(url);
-      const worklet = new AudioWorkletNode(ctx, "simple-capture");
+      // Unique processor name per capture: re-registering the same
+      // name on the shared context throws and would force fallback.
+      const procName = `simple-capture-${Date.now().toString(36)}`;
+      const url = URL.createObjectURL(
+        new Blob([captureWorkletSource(procName)], { type: "application/javascript" }));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        // addModule can hang (headless + some iOS): race 5s, then
+        // ScriptProcessor fallback actually delivers frames.
+        await Promise.race([
+          ctx.audioWorklet.addModule(url),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("worklet timeout")), 5_000);
+          }),
+        ]);
+      } finally { if (timer) clearTimeout(timer); URL.revokeObjectURL(url); }
+      const worklet = new AudioWorkletNode(ctx, procName);
       worklet.port.onmessage = (e: MessageEvent<ArrayBuffer>) => onFrame(new Int16Array(e.data));
-      source.connect(worklet);
       node = worklet;
+      captureModeRef.current = "worklet";
     } catch {
-      // Fallback: ScriptProcessor + naive decimation to 16k frames.
+      // Fallback (lib/call-live proven): ScriptProcessor + proper
+      // anti-aliased Pcm16kResampler (r3 naive decimation aliased).
       const proc = ctx.createScriptProcessor(4096, 1, 1);
-      const ratio = ctx.sampleRate / 16_000;
+      const resampler = new Pcm16kResampler(ctx.sampleRate);
       proc.onaudioprocess = (e) => {
-        const input = e.inputBuffer.getChannelData(0);
-        const out = new Int16Array(Math.floor(input.length / ratio));
-        for (let i = 0; i < out.length; i++) {
-          const v = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)]));
-          out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
-        }
-        onFrame(out);
+        const out = resampler.push(e.inputBuffer.getChannelData(0));
+        if (out.length) onFrame(out);
       };
-      source.connect(proc);
-      proc.connect(ctx.destination);
       node = proc;
+      captureModeRef.current = "script";
     }
+    source.connect(node);
+    // Zero-gain sink to destination (call-groq/call-live pattern):
+    // Safari may not pull a graph that never reaches destination —
+    // r3's worklet ended mid-air, and its ScriptProcessor fed the
+    // destination at full gain (echo). Silent sink fixes both.
+    const sink = ctx.createGain();
+    sink.gain.value = 0;
+    node.connect(sink);
+    sink.connect(ctx.destination);
+    setCaptureInfo(`mic: ${captureModeRef.current} capture, waiting for frames…`);
+    // Visible stall, never silent: no frames in 4s = say so.
+    const stallTimer = setTimeout(() => {
+      if (!endedRef.current && countersRef.current.frames === framesAtStart) {
+        setCaptureInfo("mic: NO frames arriving — tap Hear, check mic permission");
+        note("mic capture sending no frames — tap Hear translation");
+      }
+    }, 4_000);
     captureCleanupRef.current = () => {
-      try { node?.disconnect(); source.disconnect(); void ctx.close(); } catch { /* done */ }
+      clearTimeout(stallTimer);
+      try { node?.disconnect(); sink.disconnect(); source.disconnect(); } catch { /* done */ }
       ring.clear();
+      // Shared context is closed by teardown, not here.
     };
-  }, [handleInterruption, processClauseAudio, send]);
+  }, [handleInterruption, note, processClauseAudio, send, unlockAudio]);
 
   /* ---------- peer wiring + reconnect state machine ---------- */
   const teardown = useCallback((final: Status) => {
     endedRef.current = true;
+    startingRef.current = false;
+    dataGenRef.current++; mediaGenRef.current++; dialGenRef.current++;
     try { sessionStorage.removeItem("simple-ente-session"); } catch { /* done */ }
     if (redialTimerRef.current) clearTimeout(redialTimerRef.current);
+    if (followTimerRef.current) clearTimeout(followTimerRef.current);
     captureCleanupRef.current?.();
     try { dataRef.current?.close(); } catch { /* done */ }
     try { mediaRef.current?.close(); } catch { /* done */ }
     try { peerRef.current?.destroy(); } catch { /* done */ }
+    peerRef.current = null; dataRef.current = null; mediaRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
+    try { remoteAnalyserSourceRef.current?.disconnect(); } catch { /* done */ }
+    remoteAnalyserRef.current = null; remoteAnalyserSourceRef.current = null;
+    if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
+    setRemoteBlocked(false);
+    // Close the shared context; next Create/Join tap recreates it
+    // inside that gesture (main-app teardown does the same).
+    const ctx = sharedAudioCtxRef.current;
+    sharedAudioCtxRef.current = null;
+    if (ctx && ctx.state !== "closed") void ctx.close().catch(() => undefined);
     duck(false);
     setMeSpeaking(false); setThemSpeaking(false);
     setStatusBoth(final);
@@ -406,59 +546,109 @@ export default function SimplePage() {
   }, [note, send, speakTranslation, teardown]);
 
   const wireData = useCallback((conn: DataConnection) => {
+    // r4: replace + close the old conn; its late close/error is
+    // stale-generation and must not schedule a reconnect (r3 churn:
+    // guest redial stacked conns, old close looped disconnects).
+    const gen = ++dataGenRef.current;
+    const prev = dataRef.current;
     dataRef.current = conn;
+    if (prev && prev !== conn) { try { prev.close(); } catch { /* stale */ } }
+    const current = () => gen === dataGenRef.current;
     conn.on("open", () => {
-      lastSeenRef.current = Date.now();
+      if (!current() || endedRef.current) return;
+      lastSeenRef.current = Date.now(); // heartbeat clock starts here
       redialAttemptRef.current = 0;
+      if (redialTimerRef.current) { clearTimeout(redialTimerRef.current); redialTimerRef.current = null; }
+      if (followTimerRef.current) { clearTimeout(followTimerRef.current); followTimerRef.current = null; }
       setStatusBoth("connected");
       send({ type: "hello", lang: myLangRef.current });
       note("data connected");
     });
-    conn.on("data", (d) => handleData(d as Msg));
-    conn.on("close", () => { if (!endedRef.current) scheduleReconnect("data closed"); });
-    conn.on("error", () => { if (!endedRef.current) scheduleReconnect("data error"); });
+    conn.on("data", (d) => { if (current()) handleData(d as Msg); });
+    conn.on("close", () => {
+      if (shouldReconnectForConn(gen, dataGenRef.current, endedRef.current))
+        scheduleReconnect("data closed");
+      else countersRef.current.staleIgnored++;
+    });
+    conn.on("error", () => {
+      if (shouldReconnectForConn(gen, dataGenRef.current, endedRef.current))
+        scheduleReconnect("data error");
+      else countersRef.current.staleIgnored++;
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [handleData, note, send]);
 
   const wireMedia = useCallback((call: MediaConnection) => {
+    const gen = ++mediaGenRef.current;
+    const prev = mediaRef.current;
     mediaRef.current = call;
+    if (prev && prev !== call) { try { prev.close(); } catch { /* stale */ } }
+    const current = () => gen === mediaGenRef.current;
     call.on("stream", (remote) => {
+      if (!current() || endedRef.current) return;
       const audio = remoteAudioRef.current;
       if (audio) {
         audio.srcObject = remote;
         audio.volume = 1; // original audible first, always
-        void audio.play().catch(() => note("tap Hear to enable sound"));
+        audio.muted = false;
+        tryPlayRemoteAudio(); // rejection -> visible tap-to-hear
       }
+      // Remote analyser on the shared (gesture-unlocked) context,
+      // zero-gain sink so Safari pulls it (main-app pattern).
+      try {
+        const ctx = sharedAudioCtxRef.current;
+        if (ctx) {
+          try { remoteAnalyserSourceRef.current?.disconnect(); } catch { /* old */ }
+          const src = ctx.createMediaStreamSource(remote);
+          const an = ctx.createAnalyser(); an.fftSize = 512;
+          const sink = ctx.createGain(); sink.gain.value = 0;
+          src.connect(an); an.connect(sink); sink.connect(ctx.destination);
+          remoteAnalyserSourceRef.current = src; remoteAnalyserRef.current = an;
+        }
+      } catch { /* meter only */ }
       note("voice connected (original audible)");
     });
-    call.on("close", () => { if (!endedRef.current) scheduleReconnect("media closed"); });
-    call.on("error", () => { if (!endedRef.current) scheduleReconnect("media error"); });
+    call.on("close", () => {
+      if (shouldReconnectForConn(gen, mediaGenRef.current, endedRef.current))
+        scheduleReconnect("media closed");
+      else countersRef.current.staleIgnored++;
+    });
+    call.on("error", () => {
+      if (shouldReconnectForConn(gen, mediaGenRef.current, endedRef.current))
+        scheduleReconnect("media error");
+      else countersRef.current.staleIgnored++;
+    });
     const pc = (call as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
     pc?.addEventListener("iceconnectionstatechange", () => {
-      if (pc.iceConnectionState === "failed" && !endedRef.current) {
+      if (pc.iceConnectionState === "failed"
+        && shouldReconnectForConn(gen, mediaGenRef.current, endedRef.current)) {
         try { pc.restartIce(); } catch { /* redial below */ }
         scheduleReconnect("ICE failed");
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [note]);
+  }, [note, tryPlayRemoteAudio]);
 
   const dialGuest = useCallback(() => {
     const peer = peerRef.current;
     const stream = streamRef.current;
     if (!peer || peer.destroyed || !stream || endedRef.current) return;
+    const dialGen = ++dialGenRef.current;
     const hostId = hostPeerId(codeRef.current);
     note(`dialing ${hostId}…`);
     const conn = peer.connect(hostId, { reliable: true });
-    wireData(conn);
+    wireData(conn); // closes/replaces any previous data conn
     // Media after data opens (or 3s fallback): simultaneous
     // connect+call candidate trickle proved unreliable in the
     // local PeerServer VM harness; sequential is deterministic.
+    // Dial generation: a superseded dial's timer must not place a
+    // second media call over the current one.
     let mediaDialed = false;
     const dialMedia = () => {
-      if (mediaDialed || endedRef.current) return;
+      if (mediaDialed || endedRef.current || dialGen !== dialGenRef.current) return;
       mediaDialed = true;
-      if (peerRef.current && streamRef.current) wireMedia(peerRef.current.call(hostId, streamRef.current));
+      if (peerRef.current && streamRef.current)
+        wireMedia(peerRef.current.call(hostId, streamRef.current));
     };
     conn.on("open", dialMedia);
     setTimeout(dialMedia, 3_000);
@@ -480,35 +670,150 @@ export default function SimplePage() {
       }
       if (roleRef.current === "guest") dialGuest();
       else setStatusBoth("waiting"); // host re-accepts on same id
-      // Keep trying until data opens again.
-      setTimeout(() => {
+      // Keep trying until data opens again (timer stored so a
+      // successful open / teardown cancels it — no zombie redial).
+      followTimerRef.current = setTimeout(() => {
+        followTimerRef.current = null;
         if (!endedRef.current && !dataRef.current?.open) scheduleReconnect("still down");
       }, Math.max(3_000, hbMsRef.current));
     }, delay);
   }, [dialGuest, note]);
 
-  /* Heartbeat: 5s ping, 15s silence = re-dial (accelerated in tests via ?hb=). */
+  /* Heartbeat: 5s ping, 15s silence = re-dial (accelerated in tests
+   * via ?hb=). r4: only while CONNECTED, and lastSeen is set on
+   * data open — a waiting/connecting phone never heartbeat-redials. */
   useEffect(() => {
     const timer = setInterval(() => {
-      if (!dataRef.current?.open || endedRef.current) return;
+      if (statusRef.current !== "connected" || !dataRef.current?.open || endedRef.current) return;
       countersRef.current.pings++;
       send({ type: "ping", t: Date.now() });
-      if (heartbeatStale(lastSeenRef.current, Date.now(), Math.max(15_000, hbMsRef.current * 3))
-        && lastSeenRef.current > 0 && Date.now() - lastSeenRef.current > hbMsRef.current * 3) {
+      if (heartbeatStale(lastSeenRef.current, Date.now(), Math.max(15_000, hbMsRef.current * 3)))
         scheduleReconnect("heartbeat stale");
-      }
     }, hbMsRef.current);
     return () => clearInterval(timer);
   }, [scheduleReconnect, send]);
 
+  /* Visible mic meter/diag tick (500ms): frames actually arriving,
+   * level, clauses cut — capture failure is seen, not silent. */
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!["starting", "waiting", "connecting", "connected", "reconnecting"].includes(statusRef.current)) return;
+      setMicLevel(micPeakRef.current);
+      micPeakRef.current *= 0.4;
+      const c = countersRef.current;
+      setCaptureInfo(c.frames > 0
+        ? `mic: ${captureModeRef.current} · frames ${c.frames} · clauses ${c.clauses}`
+        : `mic: ${captureModeRef.current} · NO frames yet — speak / tap Hear`);
+    }, 500);
+    return () => clearInterval(timer);
+  }, []);
+
+  /* Register this phone on PeerJS signaling. Extracted so an
+   * unavailable-id recovery re-registers WITHOUT redoing mic/
+   * capture. Identity-guarded: a destroyed/replaced peer's late
+   * events (destroy emits disconnected first — main-app lesson)
+   * never resurrect a zombie or knock a live call. */
+  const registerPeer = useCallback(async (regRole: "host" | "guest", regCode: string) => {
+    const cfg = await getPeerConfig();
+    if (endedRef.current) return;
+    const myId = regRole === "host" ? hostPeerId(regCode) : guestPeerId(regCode);
+    // r4 ICE: minted Cloudflare TURN + STUN preferred (see lib/peer).
+    const peer = await createPeer(myId, cfg, { preferMintedTurn: true });
+    if (endedRef.current) { try { peer.destroy(); } catch { /* done */ } return; }
+    peerRef.current = peer;
+    const mine = () => peerRef.current === peer && !endedRef.current;
+    peer.on("open", () => {
+      if (!mine()) return;
+      startingRef.current = false;
+      unavailableAttemptsRef.current = 0;
+      note(regRole === "host" ? `waiting for guest — code ${codeRef.current}` : "joining…");
+      if (statusRef.current !== "connected")
+        setStatusBoth(regRole === "host" ? "waiting" : "connecting");
+      if (regRole === "guest") dialGuest();
+    });
+    peer.on("connection", (conn) => {
+      if (!mine()) { try { conn.close(); } catch { /* stale peer */ } return; }
+      if (dataRef.current?.open && conn.peer !== dataRef.current.peer) {
+        note("third phone refused — pair only"); conn.close(); return;
+      }
+      wireData(conn);
+    });
+    peer.on("call", (call) => {
+      if (!mine()) { try { call.close(); } catch { /* stale peer */ } return; }
+      if (mediaRef.current?.open && call.peer !== mediaRef.current.peer) {
+        note("third phone refused — pair only"); call.close(); return;
+      }
+      call.answer(streamRef.current ?? undefined); wireMedia(call);
+    });
+    peer.on("disconnected", () => {
+      setTimeout(() => {
+        if (!mine() || peer.destroyed) return;
+        note("signaling dropped — reconnecting");
+        try { peer.reconnect(); } catch { scheduleReconnect("signaling"); }
+      }, 1_000);
+    });
+    peer.on("error", (err) => {
+      const type = (err as { type?: string }).type || "";
+      if (!mine()) return;
+      if (type === "unavailable-id") {
+        // r3 stuck at "starting" forever here: bc-<code> still held
+        // by a prior tab/session. Recover visibly: destroy, host
+        // takes a FRESH code + share link/panel update, guest
+        // re-registers with a fresh guest id on the same code.
+        if (unavailableAttemptsRef.current >= 3) {
+          startingRef.current = false;
+          setStatusBoth("error");
+          note("that code is busy on the call server — tap Create for a new call");
+          return;
+        }
+        unavailableAttemptsRef.current++;
+        try { peer.destroy(); } catch { /* gone */ }
+        if (peerRef.current === peer) peerRef.current = null;
+        if (regRole === "host") {
+          const fresh = recoveryCode(codeRef.current);
+          // Persistent banner: the diag line is overwritten by
+          // waiting/no-speech notes within seconds.
+          setRecoveredNote(`Code ${codeRef.current} was busy — new code ${fresh}. Send the updated link below.`);
+          note(`code ${codeRef.current} was busy — new code ${fresh}, share panel updated`);
+          codeRef.current = fresh; setCode(fresh); setJoinCode(fresh);
+          setShareOpen(true); setCopied(false);
+          setShareLink(buildGuestLink(window.location.origin, fresh,
+            theirLangRef.current, myLangRef.current));
+        } else {
+          note("join id was busy — retrying join…");
+        }
+        setStatusBoth("starting");
+        setTimeout(() => {
+          if (!endedRef.current) void registerPeer(regRole, codeRef.current);
+        }, 800);
+        return;
+      }
+      note(`peer error: ${type || "unknown"}`);
+      if (type === "peer-unavailable" && roleRef.current === "guest") scheduleReconnect("host not there yet");
+      else if (type === "network" || type === "server-error" || type === "socket-error" || type === "socket-closed") {
+        try { peer.reconnect(); } catch { scheduleReconnect(type); }
+      }
+    });
+  }, [dialGuest, note, scheduleReconnect, wireData, wireMedia]);
+
   const start = useCallback(async (startRole: "host" | "guest", startCode: string) => {
-    primeSpeechSynthesis(); // iOS gesture rule, on the tap
+    // r4 start guard: double-tap Create/Join must not stack peers,
+    // mics and capture graphs (r3 re-entry churn).
+    if (startingRef.current
+      || ["starting", "waiting", "connecting", "connected", "reconnecting"].includes(statusRef.current)) {
+      note("already starting — one tap is enough");
+      return;
+    }
+    startingRef.current = true;
+    unavailableAttemptsRef.current = 0;
+    // FIRST, synchronously in the tap gesture (before any await):
+    // one AudioContext created+resumed, synth + remote primed.
+    unlockAudio();
     warmUpVoices();
     endedRef.current = false;
     roleRef.current = startRole; setRole(startRole);
     codeRef.current = startCode.toUpperCase(); setCode(startCode.toUpperCase());
-    // r2: share panel IMMEDIATELY on Create tap, before mic/peer —
-    // r1 only set the link after peer creation, as tiny plain text.
+    // r2: share panel IMMEDIATELY on Create tap, before mic/peer.
     if (startRole === "host") {
       setShareOpen(true); setCopied(false);
       setShareLink(buildGuestLink(window.location.origin, startCode, theirLangRef.current, myLangRef.current));
@@ -520,45 +825,17 @@ export default function SimplePage() {
       try { stream = await navigator.mediaDevices.getUserMedia({ audio: constraints }); break; }
       catch { /* next rung */ }
     }
-    if (!stream) { setStatusBoth("error"); note("microphone blocked — allow mic in browser settings"); return; }
+    if (!stream) {
+      startingRef.current = false;
+      setStatusBoth("error");
+      note("microphone blocked — allow mic in browser settings");
+      return;
+    }
+    if (endedRef.current) { stream.getTracks().forEach((t) => t.stop()); return; }
     streamRef.current = stream;
     void startCapture(stream);
-    const cfg = await getPeerConfig();
-    const myId = startRole === "host" ? hostPeerId(startCode) : guestPeerId(startCode);
-    const peer = await createPeer(myId, cfg);
-    peerRef.current = peer;
-    peer.on("open", () => {
-      note(startRole === "host" ? `waiting for guest — code ${startCode.toUpperCase()}` : "joining…");
-      setStatusBoth(startRole === "host" ? "waiting" : "connecting");
-      if (startRole === "guest") dialGuest();
-    });
-    peer.on("connection", (conn) => {
-      if (dataRef.current?.open && conn.peer !== dataRef.current.peer) {
-        note("third phone refused — pair only"); conn.close(); return;
-      }
-      wireData(conn);
-    });
-    peer.on("call", (call) => {
-      if (mediaRef.current?.open && call.peer !== mediaRef.current.peer) {
-        note("third phone refused — pair only"); call.close(); return;
-      }
-      call.answer(streamRef.current ?? undefined); wireMedia(call);
-    });
-    peer.on("disconnected", () => {
-      if (endedRef.current) return;
-      note("signaling dropped — reconnecting");
-      try { peer.reconnect(); } catch { scheduleReconnect("signaling"); }
-    });
-    peer.on("error", (err) => {
-      const type = (err as { type?: string }).type || "";
-      note(`peer error: ${type || "unknown"}`);
-      if (endedRef.current) return;
-      if (type === "peer-unavailable" && roleRef.current === "guest") scheduleReconnect("host not there yet");
-      else if (type === "network" || type === "server-error" || type === "socket-error" || type === "socket-closed") {
-        try { peer.reconnect(); } catch { scheduleReconnect(type); }
-      }
-    });
-  }, [dialGuest, note, scheduleReconnect, startCapture, wireData, wireMedia]);
+    await registerPeer(startRole, startCode.toUpperCase());
+  }, [note, registerPeer, startCapture, unlockAudio]);
 
   const endCall = useCallback(() => {
     send({ type: "bye" });
@@ -583,6 +860,11 @@ export default function SimplePage() {
         dataPeer: dataRef.current?.peer ?? null,
         dataIce: (dataRef.current as unknown as { peerConnection?: RTCPeerConnection } | null)?.peerConnection?.iceConnectionState ?? null,
         mediaIce: (mediaRef.current as unknown as { peerConnection?: RTCPeerConnection } | null)?.peerConnection?.iceConnectionState ?? null,
+        audioCtxState: sharedAudioCtxRef.current?.state ?? null,
+        audioLocked, remoteBlocked, captureMode: captureModeRef.current,
+        remotePaused: remoteAudioRef.current?.paused ?? null,
+        remoteHasStream: !!remoteAudioRef.current?.srcObject,
+        shareLink,
       }),
       injectSpoken: (text: string) => pipelineQueueRef.current.run(async () => {
         try { await publishClause(text); }
@@ -604,10 +886,14 @@ export default function SimplePage() {
         return { ice: pc.iceConnectionState, gathering: pc.iceGatheringState, out };
       },
       simulateDrop: () => { try { dataRef.current?.close(); } catch { /* drop */ } },
+      // r4 regression hooks: real redial (stale-conn churn drill)
+      // and real start with a chosen code (unavailable-id drill).
+      redialForTest: () => dialGuest(),
+      startWithCode: (r: "host" | "guest", c: string) => start(r, c),
       simulateInterruption: (on: boolean) => handleInterruption(on),
       endCall,
     };
-  }, [diag, endCall, handleInterruption, lastEngine, note, publishClause]);
+  }, [audioLocked, diag, dialGuest, endCall, handleInterruption, lastEngine, note, publishClause, remoteBlocked, shareLink, start]);
 
   useEffect(() => {
     if (!code || endedRef.current) return;
@@ -634,7 +920,11 @@ export default function SimplePage() {
       if (document.visibilityState !== "visible" || endedRef.current) return;
       if (!["connected", "reconnecting", "waiting", "connecting"].includes(statusRef.current)) return;
       try { window.speechSynthesis?.resume(); } catch { /* no synth */ }
-      if (remoteAudioRef.current?.srcObject) void remoteAudioRef.current.play().catch(() => undefined);
+      if (sharedAudioCtxRef.current?.state === "suspended")
+        void sharedAudioCtxRef.current.resume()
+          .then(() => setAudioLocked(sharedAudioCtxRef.current?.state !== "running"))
+          .catch(() => setAudioLocked(true));
+      tryPlayRemoteAudio();
       const stale = !dataRef.current?.open
         || (lastSeenRef.current > 0 && Date.now() - lastSeenRef.current > hbMsRef.current * 3);
       if (stale) scheduleReconnect("back from background");
@@ -643,7 +933,7 @@ export default function SimplePage() {
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("online", wake);
     return () => { document.removeEventListener("visibilitychange", wake); window.removeEventListener("online", wake); };
-  }, [note, scheduleReconnect]);
+  }, [note, scheduleReconnect, tryPlayRemoteAudio]);
 
   /* r2 share panel: QR from existing uqr dep (free, no service). */
   const qrSvg = useMemo(() => {
@@ -694,7 +984,7 @@ export default function SimplePage() {
    * voice only (publishClause refuses) so a pair can swap sides;
    * Create/Join are blocked on a same-language pair (home guard). */
   const changeMyLang = (l: SimpleLang) => {
-    primeSpeechSynthesis(); // gesture: prime hi/gu/te device voice
+    unlockAudio(); // gesture: ctx + synth + remote prime
     setMyLang(l); myLangRef.current = l;
     if (dataRef.current?.open) send({ type: "hello", lang: l });
     if (roleRef.current === "host" && codeRef.current)
@@ -781,6 +1071,11 @@ export default function SimplePage() {
         {code && <> · Code <strong data-testid="code">{code}</strong></>}
         {sameLang && <span style={{ color: "#b45309", fontWeight: 700 }}> · Same language — voice only, no translation</span>}
       </div>
+      {recoveredNote && inCall && status !== "connected" && (
+        <div data-testid="code-recovered" role="alert" style={{ padding: 14, fontSize: 17,
+          fontWeight: 700, borderRadius: 12, border: "3px solid #b45309",
+          background: "#fffbeb", color: "#92400e" }}>{recoveredNote}</div>
+      )}
 
       {!inCall && status !== "ended" && status !== "peer-ended" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -896,7 +1191,11 @@ export default function SimplePage() {
           translation. Pick a different language above to translate again.
         </div>
       )}
-      <button onClick={() => { const v = !hearOn; setHearOn(v); hearRef.current = v; if (!v) duck(false); }}
+      <button onClick={() => {
+          const v = !hearOn; setHearOn(v); hearRef.current = v;
+          unlockAudio(); // tap gesture: lift iOS audio lock
+          if (v) kickRemoteAudio(); else duck(false);
+        }}
         aria-pressed={hearOn} data-testid="hear-toggle"
         style={{
           padding: 14, fontSize: 18, borderRadius: 12, cursor: "pointer", fontWeight: 800,
@@ -906,6 +1205,25 @@ export default function SimplePage() {
         Hear translation: {hearOn ? "ON" : "OFF"}
       </button>
 
+      {(audioLocked || remoteBlocked) && inCall && (
+        <button onClick={() => { unlockAudio(); kickRemoteAudio(); }}
+          data-testid="tap-to-hear"
+          style={{ padding: 16, fontSize: 19, borderRadius: 12, background: "#b45309",
+            color: "#fff", border: 0, fontWeight: 800, cursor: "pointer" }}>
+          Tap to hear them — sound is blocked by the browser
+        </button>
+      )}
+      {inCall && (
+        <div data-testid="mic-meter" aria-live="polite" style={{ fontSize: 14, color: "#374151" }}>
+          <div style={{ height: 10, borderRadius: 5, background: "#e5e7eb", overflow: "hidden" }}>
+            <div style={{ height: "100%", width: `${Math.min(100, Math.round(micLevel * 300))}%`,
+              background: micLevel > 0.02 ? "#16a34a" : "#9ca3af", transition: "width 200ms" }} />
+          </div>
+          <span data-testid="capture-info">{captureInfo}</span>
+          {audioLocked && <span> · audio locked</span>}
+          {remoteBlocked && <span> · remote sound blocked</span>}
+        </div>
+      )}
       {box("Them", theirLang, theirRows, themSpeaking, false)}
       {box("You", myLang, myRows, meSpeaking, true)}
 
@@ -991,6 +1309,7 @@ export default function SimplePage() {
         {diag} · sent {countersRef.current.sent} · rendered {countersRef.current.rendered}
         {" "}· <strong data-testid="played">voice played: {played}</strong> · dropped {countersRef.current.dropped}
         {" "}· quota-waits {countersRef.current.quotaWaits} · reconnects {countersRef.current.reconnects}
+        {" "}· frames {countersRef.current.frames} · clauses {countersRef.current.clauses}
         {" "}· <span data-testid="engine">engine: {lastEngine}</span>
         {ttsPaused && <span data-testid="tts-paused"> · voice paused (you are speaking)</span>}
       </footer>

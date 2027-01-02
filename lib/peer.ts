@@ -12,6 +12,7 @@
  * peer-to-peer path can be built, the relay carries the audio.
  */
 import { Peer, type DataConnection, type MediaConnection } from "peerjs";
+import { selectIceServers } from "./simple-ente";
 
 export type Lang = "hi" | "te" | "gu" | "en";
 
@@ -543,20 +544,35 @@ let resolvedIceServers: RTCIceServer[] | null = null;
  * + server-minted Cloudflare TURN when /api/turn is configured.
  * Safe to call repeatedly (both dynamic parts are cached).
  */
-export async function getIceServers(): Promise<RTCIceServer[]> {
-  const servers: RTCIceServer[] = [...STUN_SERVERS];
-  const [staticAuth, minted] = await Promise.all([computeStaticAuth(), fetchMintedTurn()]);
-  if (staticAuth) {
-    const cred = { username: staticAuth.username, credential: staticAuth.credential };
-    servers.push(
-      { urls: `turn:${STATIC_AUTH_HOST}:80`, ...cred },
-      { urls: `turn:${STATIC_AUTH_HOST}:443`, ...cred },
-      { urls: `turn:${STATIC_AUTH_HOST}:80?transport=tcp`, ...cred },
-      { urls: `turn:${STATIC_AUTH_HOST}:443?transport=tcp`, ...cred },
-      { urls: `turns:${STATIC_AUTH_HOST}:443?transport=tcp`, ...cred },
-    );
-  }
-  servers.push(...minted);
+export interface IceOptions {
+  /** Simple page (r4): prefer server-minted Cloudflare TURN +
+   *  STUN, dropping the unverified static-auth variants when a
+   *  minted relay exists (see selectIceServers). Main app keeps
+   *  the full list (default false). */
+  preferMintedTurn?: boolean;
+}
+
+export async function getIceServers(opts: IceOptions = {}): Promise<RTCIceServer[]> {
+  // Minted first when preferred: if a verified relay exists we
+  // never even compute the static-auth credential.
+  const minted = opts.preferMintedTurn ? await fetchMintedTurn() : null;
+  const [staticAuth, mintedAll] = minted && minted.length > 0
+    ? [null, minted] as const
+    : await Promise.all([computeStaticAuth(), minted ? Promise.resolve(minted) : fetchMintedTurn()]);
+  const staticServers: RTCIceServer[] = staticAuth
+    ? (() => {
+        const cred = { username: staticAuth.username, credential: staticAuth.credential };
+        return [
+          { urls: `turn:${STATIC_AUTH_HOST}:80`, ...cred },
+          { urls: `turn:${STATIC_AUTH_HOST}:443`, ...cred },
+          { urls: `turn:${STATIC_AUTH_HOST}:80?transport=tcp`, ...cred },
+          { urls: `turn:${STATIC_AUTH_HOST}:443?transport=tcp`, ...cred },
+          { urls: `turns:${STATIC_AUTH_HOST}:443?transport=tcp`, ...cred },
+        ];
+      })()
+    : [];
+  const servers = selectIceServers(
+    STUN_SERVERS, staticServers, mintedAll, !!opts.preferMintedTurn);
   resolvedIceServers = servers;
   return servers;
 }
@@ -723,8 +739,9 @@ export async function getIcePairInfo(
 export async function createPeer(
   id: string,
   config: PeerConfig = DEFAULT_PEER_CONFIG,
+  iceOpts: IceOptions = {},
 ): Promise<Peer> {
-  const iceServers = await getIceServers();
+  const iceServers = await getIceServers(iceOpts);
   return new Peer(id, {
     host: config.host,
     port: config.port,

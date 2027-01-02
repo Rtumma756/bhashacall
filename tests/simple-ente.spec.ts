@@ -83,8 +83,10 @@ async function state(page: Page) {
     undefined, { timeout: 30_000 });
   return page.evaluate(() => (window as unknown as { __simple: { getState: () => unknown } }).__simple.getState()) as Promise<{
     status: string; code: string; hearOn: boolean; myLang: string; theirLang: string;
-    counters: { sent: number; rendered: number; ttsStarted: number; dropped: number; reconnects: number; pings: number };
-    diag: string;
+    counters: { sent: number; rendered: number; ttsStarted: number; dropped: number; reconnects: number; pings: number; frames: number; clauses: number; staleIgnored: number };
+    diag: string; audioCtxState: string | null; audioLocked: boolean;
+    remoteBlocked: boolean; captureMode: string; remotePaused: boolean | null;
+    remoteHasStream: boolean; shareLink: string;
   }>;
 }
 async function joinPair(browser: import("@playwright/test").Browser, hb = 500, hostOpts = {},
@@ -124,21 +126,21 @@ test("EN host + TE guest: translation both directions, boxes, Hear ON, End both 
   // Played-voice counter visible (en TTS via mocked groq-tts on host).
   await expect(host.page.getByTestId("played")).toBeVisible();
   await expect.poll(async () => (await state(host.page)).counters.ttsStarted).toBeGreaterThan(0);
-  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-host-en-te.png") });
-  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-guest-te.png") });
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-host-en-te.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-guest-te.png") });
   await host.page.getByTestId("end-call").click();
   await expect.poll(async () => (await state(host.page)).status).toBe("ended");
   await expect.poll(async () => (await state(guest.page)).status, { timeout: 15_000 }).toBe("peer-ended");
   await host.ctx.close(); await guest.ctx.close();
 });
 
-test("r3 EN-HI share flow: 4-lang picker, same-lang guard, panel immediately, copy, guest joins via copied link preset Hindi, held boxes, End", async ({ browser }) => {
+test("r4 EN-HI share flow: 4-lang picker, same-lang guard, panel immediately, copy, guest joins via copied link preset Hindi, held boxes, End", async ({ browser }) => {
   const host = await phone(browser);
   const guest = await phone(browser);
   await host.ctx.grantPermissions(["clipboard-read", "clipboard-write"]);
   await mockLegs(host.page); await mockLegs(guest.page);
   await host.page.goto("/simple?hb=500");
-  await expect(host.page.getByText("simple-4lang-r3")).toBeVisible();
+  await expect(host.page.getByText("simple-4lang-r4")).toBeVisible();
   // All 4 languages offered for both sides; defaults EN host / TE guest.
   for (const l of ["en", "hi", "gu", "te"]) {
     await expect(host.page.getByTestId(`my-lang-${l}`)).toBeVisible();
@@ -156,7 +158,7 @@ test("r3 EN-HI share flow: 4-lang picker, same-lang guard, panel immediately, co
   await expect(host.page.getByTestId("same-lang-warning")).toHaveCount(0);
   await expect(host.page.getByTestId("create-call")).toBeEnabled();
   await expect(host.page.getByTestId("hear-toggle")).toContainText("ON");
-  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-home.png") });
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-home.png") });
   await host.page.getByRole("button", { name: "Create call" }).click();
   // Panel immediately, while still waiting (no guest yet).
   const panel = host.page.getByTestId("share-panel");
@@ -171,7 +173,7 @@ test("r3 EN-HI share flow: 4-lang picker, same-lang guard, panel immediately, co
   await expect(host.page.getByTestId("share-qr").locator("svg")).toBeVisible();
   await expect(host.page.getByTestId("copy-link")).toBeVisible();
   await expect(host.page.getByTestId("share-button")).toBeVisible();
-  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-host-waiting.png") });
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-host-waiting.png") });
   // Copy actually copies + feedback.
   await host.page.getByTestId("copy-link").click();
   await expect(host.page.getByTestId("copy-link")).toContainText("Copied");
@@ -211,8 +213,8 @@ test("r3 EN-HI share flow: 4-lang picker, same-lang guard, panel immediately, co
   expect(themAfter?.height).toBe(themBefore?.height);
   expect(youAfter?.height).toBe(youBefore?.height);
   expect(themAfter?.height).toBe(248);
-  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-host-connected-hi.png") });
-  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-guest-hi.png") });
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-host-connected-hi.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-guest-hi.png") });
   await host.page.getByTestId("end-call").click();
   await expect.poll(async () => (await state(host.page)).status).toBe("ended");
   await expect.poll(async () => (await state(guest.page)).status, { timeout: 15_000 }).toBe("peer-ended");
@@ -227,7 +229,7 @@ test("leg-failure drill: translate 500 drops clause visibly, call stays up, next
   expect((await state(host.page)).status).toBe("connected");
   await inject(host.page, "Recovered clause");
   await expect(guest.page.getByLabel("Them")).toContainText("కోలుకున్న వాక్యం");
-  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-legfailure.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-legfailure.png") });
   await host.ctx.close(); await guest.ctx.close();
 });
 
@@ -239,7 +241,7 @@ test("drop is not End: data channel close auto-reconnects, clauses flow again", 
   await expect.poll(async () => (await state(guest.page)).counters.reconnects).toBeGreaterThan(0);
   await inject(host.page, "After the drop");
   await expect(guest.page.getByLabel("Them")).toContainText("డ్రాప్ తర్వాత");
-  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-reconnect.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-reconnect.png") });
   await host.ctx.close(); await guest.ctx.close();
 });
 
@@ -258,11 +260,11 @@ test("soak synthetic accelerated: 10min of heartbeats (hb=250ms) + clauses, no t
   expect(hs.counters.pings + gs.counters.pings).toBeGreaterThan(120);
   expect(hs.counters.rendered).toBeGreaterThanOrEqual(6);
   expect(gs.counters.rendered).toBeGreaterThanOrEqual(6);
-  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-soak.png") });
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-soak.png") });
   await host.ctx.close(); await guest.ctx.close();
 });
 
-test("r3 GU-TE non-English pair both ways, then in-call language change propagates (guest TE->HI, HI<->GU)", async ({ browser }) => {
+test("r4 GU-TE non-English pair both ways, then in-call language change propagates (guest TE->HI, HI<->GU)", async ({ browser }) => {
   const { host, guest } = await joinPair(browser, 500, {}, "gu", "te");
   expect((await state(host.page)).myLang).toBe("gu");
   expect((await state(host.page)).theirLang).toBe("te");
@@ -274,7 +276,7 @@ test("r3 GU-TE non-English pair both ways, then in-call language change propagat
   await expect(host.page.getByTestId("them-box")).toContainText("తెలుగు Telugu");
   const themBox = await host.page.getByTestId("them-box").boundingBox();
   expect(themBox?.height).toBe(248);
-  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-connected-gu-te.png") });
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-connected-gu-te.png") });
   // In-call change: guest Telugu -> Hindi propagates to host labels/state.
   await guest.page.getByTestId("incall-lang-hi").click();
   await expect.poll(async () => (await state(guest.page)).myLang).toBe("hi");
@@ -285,13 +287,13 @@ test("r3 GU-TE non-English pair both ways, then in-call language change propagat
   await expect(host.page.getByLabel("Them")).toContainText("હું ઠીક છું");
   await inject(host.page, "ફરી મળીએ");
   await expect(guest.page.getByLabel("Them")).toContainText("फिर मिलेंगे");
-  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-guest-hi-after-change.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-guest-hi-after-change.png") });
   await host.page.getByTestId("end-call").click();
   await expect.poll(async () => (await state(guest.page)).status, { timeout: 15_000 }).toBe("peer-ended");
   await host.ctx.close(); await guest.ctx.close();
 });
 
-test("r3 architecture: notebook local+context hint, serving engine diag, correction replaces, interruption pauses voice", async ({ browser }) => {
+test("r4 architecture: notebook local+context hint, serving engine diag, correction replaces, interruption pauses voice", async ({ browser }) => {
   const host = await phone(browser);
   const guest = await phone(browser);
   await mockLegs(host.page); await mockLegs(guest.page);
@@ -341,7 +343,7 @@ test("r3 architecture: notebook local+context hint, serving engine diag, correct
     ((await state(host.page)) as unknown as { ttsPaused: boolean }).ttsPaused,
     { timeout: 15_000 }).toBe(true);
   await expect(host.page.getByTestId("tts-paused")).toBeVisible();
-  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r3-architecture.png") });
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-architecture.png") });
   await host.page.evaluate(() =>
     (window as unknown as { __simple: { simulateInterruption: (b: boolean) => void } })
       .__simple.simulateInterruption(false));
@@ -350,4 +352,107 @@ test("r3 architecture: notebook local+context hint, serving engine diag, correct
   await host.page.getByTestId("end-call").click();
   await expect.poll(async () => (await state(guest.page)).status, { timeout: 15_000 }).toBe("peer-ended");
   await host.ctx.close(); await guest.ctx.close();
+});
+
+test("r4 capture frames flow with fake mic + remote audio primed (gesture ctx running)", async ({ browser }) => {
+  const { host, guest } = await joinPair(browser);
+  // Frames actually arrive on BOTH phones (r3 iOS: zero frames).
+  await expect.poll(async () => (await state(host.page)).counters.frames, { timeout: 15_000 }).toBeGreaterThan(10);
+  await expect.poll(async () => (await state(guest.page)).counters.frames, { timeout: 15_000 }).toBeGreaterThan(10);
+  for (const p of [host.page, guest.page]) {
+    const st = await state(p);
+    expect(st.audioCtxState).toBe("running");
+    expect(st.audioLocked).toBe(false);
+    expect(["worklet", "script"]).toContain(st.captureMode);
+    expect(st.remoteHasStream).toBe(true);
+    expect(st.remoteBlocked).toBe(false);
+    await expect(p.getByTestId("mic-meter")).toBeVisible();
+    await expect(p.getByTestId("capture-info")).toContainText("frames");
+    await expect(p.getByTestId("tap-to-hear")).toHaveCount(0);
+  }
+  // Hear tap (gesture) kicks remote audio, call stays connected.
+  await host.page.getByTestId("hear-toggle").click();
+  await expect(host.page.getByTestId("hear-toggle")).toContainText("OFF");
+  await host.page.getByTestId("hear-toggle").click();
+  await expect(host.page.getByTestId("hear-toggle")).toContainText("ON");
+  await expect.poll(async () => (await state(host.page)).status).toBe("connected");
+  await expect.poll(async () => (await state(host.page)).remoteBlocked).toBe(false);
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-host-connected.png") });
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-guest-connected.png") });
+  await host.ctx.close(); await guest.ctx.close();
+});
+
+test("r4 unavailable-id: second host on a busy code recovers with fresh code + updated share panel", async ({ browser }) => {
+  const host1 = await phone(browser);
+  const host2 = await phone(browser);
+  const guest = await phone(browser);
+  await mockLegs(host1.page); await mockLegs(host2.page); await mockLegs(guest.page);
+  await host1.page.goto("/simple?hb=500");
+  await host1.page.getByRole("button", { name: "Create call" }).click();
+  await expect.poll(async () => (await state(host1.page)).status, { timeout: 30_000 }).toBe("waiting");
+  const busyCode = (await state(host1.page)).code;
+  // Host2 tries to register the SAME bc-<code> (prior tab still holds it).
+  await host2.page.goto("/simple?hb=500");
+  await state(host2.page); // hydration: __simple hook installed
+  await host2.page.evaluate((c) =>
+    (window as unknown as { __simple: { startWithCode: (r: string, c: string) => Promise<void> } })
+      .__simple.startWithCode("host", c), busyCode);
+  // Recovery: fresh code, waiting (not stuck starting), panel updated.
+  await expect.poll(async () => (await state(host2.page)).code, { timeout: 30_000 }).not.toBe(busyCode);
+  await expect.poll(async () => (await state(host2.page)).status, { timeout: 30_000 }).toBe("waiting");
+  const fresh = (await state(host2.page)).code;
+  expect(fresh).toMatch(/^[A-Z2-9]{6}$/);
+  await expect(host2.page.getByTestId("share-code")).toHaveText(fresh);
+  const link = await host2.page.getByTestId("share-link").inputValue();
+  expect(link).toContain(`code=${fresh}`);
+  await expect(host2.page.getByTestId("code-recovered")).toContainText("was busy");
+  await host2.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-host-waiting.png") });
+  // Guest joins via the UPDATED link and the call works.
+  await guest.page.goto(`${link}&hb=500`);
+  await guest.page.getByRole("button", { name: "Join call" }).click();
+  await expect.poll(async () => (await state(host2.page)).status, { timeout: 30_000 }).toBe("connected");
+  await expect.poll(async () => (await state(guest.page)).status, { timeout: 30_000 }).toBe("connected");
+  await inject(host2.page, "Hello, how are you?");
+  await expect(guest.page.getByLabel("Them")).toContainText("నమస్కారం, మీరు ఎలా ఉన్నారు?");
+  await host1.ctx.close(); await host2.ctx.close(); await guest.ctx.close();
+});
+
+test("r4 stale-conn close does not reconnect-loop: guest redial replaces conns, clauses still flow", async ({ browser }) => {
+  const { host, guest } = await joinPair(browser);
+  const before = (await state(guest.page)).counters.reconnects;
+  // Real redial while connected: new data+media replace old, old
+  // close/error events fire stale and must be ignored.
+  await guest.page.evaluate(() =>
+    (window as unknown as { __simple: { redialForTest: () => void } }).__simple.redialForTest());
+  await expect.poll(async () => (await state(guest.page)).status, { timeout: 30_000 }).toBe("connected");
+  await guest.page.waitForTimeout(4_000); // stale events + heartbeat window
+  // Host may transiently sit in waiting if the old conn's close
+  // beats the new conn's offer; it must converge to connected.
+  await expect.poll(async () => (await state(host.page)).status, { timeout: 30_000 }).toBe("connected");
+  await expect.poll(async () => (await state(guest.page)).status, { timeout: 30_000 }).toBe("connected");
+  const gs = await state(guest.page);
+  expect(gs.counters.reconnects).toBe(before); // guest stale closes ignored, no loop
+  await inject(host.page, "After the drop");
+  await expect(guest.page.getByLabel("Them")).toContainText("డ్రాప్ తర్వాత");
+  await guest.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-stale-redial.png") });
+  await host.ctx.close(); await guest.ctx.close();
+});
+
+test("r4 double-tap Create: start guard keeps one code/panel", async ({ browser }) => {
+  const host = await phone(browser);
+  await mockLegs(host.page);
+  await host.page.goto("/simple?hb=500");
+  await expect(host.page.getByText("simple-4lang-r4")).toBeVisible();
+  await host.page.screenshot({ path: join(SHOT_DIR, "uat-simple-r4-home.png") });
+  // Two synchronous clicks in one task = double-tap before re-render.
+  await host.page.evaluate(() => {
+    const btn = document.querySelector('[data-testid="create-call"]') as HTMLButtonElement;
+    btn.click(); btn.click();
+  });
+  await expect.poll(async () => (await state(host.page)).status, { timeout: 30_000 }).toBe("waiting");
+  const code = (await state(host.page)).code;
+  await host.page.waitForTimeout(2_000);
+  expect((await state(host.page)).code).toBe(code);
+  await expect(host.page.getByTestId("share-code")).toHaveText(code);
+  await host.ctx.close();
 });
